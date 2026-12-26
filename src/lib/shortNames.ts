@@ -1,5 +1,32 @@
 import { staffNameKey } from "./staffLabels";
 
+const SKIP_FIRST_TOKENS = new Set([
+  "dr",
+  "mr",
+  "mrs",
+  "ms",
+  "mx",
+  "prof",
+  "rn",
+  "np",
+  "pa",
+  "md",
+  "do",
+  "lpn",
+  "cna",
+  "de",
+  "la",
+  "del",
+  "van",
+  "von",
+  "st",
+  "san",
+  "mc",
+  "mac",
+  "al",
+  "el",
+]);
+
 /** What to call each person in a sentence: the first word of the name shown
  * elsewhere, or the whole name when two people share that word. Pass staff
  * whose display names `staffLabels` already told apart. */
@@ -15,8 +42,17 @@ export function shortNames(
   return new Map(
     staff.map((e, i) => {
       const word = first[i]!;
-      // "Dr. Ruiz" and "Ruiz, Ana" don't start with what people are called.
-      const usable = !/[.,]$/u.test(word) && uses.get(staffNameKey(word)) === 1;
+      const normalized = word.replace(/\.+$/u, "").toLowerCase();
+      // Comma-inverted names ("De La Cruz, Maria"), single-letter initials
+      // ("J P Morgan"), honorifics, credentials, and surname prefixes don't
+      // start with what people are called.
+      const usable =
+        !e.display_name.includes(",") &&
+        ![...normalized].every((c) => c === ".") &&
+        Array.from(normalized).length > 1 &&
+        !/[.,]$/u.test(word) &&
+        !SKIP_FIRST_TOKENS.has(normalized) &&
+        uses.get(staffNameKey(word)) === 1;
       return [e.id, usable ? word : e.display_name];
     }),
   );

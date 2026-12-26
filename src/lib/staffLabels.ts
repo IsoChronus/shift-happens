@@ -1,12 +1,12 @@
 import type { Employee } from "./employees";
 import type { Assignment } from "./schedules";
-import { textSearchKey } from "./text";
+import { foldSearchText, textSearchKey } from "./text";
 
 type StaffName = Pick<
   Employee,
   "id" | "first_name" | "last_name" | "display_name"
 >;
-type NameSnapshot = Pick<
+export type NameSnapshot = Pick<
   Assignment,
   "assigned_employee_id" | "employee_display_name_snapshot"
 > &
@@ -20,25 +20,41 @@ type NameSnapshot = Pick<
   >;
 
 export function staffNameKey(name: string) {
-  return textSearchKey(name.trim().replace(/\s+/gu, " "));
+  // Rust's split_whitespace uses Unicode White_Space, which excludes U+FEFF.
+  return textSearchKey(
+    name
+      .split(/\p{White_Space}+/u)
+      .filter(Boolean)
+      .join(" "),
+  );
+}
+
+/** Diacritic-insensitive search key for UI filters across People, Board, and Time Off. */
+export function staffSearchKey(name: string) {
+  return foldSearchText(
+    name
+      .split(/\p{White_Space}+/u)
+      .filter(Boolean)
+      .join(" "),
+  );
 }
 
 /** Keep the original records for editing. Index both the label shown to
  * managers and the name on file, even when the label is a nickname. */
-export function staffSearchIndex(
-  staff: readonly Employee[],
+export function staffSearchIndex<T extends StaffName>(
+  staff: readonly T[],
   label: (id: string, display: string) => string = (_, name) => name,
 ) {
   const indexed = staff.map((employee) => {
     const { id, first_name, last_name, display_name } = employee;
     return {
       employee,
-      display: staffNameKey(label(id, display_name)),
-      full: staffNameKey(first_name + " " + last_name),
+      display: staffSearchKey(label(id, display_name)),
+      full: staffSearchKey(first_name + " " + last_name),
     };
   });
   return (search: string) => {
-    const query = staffNameKey(search);
+    const query = staffSearchKey(search);
     return query
       ? indexed
           .filter(
@@ -111,33 +127,57 @@ function resolve<T extends StaffName>(
     }
   }
 
-  // Reserve real names first. Number exact matches in stable identity order
-  // within the roster without exposing database IDs or changing records.
+  // Count how many distinct identities resolve to each expanded base name so
+  // a singleton colliding with an expanded duplicate gets numbered (#1 and #2)
+  // rather than leaving an orphaned #1 beside an unnumbered name.
+  const baseOwners = new Map<string, Set<string>>();
+  for (const [display, people] of groups) {
+    for (const [id, name] of people) {
+      const base = staffNameKey(people.size === 1 ? display : name);
+      const owners = baseOwners.get(base) ?? new Set<string>();
+      owners.add(id);
+      baseOwners.set(base, owners);
+    }
+  }
+
   const reserved = new Set(groups.keys());
+  const numberedByBase = new Map<string, Map<string, string>>();
+  for (const [base, owners] of baseOwners) {
+    if (owners.size <= 1) continue;
+    const assigned = new Map<string, string>();
+    let n = 0;
+    for (const id of [...owners].sort()) {
+      n += 1;
+      while (reserved.has(base + " #" + n)) n++;
+      reserved.add(base + " #" + n);
+      assigned.set(id, " #" + n);
+    }
+    numberedByBase.set(base, assigned);
+  }
+
   for (const [display, people] of groups) {
     if (people.size === 1) {
-      groups.delete(display);
+      const [onlyId] = people.keys();
+      const suffix = numberedByBase.get(display)?.get(onlyId!);
+      if (!suffix) {
+        groups.delete(display);
+        continue;
+      }
+      const orig = people.get(onlyId!)!;
+      people.set(onlyId!, staffCopy ? suffix : orig + suffix);
       continue;
     }
-    const counts = new Map<string, number>();
-    for (const name of people.values()) {
-      const base = staffNameKey(name);
-      counts.set(base, (counts.get(base) ?? 0) + 1);
-    }
-    const sequence = new Map<string, number>();
     for (const id of [...people.keys()].sort()) {
       const name = people.get(id)!;
       const base = staffNameKey(name);
-      if (counts.get(base)! > 1 || (base !== display && reserved.has(base))) {
-        let n = (sequence.get(base) ?? 0) + 1;
-        while (reserved.has(base + " #" + n)) n++;
-        sequence.set(base, n);
-        const suffix = " #" + n;
+      const suffix = numberedByBase.get(base)?.get(id);
+      if (suffix) {
         // A staff copy appends the number to each shift's own spelling,
         // even if the employee changed capitalization during this roster.
         people.set(id, staffCopy ? suffix : name + suffix);
-        reserved.add(base + suffix);
-      } else reserved.add(base);
+      } else {
+        reserved.add(base);
+      }
     }
   }
   function label(id: string, display: string) {
@@ -156,20 +196,28 @@ function resolve<T extends StaffName>(
     });
   }
   function assignments(rows: readonly Assignment[], withCopyNames = false) {
-    if (!groups.size) return rows;
     // The exported roster only includes assigned identities and uses captured
-    // display names. Mirror roster_labels.rs even after a live reassignment.
+    // display names. Run copy resolution even when groups.size === 0.
     const copy = withCopyNames ? resolve([], [rows], true) : null;
-    return rows.map((a) => {
+    if (!groups.size && !copy) return rows;
+    let changed = false;
+    const next = rows.map((a) => {
       const name = a.employee_display_name_snapshot;
       if (!name || !a.assigned_employee_id) return a;
       const shown = a.roster_label ?? name;
       const value = label(a.assigned_employee_id, shown);
       const printed = copy?.label(a.assigned_employee_id, name);
-      if (printed && printed !== name)
+      if (printed && printed !== name) {
+        changed = true;
         return { ...a, roster_label: value, staff_copy_label: printed };
-      return shown === value ? a : { ...a, roster_label: value };
+      }
+      if (shown !== value) {
+        changed = true;
+        return { ...a, roster_label: value };
+      }
+      return a;
     });
+    return changed ? next : rows;
   }
   return { label, employees, assignments };
 }
