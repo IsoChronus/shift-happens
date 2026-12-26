@@ -28,7 +28,15 @@ export function previewOf(
   check: ChangeCheck,
   book: Book,
 ): BoardFocus | null {
-  const row = rank?.row ?? (action?.kind === "assign" ? action.row : null);
+  const row =
+    rank?.row ??
+    (action?.kind === "assign" || action?.kind === "sick"
+      ? action.row
+      : action?.kind === "open"
+        ? (action.rows[0] ?? null)
+        : action?.kind === "swap"
+          ? action.first
+          : null);
   const canTake = (check.ranked ?? []).filter((one) => one.tone !== "off");
   // Beside a shift there is no room for a mark. The choices say it too.
   const free = canTake.filter(
@@ -50,6 +58,11 @@ export function previewOf(
     : null;
   const date = row?.schedule_date ?? from;
   const moves = movesOf(action, check);
+  const showGhostTimeOff =
+    action?.kind === "off" &&
+    check.timeOff !== null &&
+    check.timeOff.exactRequest !== "ambiguous" &&
+    check.timeOff.approved.length === 0;
   if (lit.length === 0 && !date) return null;
   return {
     source: "type-it",
@@ -65,7 +78,7 @@ export function previewOf(
           ]),
         ),
       }),
-    ...(action?.kind === "off" && {
+    ...(showGhostTimeOff && {
       timeOff: [
         {
           employeeId: action.id,
