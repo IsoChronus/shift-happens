@@ -4,8 +4,8 @@ use super::{
     require_entry_employee, verify_availability,
 };
 use crate::{
-    entry_intervals::EntryShape,
     error::{AppError, AppResult, ErrorCode},
+    local_values::{LocalDate, SCHEDULE_DAY_LIMIT},
     metadata::{MetadataClock, check_revision, clock_timestamp},
     records::{Change, RevisionRequest, require_not_archived},
 };
@@ -45,16 +45,15 @@ async fn following_dates(
     let dates = sqlx::query_as::<_, Occurrence>(
         "SELECT id,start_date,revision FROM availability_entries
          WHERE series_id=? AND employee_id=? AND start_date>=? AND archived_at IS NULL
-         ORDER BY start_date LIMIT 371",
+         ORDER BY start_date LIMIT ?",
     )
     .bind(series)
     .bind(&row.data.employee_id)
     .bind(&row.data.start_date)
+    .bind(SCHEDULE_DAY_LIMIT as i64 + 1)
     .fetch_all(&mut **tx)
     .await?;
-    if dates.len() > crate::local_values::SCHEDULE_DAY_LIMIT
-        || dates.first().is_none_or(|d| d.id != row.id)
-    {
+    if dates.len() > SCHEDULE_DAY_LIMIT || dates.first().is_none_or(|d| d.id != row.id) {
         return Err(changed_series());
     }
     Ok(dates)
@@ -160,13 +159,22 @@ pub async fn create_series(
     request: SeriesRequest,
 ) -> AppResult<AvailabilityEntry> {
     let data = request.entry.normalized()?;
+    let start = LocalDate::parse(&data.start_date)?;
+    let end = LocalDate::parse(&data.end_date)?;
+    if end.days_since(start) >= SCHEDULE_DAY_LIMIT as i64 {
+        return Err(AppError::new(
+            ErrorCode::InvalidInterval,
+            "Choose a range of up to 370 days.",
+        ));
+    }
     if request.dates.is_empty()
-        || request.dates.len() > crate::local_values::SCHEDULE_DAY_LIMIT
+        || request.dates.len() > SCHEDULE_DAY_LIMIT
         || request.dates.windows(2).any(|w| w[0] >= w[1])
+        || request.dates[0] < data.start_date
         || request
             .dates
-            .iter()
-            .any(|date| date < &data.start_date || date > &data.end_date)
+            .last()
+            .is_some_and(|date| date > &data.end_date)
     {
         return Err(AppError::new(
             ErrorCode::InvalidInterval,
@@ -182,13 +190,9 @@ pub async fn create_series(
     let d = &first.data;
     let mut dates = Vec::with_capacity(request.dates.len());
     for (index, date) in request.dates.into_iter().enumerate() {
-        EntryShape::parse(
-            &date,
-            &date,
-            d.is_full_day,
-            d.start_time.as_deref(),
-            d.end_time.as_deref(),
-        )?;
+        // Normalization checked the shared hours and the last possible
+        // overnight endpoint. Each selected date still needs to exist.
+        LocalDate::parse(&date)?;
         let id = if index == 0 {
             first.id.clone()
         } else {
