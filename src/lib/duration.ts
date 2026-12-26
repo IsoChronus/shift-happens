@@ -16,6 +16,12 @@ export function formatHours(minutes: number): string {
   return `${hoursText(minutes)} h`;
 }
 
+/** Non-negative elapsed time in H:MM, including hours beyond a day. */
+export function durationClock(minutes: number): string {
+  const wholeHours = Math.floor(minutes / MINUTES_PER_HOUR);
+  return `${wholeHours}:${String(minutes % MINUTES_PER_HOUR).padStart(2, "0")}`;
+}
+
 /** The text an hours input starts with: null → "", 450 → "7.5". */
 export function minutesToHoursInput(minutes: number | null): string {
   return minutes === null
@@ -30,10 +36,11 @@ export function minutesToHoursInput(minutes: number | null): string {
  */
 export function parseHoursInput(text: string): number | null {
   const value = text.trim();
-  const clock = /^(\d{1,4}):([0-5]\d)$/.exec(value);
+  // The largest saved employee maximum is 1,000,000 minutes (16666:40).
+  const clock = /^(\d{1,5}):([0-5]\d)$/.exec(value);
   if (clock) return Number(clock[1]) * MINUTES_PER_HOUR + Number(clock[2]);
   // Decimal keyboards may supply a comma. Reject ambiguous grouping ("1,000").
-  if (!/^(\d{1,4}(\.\d*)?|\.\d+|\d{0,4},\d{1,2})$/.test(value)) return null;
+  if (!/^(\d{1,5}(\.\d*)?|\.\d+|\d{0,5},\d{1,2})$/.test(value)) return null;
   const [hours, fraction = ""] = value.split(/[.,]/);
   // Multiply the fractional digits from right to left, retaining tenths
   // of a minute. In binary floating point 8.075 * 60 falls just below 484.5.

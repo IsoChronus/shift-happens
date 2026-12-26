@@ -1,5 +1,5 @@
 import {
-  displayLocalDate,
+  dateWithYear,
   localDateOrdinal,
   formatLocalDate,
   parseLocalDate,
@@ -73,13 +73,13 @@ export function formatLocalDateTime(datetime: LocalDateTime): string {
 }
 
 /** A wire-format civil value as a date and a clock: "Jan 10, 2027", "1500". */
-function displayParts(value: string) {
+function displayParts(value: string, withWeekday = false) {
   const parsed = parseLocalDateTime(value);
   if (!parsed.ok) return null;
   // Shift times have minute precision. Preserve any nonzero seconds in findings.
-  const { second } = parsed.value;
+  const { date, second } = parsed.value;
   return {
-    date: displayLocalDate(value.slice(0, 10)),
+    date: dateWithYear(date, withWeekday),
     clock:
       value.slice(11, 13) +
       value.slice(14, 16) +
@@ -87,22 +87,37 @@ function displayParts(value: string) {
   };
 }
 
-/** Display a civil value without timezone conversion: "Jan 10, 2027 1500". */
-export function displayLocalDateTime(value: string): string {
-  const parts = displayParts(value);
+function displayDateAndClock(parts: ReturnType<typeof displayParts>) {
   return parts ? `${parts.date} ${parts.clock}` : "Invalid local datetime";
 }
 
+/** Display a civil value without timezone conversion: "Jan 10, 2027 1500". */
+export function displayLocalDateTime(value: string): string {
+  return displayDateAndClock(displayParts(value));
+}
+
 /** "Jan 10, 2027 1500–2330", or both dates when it ends on another day. */
-export function displayShiftInterval(shift: {
-  actual_start_datetime: string;
-  actual_end_datetime: string;
-}) {
-  const start = displayParts(shift.actual_start_datetime);
-  const end = displayParts(shift.actual_end_datetime);
+export function displayShiftInterval(
+  shift: {
+    actual_start_datetime: string;
+    actual_end_datetime: string;
+  },
+  withWeekday = false,
+) {
+  const start = displayParts(shift.actual_start_datetime, withWeekday);
+  const end = displayParts(shift.actual_end_datetime, withWeekday);
   return start && start.date === end?.date
     ? `${start.date} ${start.clock}–${end.clock}`
-    : `${displayLocalDateTime(shift.actual_start_datetime)} – ${displayLocalDateTime(shift.actual_end_datetime)}`;
+    : `${displayDateAndClock(start)} – ${displayDateAndClock(end)}`;
+}
+
+/** All work falls before this date, including a shift ending exactly at
+ * midnight. The schedule date can precede the actual start or end. */
+export function shiftBeforeDate(
+  shift: { readonly actual_end_datetime: string },
+  date: string,
+) {
+  return shift.actual_end_datetime <= `${date}T00:00:00`;
 }
 
 /** Local civil minutes, independent of UTC offsets and daylight-saving changes. */

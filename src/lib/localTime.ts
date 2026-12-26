@@ -43,11 +43,23 @@ export function formatLocalTime(time: LocalTime): string {
   return `${String(time.hour).padStart(2, "0")}${String(time.minute).padStart(2, "0")}`;
 }
 
+export function localMinutes(clock = new Date()) {
+  return clock.getHours() * 60 + clock.getMinutes();
+}
+
 /** Minutes past midnight as "HH:MM", wrapped into one day. */
 export function minutesClock(minutes: number) {
   const time = ((minutes % 1440) + 1440) % 1440;
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${pad(Math.floor(time / 60))}:${pad(time % 60)}`;
+}
+
+/** Civil minutes relative to the date on the handoff chart or shift dial. */
+export function clockWithDay(minutes: number) {
+  return (
+    minutesClock(minutes).replace(":", "") +
+    (minutes >= 2880 ? "⁺²" : minutes >= 1440 ? "⁺¹" : "")
+  );
 }
 
 export function localTimeMinutes(time: LocalTime): number {

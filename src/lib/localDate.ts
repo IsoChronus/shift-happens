@@ -6,7 +6,7 @@ function isLeapYear(year: number): boolean {
   return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
 }
 
-function daysInMonth(year: number, month: number): number {
+export function daysInMonth(year: number, month: number): number {
   if (month === 2) return isLeapYear(year) ? 29 : 28;
   return month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31;
 }
@@ -85,6 +85,15 @@ export function localDateOrdinal(date: LocalDate): number {
   return ordinal;
 }
 
+/** Signed number of days from one calendar date to another. */
+export function daysBetween(from: string, to: string) {
+  const a = parseLocalDate(from);
+  const b = parseLocalDate(to);
+  return a.ok && b.ok
+    ? localDateOrdinal(b.value) - localDateOrdinal(a.value)
+    : 0;
+}
+
 export function addLocalDays(
   date: LocalDate,
   days: number,
@@ -127,35 +136,65 @@ export function localWeekday(date: LocalDate): Weekday {
   return ((localDateOrdinal(date) + 1) % 7) as Weekday;
 }
 
-const SHORT_WD = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
-const SHORT_MONTHS = [
-  "Jan",
-  "Feb",
-  "Mar",
-  "Apr",
-  "May",
-  "Jun",
-  "Jul",
-  "Aug",
-  "Sep",
-  "Oct",
-  "Nov",
-  "Dec",
+// Local weekday indexes start on Sunday. Both short and long labels use
+// the same names, including in calendar views and date fields.
+export const sundayFirst = [
+  "sunday",
+  "monday",
+  "tuesday",
+  "wednesday",
+  "thursday",
+  "friday",
+  "saturday",
 ] as const;
+export const weekdayLabels: Record<(typeof sundayFirst)[number], string> = {
+  sunday: "Sunday",
+  monday: "Monday",
+  tuesday: "Tuesday",
+  wednesday: "Wednesday",
+  thursday: "Thursday",
+  friday: "Friday",
+  saturday: "Saturday",
+};
+
+export const weekdayNames = sundayFirst.map((day) => weekdayLabels[day]);
+export const shortWeekdays = weekdayNames.map((day) => day.slice(0, 3));
+export const MONTH_NAMES = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+] as const;
+
+export const shortMonths = MONTH_NAMES.map((month) => month.slice(0, 3));
+
+export function monthAndDay(date: LocalDate) {
+  return `${shortMonths[date.month - 1]} ${date.day}`;
+}
+
+export function dateWithYear(date: LocalDate, withWeekday = false) {
+  const day = withWeekday ? `${shortWeekdays[localWeekday(date)]}, ` : "";
+  return `${day}${monthAndDay(date)}, ${date.year}`;
+}
 
 /** Display a wire-format civil date without timezone conversion: "Jan 10, 2027". */
 export function displayLocalDate(value: string): string {
   const parsed = parseLocalDate(value);
-  if (!parsed.ok) return "Invalid local date";
-  const { year, month, day } = parsed.value;
-  return `${SHORT_MONTHS[month - 1]} ${day}, ${year}`;
+  return parsed.ok ? dateWithYear(parsed.value) : "Invalid local date";
 }
 
 /** The same with its weekday: "Sun, Jan 10, 2027". */
 export function displayFriendlyDate(value: string): string {
   const parsed = parseLocalDate(value);
-  if (!parsed.ok) return "Invalid local date";
-  return `${SHORT_WD[localWeekday(parsed.value)]}, ${displayLocalDate(value)}`;
+  return parsed.ok ? dateWithYear(parsed.value, true) : "Invalid local date";
 }
 
 /** Month arithmetic stays civil; only the current clock uses native local getters. */
@@ -192,15 +231,59 @@ export function localToday(clock = new Date()): string {
   );
 }
 
-/** Shift a wire-format civil date. Empty means invalid or outside the calendar. */
-export function moveDate(date: string, days: number) {
+function shiftedDate(date: string, days: number, clip: boolean) {
   const parsed = parseLocalDate(date);
   if (!parsed.ok) return "";
   const moved = addLocalDays(parsed.value, days);
-  return moved.ok ? formatLocalDate(moved.value) : "";
+  if (moved.ok) return formatLocalDate(moved.value);
+  if (!clip || moved.error.code !== "out_of_range") return "";
+  return days < 0 ? "0001-01-01" : "9999-12-31";
+}
+
+/** Shift a wire-format civil date. Empty means invalid or outside the calendar. */
+export function moveDate(date: string, days: number) {
+  return shiftedDate(date, days, false);
+}
+
+/** Clip a display or lookup window to the supported calendar. */
+export function windowDate(date: string, days: number) {
+  return shiftedDate(date, days, true);
 }
 
 export function inclusiveEnd(endExclusive: string | null) {
   if (!endExclusive) return null;
   return moveDate(endExclusive, -1) || endExclusive;
+}
+
+/** First item on or after a date in ascending order. Use after for the
+ * exclusive end index of an inclusive date range. */
+export function dateBoundary<T>(
+  items: readonly T[],
+  dateOf: (item: T) => string,
+  date: string,
+  after = false,
+) {
+  let low = 0,
+    high = items.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    const day = dateOf(items[mid]!);
+    if (day < date || (after && day === date)) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+/** Look up inclusive spans in a sorted calendar, even when some days are hidden. */
+export function calendarRange(dates: readonly string[]) {
+  const index = new Map(dates.map((date, i) => [date, i]));
+  const boundary = (date: string) =>
+    index.get(date) ?? dateBoundary(dates, (day) => day, date);
+  return (first: string, last: string) => {
+    const end = index.get(last);
+    return dates.slice(
+      boundary(first),
+      end === undefined ? boundary(last) : end + 1,
+    );
+  };
 }

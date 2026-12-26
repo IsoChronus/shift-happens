@@ -70,3 +70,57 @@ export function formatShiftWithClock(
     ? name
     : `${name} (${start}–${end})`;
 }
+
+/** Record a half-open shift in a repeating day or week. Accumulate once
+ * after adding every shift, so cost is independent of their lengths. */
+export function addShiftToCycle(
+  changes: Int32Array,
+  first: number,
+  until: number,
+  count: number,
+) {
+  if (until <= first) return;
+  if (until - first >= changes.length) {
+    changes[0]! += count;
+    return;
+  }
+  const start = first % changes.length;
+  const end = until % changes.length;
+  changes[start]! += count;
+  changes[end]! -= count;
+  if (end < start) changes[0]! += count;
+}
+
+export function accumulateCoverage(changes: Int32Array) {
+  for (let i = 1; i < changes.length; i++) changes[i]! += changes[i - 1]!;
+}
+
+/** Apply endings before starts at the same minute for half-open shifts. */
+export function shiftEvents<T>(...cuts: number[]) {
+  const changes = new Map<number, { add: T[]; remove: T[] }>();
+  function at(minute: number) {
+    const entry = changes.get(minute) ?? { add: [], remove: [] };
+    changes.set(minute, entry);
+    return entry;
+  }
+  cuts.forEach(at);
+  return {
+    add(start: number, end: number, shift: T) {
+      at(start).add.push(shift);
+      at(end).remove.push(shift);
+    },
+    segments(
+      update: (shift: T, add: boolean) => void,
+      visit: (start: number, end: number) => void,
+    ) {
+      const bounds = [...changes.keys()].sort((a, b) => a - b);
+      for (let i = 1; i < bounds.length; i++) {
+        const start = bounds[i - 1]!;
+        const change = changes.get(start)!;
+        for (const shift of change.remove) update(shift, false);
+        for (const shift of change.add) update(shift, true);
+        visit(start, bounds[i]!);
+      }
+    },
+  };
+}

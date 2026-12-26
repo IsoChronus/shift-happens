@@ -47,6 +47,25 @@ export interface RecordMetadata {
   readonly revision: number;
 }
 
+/** New writes use nine fractional digits in UTC. Older RFC 3339 values can
+ * have an offset or fewer digits. Date.parse alone loses sub-millisecond order. */
+export function compareMetadataInstants(a: string, b: string) {
+  if (a === b) return 0;
+  const canonical = (s: string) =>
+    s.length === 30 && s[10] === "T" && s[29] === "Z";
+  if (canonical(a) && canonical(b)) return a < b ? -1 : 1;
+  const parts = (s: string) => {
+    const fraction = /\.(\d+)/.exec(s);
+    return {
+      second: Date.parse(fraction ? s.replace(fraction[0], "") : s),
+      nanos: Number((fraction?.[1] ?? "").padEnd(9, "0")),
+    };
+  };
+  const left = parts(a);
+  const right = parts(b);
+  return left.second - right.second || left.nanos - right.nanos;
+}
+
 export interface SeededRecord extends RecordMetadata {
   readonly seed_key: string | null;
 }
