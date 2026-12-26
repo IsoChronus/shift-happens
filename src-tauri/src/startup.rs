@@ -181,7 +181,7 @@ async fn after_writer(paths: &DatabasePaths, files: &FileSet) -> AppResult<FileS
     blocking(move || files.after_writer(&paths)).await?
 }
 
-async fn health(connection: &mut SqliteConnection, full: bool) -> AppResult<bool> {
+async fn check_integrity(connection: &mut SqliteConnection, full: bool) -> AppResult<()> {
     let integrity: Vec<String> = sqlx::query_scalar(if full {
         "PRAGMA integrity_check"
     } else {
@@ -190,13 +190,18 @@ async fn health(connection: &mut SqliteConnection, full: bool) -> AppResult<bool
     .fetch_all(&mut *connection)
     .await
     .map_err(database::sqlite_inspection_error)?;
-    let foreign_keys = sqlx::query("PRAGMA foreign_key_check")
-        .fetch_optional(&mut *connection)
-        .await
-        .map_err(database::sqlite_inspection_error)?;
     if integrity != ["ok"] {
         return Err(integrity_error());
     }
+    Ok(())
+}
+
+async fn health(connection: &mut SqliteConnection, full: bool) -> AppResult<bool> {
+    check_integrity(connection, full).await?;
+    let foreign_keys = sqlx::query("PRAGMA foreign_key_check")
+        .fetch_optional(connection)
+        .await
+        .map_err(database::sqlite_inspection_error)?;
     Ok(foreign_keys.is_none())
 }
 
@@ -210,13 +215,17 @@ pub(crate) struct Inspection {
 
 /// One real read-only, create-disabled, normal-locking connection. All checks
 /// share a read transaction, including the current committed WAL-backed view.
-/// Restore staging reuses it on its own validated copy, interrupted at its deadline.
+/// Restore staging reuses the migration checks on the exact file that just
+/// passed the backup's full integrity and foreign-key checks.
 pub(crate) async fn inspect_existing(
     paths: &DatabasePaths,
-    deadline: Option<Instant>,
+    staged: Option<(Instant, &backup::StrictCopy)>,
 ) -> AppResult<Inspection> {
-    let mut connection = match deadline {
-        Some(deadline) => database::open_main_until(paths, deadline).await?,
+    let mut connection = match staged {
+        Some((deadline, copy)) => {
+            copy.require_unchanged(paths)?;
+            database::open_main_until(paths, deadline).await?
+        }
         None => database::open_main(paths, true).await?,
     };
     let result = async {
@@ -235,12 +244,14 @@ pub(crate) async fn inspect_existing(
         .map_err(|_| access_error())?;
         let mut reasons = vec![];
         let mut physically_readable = true;
-        match health(&mut tx, false).await {
-            Ok(true) => {}
-            Ok(false) => reasons.push(Classification::DatabaseIntegrityError),
-            Err(error) => {
-                physically_readable = false;
-                reasons.push(reason_for(&error));
+        if staged.is_none() {
+            match health(&mut tx, false).await {
+                Ok(true) => {}
+                Ok(false) => reasons.push(Classification::DatabaseIntegrityError),
+                Err(error) => {
+                    physically_readable = false;
+                    reasons.push(reason_for(&error));
+                }
             }
         }
         let embedded: Vec<_> = MIGRATOR.iter().collect();
@@ -316,17 +327,14 @@ pub(crate) async fn inspect_existing(
                 } else {
                     Classification::Pending
                 });
-        // Routine current startup uses quick_check. A pending schema requires
-        // the full check before even attempting the preservation primitive.
-        if classification == Classification::Pending {
-            match health(&mut tx, true).await {
-                Ok(true) => {}
-                Ok(false) => reasons.push(Classification::DatabaseIntegrityError),
-                Err(error) => {
-                    physically_readable = false;
-                    reasons.push(reason_for(&error));
-                }
-            }
+        // Pending schemas need the full integrity check before backup.
+        // The foreign keys already passed in this same read transaction.
+        if staged.is_none()
+            && classification == Classification::Pending
+            && let Err(error) = check_integrity(&mut tx, true).await
+        {
+            physically_readable = false;
+            reasons.push(reason_for(&error));
         }
         tx.rollback().await.map_err(|_| access_error())?;
         reasons.sort();
@@ -378,31 +386,41 @@ struct Progress {
     stage: &'static str,
 }
 
-/// `Ok(None)` means no database exists and `create` was not requested.
+/// `Ok(None)` means no database exists and `create_new` was not requested.
 async fn initialize(
     paths: &DatabasePaths,
     clock: Arc<dyn MetadataClock>,
-    create: bool,
+    create_new: bool,
     report: &mut StartupReport,
     progress: &mut Progress,
 ) -> AppResult<Option<AppState>> {
     progress.stage = "owned_directories";
     let owned = paths.clone();
     blocking(move || database::create_owned_directories(&owned)).await??;
-    // A confirmed restore is installed before the live file set is observed.
-    // While its marker remains, an error here blocks startup.
+    // Only a normal launch may consume a directory's restore marker. A
+    // development command can name a different file in the same directory.
     progress.stage = "restore";
     let owned = paths.clone();
-    let restore_clock = clock.clone();
-    let (restore, restore_warnings) =
-        blocking(move || crate::restore::apply_pending_restore(&owned, restore_clock.as_ref()))
-            .await??;
-    report.restore = restore;
-    report.warnings.extend(restore_warnings);
+    if create_new {
+        blocking(move || crate::restore::require_no_pending_restore(&owned)).await??;
+    } else {
+        let restore_clock = clock.clone();
+        let (restore, restore_warnings) =
+            blocking(move || crate::restore::apply_pending_restore(&owned, restore_clock.as_ref()))
+                .await??;
+        report.restore = restore;
+        report.warnings.extend(restore_warnings);
+    }
     progress.stage = "file_classification";
     let owned = paths.clone();
     let mut files = blocking(move || database::inspect_database_file_set(&owned)).await??;
     let physical = files.classification()?;
+    if create_new && physical != FileClassification::New {
+        return Err(AppError::new(
+            ErrorCode::StartupClassificationChanged,
+            "A file already exists at the new database path. Open the existing database or choose an unused path.",
+        ));
+    }
     report.classification = match physical {
         FileClassification::New => Classification::NewDatabase,
         FileClassification::UninitializedEmpty => Classification::UninitializedEmptyDatabase,
@@ -415,8 +433,8 @@ async fn initialize(
     match physical {
         FileClassification::New => {
             // First launch waits for the manager. The first-launch screen runs
-            // this same startup again with `create` to build the database.
-            if !create {
+            // this same startup again with `create_new` to build the database.
+            if !create_new {
                 report.needs_creation = true;
                 return Ok(None);
             }
@@ -483,7 +501,7 @@ async fn initialize(
                 .await?;
                 // A published backup remains authoritative if the source drifts.
                 let backup_error = match result {
-                    BackupFileResult::Success { file, warnings } => {
+                    BackupFileResult::Success { file, warnings, .. } => {
                         report.pre_migration_backup.status = "success";
                         report.warnings.extend(warnings);
                         pending_backup = Some(file);
@@ -507,11 +525,14 @@ async fn initialize(
     }
 
     if report.classification != Classification::Current {
-        progress.stage = "migrate";
-        recheck(paths, &files).await?;
-        database::apply_embedded_migrations(paths).await?;
-        files = after_writer(paths, &files).await?;
-        progress.files = Some(files.clone());
+        // A new database was migrated under its private name before the move.
+        if physical != FileClassification::New {
+            progress.stage = "migrate";
+            recheck(paths, &files).await?;
+            database::apply_embedded_migrations(paths).await?;
+            files = after_writer(paths, &files).await?;
+            progress.files = Some(files.clone());
+        }
         progress.stage = "post_migration_health";
         recheck(paths, &files).await?;
         progress.wal = post_migration_health(paths).await?;
@@ -524,12 +545,16 @@ async fn initialize(
             restore.migrated = report.classification == Classification::Pending;
         }
     }
-    progress.stage = "initialize_wal";
-    recheck(paths, &files).await?;
-    database::initialize_startup_wal(paths).await?;
-    files = after_writer(paths, &files).await?;
-    progress.files = Some(files.clone());
-    progress.wal = true;
+    // Inspection already read the journal mode. The pool verifies it again
+    // on every connection, so only a mode change needs a separate writer.
+    if !progress.wal {
+        progress.stage = "initialize_wal";
+        recheck(paths, &files).await?;
+        database::initialize_startup_wal(paths).await?;
+        files = after_writer(paths, &files).await?;
+        progress.files = Some(files.clone());
+        progress.wal = true;
+    }
     progress.stage = "open_pool";
     recheck(paths, &files).await?;
     let pool = database::open_normal_pool(paths).await?;
@@ -569,16 +594,23 @@ async fn initialize(
     }))
 }
 
-/// With `create` false, an absent database is reported as `needs_creation`
-/// and nothing is written; existing databases start normally either way.
+/// A normal launch reports an absent database as `needs_creation`. An explicit
+/// creation requires that the path is still unused and no restore is pending.
 pub async fn start_database(
     paths: DatabasePaths,
     clock: Arc<dyn MetadataClock>,
-    create: bool,
+    create_new: bool,
 ) -> StartupOutcome {
     let mut report = StartupReport::new(Some(&paths));
     let mut progress = Progress::default();
-    let result = initialize(&paths, clock.clone(), create, &mut report, &mut progress).await;
+    let result = initialize(
+        &paths,
+        clock.clone(),
+        create_new,
+        &mut report,
+        &mut progress,
+    )
+    .await;
     let mut source = None;
     let state = match result {
         Ok(state) => state,

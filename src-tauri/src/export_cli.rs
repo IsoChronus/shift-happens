@@ -1,7 +1,7 @@
 //! Narrow local export CLI calling the same services as the manager screen.
 //! Reports only file metadata/diagnostics; never dumps manager-entered text.
 use crate::{
-    database::{DatabasePaths, inspect_migration_state},
+    database::{DatabasePaths, inspect_cli_database},
     error::{AppError, AppResult, CommandResult, ErrorCode},
     export_snapshot::ExportFormat,
     exports::{self, ExportRequest},
@@ -17,7 +17,7 @@ async fn run(
     destination: String,
 ) -> AppResult<CommandResult<exports::ExportFile>> {
     let paths = DatabasePaths::cli_path(database, ErrorCode::InvalidDestination)?;
-    if !inspect_migration_state(&paths).await?.current {
+    if !inspect_cli_database(&paths).await?.current {
         return Err(AppError::new(
             ErrorCode::MigrationInvalid,
             "Exports require a current application database. The export CLI never initializes or migrates it.",

@@ -2,14 +2,22 @@
 //! then copied by `manual_backup`; its file set is not rechecked during the copy.
 use crate::{
     backup::{BackupRuntime, ClassifiedStartupBackupSource, ManualBackupRequest, manual_backup},
-    database::{
-        DatabasePaths, close_after, inspect_database_file_set, inspect_migration_state, open_main,
-        open_normal_pool,
-    },
+    database::{DatabasePaths, inspect_cli_database, inspect_database_file_set, open_normal_pool},
     error::{AppError, AppResult, CommandResult, ErrorCode},
     metadata::SystemMetadataClock,
 };
 use std::sync::Arc;
+
+// History is optional. Never write to a workspace awaiting restore or
+// switch a rollback-journal source to WAL just to record the copy.
+async fn history_pool(paths: &DatabasePaths) -> AppResult<Option<sqlx::SqlitePool>> {
+    crate::restore::require_no_pending_restore(paths)?;
+    let state = inspect_cli_database(paths).await?;
+    if state.current && state.wal {
+        return open_normal_pool(paths).await.map(Some);
+    }
+    Ok(None)
+}
 
 async fn run(
     source: String,
@@ -20,26 +28,13 @@ async fn run(
     let clock = Arc::new(SystemMetadataClock);
     let classified =
         ClassifiedStartupBackupSource::from_classified(&paths, &file_set, clock.clone())?;
-    // History is optional. A current-schema rollback-journal database is also
-    // a valid preservation source; backup must not require a WAL transition.
-    let pool = if inspect_migration_state(&paths).await?.current {
-        let mut reader = open_main(&paths, true).await?;
-        let journal_mode = sqlx::query_scalar::<_, String>("PRAGMA journal_mode")
-            .fetch_one(&mut reader)
-            .await;
-        if close_after(reader, journal_mode.map_err(Into::into)).await? == "wal" {
-            Some(open_normal_pool(&paths).await?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let history = history_pool(&paths).await;
+    let pool = history.as_ref().ok().and_then(Option::as_ref);
     let runtime = BackupRuntime::default();
-    let result = crate::cli::with_overwrite(destination, async |path, overwrite_token| {
+    let mut result = crate::cli::with_overwrite(destination, async |path, overwrite_token| {
         manual_backup(
             classified.path.clone(),
-            pool.as_ref(),
+            pool,
             clock.clone(),
             &runtime,
             ManualBackupRequest {
@@ -52,6 +47,11 @@ async fn run(
     .await;
     if let Some(pool) = pool {
         pool.close().await;
+    }
+    if history.is_err()
+        && let Ok(CommandResult::Success { warnings, .. }) = &mut result
+    {
+        warnings.push(crate::backup::metadata_warning());
     }
     result
 }

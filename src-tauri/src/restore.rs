@@ -21,7 +21,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, SqlitePool};
+use sqlx::{Connection, SqliteConnection, SqlitePool};
 use std::{
     fs, io,
     io::{Read, Write},
@@ -39,7 +39,7 @@ const MOVE_RETRY_LIMIT: Duration = Duration::from_secs(10);
 const MOVE_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 /// A chosen file comes from outside the app, so staging is bounded: by its size,
 /// and by one deadline for the copy (itself capped at 60 seconds), the integrity
-/// and foreign-key checks, classification and the preview counts.
+/// and foreign-key checks, classification, preview counts and final file read.
 const RESTORE_SIZE_LIMIT: u64 = 1 << 30;
 const RESTORE_TIME_LIMIT: Duration = Duration::from_secs(120);
 
@@ -52,8 +52,13 @@ fn in_progress() -> AppError {
         "A backup or restore is already in progress. Wait for its result.",
     )
 }
-fn too_large() -> AppError {
-    source_error("This backup is larger than 1 GB, so it cannot be restored.")
+pub(crate) fn check_restore_size(bytes: u64) -> AppResult<()> {
+    if bytes > RESTORE_SIZE_LIMIT {
+        return Err(source_error(
+            "This backup exceeds the 1 GiB limit. Shift Happens cannot restore it.",
+        ));
+    }
+    Ok(())
 }
 fn too_slow() -> AppError {
     source_error(
@@ -112,7 +117,7 @@ fn unreadable_marker(paths: &DatabasePaths) -> AppError {
     error
 }
 
-/// One staged copy at a time. A newer stage or a successful apply consumes it.
+/// One staged copy at a time. Cancel, apply or a newer choice consumes it.
 struct StagedRestore {
     id: String,
     path: PathBuf,
@@ -143,12 +148,19 @@ impl StagedRestores {
             None
         }
     }
+    pub(crate) fn discard(&self, id: &str) {
+        // A delayed cancel must leave newer previews and confirmed copies alone.
+        if let Some(staged) = self.take(id) {
+            remove_quietly(&staged.path);
+        }
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageRestoreRequest {
     pub source_path: Option<String>,
+    pub discard_staged_id: Option<String>,
 }
 #[derive(Serialize)]
 pub struct BackupScheduleSummary {
@@ -158,6 +170,12 @@ pub struct BackupScheduleSummary {
     pub end_date: String,
     pub total_shifts: i64,
     pub open_shifts: i64,
+}
+#[derive(Default, Serialize)]
+pub struct WorkspaceSummary {
+    pub employee_count: Option<i64>,
+    pub schedule_count: Option<i64>,
+    pub latest_schedule_end_date: Option<String>,
 }
 #[derive(Serialize)]
 pub struct RestorePreview {
@@ -169,9 +187,9 @@ pub struct RestorePreview {
     pub schema_version: i64,
     pub current_schema_version: i64,
     pub will_migrate: bool,
-    pub employee_count: Option<i64>,
-    pub schedule_count: Option<i64>,
-    pub latest_schedule_end_date: Option<String>,
+    #[serde(flatten)]
+    pub summary: WorkspaceSummary,
+    pub current: Option<WorkspaceSummary>,
     pub schedules: Vec<BackupScheduleSummary>,
     pub employee_names: Vec<String>,
     /// True when the running app saves a copy of the current data first. During
@@ -234,32 +252,40 @@ fn regular_file(path: &Path) -> io::Result<Option<fs::Metadata>> {
         Err(error) => Err(error),
     }
 }
-/// Length and SHA-256 of a regular file, read through a no-follow handle.
-fn file_digest(path: &Path) -> io::Result<(u64, String)> {
+/// Read exactly the verified copy's length through a no-follow handle.
+fn file_digest(path: &Path, expected: u64, deadline: Option<Instant>) -> io::Result<String> {
     if regular_file(path)?.is_none() {
         return Err(io::ErrorKind::NotFound.into());
     }
     let mut file = safe_destination::open_narrow(path, false)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || is_reparse(&metadata) {
+    if !metadata.is_file() || is_reparse(&metadata) || metadata.len() != expected {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 16];
     let mut length = 0u64;
     loop {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let read = file.read(&mut buffer)?;
         if read == 0 {
             break;
         }
-        hasher.update(&buffer[..read]);
         length += read as u64;
+        if length > expected {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        hasher.update(&buffer[..read]);
     }
-    Ok((length, hex(hasher.finalize())))
+    if length != expected {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(hex(hasher.finalize()))
 }
 fn matches_digest(path: &Path, length: u64, sha256: &str) -> bool {
-    file_digest(path)
-        .is_ok_and(|(actual_length, actual)| actual_length == length && actual == sha256)
+    file_digest(path, length, None).is_ok_and(|actual| actual == sha256)
         && safe_destination::require_no_sidecars(path).is_ok()
 }
 fn remove_quietly(path: &Path) {
@@ -357,35 +383,73 @@ fn read_marker(path: &Path) -> Option<PendingRestore> {
     }
     serde_json::from_slice(&bytes).ok()
 }
-fn marker_exists(paths: &DatabasePaths) -> bool {
+pub(crate) fn require_no_pending_restore(paths: &DatabasePaths) -> AppResult<()> {
     // Fail closed: anything other than a clean "not found" counts as pending.
-    !matches!(fs::symlink_metadata(paths.restore_marker()), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    match fs::symlink_metadata(paths.restore_marker()) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err(pending_error()),
+    }
+}
+
+// A prefix alone can match a manager's own backup in the workspace folder.
+fn generated_name(name: &str, prefix: &str, suffix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .and_then(|name| name.strip_suffix(suffix))
+        .is_some_and(|id| {
+            Uuid::try_parse(id)
+                .is_ok_and(|uuid| uuid.get_version_num() == 4 && uuid.to_string() == id)
+        })
+}
+
+fn startup_temporary(name: &str) -> bool {
+    if generated_name(name, ".restore-pending-", ".tmp") {
+        return true;
+    }
+    let main = safe_destination::SIDECAR_SUFFIXES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(*suffix))
+        .unwrap_or(name);
+    generated_name(main, database::NEW_DATABASE_PREFIX, ".sqlite")
+}
+
+/// A custom diagnostic filename must never become a startup control file.
+pub(crate) fn reserved_database_name(paths: &DatabasePaths) -> bool {
+    let Some(name) = paths.main.file_name().and_then(|name| name.to_str()) else {
+        return true;
+    };
+    let name = name.to_ascii_lowercase();
+    startup_temporary(&name)
+        || paths
+            .restore_marker()
+            .file_name()
+            .is_some_and(|marker| marker == name.as_str())
+        || name == "shift-happens.lock"
+        || safe_destination::SIDECAR_SUFFIXES
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
 }
 
 /// Removes abandoned staged copies, unfinished new databases and temporaries
 /// from app-owned folders.
 fn cleanup_staging(paths: &DatabasePaths) {
-    let owned = |directory: &Path, keep: &dyn Fn(&str) -> bool| {
+    let owned = |directory: &Path, temporary: &dyn Fn(&str) -> bool| {
         let Ok(entries) = fs::read_dir(directory) else {
             return;
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
             if let Some(name) = name.to_str()
-                && keep(name)
+                && temporary(name)
             {
                 remove_quietly(&entry.path());
             }
         }
     };
     owned(&paths.restore_staging(), &|name| {
-        (name.starts_with("staged-") && name.ends_with(".sqlite"))
-            || (name.starts_with(".shift-happens-") && name.ends_with(".tmp"))
+        generated_name(name, "staged-", ".sqlite")
+            || generated_name(name, ".shift-happens-", ".tmp")
     });
-    owned(&paths.directory, &|name| {
-        (name.starts_with(".restore-pending-") && name.ends_with(".tmp"))
-            || name.starts_with(database::NEW_DATABASE_PREFIX)
-    });
+    owned(&paths.directory, &startup_temporary);
 }
 
 // ---------- Phase A: stage and preview ----------
@@ -440,9 +504,7 @@ fn check_source(paths: &DatabasePaths, source: &Path) -> AppResult<u64> {
             "Files in the restore staging folder cannot be restored. Choose the original backup file.",
         ));
     }
-    if metadata.len() > RESTORE_SIZE_LIMIT {
-        return Err(too_large());
-    }
+    check_restore_size(metadata.len())?;
     Ok(metadata.len())
 }
 fn copy_error(error: AppError) -> AppError {
@@ -456,56 +518,74 @@ fn copy_error(error: AppError) -> AppError {
             ErrorCode::DiskFull,
             "This computer's disk is full, so the backup could not be checked. The backup file was not changed. Free some space, then choose it again.",
         ),
+        ErrorCode::BackupCopyFailed if backup_sqlite::busy(&error) => source_error(
+            "Another program is holding this backup file open. Close other programs using it and try again, or copy it to a local folder first.",
+        ),
         ErrorCode::BackupCopyFailed => unreadable_source(),
         ErrorCode::BackupCopyLimitExceeded => too_slow(),
         _ => return error,
     };
     // The diagnostic log keeps SQLite's own reason.
     shown.context.sqlite_code = error.context.sqlite_code;
+    shown.context.cleanup_warnings = error.context.cleanup_warnings;
     shown
 }
+#[derive(Default)]
 struct BackupContents {
-    employee_count: Option<i64>,
-    schedule_count: Option<i64>,
-    latest_schedule_end_date: Option<String>,
+    summary: WorkspaceSummary,
     schedules: Vec<BackupScheduleSummary>,
     employee_names: Vec<String>,
 }
-async fn read_contents(staged: &DatabasePaths, deadline: Instant) -> BackupContents {
-    let empty = BackupContents {
-        employee_count: None,
-        schedule_count: None,
-        latest_schedule_end_date: None,
-        schedules: Vec::new(),
-        employee_names: Vec::new(),
-    };
-    let Ok(mut connection) = database::open_main_until(staged, deadline).await else {
-        return empty;
-    };
+async fn workspace_summary(connection: &mut SqliteConnection) -> WorkspaceSummary {
     // Older backups may lack a table; each fact is optional.
     let employee_count: Option<i64> = sqlx::query_scalar(
         "SELECT count(*) FROM employees WHERE archived_at IS NULL AND active_status='active'",
     )
-    .fetch_one(&mut connection)
+    .fetch_one(&mut *connection)
     .await
     .ok();
     let schedules_meta: Option<(i64, Option<String>)> =
         sqlx::query_as("SELECT count(*), max(end_date) FROM schedules WHERE archived_at IS NULL")
-            .fetch_one(&mut connection)
+            .fetch_one(&mut *connection)
             .await
             .ok();
-    let schedule_rows: Vec<(String, String, String, String, i64, i64)> = sqlx::query_as(
-        "SELECT s.name, s.status, s.start_date, s.end_date,
-                count(a.id) AS total_shifts,
-                coalesce(sum(CASE WHEN a.id IS NOT NULL AND (a.open_shift = 1 OR a.assigned_employee_id IS NULL) THEN 1 ELSE 0 END), 0) AS open_shifts
-         FROM schedules s
-         LEFT JOIN schedule_assignments a ON a.schedule_id = s.id
-         WHERE s.archived_at IS NULL
-         GROUP BY s.id
-         ORDER BY s.start_date DESC, s.name ASC
-         LIMIT 24",
+    WorkspaceSummary {
+        employee_count,
+        schedule_count: schedules_meta.as_ref().map(|(count, _)| *count),
+        latest_schedule_end_date: schedules_meta.and_then(|(_, date)| date),
+    }
+}
+async fn current_summary(paths: &DatabasePaths, deadline: Instant) -> WorkspaceSummary {
+    // The two totals should describe one committed view of the live data.
+    let Ok(mut connection) = database::open_main_until(paths, deadline).await else {
+        return WorkspaceSummary::default();
+    };
+    let mut summary = WorkspaceSummary::default();
+    if let Ok(mut tx) = connection.begin().await {
+        summary = workspace_summary(&mut tx).await;
+        let _ = tx.rollback().await;
+    }
+    let _ = connection.close().await;
+    summary
+}
+async fn read_contents(staged: &DatabasePaths, deadline: Instant) -> BackupContents {
+    let Ok(mut connection) = database::open_main_until(staged, deadline).await else {
+        return BackupContents::default();
+    };
+    let summary = workspace_summary(&mut connection).await;
+    // Pick the schedules first. Grouping every assignment in the backup
+    // before applying the preview limit can dominate a large restore.
+    let schedule_rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT id, name, status, start_date, end_date FROM schedules
+         WHERE archived_at IS NULL ORDER BY start_date DESC, name, id LIMIT 24",
     )
     .fetch_all(&mut connection)
+    .await
+    .unwrap_or_default();
+    let counts = crate::schedules::count_shifts(
+        &mut connection,
+        schedule_rows.iter().map(|row| row.0.as_str()),
+    )
     .await
     .unwrap_or_default();
     let employee_names: Vec<String> = sqlx::query_scalar(
@@ -515,29 +595,22 @@ async fn read_contents(staged: &DatabasePaths, deadline: Instant) -> BackupConte
     .await
     .unwrap_or_default();
     let _ = connection.close().await;
-    let (schedule_count, latest_schedule_end_date) = match schedules_meta {
-        Some((count, latest)) => (Some(count), latest),
-        None => (None, None),
-    };
     let schedules = schedule_rows
         .into_iter()
-        .map(
-            |(name, status, start_date, end_date, total_shifts, open_shifts)| {
-                BackupScheduleSummary {
-                    name,
-                    status,
-                    start_date,
-                    end_date,
-                    total_shifts,
-                    open_shifts,
-                }
-            },
-        )
+        .filter_map(|(id, name, status, start_date, end_date)| {
+            let count = counts.iter().find(|c| c.schedule_id == id)?;
+            Some(BackupScheduleSummary {
+                name,
+                status,
+                start_date,
+                end_date,
+                total_shifts: count.total,
+                open_shifts: count.open,
+            })
+        })
         .collect();
     BackupContents {
-        employee_count,
-        schedule_count,
-        latest_schedule_end_date,
+        summary,
         schedules,
         employee_names,
     }
@@ -548,11 +621,8 @@ pub async fn stage(
     running: bool,
     clock: Arc<dyn MetadataClock>,
     runtime: &BackupRuntime,
-    request: StageRestoreRequest,
+    source: String,
 ) -> CommandResult<RestorePreview> {
-    let Some(source) = request.source_path else {
-        return CommandResult::Canceled;
-    };
     let Some(guard) = runtime.try_begin() else {
         return CommandResult::Blocked {
             error: in_progress(),
@@ -576,17 +646,15 @@ async fn stage_copy(
     source: PathBuf,
 ) -> AppResult<RestorePreview> {
     let deadline = Instant::now() + RESTORE_TIME_LIMIT;
-    if marker_exists(paths) {
-        return Err(pending_error());
-    }
+    require_no_pending_restore(paths)?;
     database::loaded_sqlite_engine().await?;
     let staging = paths.restore_staging();
-    let destination = staging.join(format!("staged-{}.sqlite", Uuid::new_v4()));
+    let staged = staging.join(format!("staged-{}.sqlite", Uuid::new_v4()));
     let owned = paths.clone();
     let destinations = runtime.destinations.clone();
     let copy_source = source.clone();
-    let copy_destination = destination.clone();
-    let (source_length, staged) = tauri::async_runtime::spawn_blocking(move || {
+    let copy_destination = staged.clone();
+    let (source_length, staged_length, checked) = tauri::async_runtime::spawn_blocking(move || {
         let length = check_source(&owned, &copy_source)?;
         match backup::create_consistent_sqlite_backup(
             &copy_source,
@@ -599,24 +667,32 @@ async fn stage_copy(
             &destinations,
         ) {
             // Committed pages in a `-wal` beside the source can outgrow its length.
-            BackupFileResult::Success { file, .. } if file.file_size_bytes > RESTORE_SIZE_LIMIT => {
-                remove_quietly(&copy_destination);
-                Err(too_large())
+            BackupFileResult::Success { file, checked, .. } => {
+                check_restore_size(file.file_size_bytes)
+                    .and_then(|()| checked.ok_or_else(unreadable_source))
+                    .map(|checked| (length, file.file_size_bytes, checked))
+                    .inspect_err(|_| remove_quietly(&copy_destination))
             }
-            BackupFileResult::Success { .. } => Ok((length, copy_destination)),
             BackupFileResult::Failure { error, .. } => Err(copy_error(error)),
             BackupFileResult::RequiresOverwrite { .. } => Err(unreadable_source()),
         }
     })
     .await
     .map_err(|_| unreadable_source())??;
-    let inspected = inspect_staged(paths, &staged, deadline).await;
+    let inspected = inspect_staged(paths, &staged, staged_length, checked, deadline).await;
     let (schema_version, will_migrate, contents, digest) = match inspected {
         Ok(value) => value,
         Err(error) => {
             remove_quietly(&staged);
             return Err(error);
         }
+    };
+    let current = if running {
+        let summary = current_summary(paths, deadline).await;
+        require_time_left(deadline).inspect_err(|_| remove_quietly(&staged))?;
+        Some(summary)
+    } else {
+        None
     };
     let staged_id = Uuid::new_v4().to_string();
     let file_name = source
@@ -626,8 +702,8 @@ async fn stage_copy(
     runtime.restores.replace(Some(StagedRestore {
         id: staged_id.clone(),
         path: staged,
-        length: digest.0,
-        sha256: digest.1,
+        length: staged_length,
+        sha256: digest,
         source_name: file_name.clone(),
     }));
     Ok(RestorePreview {
@@ -638,9 +714,8 @@ async fn stage_copy(
         schema_version,
         current_schema_version: MIGRATOR.iter().last().map_or(0, |m| m.version),
         will_migrate,
-        employee_count: contents.employee_count,
-        schedule_count: contents.schedule_count,
-        latest_schedule_end_date: contents.latest_schedule_end_date,
+        summary: contents.summary,
+        current,
         schedules: contents.schedules,
         employee_names: contents.employee_names,
         safety_backup: running,
@@ -648,19 +723,21 @@ async fn stage_copy(
     })
 }
 
-type StagedFacts = (i64, bool, BackupContents, (u64, String));
+type StagedFacts = (i64, bool, BackupContents, String);
 /// The same read-only classification that startup uses. Only a current or
 /// upgradeable Shift Happens history is accepted.
 async fn inspect_staged(
     paths: &DatabasePaths,
     staged: &Path,
+    staged_length: u64,
+    checked: backup::StrictCopy,
     deadline: Instant,
 ) -> AppResult<StagedFacts> {
     let staged_paths = DatabasePaths {
         directory: paths.restore_staging(),
         main: staged.to_owned(),
     };
-    let inspection = startup::inspect_existing(&staged_paths, Some(deadline)).await;
+    let inspection = startup::inspect_existing(&staged_paths, Some((deadline, &checked))).await;
     require_time_left(deadline)?;
     let inspection = inspection.map_err(|_| unreadable_source())?;
     let will_migrate = match inspection.classification {
@@ -685,14 +762,20 @@ async fn inspect_staged(
     let schema_version = inspection.highest_applied.ok_or_else(not_shift_happens)?;
     let contents = read_contents(&staged_paths, deadline).await;
     require_time_left(deadline)?;
-    let owned = staged.to_owned();
     let digest = tauri::async_runtime::spawn_blocking(move || {
-        safe_destination::require_no_sidecars(&owned).map_err(|_| unreadable_source())?;
-        file_digest(&owned).map_err(|_| unreadable_source())
+        safe_destination::require_no_sidecars(&staged_paths.main)
+            .map_err(|_| unreadable_source())?;
+        let digest = file_digest(&staged_paths.main, staged_length, Some(deadline))
+            .map_err(|_| unreadable_source())?;
+        checked
+            .require_unchanged(&staged_paths)
+            .map_err(|_| unreadable_source())?;
+        Ok::<_, AppError>(digest)
     })
     .await
-    .map_err(|_| unreadable_source())??;
-    Ok((schema_version, will_migrate, contents, digest))
+    .map_err(|_| unreadable_source())?;
+    require_time_left(deadline)?;
+    Ok((schema_version, will_migrate, contents, digest?))
 }
 
 // ---------- Phase B: confirm, save the current data, schedule ----------
@@ -738,9 +821,7 @@ pub async fn apply(
         let sha256 = staged.sha256.clone();
         let length = staged.length;
         tauri::async_runtime::spawn_blocking(move || {
-            if marker_exists(&owned) {
-                return Err(pending_error());
-            }
+            require_no_pending_restore(&owned)?;
             if !matches_digest(&path, length, &sha256) {
                 return Err(restore_failed(
                     "The checked copy of the backup changed. Choose the backup again.",
@@ -776,6 +857,7 @@ pub async fn apply(
                 });
                 error.context.cause = Some(cause.code);
                 error.context.sqlite_code = cause.context.sqlite_code;
+                error.context.cleanup_warnings = cause.context.cleanup_warnings;
                 return ApplyOutcome {
                     result: CommandResult::Failure { error },
                     restart: Some(guard),
@@ -825,6 +907,8 @@ pub async fn apply(
     }
 }
 
+const SAFETY_PREFIX: &str = "shift-happens-before-restore-";
+
 /// A validated copy of the quiescent live database. History is not recorded:
 /// the pool is closed and the data is about to be replaced.
 async fn save_current(
@@ -833,10 +917,7 @@ async fn save_current(
     runtime: &BackupRuntime,
 ) -> AppResult<String> {
     let directory = paths.restore_backups();
-    let destination = directory.join(format!(
-        "shift-happens-before-restore-{}.sqlite",
-        stamp(clock.as_ref())?
-    ));
+    let destination = directory.join(format!("{SAFETY_PREFIX}{}.sqlite", stamp(clock.as_ref())?));
     let source = paths.main.clone();
     let destinations = runtime.destinations.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
@@ -864,14 +945,32 @@ async fn save_current(
 
 // ---------- Phase C: startup applies a pending restore ----------
 
+/// Recheck the size warning after restart. Only inspect a generated file
+/// under our backup folder, and never hold up a restore for this notice.
+fn safety_backup_warning(paths: &DatabasePaths, marker: &PendingRestore) -> Option<AppError> {
+    let saved = marker.safety_backup.as_deref()?;
+    let name = Path::new(saved).file_name()?.to_str()?;
+    let time = name.strip_prefix(SAFETY_PREFIX)?.strip_suffix(".sqlite")?;
+    if time.len() != 14 || !time.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let path = fs::canonicalize(paths.restore_backups()).ok()?.join(name);
+    if display_path(&path) != saved {
+        return None;
+    }
+    let size = regular_file(&path).ok()??.len();
+    let mut warning = check_restore_size(size).err()?;
+    warning.context.destination_path = Some(saved.to_owned());
+    Some(warning)
+}
+
 fn marker_is_owned(paths: &DatabasePaths, marker: &PendingRestore) -> bool {
     let staged = Path::new(&marker.staged_path);
     let staged_owned = staged
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| {
-            name.starts_with("staged-")
-                && name.ends_with(".sqlite")
+            generated_name(name, "staged-", ".sqlite")
                 && paths.restore_staging().join(name) == staged
         });
     let replaced_owned = marker.replaced_dir.as_deref().is_none_or(|directory| {
@@ -1003,7 +1102,7 @@ fn finish(
             migrated: false,
             completed_at: clock_timestamp(clock).ok(),
         }),
-        Vec::new(),
+        safety_backup_warning(paths, marker).into_iter().collect(),
     ))
 }
 
@@ -1038,6 +1137,10 @@ fn abandon(
     ));
     move_with_retry(&paths.restore_marker(), &aside, false).map_err(|_| startup_blocked())?;
     cleanup_staging(paths);
+    let mut warnings = vec![restore_failed(
+        "A pending restore could not be applied and was set aside. Your data was not changed.",
+    )];
+    warnings.extend(marker.and_then(|marker| safety_backup_warning(paths, marker)));
     Ok((
         Some(RestoreReport {
             status: "abandoned",
@@ -1047,8 +1150,6 @@ fn abandon(
             migrated: false,
             completed_at: clock_timestamp(clock).ok(),
         }),
-        vec![restore_failed(
-            "A pending restore could not be applied and was set aside. Your data was not changed.",
-        )],
+        warnings,
     ))
 }

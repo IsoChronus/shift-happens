@@ -448,10 +448,12 @@ under a policy requiring application-level encryption.
 ### Single instance
 
 On a second desktop launch, `tauri-plugin-single-instance` focuses the existing
-window. A command-line operation checks for the plugin's Windows message
-window first. If it finds a running instance, the command reports
-`database_busy` and exits with code 1 without running the operation. To guard
-against two launches racing startup, setup also takes an exclusive OS lock on
+window. A command-line operation claims the same Windows mutex directly so
+the plugin cannot forward a command and exit with a false success. If another
+instance holds it, the command reports `database_busy` and exits with code 1.
+A desktop launch during a command exits without opening a window. During
+simultaneous starts, only the process that owns the plugin's forwarding
+window proceeds. Setup also takes an exclusive OS lock on
 `shift-happens.lock` in the database directory (waiting up to 10 seconds so a
 restarting app's predecessor can exit cleanly). The main window is created only
 after the lock is acquired.
@@ -473,8 +475,9 @@ and development launches:
      set, access error, integrity/foreign-key failure, dirty/non-prefix
      migration history, checksum mismatch, newer/unknown migration, or missing
      migration metadata.
-   - Current databases run `PRAGMA quick_check`; pending upgrades run full
-     `integrity_check` and `foreign_key_check`.
+   - Existing databases run `PRAGMA quick_check` and `foreign_key_check`.
+     Pending upgrades also run the full `integrity_check` in the same read
+     transaction.
 5. **New database:** On first launch in the GUI, no database is created until
    the manager clicks **Start new** (`create_database`). It builds the database
    under a private `.new-database-<id>.sqlite` name in the same folder, migrates
@@ -482,9 +485,10 @@ and development launches:
    is interrupted, no main file is left and the next startup removes the
    leftovers. **Restore backup** on the same screen
    installs a backup file instead (see
-   [Backup and restore](#backup-and-restore)). Until a database supplies the
-   saved theme, this screen follows Windows' light or dark mode. (CLI
-   development initialization creates the database directly.)
+   [Backup and restore](#backup-and-restore)). Theme previews on this screen
+   last for the current session. **Start new** saves the chosen theme in the
+   new workspace. A restored workspace keeps its own theme. CLI development
+   initialization creates the database directly.
 6. **Pending upgrade:** Creates a verified pre-migration backup in
    `migration-backups/` (`pre_migration_strict`: full integrity, zero
    foreign-key violations, fsynced, read-back verified) before running embedded
@@ -503,7 +507,7 @@ and development launches:
 ### When startup is blocked
 
 The app opens a minimal recovery screen showing the reason, version, and path.
-**Copy support info** copies those details, with any error, recovery path and
+**Copy IT support info** copies those details, with any error, recovery path and
 pre-migration backup path, as plain text for IT support. Domain commands remain
 disabled. No automatic repair, continue, or downgrade is offered. Instead, the
 manager can:
@@ -512,6 +516,9 @@ manager can:
   `manual_preserve` (retains foreign-key issues with a warning).
 - **Restore from a backup**, replacing the blocked files after moving them aside
   into `restore-backups/`.
+- **Restart and retry opening workspace** after resolving a temporary problem
+  such as another program holding the database open. Startup checks run again
+  in a fresh process.
 
 ### Migrations
 
@@ -1463,7 +1470,8 @@ usable rows through `CheckedRuleSources` to `RuleIndexes::build` in
 
 ### Safe file output (`safe_destination.rs`)
 
-Shared by manual backups, pre-migration backups, and XLSX/PDF exports:
+Manual backups, migration and restore copies, Excel and PDF exports,
+history CSVs and phone calendars share the same file writer.
 
 - Rejects symlinks/reparse points, device names, alternate data streams, and
   attempts to overwrite the live database or its sidecars.
@@ -1487,7 +1495,12 @@ Shared by manual backups, pre-migration backups, and XLSX/PDF exports:
   the same bundled `libsqlite3-sys` linkage as SQLx, copying 128 pages per step
   with a 5-second busy timeout and 60-second total budget. A full drive has its
   own message, here and wherever a restore or an upgrade makes a copy.
-- Reads committed WAL data without altering the source database.
+- The copy includes committed WAL data. After publishing it, the running
+  app records the result in the source database's `backup_runs` table.
+  The copy contains earlier history and has no entry for its own creation.
+  The CLI records history only for a current WAL database with no pending
+  restore. Preserving a copy while startup is blocked skips this step.
+  A history write failure produces a warning and leaves the saved copy intact.
 - `write_verified_copy` owns the SQLite handles. The outer backup operation
   handles cleanup, publication and the final receipt after those handles close.
 - Writes into a new temporary file (using `MEMORY` journal + exclusive locking
@@ -1496,7 +1509,9 @@ Shared by manual backups, pre-migration backups, and XLSX/PDF exports:
   foreign keys, and absence of sidecars before publishing.
 - `manual_preserve` preserves physically valid files even with foreign-key
   violations (reporting a schema-only warning); `pre_migration_strict` rejects
-  foreign-key violations.
+  foreign-key violations. A saved copy larger than 1 GiB includes a warning
+  that it exceeds the restore limit. A later failed save leaves this
+  warning visible for the most recent successful backup.
 - The suggested file name uses this computer's local time. Copies made before a
   restore or migration, and preserved databases, are named in UTC.
 - Never logs notes, employee names, or row contents.
@@ -1509,8 +1524,15 @@ never swapped in place:
 1. **Check (`stage_database_restore`):** Validates the chosen file (regular
    file, ≤ 1 GiB, not the live DB, 2-minute overall timeout with SQLite progress
    interruption), copies it into `restore-staging/` with `pre_migration_strict`,
-   verifies it has a current or upgradeable Shift Happens migration history, and
-   returns preview counts (employees, schedules, latest end date, upgrade flag).
+   and verifies it has a current or upgradeable Shift Happens migration history.
+   The preview reuses the copy's integrity and foreign-key checks. It verifies
+   the file identity, size, timestamps, parent and sidecars before inspecting
+   migration history and again after computing the digest. The comparison
+   counts active staff and non-archived schedules and shows the latest end
+   date, when available. Both sides use the same aggregate queries. The
+   preview also indicates whether the backup needs an upgrade.
+   Canceling or leaving the page releases the matching unconfirmed copy. Each
+   confirmation has its own ID so a late cancel cannot remove a newer preview.
 2. **Confirm (`apply_database_restore`):** Rechecks the staged file's size and
    SHA-256, closes the database pool, saves a safety copy of the live database
    to `restore-backups/shift-happens-before-restore-<time>.sqlite` (skipped on
@@ -1633,7 +1655,7 @@ $app = "$env:LOCALAPPDATA\Shift Happens\ShiftHappens.exe"
 # Inspect bundled SQLite linkage and migration checksums (opens no user data)
 & $app --sqlite-engine-info | Out-Host
 
-# Read-only schedule validation (prints counts, codes, and finding IDs only)
+# Read-only validation report for one schedule
 & $app --validate-schedule 'C:\path\shift-happens.sqlite' SCHEDULE_ID | Out-Host
 
 # Manual consistent backup (prompts to type REPLACE if destination exists)
@@ -1665,12 +1687,22 @@ $LASTEXITCODE
   above. PowerShell 7.3 and newer pass the argument unchanged, so leave the
   backslashes out there.
 
+For `--validate-schedule`, exit code 0 means the command produced a report.
+Even an incomplete or truncated check, or one with errors, can return 0.
+Check `data.complete`, `data.truncated` and `data.error_count`. The report
+also includes the schedule ID, warning count, counts by code and finding IDs.
+
 Backup and export exit with code 0 only after saving the file. Declining
 an overwrite or reaching the end of input prints a `canceled` result and
 returns exit code 1. The command retries an approved overwrite only once.
 
 In debug builds only, `--initialize-development` initializes a new disposable
-`development` database through the normal guarded startup path.
+database in a `development` folder. It refuses existing files and pending
+restores. Omit the flag to generate a draft in an existing current database
+in WAL mode. The diagnostic refuses to write during a pending restore.
+A manual backup can still preserve readable data. The command skips history
+writes during a pending restore and warns if it cannot access history.
+It leaves rollback-journal databases in their original journal mode.
 
 ---
 

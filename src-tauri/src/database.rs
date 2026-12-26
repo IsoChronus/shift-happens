@@ -412,7 +412,7 @@ pub(crate) fn sqlite_inspection_error(error: sqlx::Error) -> AppError {
     if corrupt {
         AppError::new(
             ErrorCode::DatabaseIntegrityError,
-            "SQLite could not read a valid database. Close the app and preserve its files for developer inspection.",
+            "Shift Happens couldn't read its data file because it appears damaged. Close the app and keep the existing files for IT support.",
         )
     } else {
         database_error()
@@ -460,7 +460,7 @@ pub fn require_safe_engine(engine: &SqliteEngine) -> AppResult<()> {
     if !safe || engine.source_id.trim().is_empty() {
         return Err(AppError::new(
             ErrorCode::UnsafeSqliteEngine,
-            "This SQLite runtime lacks the required WAL-reset fix. Startup stopped.",
+            "This Shift Happens installation is missing a required database update. Startup stopped to protect your data.",
         ));
     }
     Ok(())
@@ -517,7 +517,7 @@ pub async fn loaded_sqlite_engine() -> AppResult<SqliteEngine> {
     if engine.version != backup_engine.version || engine.source_id != backup_engine.source_id {
         return Err(AppError::new(
             ErrorCode::UnsafeSqliteEngine,
-            "The application and backup SQLite runtimes do not match.",
+            "This installation's internal database components don't match. Reinstall Shift Happens or contact IT support.",
         ));
     }
     Ok(engine)
@@ -618,14 +618,25 @@ async fn migration_state(connection: &mut SqliteConnection) -> AppResult<Migrati
     })
 }
 
-pub async fn inspect_migration_state(paths: &DatabasePaths) -> AppResult<MigrationState> {
+pub(crate) struct CliDatabase {
+    pub current: bool,
+    pub wal: bool,
+}
+
+/// Inspect the existing database without changing its journal mode. A
+/// preservation copy can proceed even when the source can't record history.
+pub(crate) async fn inspect_cli_database(paths: &DatabasePaths) -> AppResult<CliDatabase> {
     let mut connection = open_main(paths, true).await?;
     let result = async {
         inspect_engine(&mut connection).await?;
         let mut tx = connection.begin().await?;
-        let state = migration_state(&mut tx).await;
+        let current = migration_state(&mut tx).await?.current;
+        let wal = sqlx::query_scalar::<_, String>("PRAGMA journal_mode")
+            .fetch_one(&mut *tx)
+            .await?
+            == "wal";
         tx.rollback().await?;
-        state
+        Ok(CliDatabase { current, wal })
     }
     .await;
     close_after(connection, result).await
@@ -680,7 +691,7 @@ pub async fn initialize_startup_wal(paths: &DatabasePaths) -> AppResult<()> {
         if final_mode != "wal" {
             return Err(AppError::new(
                 ErrorCode::WalRequired,
-                "The database could not enter WAL mode.",
+                "Shift Happens couldn't enable safe multi-step saving on this folder. Move the data folder to a local drive and try again.",
             ));
         }
         Ok(())
@@ -748,7 +759,7 @@ pub async fn open_normal_pool(paths: &DatabasePaths) -> AppResult<SqlitePool> {
             // A failed check above is retried until the pool times out.
             _ => AppError::new(
                 ErrorCode::WalRequired,
-                "The database pool could not verify WAL and its required pragmas.",
+                "Shift Happens couldn't verify its required database safety settings. Close the app and try reopening it.",
             ),
         })
 }
@@ -834,8 +845,7 @@ pub struct AppState {
     pub clock: Arc<dyn MetadataClock>,
 }
 
-/// The existing development convenience path uses the same safety decision as
-/// installed startup. It cannot bypass classification or backup-before-upgrade.
+/// Only create a new disposable database, never upgrade an existing one.
 pub async fn start_development_database(
     paths: DatabasePaths,
     clock: Arc<dyn MetadataClock>,
@@ -846,7 +856,13 @@ pub async fn start_development_database(
             "Installed startup must run through the guarded startup path.",
         ));
     }
-    // Command-line development use creates an absent database, as before.
+    safe_destination::validate_path(&paths.main)?;
+    if crate::restore::reserved_database_name(&paths) {
+        return Err(AppError::new(
+            ErrorCode::InvalidText,
+            "Choose an unused development database name outside the app's temporary and control files.",
+        ));
+    }
     let outcome = crate::startup::start_database(paths, clock, true).await;
     outcome.state.ok_or_else(|| {
         outcome

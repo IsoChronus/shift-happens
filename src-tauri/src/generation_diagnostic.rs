@@ -1,6 +1,6 @@
 //! Explicit local diagnostic: one real generation call, no fixtures or assertions.
 use crate::{
-    database::{DatabasePaths, inspect_migration_state, open_normal_pool},
+    database::{DatabasePaths, inspect_cli_database, open_normal_pool},
     error::{AppError, AppResult, ErrorCode},
     generation::{GenerateScheduleRequest, generate_schedule},
     metadata::SystemMetadataClock,
@@ -38,16 +38,24 @@ async fn run(
                 "Diagnostic initialization requires an explicit disposable development directory.",
             ));
         }
-        // Existing startup owns create-new claiming, migrations, WAL and normal
-        // application seeds, and rejects existing databases needing an upgrade.
+        // Startup owns create-new claiming, migrations, WAL and normal
+        // application seeds. It refuses existing files and pending restores.
         crate::database::start_development_database(paths, std::sync::Arc::new(SystemMetadataClock))
             .await?
             .pool
     } else {
-        if !inspect_migration_state(&paths).await?.current {
+        crate::restore::require_no_pending_restore(&paths)?;
+        let state = inspect_cli_database(&paths).await?;
+        if !state.current {
             return Err(AppError::new(
                 ErrorCode::MigrationInvalid,
                 "The diagnostic does not upgrade existing databases.",
+            ));
+        }
+        if !state.wal {
+            return Err(AppError::new(
+                ErrorCode::WalRequired,
+                "Generating a draft requires a database in WAL mode. The diagnostic does not change the journal mode.",
             ));
         }
         open_normal_pool(&paths).await?

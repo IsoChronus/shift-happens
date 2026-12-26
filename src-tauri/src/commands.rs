@@ -40,13 +40,58 @@ fn file_operation<T>(
 }
 
 #[tauri::command]
-fn get_startup_status(
-    context: tauri::State<'_, crate::startup::StartupContext>,
-) -> CommandResult<crate::startup::StartupReport> {
-    CommandResult::Success {
+async fn get_startup_status(
+    app: tauri::AppHandle,
+    gate: tauri::State<'_, crate::StartupGate>,
+) -> Result<CommandResult<crate::startup::StartupReport>, ()> {
+    let _ready = gate.0.lock().await;
+    let Some(context) = app.try_state::<crate::startup::StartupContext>() else {
+        return Ok(CommandResult::Failure {
+            error: crate::error::AppError::new(
+                crate::error::ErrorCode::DatabaseUnavailable,
+                "Startup did not finish cleanly. Close and reopen Shift Happens.",
+            ),
+        });
+    };
+    Ok(CommandResult::Success {
         data: context.report(),
         warnings: vec![],
+    })
+}
+
+// Keep the backup/restore gate closed until the process actually exits.
+fn restart(app: &tauri::AppHandle, guard: crate::backup::InFlight) {
+    crate::persist_window_state(app);
+    app.manage(guard);
+    app.request_restart();
+}
+
+/// A blocked report is a snapshot. Restart to reacquire the directory lock,
+/// inspect the files again and build a fresh preservation source.
+#[tauri::command]
+fn retry_startup(
+    app: tauri::AppHandle,
+    context: tauri::State<'_, crate::startup::StartupContext>,
+    runtime: tauri::State<'_, crate::backup::BackupRuntime>,
+) -> CommandResult<()> {
+    if context.report().error.is_none() || app.try_state::<AppState>().is_some() {
+        return CommandResult::Blocked {
+            error: crate::error::AppError::new(
+                crate::error::ErrorCode::ChangeNotAllowed,
+                "Only a blocked workspace can retry startup.",
+            ),
+        };
     }
+    let Some(guard) = runtime.try_begin() else {
+        return CommandResult::Blocked {
+            error: crate::error::AppError::new(
+                crate::error::ErrorCode::BackupInProgress,
+                "Wait for the backup or restore to finish before restarting.",
+            ),
+        };
+    };
+    restart(&app, guard);
+    Ok(()).into()
 }
 
 /// First launch: creates the database once the manager chooses to, then gives
@@ -55,6 +100,7 @@ fn get_startup_status(
 async fn create_database(
     app: tauri::AppHandle,
     context: tauri::State<'_, crate::startup::StartupContext>,
+    runtime: tauri::State<'_, crate::backup::BackupRuntime>,
 ) -> Result<CommandResult<crate::startup::StartupReport>, ()> {
     let _creating = context.creation.lock().await;
     let current = context.report();
@@ -72,6 +118,17 @@ async fn create_database(
                 error: crate::error::AppError::new(
                     crate::error::ErrorCode::DatabaseUnavailable,
                     "The application data folder is unavailable, so the database cannot be created.",
+                ),
+            },
+        );
+    };
+    let Some(_guard) = runtime.try_begin() else {
+        return logged(
+            "create_database",
+            CommandResult::Blocked {
+                error: crate::error::AppError::new(
+                    crate::error::ErrorCode::BackupInProgress,
+                    "Wait for the backup or restore to finish before starting a new workspace.",
                 ),
             },
         );
@@ -217,24 +274,26 @@ async fn export_report_csv(
 async fn get_backup_screen(
     app: tauri::AppHandle,
 ) -> Result<CommandResult<crate::backup::BackupScreen>, ()> {
-    let result = if let Some(state) = app.try_state::<AppState>() {
-        crate::backup::screen(Some(&state.pool), state.clock.as_ref()).await
+    let (data, warnings) = if let Some(state) = app.try_state::<AppState>() {
+        crate::backup::screen(Some(&state.pool)).await
     } else if let Some(context) = app.try_state::<crate::startup::StartupContext>()
-        && let Some(source) = &context.source
+        && context.source.is_some()
     {
-        crate::backup::screen(None, source.clock.as_ref()).await
+        crate::backup::screen(None).await
     } else {
-        Err(crate::error::AppError::new(
-            crate::error::ErrorCode::BackupSourceInvalid,
-            "No classified application database is available for backup.",
-        ))
+        return logged(
+            "get_backup_screen",
+            CommandResult::Failure {
+                error: crate::error::AppError::new(
+                    crate::error::ErrorCode::BackupSourceInvalid,
+                    "No open Shift Happens workspace is ready to back up yet.",
+                ),
+            },
+        );
     };
     logged(
         "get_backup_screen",
-        match result {
-            Ok((data, warnings)) => CommandResult::Success { data, warnings },
-            Err(error) => CommandResult::Failure { error },
-        },
+        CommandResult::Success { data, warnings },
     )
 }
 
@@ -260,7 +319,7 @@ async fn create_manual_backup(
         CommandResult::Blocked {
             error: crate::error::AppError::new(
                 crate::error::ErrorCode::BackupSourceInvalid,
-                "No classified application database is available for backup.",
+                "No open Shift Happens workspace is ready to back up yet.",
             ),
         }
     };
@@ -296,9 +355,12 @@ async fn stage_database_restore(
     runtime: tauri::State<'_, crate::backup::BackupRuntime>,
     request: crate::restore::StageRestoreRequest,
 ) -> Result<CommandResult<crate::restore::RestorePreview>, ()> {
-    if request.source_path.is_none() {
+    let Some(source) = request.source_path else {
+        if let Some(id) = request.discard_staged_id {
+            runtime.restores.discard(&id);
+        }
         return Ok(CommandResult::Canceled);
-    }
+    };
     let Some(paths) = restore_paths(&app) else {
         return file_operation("stage_database_restore", restore_unavailable());
     };
@@ -306,7 +368,7 @@ async fn stage_database_restore(
     let clock = restore_clock(state.as_deref());
     file_operation(
         "stage_database_restore",
-        crate::restore::stage(&paths, state.is_some(), clock, &runtime, request).await,
+        crate::restore::stage(&paths, state.is_some(), clock, &runtime, source).await,
     )
 }
 
@@ -342,8 +404,7 @@ async fn apply_database_restore(
         let handle = app.clone();
         std::thread::spawn(move || {
             std::thread::sleep(delay);
-            handle.request_restart();
-            drop(guard);
+            restart(&handle, guard);
         });
     }
     file_operation("apply_database_restore", outcome.result)

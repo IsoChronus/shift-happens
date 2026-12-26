@@ -266,7 +266,7 @@ impl From<sqlx::Error> for AppError {
             // Same code as before, so startup classification is unchanged.
             (_, Some(ffi::SQLITE_CORRUPT | ffi::SQLITE_NOTADB)) => (
                 ErrorCode::DatabaseUnavailable,
-                "SQLite could not read a valid database. Close the app and preserve its files for developer inspection.",
+                "Shift Happens couldn't read its data file because it appears damaged. Close the app and keep the existing files for IT support.",
             ),
             _ => (
                 ErrorCode::DatabaseUnavailable,

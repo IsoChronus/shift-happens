@@ -3,6 +3,7 @@
 // response, and service to call with the database pool and optional clock.
 desktop_commands! {
     get_startup_status,
+    retry_startup,
     create_database,
     save_preservation_backup,
     build_print_dto,

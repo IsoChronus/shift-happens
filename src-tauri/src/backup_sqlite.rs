@@ -23,17 +23,18 @@ const COPY_PAGE_BATCH: i32 = 128;
 fn sqlite_error() -> AppError {
     AppError::new(
         ErrorCode::BackupCopyFailed,
-        "SQLite could not complete the backup operation. No backup was published.",
+        "Shift Happens couldn't finish copying the backup. No backup file was saved.",
     )
 }
-/// The same error, carrying SQLite's result code for the diagnostic log. A full
-/// drive changes only the message: startup reports `DiskFull` as an unreadable
-/// database, and a failed pre-migration backup is not one.
+/// Keep the backup error code. Startup treats a general disk or lock error
+/// as an unreadable database, even when only the backup could not be written.
 fn sqlite_failure(code: i32) -> AppError {
     let mut error = sqlite_error();
     error.context.sqlite_code = Some(code);
     if disk_full(&error) {
         error.message = "The drive for this backup is full, so no backup was saved. Free some space there, then try again.";
+    } else if busy(&error) {
+        error.message = "Another program is holding the file open, so no backup was saved. Close other programs using this folder and try again, or save to a local folder.";
     }
     error
 }
@@ -43,6 +44,12 @@ pub fn disk_full(error: &AppError) -> bool {
         .context
         .sqlite_code
         .is_some_and(|code| code & 0xff == ffi::SQLITE_FULL)
+}
+pub fn busy(error: &AppError) -> bool {
+    error
+        .context
+        .sqlite_code
+        .is_some_and(|code| matches!(code & 0xff, ffi::SQLITE_BUSY | ffi::SQLITE_LOCKED))
 }
 fn copy_limit_error() -> AppError {
     AppError::new(
@@ -237,7 +244,11 @@ pub fn online_copy(source: &Connection, destination: &mut Connection) -> AppResu
         ffi::sqlite3_backup_init(destination.0, c"main".as_ptr(), source.0, c"main".as_ptr())
     };
     if pointer.is_null() {
-        return Err(sqlite_error());
+        // SAFETY: initialization failed. SQLite stores its error on the
+        // still-open destination connection, and there is no backup to finish.
+        return Err(sqlite_failure(unsafe {
+            ffi::sqlite3_extended_errcode(destination.0)
+        }));
     }
     let mut backup = OnlineBackup(pointer);
     loop {

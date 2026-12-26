@@ -71,6 +71,7 @@ pub enum BackupFileResult {
     Success {
         file: BackupFile,
         warnings: Vec<AppError>,
+        checked: Option<StrictCopy>,
     },
     RequiresOverwrite {
         destination_path: String,
@@ -81,10 +82,26 @@ pub enum BackupFileResult {
         attempt: Option<BackupAttempt>,
     },
 }
+/// Only a copy that passed full integrity and foreign-key checks can
+/// supply this observation. A rename in the same folder preserves it.
+pub struct StrictCopy(Box<database::FileSet>);
+
+impl StrictCopy {
+    pub(crate) fn require_unchanged(&self, paths: &database::DatabasePaths) -> AppResult<()> {
+        self.0.require_unchanged(paths)
+    }
+}
+
+struct VerifiedCopy {
+    size: u64,
+    foreign_keys: ForeignKeyResult,
+    engine: SqliteEngine,
+    checked: Option<StrictCopy>,
+}
 fn validation_error() -> AppError {
     AppError::new(
         ErrorCode::BackupValidationFailed,
-        "The backup failed independent SQLite integrity or standalone-file validation. No backup was published.",
+        "The backup copy failed its safety check, so no backup file was saved.",
     )
 }
 fn schema_identifier(value: String) -> String {
@@ -170,7 +187,7 @@ fn write_verified_copy(
     temporary: &safe_destination::OwnedTemporary,
     validation_policy: ValidationPolicy,
     check_deadline: Option<Instant>,
-) -> AppResult<(u64, ForeignKeyResult, SqliteEngine)> {
+) -> AppResult<VerifiedCopy> {
     temporary.verify()?;
     safe_destination::require_no_sidecars(&temporary.path)?;
     let source = Connection::open(source_database_path, true)?;
@@ -217,6 +234,20 @@ fn write_verified_copy(
     }
     safe_destination::require_no_sidecars(&temporary.path)?;
     header(&temporary.path)?;
+    let observed = if matches!(validation_policy, ValidationPolicy::PreMigrationStrict) {
+        let paths = database::DatabasePaths {
+            directory: temporary
+                .path
+                .parent()
+                .ok_or_else(validation_error)?
+                .to_owned(),
+            main: temporary.path.clone(),
+        };
+        let files = database::inspect_database_file_set(&paths)?;
+        Some((paths, files))
+    } else {
+        None
+    };
     // One independent real read-only connection remains open for all checks.
     let mut reader = Connection::open(&temporary.path, true)?;
     if let Some(deadline) = check_deadline {
@@ -224,6 +255,7 @@ fn write_verified_copy(
     }
     let validation = validate(&reader).map_err(|error| match error.code {
         ErrorCode::BackupCopyLimitExceeded => error,
+        _ if backup_sqlite::busy(&error) || backup_sqlite::disk_full(&error) => error,
         _ => validation_error(),
     });
     let reader_closed = reader.close();
@@ -241,7 +273,18 @@ fn write_verified_copy(
         error.context.diagnostics = serde_json::to_value(&foreign_keys).ok();
         return Err(error);
     }
-    Ok((size, foreign_keys, engine))
+    let checked = if let Some((paths, files)) = observed {
+        files.require_unchanged(&paths)?;
+        Some(StrictCopy(Box::new(files)))
+    } else {
+        None
+    };
+    Ok(VerifiedCopy {
+        size,
+        foreign_keys,
+        engine,
+        checked,
+    })
 }
 
 /// Pure file operation, independent of Tauri, SQLx pools, migrations and history.
@@ -265,7 +308,7 @@ pub fn create_consistent_sqlite_backup(
         header(source_database_path).map_err(|_| {
             AppError::new(
                 ErrorCode::BackupSourceInvalid,
-                "The backup source must be an existing regular SQLite database.",
+                "The selected file isn't a readable Shift Happens database.",
             )
         })?;
         backup_sqlite::loaded_engine()?;
@@ -338,7 +381,12 @@ pub fn create_consistent_sqlite_backup(
         validation_policy,
         check_deadline,
     );
-    let (size, foreign_keys, engine) = match written {
+    let VerifiedCopy {
+        size,
+        foreign_keys,
+        engine,
+        checked,
+    } = match written {
         Ok(result) => result,
         Err(mut error) => {
             error.context.cleanup_warnings.extend(temporary.cleanup());
@@ -362,6 +410,9 @@ pub fn create_consistent_sqlite_backup(
         warnings.push(error);
         started_at.clone()
     });
+    if let Some(warning) = restore_size_warning(size, &destination_path) {
+        warnings.push(warning);
+    }
     if foreign_keys.violation_count > 0 {
         let mut warning = AppError::new(
             ErrorCode::ForeignKeyViolationsPreserved,
@@ -383,6 +434,7 @@ pub fn create_consistent_sqlite_backup(
             engine,
         },
         warnings,
+        checked,
     }
 }
 
@@ -465,13 +517,21 @@ pub struct BackupRun {
 }
 #[derive(Serialize)]
 pub struct BackupScreen {
-    pub default_filename: String,
     /// The latest manual attempt, which may have failed.
     pub last_manual_backup: Option<BackupRun>,
     /// The latest manual backup that saved a file; backup age counts from it.
     pub last_successful_backup: Option<BackupRun>,
+    /// A later failure does not change the size of the last saved copy.
+    pub restore_size_warning: Option<AppError>,
     pub history_available: bool,
 }
+
+fn restore_size_warning(size: u64, path: &str) -> Option<AppError> {
+    let mut warning = crate::restore::check_restore_size(size).err()?;
+    warning.context.destination_path = Some(path.to_owned());
+    Some(warning)
+}
+
 /// YYYYMMDDHHMMSS in UTC, as restore and startup preservation file names are built.
 pub(crate) fn stamp(clock: &dyn MetadataClock) -> AppResult<String> {
     Ok(clock_timestamp(clock)?
@@ -480,28 +540,12 @@ pub(crate) fn stamp(clock: &dyn MetadataClock) -> AppResult<String> {
         .take(14)
         .collect())
 }
-/// The same digits in this computer's time, which the Backup screen shows.
-async fn local_stamp(pool: &SqlitePool, clock: &dyn MetadataClock) -> AppResult<String> {
-    Ok(
-        sqlx::query_scalar("SELECT strftime('%Y%m%d%H%M%S',?,'localtime')")
-            .bind(clock_timestamp(clock)?)
-            .fetch_one(pool)
-            .await?,
-    )
-}
-pub async fn screen(
-    pool: Option<&SqlitePool>,
-    clock: &dyn MetadataClock,
-) -> AppResult<(BackupScreen, Vec<AppError>)> {
-    let mut stamp = stamp(clock)?;
+pub async fn screen(pool: Option<&SqlitePool>) -> (BackupScreen, Vec<AppError>) {
     let mut warnings = Vec::new();
     let (last_manual_backup, last_successful_backup, history_available) = if let Some(pool) = pool {
-        match (local_stamp(pool, clock).await, manual_history(pool).await) {
-            (Ok(local), Ok((last, last_success))) => {
-                stamp = local;
-                (last, last_success, true)
-            }
-            _ => {
+        match manual_history(pool).await {
+            Ok((last, last_success)) => (last, last_success, true),
+            Err(_) => {
                 warnings.push(metadata_warning());
                 (None, None, false)
             }
@@ -509,15 +553,19 @@ pub async fn screen(
     } else {
         (None, None, false)
     };
-    Ok((
+    let restore_size_warning = last_successful_backup.as_ref().and_then(|run| {
+        let size = u64::try_from(run.file_size_bytes?).ok()?;
+        restore_size_warning(size, &run.destination_path)
+    });
+    (
         BackupScreen {
-            default_filename: format!("shift-happens-backup-{stamp}.sqlite"),
             last_manual_backup,
             last_successful_backup,
+            restore_size_warning,
             history_available,
         },
         warnings,
-    ))
+    )
 }
 /// The latest manual attempt and the latest successful one, in one pass.
 async fn manual_history(pool: &SqlitePool) -> AppResult<(Option<BackupRun>, Option<BackupRun>)> {
@@ -526,7 +574,7 @@ async fn manual_history(pool: &SqlitePool) -> AppResult<(Option<BackupRun>, Opti
         kept.as_ref()
             .is_none_or(|(old_instant, old)| (instant, id) > (*old_instant, old.id.as_str()))
     }
-    let mut last: Kept = None;
+    let mut last_failure: Kept = None;
     let mut last_success: Kept = None;
     // Stream the indexed type-filtered history and keep parsed instants.
     // Raw RFC 3339 text ordering is deliberately not used.
@@ -534,16 +582,23 @@ async fn manual_history(pool: &SqlitePool) -> AppResult<(Option<BackupRun>, Opti
     use futures_util::TryStreamExt;
     while let Some(row) = rows.try_next().await? {
         let instant = parse_metadata_instant(&row.completed_at)?;
-        if row.status == "success" && newer(&last_success, instant, &row.id) {
-            last_success = Some((instant, row.clone()));
-        }
-        if newer(&last, instant, &row.id) {
-            last = Some((instant, row));
+        let latest = if row.status == "success" {
+            &mut last_success
+        } else {
+            &mut last_failure
+        };
+        if newer(latest, instant, &row.id) {
+            *latest = Some((instant, row));
         }
     }
-    Ok((last.map(|(_, row)| row), last_success.map(|(_, row)| row)))
+    // Duplicate a receipt only if the final result needs it in both fields.
+    let last = match last_failure {
+        Some((instant, row)) if newer(&last_success, instant, &row.id) => Some(row),
+        _ => last_success.as_ref().map(|(_, row)| row.clone()),
+    };
+    Ok((last, last_success.map(|(_, row)| row)))
 }
-fn metadata_warning() -> AppError {
+pub(crate) fn metadata_warning() -> AppError {
     AppError::new(
         ErrorCode::BackupMetadataUnavailable,
         "The file result is unchanged, but backup history could not be recorded or read.",
@@ -555,7 +610,8 @@ async fn record(
     success: Option<u64>,
     error: Option<&AppError>,
     backup_type: &str,
-) -> AppResult<()> {
+) -> AppResult<String> {
+    let id = Uuid::new_v4().to_string();
     let error_message = error.map(|error| {
         let code = serde_json::to_value(error.code)
             .ok()
@@ -564,12 +620,12 @@ async fn record(
         format!("{code}: {}", error.message)
     });
     sqlx::query("INSERT INTO backup_runs (id, backup_type, destination_path, status, started_at, completed_at, file_size_bytes, error_message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .bind(Uuid::new_v4().to_string()).bind(backup_type).bind(&attempt.destination_path)
+        .bind(&id).bind(backup_type).bind(&attempt.destination_path)
         .bind(if success.is_some() { "success" } else { "failed" })
         .bind(&attempt.started_at).bind(&attempt.completed_at)
         .bind(success.map(i64::try_from).transpose().map_err(|_| metadata_warning())?)
         .bind(error_message).bind(&attempt.completed_at).execute(pool).await.map_err(|_| metadata_warning())?;
-    Ok(())
+    Ok(id)
 }
 
 pub(crate) async fn record_pre_migration(pool: &SqlitePool, file: &BackupFile) -> AppResult<()> {
@@ -581,6 +637,7 @@ pub(crate) async fn record_pre_migration(pool: &SqlitePool, file: &BackupFile) -
         "pre_migration",
     )
     .await
+    .map(|_| ())
 }
 
 /// Real command orchestration, reusable with a trusted startup source and no pool.
@@ -701,7 +758,9 @@ async fn manual_backup_from(
     })
     .await;
     match result {
-        Ok(BackupFileResult::Success { file, mut warnings }) => {
+        Ok(BackupFileResult::Success {
+            file, mut warnings, ..
+        }) => {
             if let Some(pool) = pool {
                 let attempt = BackupAttempt::from(&file);
                 if let Err(warning) =
@@ -723,10 +782,11 @@ async fn manual_backup_from(
             overwrite_token,
         },
         Ok(BackupFileResult::Failure { mut error, attempt }) => {
-            if let (Some(pool), Some(attempt)) = (pool, attempt)
-                && let Err(warning) = record(pool, &attempt, None, Some(&error), "manual").await
-            {
-                error.context.cleanup_warnings.push(warning);
+            if let (Some(pool), Some(attempt)) = (pool, attempt) {
+                match record(pool, &attempt, None, Some(&error), "manual").await {
+                    Ok(id) => error.context.id = Some(id),
+                    Err(warning) => error.context.cleanup_warnings.push(warning),
+                }
             }
             CommandResult::Failure { error }
         }
