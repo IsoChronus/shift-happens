@@ -45,6 +45,7 @@ export function PrintLayouts({
   onPaper,
   back,
   studioTabs,
+  modeSwitcher,
   onBack,
 }: {
   schedule: Schedule;
@@ -59,6 +60,7 @@ export function PrintLayouts({
   /** Names the page that `onBack` returns to. */
   back: string;
   studioTabs?: ReactNode;
+  modeSwitcher?: ReactNode;
   onBack: () => void;
 }) {
   const { mode: layoutMode, size } = choice;
@@ -68,6 +70,7 @@ export function PrintLayouts({
   const [stageWidth, setStageWidth] = useState(960);
   const [activeWeek, setActiveWeek] = useState(0);
   const stageRef = useRef<HTMLDivElement>(null);
+  const scrollRaf = useRef<number | null>(null);
 
   useLayoutEffect(() => {
     const el = stageRef.current;
@@ -102,11 +105,9 @@ export function PrintLayouts({
   const changed = useScheduleChanged(schedule, snapshot);
   const preview = changed ? null : snapshot;
 
-  // Natural sheet width in CSS px (96px/in + 56px horizontal sheet padding)
+  // Natural sheet width in CSS px reflects the chosen landscape paper size across all layouts.
   const naturalSheetWidth =
-    layoutMode === "wall_grid"
-      ? (paper === "A4" ? (297 / 25.4 - 1) * 96 : 10 * 96) + 60
-      : 980;
+    (paper === "A4" ? (297 / 25.4 - 1) * 96 : 10 * 96) + 60;
   const effectiveZoom =
     zoomMode === "100"
       ? 1
@@ -169,6 +170,14 @@ export function PrintLayouts({
     );
   }
 
+  function handleScroll() {
+    if (scrollRaf.current !== null) return;
+    scrollRaf.current = window.requestAnimationFrame(() => {
+      scrollRaf.current = null;
+      markWeekInView();
+    });
+  }
+
   function jumpToWeek(index: number) {
     setActiveWeek(index);
     const target = stageRef.current?.querySelector<HTMLElement>(
@@ -215,6 +224,7 @@ export function PrintLayouts({
           aria-label="Print layout settings"
         >
           <div className="print-studio-rail-body">
+            {modeSwitcher}
             {layoutMode !== "wall_grid" && (
               <div className="print-studio-group">
                 <span className="out-config-label">Report detail</span>
@@ -355,6 +365,7 @@ export function PrintLayouts({
           <div
             ref={stageRef}
             className="print-studio-stage"
+            onScroll={handleScroll}
             onScrollEnd={markWeekInView}
           >
             {loading && <p className="status-line">Preparing print preview…</p>}
@@ -378,6 +389,7 @@ export function PrintLayouts({
             {preview && (
               <div
                 className="print-studio-zoom-frame"
+                data-paper={paper}
                 style={
                   {
                     "--preview-zoom": String(effectiveZoom),

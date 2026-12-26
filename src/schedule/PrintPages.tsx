@@ -1,11 +1,20 @@
-import { useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { CopyPath } from "../components/CopyPath";
 import { PeriodSwitch } from "../components/PeriodSwitch";
 import { PrintIcon } from "../components/icons";
 import { useAsyncQuery } from "../hooks/useCommandQuery";
 import type { useFileSave } from "../hooks/useFileSave";
+import { useLocalToday } from "../hooks/useLocalToday";
 import { useScheduleChanged } from "../hooks/useScheduleChanged";
 import { useAnnouncement } from "../lib/announce";
+import { describeWarnings } from "../lib/errors";
 import {
   buildPrintPages,
   chooseExportDestination,
@@ -16,13 +25,16 @@ import {
   type PrintPages as Pages,
 } from "../lib/exports";
 import { focusNearestHeading } from "../lib/focusNearestHeading";
+import { displayLocalDate } from "../lib/localDate";
 import type { PeriodWeeks } from "../lib/periods";
 import type { Schedule } from "../lib/schedules";
+import { staffNameKey } from "../lib/staffLabels";
 import { shortNames } from "../lib/shortNames";
 import { plural } from "../lib/text";
 import { Diagnostics, Failure, ScheduleChanged } from "./OutputNotices";
 import { PrintBar } from "./PrintBar";
 import { PrintSheet } from "./PrintSheet";
+import { useStableHandler } from "./useStableHandler";
 
 /** More ranges than this become a list, so the pages stay in reach. */
 const MAX_RANGE_BUTTONS = 8;
@@ -44,16 +56,24 @@ function reach({ days_before: before, days_after: after }: PagesRange) {
 }
 
 function pageCount({ pages }: Pages, { kind, people, paper }: PagesChoice) {
+  if (kind === "people" && people && pages.length < people.length)
+    return `${plural(pages.length, "page")} for ${pages.length} of ${people.length} selected people on these dates`;
   const size = `landscape ${paper === "a4" ? "A4" : "Letter"}`;
-  if (kind === "wall" || people?.length === 1 || pages.length < 2)
+  if (kind === "wall" || pages.length < 2)
     return `${plural(pages.length, "page")}, ${size}`;
   return `${pages.length} pages, one for each person`;
 }
 
 /** What the saved file holds, for the end of its name. */
-function contents(pages: Pages, { kind, people }: PagesChoice) {
+function contents(
+  pages: Pages,
+  kind: PagesChoice["kind"],
+  selected: ReadonlySet<string> | null,
+) {
   const person =
-    people?.length === 1 && pages.people.find((p) => p.id === people[0]);
+    kind === "people" &&
+    pages.pages.length === 1 &&
+    pages.people.find((p) => selected?.has(p.id) ?? p.shifts > 0);
   const what =
     kind === "wall" ? "Wall page" : person ? person.name : "Calendars";
   const range = pages.ranges[pages.range];
@@ -63,7 +83,7 @@ function contents(pages: Pages, { kind, people }: PagesChoice) {
     : what;
 }
 
-/** One page with the whole schedule for the wall, or a calendar for each
+/** The wall schedule, or a calendar for each
  * person. The desktop lays the pages out once; this preview, the printer and
  * the PDF all draw that same layout. */
 export function PrintPages({
@@ -72,6 +92,8 @@ export function PrintPages({
   onChoose,
   save,
   studioTabs,
+  modeSwitcher,
+  printRef,
   onReload,
   onClose,
 }: {
@@ -80,16 +102,36 @@ export function PrintPages({
   onChoose: (choice: PagesChoice) => void;
   save: ReturnType<typeof useFileSave<ExportFile>>;
   studioTabs?: ReactNode;
+  modeSwitcher?: ReactNode;
+  printRef?: RefObject<(() => void) | null>;
   onReload: () => void;
   onClose: () => void;
 }) {
   const [previewScale, setPreviewScale] = useState<
     "fit" | "actual" | "distance"
   >("fit");
-  const [peopleSearch, setPeopleSearch] = useState("");
+  const effectiveScale =
+    choice.kind === "people" && previewScale === "distance"
+      ? "fit"
+      : previewScale;
+  // Once used, keep the field mounted across ranges, including when the
+  // last character is cleared while a shorter list has focus.
+  const [peopleSearch, setPeopleSearch] = useState<string | null>(null);
   const { busy, confirmation, failure, file, notice, warnings } = save;
+  // The printed date and default range depend on the local day. Don't show
+  // a different preview behind an overwrite prompt for yesterday's pages.
+  const today = useLocalToday();
+  const [saveDay, setSaveDay] = useState(today);
+  const savingPreviousDay = (busy || !!confirmation) && saveDay !== today;
+  const earlierReceipt =
+    file && saveDay !== today
+      ? `PDF saved from the preview shown on ${displayLocalDate(saveDay)}.`
+      : null;
+  const stale = failure?.code === "stale_revision";
   const query = useAsyncQuery(
-    JSON.stringify([schedule.id, schedule.revision, choice]),
+    stale || savingPreviousDay
+      ? null
+      : JSON.stringify([schedule.id, schedule.revision, choice, today]),
     async () => {
       const result = await buildPrintPages(schedule.id, choice);
       if ("error" in result)
@@ -101,20 +143,49 @@ export function PrintPages({
   );
   const current = query.currentData?.pages ?? null;
   const changed = useScheduleChanged(schedule, current);
-  // The last pages stay in view, dimmed, while the next ones are laid out.
+  // Keep the controls in place while a new layout loads. Only mount sheets
+  // for the current choice, since the system print shortcut prints the DOM.
   const shown =
     changed || query.error || query.currentData?.failure ? null : query.data;
-  const pages = shown?.pages ?? null;
-  const ready = !!current?.pages.length && !changed;
+  const options = shown?.pages ?? null;
+  const pages = changed ? null : current;
   const locked = busy || !!confirmation || changed;
   // Ranges belong to the number of weeks they were made for.
-  const ranges = pages && shown?.choice.weeks === choice.weeks ? pages : null;
+  const ranges = shown?.choice.weeks === choice.weeks ? options : null;
   const range = ranges?.ranges[ranges.range];
-  const names = shortNames(
-    (pages?.people ?? []).map((p) => ({ id: p.id, display_name: p.name })),
+  const ready = !!pages?.pages.length && !!range;
+  const people = choice.kind === "people" ? options?.people : undefined;
+  const selected = useMemo(
+    () => (choice.people ? new Set(choice.people) : null),
+    [choice.people],
   );
-  const without = pages?.people.filter((p) => p.shifts === 0).length ?? 0;
-  const info = pages?.pages.length ? pageCount(pages, choice) : "";
+  const names = useMemo(
+    () =>
+      shortNames(
+        (people ?? []).map((p) => ({ id: p.id, display_name: p.name })),
+      ),
+    [people],
+  );
+  const search = staffNameKey(peopleSearch ?? "");
+  const matches = useMemo(
+    () =>
+      search
+        ? people?.filter(({ name }) => staffNameKey(name).includes(search))
+        : people,
+    [people, search],
+  );
+  const without = people?.filter((p) => p.shifts === 0).length ?? 0;
+  const info = ready ? pageCount(pages, choice) : "";
+  const emptyMessage =
+    pages && !pages.pages.length
+      ? choice.people
+        ? "The people you chose are not on these days. Choose others, or Everyone."
+        : "Nobody has a shift on these days, so there are no pages."
+      : null;
+  const stage = useRef<HTMLDivElement>(null);
+  const printCurrent = useStableHandler((requested: Pages) => {
+    if (stage.current && !locked && pages === requested) window.print();
+  });
 
   function choose(next: Partial<PagesChoice>) {
     if (locked) return;
@@ -125,45 +196,61 @@ export function PrintPages({
     choose({ weeks, range: null });
   }
   function togglePerson(id: string) {
-    // Someone chosen for other days may not be listed for these.
-    const chosen = (choice.people ?? []).filter((other) => names.has(other));
-    const next = chosen.includes(id)
+    // Keep choices from other dates until the user clears them.
+    const chosen = choice.people ?? [];
+    const next = selected?.has(id)
       ? chosen.filter((other) => other !== id)
       : [...chosen, id];
     choose({ people: next.length ? next : null });
   }
   function savePdf() {
     if (locked || !ready) return;
+    setSaveDay(today);
+    // Pin the range the desktop resolved, including on overwrite retries.
+    const reviewed = { ...choice, range: range.id };
     void save.start(
       () =>
         chooseExportDestination(
           "pdf",
-          current.schedule_name,
-          contents(current, choice),
+          pages.schedule_name,
+          contents(pages, choice.kind, selected),
         ),
-      (path, token) => exportPages(current, choice, path, token),
+      (path, token) => exportPages(pages, reviewed, path, token),
     );
   }
-  function print() {
-    if (locked || !ready) return;
+  const print = useStableHandler(() => {
+    if (locked || !ready || !pages) return;
     // Text drawn before the page font arrives would print in another one.
-    void document.fonts.ready.then(() => window.print());
-  }
+    void document.fonts.ready.then(() => printCurrent(pages));
+  });
+  useEffect(() => {
+    if (!printRef) return;
+    printRef.current = print;
+    return () => {
+      printRef.current = null;
+    };
+  }, [printRef, print]);
 
   useAnnouncement(query.loading ? "Laying out the pages…" : null);
-  useAnnouncement(ready && info ? `${info}.` : null);
+  useAnnouncement(info ? `${info}.` : emptyMessage);
   useAnnouncement(query.error, "assertive");
   useAnnouncement(
     busy ? "Creating and checking the file… Keep this window open." : null,
   );
-  useAnnouncement(notice);
+  useAnnouncement(
+    [earlierReceipt ?? notice, describeWarnings(warnings)]
+      .filter(Boolean)
+      .join(" "),
+    "polite",
+    file ?? notice,
+  );
 
   return (
     <>
       <PrintBar
         back="Schedule"
         onBack={onClose}
-        busy={busy}
+        busy={locked}
         title={choice.kind === "wall" ? "Wall page" : "Each person"}
         schedule={schedule}
         info={info}
@@ -188,50 +275,13 @@ export function PrintPages({
           Print
         </button>
       </PrintBar>
-      <div className="wp-notices export-controls">
-        {changed && !busy && <ScheduleChanged onReload={onReload} />}
-        {failure && !changed && (
-          <Failure
-            error={failure}
-            {...(failure.code === "stale_revision" && {
-              retryLabel: "Refresh preview",
-              onRetry: () => {
-                save.clearResult();
-                query.reload();
-              },
-            })}
-          />
-        )}
-        {file ? (
-          <div className="notice notice-success wp-saved">
-            <p>
-              <strong>PDF saved.</strong>{" "}
-              <span className="literal">{file.destination_path}</span>
-            </p>
-            <CopyPath path={file.destination_path} />
-          </div>
-        ) : (
-          notice && <p className="notice notice-info">{notice}</p>
-        )}
-        {file && (
-          <Diagnostics
-            values={file.diagnostics}
-            omitted={file.omitted_diagnostic_count}
-          />
-        )}
-        {warnings.map((w, i) => (
-          <p key={i} className="notice notice-warn">
-            {w.message}{" "}
-            <span className="literal">{w.context.destination_path}</span>
-          </p>
-        ))}
-      </div>
       <div className="wp-body">
         <aside
           className="wp-options export-controls"
           aria-label="What to print"
         >
           <fieldset disabled={locked}>
+            {modeSwitcher}
             <section>
               <h2>How many weeks per page?</h2>
               <PeriodSwitch
@@ -243,7 +293,7 @@ export function PrintPages({
                 <select
                   className="input"
                   aria-label="Days"
-                  value={range?.id}
+                  value={range?.id ?? ""}
                   onChange={(event) => choose({ range: event.target.value })}
                 >
                   {ranges.ranges.map(({ id, label }) => (
@@ -270,7 +320,7 @@ export function PrintPages({
               ) : null}
               {range && reach(range) && <p>{reach(range)}</p>}
             </section>
-            {choice.kind === "people" && pages && (
+            {choice.kind === "people" && people && (
               <section>
                 <div className="wp-people-head">
                   <h2>Page for</h2>
@@ -278,24 +328,27 @@ export function PrintPages({
                     <button
                       type="button"
                       className="btn-link"
-                      onClick={() => choose({ people: null })}
+                      onClick={() => {
+                        setPeopleSearch("");
+                        choose({ people: null });
+                      }}
                     >
                       Clear ({choice.people.length})
                     </button>
                   )}
                 </div>
-                {pages.people.length >= 6 && (
+                {(people.length >= 6 || peopleSearch !== null) && (
                   <input
                     type="search"
                     className="wp-people-search"
                     aria-label="Filter people"
                     placeholder="Filter people…"
-                    value={peopleSearch}
+                    value={peopleSearch ?? ""}
                     onChange={(e) => setPeopleSearch(e.target.value)}
                   />
                 )}
                 <div className="wp-picks" role="group" aria-label="Page for">
-                  {!peopleSearch.trim() && (
+                  {!search && (
                     <button
                       type="button"
                       className="is-wide"
@@ -307,26 +360,21 @@ export function PrintPages({
                       Everyone
                     </button>
                   )}
-                  {pages.people
-                    .filter(
-                      ({ name }) =>
-                        !peopleSearch.trim() ||
-                        name
-                          .toLowerCase()
-                          .includes(peopleSearch.trim().toLowerCase()),
-                    )
-                    .map(({ id, name }) => (
-                      <button
-                        key={id}
-                        type="button"
-                        title={name}
-                        aria-pressed={choice.people?.includes(id) ?? false}
-                        onClick={() => togglePerson(id)}
-                      >
-                        {names.get(id)}
-                      </button>
-                    ))}
+                  {matches?.map(({ id, name }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      title={name}
+                      aria-pressed={selected?.has(id) ?? false}
+                      onClick={() => togglePerson(id)}
+                    >
+                      {names.get(id)}
+                    </button>
+                  ))}
                 </div>
+                {search && !matches?.length && (
+                  <p>No names match this search.</p>
+                )}
                 {choice.people === null && without > 0 && (
                   <p>
                     {without === 1
@@ -337,10 +385,24 @@ export function PrintPages({
               </section>
             )}
             {choice.kind === "wall" && (
-              <p>
-                Black and white. Nights are solid, evenings grey, days outlined,
-                so a copy still reads.
-              </p>
+              <div className="wp-key-legend" aria-label="Print shading key">
+                <span>
+                  <i className="wp-key-swatch is-night" aria-hidden="true" />
+                  Night
+                </span>
+                <span>
+                  <i className="wp-key-swatch is-evening" aria-hidden="true" />
+                  Evening
+                </span>
+                <span>
+                  <i className="wp-key-swatch is-day" aria-hidden="true" />
+                  Day
+                </span>
+                <span>
+                  <i className="wp-key-swatch is-open" aria-hidden="true" />
+                  Open
+                </span>
+              </div>
             )}
             <section className="wp-paper">
               <h2>Paper</h2>
@@ -362,12 +424,53 @@ export function PrintPages({
           </fieldset>
         </aside>
         <div className="wp-canvas">
+          {(changed || failure || file || notice || warnings.length > 0) && (
+            <div className="wp-notices export-controls">
+              {changed && !busy && <ScheduleChanged onReload={onReload} />}
+              {failure && !changed && (
+                <Failure
+                  error={failure}
+                  retryLabel={stale ? "Refresh preview" : "Try again"}
+                  onRetry={stale ? save.clearResult : savePdf}
+                />
+              )}
+              {failure?.code === "pdf_text_not_renderable" && !changed && (
+                <p>Choose Print and check the names in the print preview.</p>
+              )}
+              {file ? (
+                <div className="notice notice-success wp-saved">
+                  <p>
+                    <strong>{earlierReceipt ?? "PDF saved."}</strong>{" "}
+                    <span className="literal">{file.destination_path}</span>
+                  </p>
+                  <CopyPath path={file.destination_path} />
+                </div>
+              ) : (
+                notice && <p className="notice notice-info">{notice}</p>
+              )}
+              {file && (
+                <Diagnostics
+                  values={file.diagnostics}
+                  omitted={file.omitted_diagnostic_count}
+                />
+              )}
+              {warnings.map((w, i) => (
+                <p key={i} className="notice notice-warn">
+                  {w.message}{" "}
+                  <span className="literal">{w.context.destination_path}</span>
+                </p>
+              ))}
+            </div>
+          )}
           <div
-            className={`wp-stage is-${choice.paper}${previewScale === "actual" ? " is-actual" : previewScale === "distance" ? " is-distance" : ""}`}
+            ref={stage}
+            className={`wp-stage is-${choice.paper}${effectiveScale === "actual" ? " is-actual" : effectiveScale === "distance" ? " is-distance" : ""}`}
             aria-busy={query.loading}
           >
-            {query.loading && !pages && (
-              <p className="status-line">Laying out the pages…</p>
+            {query.loading && (
+              <p className="status-line export-controls">
+                Laying out the pages…
+              </p>
             )}
             {query.currentData?.failure && !changed && (
               <Failure
@@ -390,11 +493,9 @@ export function PrintPages({
                 </button>
               </div>
             )}
-            {pages && !pages.pages.length && (
+            {emptyMessage && (
               <p className="notice notice-info export-controls">
-                {choice.people
-                  ? "The people you chose are not on these days. Choose others, or Everyone."
-                  : "Nobody has a shift on these days, so there are no pages."}
+                {emptyMessage}
               </p>
             )}
             {pages?.pages.map((page, i) => (
@@ -414,16 +515,24 @@ export function PrintPages({
             >
               <div className="segmented" role="group" aria-label="Preview size">
                 {(
-                  [
-                    ["fit", "Fit"],
-                    ["actual", "100%"],
-                    ["distance", "3-ft wall"],
-                  ] as const
+                  (choice.kind === "wall"
+                    ? [
+                        ["fit", "Fit"],
+                        ["actual", "100%"],
+                        ["distance", "3-ft wall"],
+                      ]
+                    : [
+                        ["fit", "Fit"],
+                        ["actual", "100%"],
+                      ]) as readonly (readonly [
+                    "fit" | "actual" | "distance",
+                    string,
+                  ])[]
                 ).map(([mode, label]) => (
                   <button
                     key={mode}
                     type="button"
-                    aria-pressed={previewScale === mode}
+                    aria-pressed={effectiveScale === mode}
                     title={
                       mode === "distance"
                         ? "Simulate viewing the breakroom printout from 3 feet away"
@@ -435,7 +544,7 @@ export function PrintPages({
                   </button>
                 ))}
               </div>
-              {previewScale === "distance" && (
+              {effectiveScale === "distance" && choice.kind === "wall" && (
                 <span className="wp-dock-tip">
                   {choice.weeks > 2
                     ? "Breakroom 3-ft check: if names look tight, try 2 weeks per page."

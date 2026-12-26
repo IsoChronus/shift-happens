@@ -1,7 +1,11 @@
+import { CopyPath } from "../components/CopyPath";
 import { useAnnouncement } from "../lib/announce";
+import { describeError } from "../lib/errors";
 import type { ExportDiagnostic } from "../lib/exports";
+import { formatFileSize } from "../lib/fileDetails";
 import { focusNearestHeading } from "../lib/focusNearestHeading";
 import type { AppError, ErrorCode } from "../lib/ipc";
+import { plural } from "../lib/text";
 
 /** Names the stored column a diagnostic points at in words a manager knows. */
 function fieldLabel(field: string, scheduleLevel: boolean): string {
@@ -26,6 +30,31 @@ function diagnosticSummary(d: ExportDiagnostic): string {
     case "unknown_assigned_employee":
       return `${prefix}The assigned employee couldn’t be found and is shown as “Unknown employee”.`;
   }
+}
+
+function formatLimitCount(
+  code: ErrorCode,
+  value: number,
+  limitKind?: string,
+): string {
+  if (limitKind === "pdf_pages") return plural(value, "page");
+  switch (code) {
+    case "export_text_budget_exceeded":
+      return formatFileSize(value);
+    case "export_too_large_for_format":
+      return plural(value, "shift");
+    case "xlsx_text_limit_exceeded":
+      return plural(value, "character");
+    default:
+      return value.toLocaleString();
+  }
+}
+
+interface UnrenderableExample {
+  readonly row?: number | null;
+  readonly field?: string;
+  readonly char?: string;
+  readonly codepoint?: string;
 }
 
 /** Text the file shows differently from the saved schedule. */
@@ -76,7 +105,14 @@ export function Failure({
     detail !== null &&
     "xlsx_alternative" in detail &&
     detail.xlsx_alternative === true;
-  useAnnouncement(error.message, "assertive", error);
+  const unrenderable =
+    typeof detail === "object" &&
+    detail !== null &&
+    "unrenderable" in detail &&
+    Array.isArray(detail.unrenderable)
+      ? (detail.unrenderable as UnrenderableExample[])
+      : [];
+  useAnnouncement(describeError(error), "assertive", error);
   return (
     <div className="notice notice-error export-controls">
       <p>{error.message}</p>
@@ -84,32 +120,60 @@ export function Failure({
         <p>
           Found:{" "}
           <span className="display">
-            {context.observed_count.toLocaleString()}
+            {formatLimitCount(
+              error.code,
+              context.observed_count,
+              context.limit_kind,
+            )}
           </span>
-          ; limit:{" "}
-          <span className="display">{context.limit?.toLocaleString()}</span>
+          {context.limit !== undefined && (
+            <>
+              ; limit:{" "}
+              <span className="display">
+                {formatLimitCount(
+                  error.code,
+                  context.limit,
+                  context.limit_kind,
+                )}
+              </span>
+            </>
+          )}
         </p>
+      )}
+      {unrenderable.length > 0 && (
+        <ul className="bullets">
+          {unrenderable.map((item, i) => (
+            <li key={i}>
+              {item.row ? `Shift ${item.row}, ` : ""}
+              {item.field
+                ? fieldLabel(item.field, item.row == null)
+                : "text field"}
+              : character “{item.char ?? "?"}”
+              {item.codepoint ? ` (${item.codepoint})` : ""}
+            </li>
+          ))}
+        </ul>
       )}
       {alternative && (
         <p>
-          This schedule fits within Excel&rsquo;s limits. Export as an Excel
-          workbook to keep all text as entered.
-        </p>
-      )}
-      {error.code === "pdf_text_not_renderable" && (
-        <p>
-          PDF only supports Latin letters and common punctuation. Use Excel for
-          other scripts or special characters.
+          You can export this schedule&rsquo;s shifts to Excel, which supports
+          non-Latin characters and includes notes on a separate sheet.
         </p>
       )}
       {context.destination_path && (
-        <p className="literal">{context.destination_path}</p>
+        <div className="cluster">
+          <span className="literal">{context.destination_path}</span>
+          <CopyPath path={context.destination_path} />
+        </div>
       )}
       {context.recovery_path && (
-        <p>
-          Previous file saved at:{" "}
-          <span className="literal">{context.recovery_path}</span>
-        </p>
+        <div className="cluster">
+          <span>
+            Previous file saved at:{" "}
+            <span className="literal">{context.recovery_path}</span>
+          </span>
+          <CopyPath path={context.recovery_path} />
+        </div>
       )}
       {context.cleanup_warnings?.map((w, i) => (
         <p key={i}>

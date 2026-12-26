@@ -1,9 +1,8 @@
 import { memo, useLayoutEffect, useMemo, useRef } from "react";
-import { shortWeekdays, weekdayOffset } from "../lib/calendar";
+import { rangeWithYear, shortWeekdays, weekdayOffset } from "../lib/calendar";
 import { monthDay } from "../inbox/words";
 import {
   addLocalDays,
-  displayLocalDate,
   formatLocalDate,
   localDateOrdinal,
   localWeekday,
@@ -15,6 +14,7 @@ import {
   cellText,
   compactHeaders,
   exportHeaders,
+  previewCellTitle,
   type ExportRow,
   type ExportSnapshot,
   type PrintLayoutMode,
@@ -31,6 +31,7 @@ interface WallShift {
   key: string;
   isOpen: boolean;
   position: string;
+  positionTitle: string | undefined;
   time: string;
 }
 
@@ -136,6 +137,7 @@ function WallGridPreview({
       person: WallRow;
       shift: {
         assigned_employee_id: string | null;
+        schedule_date: string;
         actual_start_datetime: string;
         actual_end_datetime: string;
         shift_paid_minutes_snapshot: number;
@@ -166,6 +168,7 @@ function WallGridPreview({
         key: row.detail_key,
         isOpen,
         position: column(row, "Position"),
+        positionTitle: row.position_title,
         time: `${startsTomorrow ? "+1d " : ""}${clockAt(from)}–${clockAt(to)}`,
       });
       person.byDate.set(date, items);
@@ -173,6 +176,7 @@ function WallGridPreview({
         person,
         shift: {
           assigned_employee_id: id,
+          schedule_date: date,
           actual_start_datetime: from,
           actual_end_datetime: to,
           shift_paid_minutes_snapshot: Number(column(row, "Paid minutes")),
@@ -310,12 +314,8 @@ function WallGridPreview({
           <p>
             Week {week.index + 1}
             {week.covered.length < 7 ? " (partial)" : ""} ·{" "}
-            {week.covered[0]?.date
-              ? displayLocalDate(week.covered[0].date)
-              : ""}{" "}
-            –{" "}
-            {week.covered.at(-1)?.date
-              ? displayLocalDate(week.covered.at(-1)!.date)
+            {week.covered[0]?.date && week.covered.at(-1)?.date
+              ? rangeWithYear(week.covered[0].date, week.covered.at(-1)!.date)
               : ""}{" "}
             · Prepared {prepared}
           </p>
@@ -360,7 +360,10 @@ function WallGridPreview({
                               key={item.key}
                               className={`wall-grid-shift${item.isOpen ? " is-open" : ""}`}
                             >
-                              <span className="wall-grid-shift-pos">
+                              <span
+                                className="wall-grid-shift-pos"
+                                title={item.positionTitle}
+                              >
                                 {item.position}
                               </span>
                               <span className="wall-grid-shift-time">
@@ -464,7 +467,11 @@ export function PrintPreview({
       />
     );
   return (
-    <ShiftListPreview snapshot={snapshot} includeDetails={mode === "details"} />
+    <ShiftListPreview
+      snapshot={snapshot}
+      includeDetails={mode === "details"}
+      paper={paper}
+    />
   );
 }
 
@@ -473,53 +480,62 @@ export function PrintPreview({
 const ShiftListPreview = memo(function ShiftListPreview({
   snapshot,
   includeDetails,
+  paper,
 }: {
   snapshot: ExportSnapshot;
   includeDetails: boolean;
+  paper: WallPaper;
 }) {
   return (
     <article
-      className="schedule-print-preview"
+      className={`schedule-print-preview wall-paper-${paper} is-summary-sheet`}
       aria-label="Read-only print preview"
     >
       <header className="schedule-print-header">
         <h2>{snapshot.schedule_name}</h2>
         <p>
-          {displayLocalDate(snapshot.start_date)} to{" "}
-          {displayLocalDate(snapshot.end_date)} ·{" "}
+          {rangeWithYear(snapshot.start_date, snapshot.end_date)} ·{" "}
           {snapshot.status === "final" ? "Final" : "Draft"}
           {snapshot.archived_at ? " (Archived)" : ""}
         </p>
         <p>Prepared {formatLocalTimestamp(snapshot.exported_at_utc)}</p>
       </header>
-      {!snapshot.rows.length && <p>No shifts in this schedule.</p>}
-      <div
-        className="print-table-scroll"
-        tabIndex={0}
-        role="region"
-        aria-label="Scrollable print preview table"
-      >
-        <table className="schedule-print-table">
-          <thead>
-            <tr>
-              {compactHeaders.map((h) => (
-                <th key={h} scope="col">
-                  {h}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {snapshot.rows.map((row) => (
-              <tr key={row.detail_key}>
-                {row.compact.map((cell, i) => (
-                  <td key={i}>{cell}</td>
+      {snapshot.rows.length === 0 ? (
+        <p>No shifts in this schedule.</p>
+      ) : (
+        <div
+          className="print-table-scroll"
+          tabIndex={0}
+          role="region"
+          aria-label="Scrollable print preview table"
+        >
+          <table className="schedule-print-table">
+            <thead>
+              <tr>
+                {compactHeaders.map((h) => (
+                  <th key={h} scope="col">
+                    {h}
+                  </th>
                 ))}
               </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+            </thead>
+            <tbody>
+              {snapshot.rows.map((row) => (
+                <tr key={row.detail_key}>
+                  {row.compact.map((cell, i) => (
+                    <td
+                      key={i}
+                      title={previewCellTitle(row, compactHeaders[i])}
+                    >
+                      {cell || "—"}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
       {includeDetails && (
         <section className="schedule-print-details">
           <h2>Assignment details</h2>
@@ -531,7 +547,13 @@ const ShiftListPreview = memo(function ShiftListPreview({
             <section key={row.detail_key} className="print-assignment-detail">
               <h3>
                 Shift {index + 1}: {column(row, "Schedule date")} /{" "}
-                {column(row, "Position")} / {column(row, "Shift")}
+                <span title={row.position_title}>
+                  {column(row, "Position")}
+                </span>
+                {" / "}
+                <span title={previewCellTitle(row, "Shift")}>
+                  {column(row, "Shift")}
+                </span>
               </h3>
               <dl>
                 {row.cells.map((cell, i) => (
@@ -544,7 +566,9 @@ const ShiftListPreview = memo(function ShiftListPreview({
                     }
                   >
                     <dt>{exportHeaders[i]}</dt>
-                    <dd>{cellText(cell)}</dd>
+                    <dd title={previewCellTitle(row, exportHeaders[i])}>
+                      {cellText(cell) || "—"}
+                    </dd>
                   </div>
                 ))}
                 {row.details.map((field, i) => (
@@ -557,7 +581,9 @@ const ShiftListPreview = memo(function ShiftListPreview({
                     }
                   >
                     <dt>{field.label}</dt>
-                    <dd>{field.value}</dd>
+                    <dd title={previewCellTitle(row, field)}>
+                      {field.value || "—"}
+                    </dd>
                   </div>
                 ))}
               </dl>

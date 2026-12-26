@@ -1,4 +1,4 @@
-import { memo, type CSSProperties } from "react";
+import { memo, useId, type CSSProperties } from "react";
 import type { PrintMark, PrintPage } from "../lib/exports";
 
 /** A gray from 0 (black) to 1 (white). */
@@ -7,7 +7,13 @@ function shade(gray: number) {
   return `rgb(${level} ${level} ${level})`;
 }
 
-function Mark({ mark }: { mark: PrintMark }) {
+function Mark({
+  mark,
+  clipId,
+}: {
+  mark: PrintMark;
+  clipId?: string | undefined;
+}) {
   if (mark.kind === "text")
     return (
       <text
@@ -17,6 +23,7 @@ function Mark({ mark }: { mark: PrintMark }) {
         fill={mark.ink}
         stroke={mark.bold ? mark.ink : undefined}
         strokeWidth={mark.bold || undefined}
+        clipPath={clipId ? `url(#${clipId})` : undefined}
       >
         {mark.text}
       </text>
@@ -51,6 +58,19 @@ export const PrintSheet = memo(function PrintSheet({
   width: number;
   height: number;
 }) {
+  const uid = useId();
+  const clips: {
+    id: string;
+    rect: readonly [number, number, number, number];
+  }[] = [];
+  const clipIds = page.marks.map((mark, i) => {
+    if (mark.kind === "text" && mark.clip) {
+      const id = `${uid}-c-${i}`;
+      clips.push({ id, rect: mark.clip });
+      return id;
+    }
+    return undefined;
+  });
   return (
     <div
       className="wp-sheet"
@@ -63,8 +83,17 @@ export const PrintSheet = memo(function PrintSheet({
         role="img"
         aria-label={page.label}
       >
+        {clips.length > 0 && (
+          <defs>
+            {clips.map(({ id, rect: [x, y, w, h] }) => (
+              <clipPath key={id} id={id}>
+                <rect x={x} y={y} width={w} height={h} />
+              </clipPath>
+            ))}
+          </defs>
+        )}
         {page.marks.map((mark, i) => (
-          <Mark key={i} mark={mark} />
+          <Mark key={i} mark={mark} clipId={clipIds[i]} />
         ))}
       </svg>
     </div>

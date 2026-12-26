@@ -1,6 +1,8 @@
+import { fileNameText, fileNameStem } from "./fileDetails";
 import { save } from "@tauri-apps/plugin-dialog";
 import { desktopInvoke, type Weekday } from "./ipc";
 import type { PeriodWeeks } from "./periods";
+import { timeOfDayCode, timeOfDayCodeTitle } from "./timeOfDay";
 
 export type ExportFormat = "xlsx" | "pdf";
 export type ExportCell =
@@ -23,6 +25,7 @@ interface DetailField {
 export interface ExportRow {
   readonly detail_key: string;
   readonly print_group?: number;
+  readonly position_title?: string;
   readonly cells: readonly ExportCell[];
   readonly compact: readonly string[];
   readonly details: readonly DetailField[];
@@ -94,6 +97,26 @@ export const compactHeaders = [
 ] as const;
 export const cellText = (cell: ExportCell | undefined) =>
   cell ? String(cell.value) : "";
+/** The position and shift columns move between the full and compact tables. */
+export function previewCellTitle(
+  row: ExportRow | undefined,
+  column: string | DetailField | undefined,
+) {
+  if (!row?.position_title) return;
+  const heading =
+    typeof column === "object" ? column.value && column.label : column;
+  if (heading === "Position" || heading === "Position label")
+    return row.position_title;
+  // Some saved Midnight shifts use M for both the position and the template.
+  if (
+    (heading === "Shift" ||
+      heading === "Shift / time" ||
+      heading === "Shift label") &&
+    row.position_title === timeOfDayCodeTitle.night &&
+    cellText(row.cells[exportHeaders.indexOf("Shift")]) === timeOfDayCode.night
+  )
+    return row.position_title;
+}
 export type PrintLayoutMode = "wall_grid" | "summary" | "details";
 export const buildPrintDto = (scheduleId: string, mode: PrintLayoutMode) =>
   desktopInvoke<ExportSnapshot>("build_print_dto", {
@@ -103,14 +126,22 @@ export const buildPrintDto = (scheduleId: string, mode: PrintLayoutMode) =>
       compact_manager: mode === "summary",
     },
   });
+export type PagesPaper = "letter" | "a4";
 export const previewExport = (
   schedule_id: string,
   preview_format: ExportFormat,
   staff_copy: boolean,
   compact_manager: boolean,
+  paper: PagesPaper = "letter",
 ) =>
   desktopInvoke<ExportSnapshot>("build_print_dto", {
-    request: { schedule_id, preview_format, staff_copy, compact_manager },
+    request: {
+      schedule_id,
+      preview_format,
+      staff_copy,
+      compact_manager,
+      paper,
+    },
   });
 export const exportSchedule = (
   scheduleId: string,
@@ -120,6 +151,7 @@ export const exportSchedule = (
   compactManager: boolean,
   expectedRevision: number,
   overwriteToken: string | null = null,
+  paper: PagesPaper = "letter",
 ) =>
   desktopInvoke<ExportFile>(
     format === "xlsx" ? "export_schedule_xlsx" : "export_schedule_pdf",
@@ -131,10 +163,10 @@ export const exportSchedule = (
         expected_revision: expectedRevision,
         destination_path: destinationPath,
         overwrite_token: overwriteToken,
+        paper,
       },
     },
   );
-type PagesPaper = "letter" | "a4";
 /** Which pages to lay out: one for everyone, or a calendar for each person. */
 export interface PagesChoice {
   readonly kind: "wall" | "people";
@@ -177,6 +209,7 @@ export type PrintMark =
       readonly bold: number;
       readonly ink: "black" | "white";
       readonly text: string;
+      readonly clip?: readonly [number, number, number, number] | null;
     };
 export interface PrintPage {
   readonly label: string;
@@ -230,30 +263,15 @@ export const exportPages = (
       expected_digest: preview.digest,
     },
   });
-function fileNameText(value: string) {
-  return [...value]
-    .map((c) => (c < " " || '<>:"/\\|?*'.includes(c) ? " " : c))
-    .join("")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-/** Keep the contents and extension visible even for long Unicode names. */
+/** Keep the contents and extension visible and well under Windows MAX_PATH. */
 function exportFileName(
   format: ExportFormat,
   scheduleName: string,
   contents: string,
 ) {
   const suffix = ` - ${fileNameText(contents)}.${format}`;
-  const cleaned = fileNameText(scheduleName);
-  // Windows checks device names before the first dot, even with an extension.
-  const reserved =
-    /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *\./i;
-  let name = reserved.test(cleaned) ? "_" : "";
-  for (const c of cleaned) {
-    if (name.length + c.length + suffix.length > 255) break;
-    name += c;
-  }
-  return (name.replace(/[. ]+$/, "") || "schedule") + suffix;
+  const stemLimit = Math.max(20, Math.min(100, 255 - suffix.length));
+  return fileNameStem(fileNameText(scheduleName), stemLimit) + suffix;
 }
 export const chooseExportDestination = (
   format: ExportFormat,
