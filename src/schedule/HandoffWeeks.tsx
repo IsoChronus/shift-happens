@@ -9,14 +9,16 @@ import {
   type FocusEvent,
   type KeyboardEvent,
 } from "react";
+import { useAnnouncement } from "../lib/announce";
 import {
   boardShiftClock,
   employeeLabel,
+  positionDescriptionWithSlot,
   positionLabel,
-  positionWithSlot,
   weekSpanLabel,
 } from "../lib/board";
 import { shortWeekdays } from "../lib/calendar";
+import { firstEscape } from "../lib/dialogFocus";
 import {
   dayTitle,
   handoffTicks,
@@ -25,7 +27,7 @@ import {
   type ClockWeek,
   type HandoffWeeksModel,
 } from "../lib/handoffWeeks";
-import { minutesClock } from "../lib/localTime";
+import { clockWithDay } from "../lib/localTime";
 import type { PeriodWeeks } from "../lib/periods";
 import type { Assignment } from "../lib/schedules";
 import { plural } from "../lib/text";
@@ -61,43 +63,63 @@ export function HandoffWeeks({
 }) {
   const [personId, setPersonId] = useState<string | null>(null);
   const box = useRef<HTMLDivElement>(null);
+  const showEveryone = useRef<HTMLButtonElement>(null);
   const stop = useRef<HTMLButtonElement | null>(null);
   const ticks = useMemo(
-    () => handoffTicks(model, weeks === 1 ? 120 : 240),
+    () =>
+      handoffTicks(model, weeks === 1 ? 120 : 240).filter(
+        (tick) => tick.minute >= 0,
+      ),
     [model, weeks],
   );
-  const peopleOptions = useMemo(() => {
-    const byId = new Map<string, string>();
+  const { people, peopleOptions } = useMemo(() => {
+    const people = new Map<
+      string,
+      { name: string; shifts: number; own: boolean }
+    >();
     for (const week of model.weeks)
       for (const day of week.days)
-        for (const s of day.shifts)
-          if (!s.open && s.assignment.assigned_employee_id)
-            byId.set(
-              s.assignment.assigned_employee_id,
-              employeeLabel(s.assignment),
-            );
-    return [...byId.entries()].sort((a, b) => a[1].localeCompare(b[1]));
-  }, [model]);
-  const person = useMemo(() => {
-    if (!personId) return null;
-    const shifts = model.weeks.flatMap((week) =>
-      week.days.flatMap((day) =>
-        day.shifts.filter((s) => isPerson(s, personId)),
-      ),
+        for (const { assignment, open } of day.shifts) {
+          const id = assignment.assigned_employee_id;
+          if (open || !id) continue;
+          // A neighboring shift can carry a former name. Prefer the first
+          // name on this schedule for both the option and the highlight.
+          const person = people.get(id);
+          if (person && (person.own || !day.inRange)) person.shifts++;
+          else
+            people.set(id, {
+              name: employeeLabel(assignment),
+              shifts: (person?.shifts ?? 0) + 1,
+              own: day.inRange,
+            });
+        }
+    const peopleOptions = [...people].sort((a, b) =>
+      a[1].name.localeCompare(b[1].name),
     );
-    const first = shifts[0];
-    return first
-      ? { name: employeeLabel(first.assignment), shifts: shifts.length }
-      : null;
-  }, [model, personId]);
+    return { people, peopleOptions };
+  }, [model]);
+  const person = personId ? people.get(personId) : undefined;
   // Their last shift here can be moved, or another period shown.
   const shownPerson = person ? personId : null;
 
+  useAnnouncement(
+    person
+      ? `Only ${person.name}'s shifts stand out, ${plural(person.shifts, "shift")}.`
+      : null,
+    "polite",
+    shownPerson,
+  );
+
   // One Tab stop for the whole calendar. It moves on the button itself, so
-  // the arrow keys do not draw several hundred bars again.
+  // the arrow keys do not draw several hundred bars again. Restore focus if
+  // the focused bar unmounts while active.
   useLayoutEffect(() => {
-    if (stop.current?.isConnected && stop.current.matches(enabled)) return;
-    markStop(box.current?.querySelector<HTMLButtonElement>(enabled) ?? null);
+    const prev = stop.current;
+    if (prev?.isConnected && prev.matches(enabled)) return;
+    const lost = prev !== null && document.activeElement === document.body;
+    const next = box.current?.querySelector<HTMLButtonElement>(enabled) ?? null;
+    markStop(next);
+    if (lost) next?.focus({ preventScroll: true });
   });
   function markStop(button: HTMLButtonElement | null) {
     if (stop.current && stop.current !== button) stop.current.tabIndex = -1;
@@ -146,12 +168,13 @@ export function HandoffWeeks({
     if (!shownPerson) return;
     function escape(event: globalThis.KeyboardEvent) {
       if (
-        event.key !== "Escape" ||
-        event.defaultPrevented ||
+        !firstEscape(event) ||
         document.querySelector("dialog[open], :popover-open")
       )
         return;
       event.preventDefault();
+      if (document.activeElement === showEveryone.current)
+        stop.current?.focus();
       setPersonId(null);
     }
     document.addEventListener("keydown", escape);
@@ -202,12 +225,27 @@ export function HandoffWeeks({
           inRow(row)[at + 1] ??
           (row.matches("h3") ? inRow(row.closest("[data-day]"))[1] : undefined);
         break;
-      case "ArrowLeft":
-        next =
-          at > 0
-            ? inRow(row)[at - 1]
-            : inRow(row.closest("[data-day]")?.querySelector("h3"))[0];
+      case "ArrowLeft": {
+        if (at > 0) {
+          next = inRow(row)[at - 1];
+        } else {
+          const dayHeader = inRow(
+            row.closest("[data-day]")?.querySelector("h3"),
+          )[0];
+          if (dayHeader && dayHeader !== event.target) {
+            next = dayHeader;
+          } else {
+            const allButtons = [
+              ...event.currentTarget.querySelectorAll<HTMLButtonElement>(
+                enabled,
+              ),
+            ];
+            const idx = allButtons.indexOf(event.target);
+            if (idx > 0) next = allButtons[idx - 1];
+          }
+        }
         break;
+      }
       default:
         return;
     }
@@ -232,7 +270,7 @@ export function HandoffWeeks({
               onChange={(e) => setPersonId(e.target.value || null)}
             >
               <option value="">Everyone ({peopleOptions.length} staff)</option>
-              {peopleOptions.map(([id, name]) => (
+              {peopleOptions.map(([id, { name }]) => (
                 <option key={id} value={id}>
                   {name}
                 </option>
@@ -243,6 +281,7 @@ export function HandoffWeeks({
             <span className="hw-person-pill">
               <b>{person.name}</b> · {plural(person.shifts, "shift")}
               <button
+                ref={showEveryone}
                 type="button"
                 className="btn btn-sm"
                 onClick={() => {
@@ -288,7 +327,7 @@ export function HandoffWeeks({
                     className={tick.handoff ? "is-handoff" : undefined}
                     style={axisStyle(tick.minute)}
                   >
-                    {minutesClock(tick.minute).replace(":", "")}
+                    {clockWithDay(tick.minute)}
                   </span>
                 ))}
               </div>
@@ -324,10 +363,6 @@ export function HandoffWeeks({
           ))}
         </div>
       </div>
-      <p className="visually-hidden" role="status">
-        {person &&
-          `Only ${person.name}'s shifts stand out, ${plural(person.shifts, "shift")}.`}
-      </p>
     </div>
   );
 }
@@ -466,7 +501,7 @@ function Bar({
   const name = open ? "Open" : employeeLabel(a);
   const theirs = personId !== null && isPerson(shift, personId);
   const label = [
-    `${positionWithSlot(a)} ${boardShiftClock(a)}`,
+    `${positionDescriptionWithSlot(a)} ${boardShiftClock(a)}`,
     name,
     a.locked ? "Locked" : "",
     ...(issue?.messages ?? []),
@@ -510,6 +545,11 @@ function Bar({
             className="hw-name"
             title={
               theirs ? "Show everyone again" : `Show only ${name}'s shifts`
+            }
+            aria-label={
+              theirs
+                ? `Show everyone instead of ${name}`
+                : `Highlight ${name}'s shifts`
             }
             aria-pressed={theirs}
             onClick={() => onPerson(theirs ? null : a.assigned_employee_id)}
