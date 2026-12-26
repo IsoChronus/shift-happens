@@ -2,19 +2,20 @@
   /* ---------- First launch (before a database exists) ---------- */
   .first-launch {
     display: grid;
-    grid-template-columns: 440px minmax(0, 1fr);
+    grid-template-columns: minmax(320px, 410px) minmax(0, 1fr);
+    min-height: 100dvh;
     height: 100dvh;
     overflow: auto;
     overscroll-behavior: none;
-    padding-left: 56px;
+    padding-inline: 36px 24px;
     background: var(--wall);
     color: var(--ink-2);
   }
   .first-launch-intro {
     display: flex;
     flex-direction: column;
-    gap: 28px;
-    padding: 48px 0 40px;
+    gap: 24px;
+    padding: 32px 0 28px;
   }
   .first-launch-brand {
     display: flex;
@@ -30,19 +31,19 @@
   }
   .first-launch h1 {
     color: var(--ink);
-    font-size: 44px;
-    line-height: 48px;
+    font-size: clamp(32px, 3.6vw, 42px);
+    line-height: 1.12;
     text-wrap: balance;
   }
   .first-launch-lede {
-    margin-top: 16px;
-    font-size: 18px;
-    line-height: 26px;
+    margin-top: 14px;
+    font-size: 16px;
+    line-height: 1.55;
   }
   .first-launch-themes {
     display: grid;
     gap: 8px;
-    margin-top: 22px;
+    margin-top: 20px;
   }
   .first-launch-themes-label {
     color: var(--ink-3);
@@ -60,28 +61,29 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 5px 10px;
+    min-height: var(--ctrl-sm);
+    padding: 4px 10px;
     border: 1px solid var(--rule-strong);
-    border-radius: 999px;
+    border-radius: var(--radius-pill);
     background: var(--board);
     color: var(--ink);
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
   }
-  .first-launch-swatch:hover {
+  .first-launch-swatch:hover:not(:disabled) {
     border-color: var(--ink-2);
   }
   .first-launch-swatch[aria-pressed="true"] {
-    border-color: var(--highlight);
+    border-color: var(--highlight-border);
     background: var(--highlight-soft);
-    box-shadow: 0 0 0 1px var(--highlight);
+    box-shadow: 0 0 0 1px var(--highlight-border);
   }
   .first-launch-dot {
     width: 12px;
     height: 12px;
     border: 2px solid transparent;
-    border-radius: 999px;
+    border-radius: var(--radius-pill);
   }
   .first-launch-card {
     height: 100%;
@@ -90,32 +92,32 @@
   .first-launch-actions {
     display: flex;
     flex-wrap: wrap;
-    gap: 12px;
-    margin-top: 32px;
+    gap: 10px;
+    margin-top: 26px;
   }
   .first-launch-actions .btn {
-    min-height: 48px;
-    padding: 0 22px;
+    min-height: var(--ctrl-lg);
+    padding: 0 20px;
     border-radius: 8px;
-    font-size: 16px;
+    font-size: 15px;
   }
   .first-launch-actions .btn-primary {
-    padding: 0 28px;
+    padding: 0 24px;
   }
   .first-launch-start > .notice {
     margin: 16px 0 0;
   }
   .first-launch-hint {
-    margin-top: 16px;
+    margin-top: 14px;
   }
 
-  /* Framed responsive preview so interactive sample controls never clip off-screen. */
+  /* Framed responsive preview that never hard-clips rows at 125%/150% DPI. */
   .first-launch-preview {
     position: relative;
     display: flex;
     align-items: center;
-    padding: 36px 36px 36px 40px;
-    overflow: hidden;
+    padding: 24px 12px 24px 32px;
+    overflow: auto;
   }
   .first-launch-week {
     width: 100%;
@@ -123,7 +125,7 @@
     min-width: 0;
     overflow: hidden;
     border: 1px solid var(--rule);
-    border-radius: 14px;
+    border-radius: var(--radius-xl);
     background: var(--board);
     box-shadow: var(--overlay-shadow);
     color: var(--ink);
@@ -135,8 +137,8 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px 14px;
-    padding: 14px 20px;
+    gap: 8px 14px;
+    padding: 12px 18px;
     color: var(--ink-3);
   }
   .first-launch-week-sub {
@@ -150,9 +152,10 @@
     gap: 5px;
   }
   .first-launch-preset-btn {
-    padding: 4px 10px;
+    min-height: var(--ctrl-sm);
+    padding: 3px 10px;
     border: 1px solid var(--rule-strong);
-    border-radius: 999px;
+    border-radius: var(--radius-pill);
     background: var(--board-2);
     color: var(--ink-2);
     font: inherit;
@@ -165,27 +168,27 @@
     border-color: var(--ink-2);
   }
   .first-launch-preset-btn[aria-pressed="true"] {
-    border-color: var(--highlight);
+    border-color: var(--highlight-border);
     background: var(--highlight-soft);
     color: var(--ink);
   }
   .first-launch-week-dates {
     color: var(--ink);
     font-family: var(--font-display);
-    font-size: 20px;
+    font-size: 19px;
     font-weight: 600;
-    line-height: 28px;
+    line-height: 26px;
   }
   .first-launch-grid {
     display: grid;
-    grid-template-columns: 116px repeat(7, minmax(0, 1fr));
+    grid-template-columns: 112px repeat(7, minmax(0, 1fr));
     border-top: 1px solid var(--rule);
   }
   .first-launch-row {
     display: grid;
     grid-column: 1 / -1;
     grid-template-columns: subgrid;
-    height: 60px;
+    min-height: 46px;
     border-bottom: 1px solid var(--rule-alpha);
   }
   .first-launch-staff-head,
@@ -194,26 +197,28 @@
   }
   .first-launch-staff-head {
     align-content: end;
-    padding: 0 12px 9px;
+    padding: 0 10px 8px;
     color: var(--ink-3);
     font-size: 12px;
     font-weight: 600;
   }
   .first-launch-date {
-    padding: 10px 8px 8px;
+    padding: 8px 6px 6px;
     color: var(--ink-2);
     font-family: var(--font-display);
-    font-size: 13px;
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
   }
   .first-launch-date > span {
     color: var(--ink);
-    font-size: 19px;
+    font-size: 17px;
     font-weight: 600;
   }
   .first-launch-person {
-    padding: 9px 12px;
+    padding: 7px 10px;
     font-weight: 600;
-    line-height: 20px;
+    line-height: 18px;
+    font-variant-numeric: tabular-nums;
   }
   .first-launch-person > span {
     display: block;
@@ -222,7 +227,7 @@
     font-weight: 400;
   }
   .first-launch-cell {
-    padding: 7px 4px;
+    padding: 5px 4px;
   }
   .first-launch-cell > .first-launch-card {
     height: 100%;
@@ -235,16 +240,21 @@
   .first-launch-cell:nth-child(8) {
     background: var(--weekend);
   }
-}
 
-/* Too narrow for a readable part of the week. */
-@media (max-width: 840px) {
-  .first-launch {
-    grid-template-columns: minmax(0, 520px);
-    justify-content: center;
-    padding: 0 40px;
+  /* Collapse cleanly below 1100px so the 8-column preview never crushes. */
+  @media (max-width: 1100px) {
+    .first-launch {
+      grid-template-columns: minmax(0, 620px);
+      justify-content: center;
+      padding: 0 28px 32px;
+    }
+    .first-launch-preview {
+      padding: 0 0 24px;
+    }
   }
-  .first-launch-preview {
-    display: none;
+  @media (max-width: 720px) {
+    .first-launch-preview {
+      display: none;
+    }
   }
 }

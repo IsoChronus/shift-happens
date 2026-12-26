@@ -10,21 +10,21 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 6px 12px;
-    padding: 0 0 8px;
+    gap: 4px 10px;
+    padding: 0 0 6px;
   }
   .sb-weeks-primary {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 6px 10px;
+    gap: 4px 8px;
     min-width: 0;
   }
   .sb-week-controls {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 6px 8px;
+    gap: 4px 6px;
     margin-left: auto;
   }
   .sb-ribbon-actions {
@@ -50,8 +50,14 @@
     border-radius: 9px;
     background: var(--cell);
     container: board / inline-size;
-    scroll-padding: calc(var(--sb-head-h, 46px) + var(--sb-open-h, 0px)) 0 34px
+    scroll-padding: calc(var(--sb-head-h, 46px) + var(--sb-open-h, 0px)) 0 38px
       160px;
+  }
+  .board:has(.board-floating-dock) .sb-wrap {
+    scroll-padding-bottom: 96px;
+  }
+  .page-workspace:has(.tm-scrubber, .type-it) .sb-wrap {
+    scroll-padding-bottom: 112px;
   }
   .sb-wrap.is-few {
     flex-grow: 0;
@@ -61,9 +67,17 @@
   }
   .sb-table {
     --sb-name-w: 210px;
+    --sb-total-w: 58px;
+    --sb-context-w: 38px;
     --sb-head-top: 0px;
     --sb-bands: 0px;
-    width: 100%;
+    /* Reserve enough space for each date after names and totals. When a
+       week expands, the other dates show codes only. */
+    width: max(
+      100%,
+      var(--sb-name-w) + var(--sb-total-w) * var(--sb-total-count) +
+        var(--sb-day-w) * var(--sb-context-days) + 88px * var(--sb-focused-days)
+    );
     height: 100%;
     /* Rounded row heights can add a pixel, and with it a scrollbar. */
     overflow: clip;
@@ -75,9 +89,11 @@
   }
   .sb-table.is-w1 {
     --sb-name-w: 310px;
+    --sb-day-w: 126px;
     min-width: 860px;
   }
   .sb-table.is-w2 {
+    --sb-day-w: 72px;
     min-width: 1010px;
   }
   .sb-table.is-w4 {
@@ -86,7 +102,15 @@
   }
   .sb-table.is-w6 {
     --sb-name-w: 150px;
+    --sb-total-w: 46px;
     min-width: 1196px;
+  }
+  .sb-table:is(.is-w4, .is-w6),
+  .sb-table.is-w2.is-focus-context {
+    --sb-day-w: var(--sb-context-w);
+  }
+  .sb-table:has(> tbody > tr.is-open-row:not(.is-open-collapsed)) {
+    --sb-context-w: 36px;
   }
   /* A few rows keep their height instead of filling the box. */
   .sb-table.is-compact,
@@ -98,25 +122,21 @@
   .sb-table :where(tbody :is(button, .sb-card)) {
     scroll-margin-block: var(--sb-head-top) var(--sb-bands);
   }
-  .sb-table :where(tbody td :is(button, .sb-card)) {
+  .sb-table :where(tbody, tfoot) td :is(button, .sb-card) {
     scroll-margin-left: calc(var(--sb-name-w) - 154px);
   }
   .sb-col-name {
     width: var(--sb-name-w);
   }
   .sb-col-total {
-    width: 58px;
-  }
-  .is-w6 .sb-col-total {
-    width: 46px;
+    width: var(--sb-total-w);
   }
 
   /* Header */
   .sb-table thead th,
   .sb-table thead td {
     position: sticky;
-    /* Just over the edge, like the bottom row below. */
-    top: calc(var(--sb-head-top) - 2px);
+    top: -1px;
     z-index: 6;
     height: 42px;
     padding: 2px 3px;
@@ -128,6 +148,9 @@
   }
   .sb-table.has-schedules {
     --sb-head-top: 24px;
+  }
+  .sb-table.has-schedules thead .sb-days > * {
+    top: var(--sb-head-top);
   }
   .sb-table thead .sb-schedules > * {
     top: 0;
@@ -534,6 +557,11 @@
     outline-offset: 0;
     background: var(--ok-soft);
   }
+  .sb-card[data-swap-over="true"] {
+    outline: 2.5px solid var(--marker);
+    outline-offset: 0;
+    box-shadow: 0 0 0 3px var(--info-soft);
+  }
 
   /* Open shifts — pinned sticky directly below day headers using dynamic ResizeObserver height */
   .sb-table tbody tr.is-open-row > * {
@@ -547,15 +575,21 @@
     z-index: 5;
   }
   .sb-table tbody tr.is-open-row .sb-cell {
+    height: auto;
     max-height: 96px;
     overflow-y: auto;
     justify-content: flex-start;
+  }
+  /* Keep each button in its own row when the day needs a scrollbar. */
+  .is-open-row .sb-card-wrap {
+    flex-shrink: 0;
   }
   .sb-table tbody tr.is-open-row.is-open-collapsed > td {
     height: 28px;
     padding-block: 2px;
   }
   .sb-table tbody tr.is-open-row.is-open-collapsed .sb-cell {
+    container: open-day / inline-size;
     max-height: none;
     overflow: visible;
     justify-content: center;
@@ -580,9 +614,17 @@
   .sb-open-day-pill:hover {
     background: var(--warn-soft);
   }
+  @container open-day (max-width: 54px) {
+    .sb-open-day-pill {
+      padding-inline: 3px;
+    }
+    .sb-open-day-pill span {
+      display: none;
+    }
+  }
   .sb-open-collapse {
-    width: 20px;
-    height: 20px;
+    min-width: 24px;
+    min-height: 24px;
     padding: 0;
     border: 0;
     border-radius: 4px;
@@ -686,6 +728,42 @@
     background: var(--danger-soft);
     color: var(--danger);
   }
+  /* Keep the shift code and clock visible beside the turnaround. */
+  .sb-table:is(.is-w1, .is-focus-context)
+    td:not(.has-both)
+    .sb-card:has(.sb-bridge-pill) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-content: center;
+    align-items: center;
+    gap: 0 2px;
+    min-height: 34px;
+    padding: 1px 2px;
+  }
+  .sb-table:is(.is-w1, .is-focus-context) .sb-card:has(.sb-bridge-pill) small {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+  @container shift (max-width: 100px) {
+    .sb-bridge-pill {
+      padding-inline: 1px;
+    }
+    .sb-bridge-pill span {
+      display: none;
+    }
+  }
+  @container shift (max-width: 36px) {
+    .sb-bridge-pill {
+      padding-inline: 0;
+      font-size: 9.5px;
+      letter-spacing: -0.02em;
+    }
+  }
+  @container shift (max-width: 28px) {
+    .sb-bridge-pill {
+      display: none;
+    }
+  }
   .sb-open-name {
     display: flex;
     flex: 1;
@@ -734,6 +812,7 @@
   }
   .sb-card {
     position: relative;
+    container: shift / inline-size;
     isolation: isolate; /* See .sb-plus: hovering must not lay out the table. */
     flex: 1;
     width: 100%;
@@ -751,11 +830,62 @@
     text-overflow: clip;
     white-space: nowrap;
   }
+  /* A renamed position shares its row or handoff lane with older shifts. */
+  .sb-captured-code {
+    display: inline-block;
+    max-width: min(45%, 8em);
+    margin-inline-end: 0.25em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: bottom;
+  }
+  .sb-captured-code::after {
+    content: " ·";
+  }
+  .sb-card.has-captured-code b {
+    width: 100%;
+    line-height: 1;
+  }
+  @container shift (max-width: 52px) {
+    .sb-card .sb-captured-code {
+      display: block;
+      max-width: 100%;
+      margin-inline-end: 0;
+      font-size: 10px;
+    }
+    .sb-card .sb-captured-code::after {
+      content: none;
+    }
+  }
   .is-w2 .sb-card {
     padding: 1px 1px 1px 6px;
   }
   .is-w2 .sb-card small {
+    font-size: clamp(11px, 20cqi, 12px);
     letter-spacing: -0.01em;
+  }
+  /* The open cell can lose another scrollbar's width to its own list. */
+  .is-w2 .is-open-row .sb-card {
+    padding-inline: 1px;
+  }
+  :is(.is-w1, .is-w2) .is-open-row .sb-card small {
+    font-size: clamp(10px, 21cqi, 12px);
+    letter-spacing: -0.02em;
+  }
+  .sb-card .starts-next-day {
+    font-size: 0.72em;
+    line-height: 0;
+  }
+  @container shift (max-width: 44px) {
+    /* A scrollbar in Open shifts can leave just enough room for BR2. */
+    .sb-card .sb-code {
+      font-size: clamp(10px, 42cqi, 1em);
+      letter-spacing: -0.02em;
+    }
+    .sb-card .starts-next-day {
+      display: block;
+      line-height: 1;
+    }
   }
   .is-w1 .sb-card {
     flex-direction: row;
@@ -763,6 +893,16 @@
     justify-content: flex-start;
     gap: 7px;
     min-height: 26px;
+  }
+  .is-w1 .sb-card small {
+    flex-shrink: 0;
+  }
+  .is-w1 .sb-card.has-captured-code {
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: center;
+    gap: 0;
+    min-height: 34px;
   }
   .is-w1 .sb-card-wrap {
     max-height: 36px;
@@ -796,11 +936,6 @@
   .sb-card:hover {
     filter: brightness(1.04);
   }
-  .sb-card:focus-visible {
-    z-index: 2;
-    outline: 2px solid var(--focus, var(--accent));
-    outline-offset: 1px;
-  }
   .sb-card.is-draggable {
     cursor: grab;
   }
@@ -813,17 +948,17 @@
   }
   .sb-card-marks {
     position: absolute;
-    top: -5px;
-    right: -3px;
+    top: 2px;
+    right: 2px;
     z-index: 3;
     pointer-events: none;
     display: flex;
     gap: 2px;
   }
   .sb-card-marks svg {
-    width: 14px;
-    height: 14px;
-    padding: 2px;
+    width: 13px;
+    height: 13px;
+    padding: 1.5px;
     border: 1px solid var(--rule-strong);
     border-radius: 50%;
     background: var(--board);
@@ -832,13 +967,13 @@
   .sb-card-mark {
     display: grid;
     place-items: center;
-    width: 14px;
-    height: 14px;
+    width: 13px;
+    height: 13px;
     border: 1px solid var(--board);
     border-radius: 50%;
     background: var(--warn);
     color: var(--board);
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 700;
     line-height: 1;
   }
@@ -846,16 +981,16 @@
     background: var(--danger);
   }
 
-  /* Rings, weakest first — B3 differentiates circadian fatigue from regular warnings */
+  /* Rings, weakest first — focus-visible stays last so fatigue/selection never erases focus */
   .sb-card.is-flagged {
-    box-shadow: 0 0 0 2px var(--open-line);
+    box-shadow: inset 3px 0 0 var(--open-line);
   }
   .sb-card.is-fatigue {
     outline: 2px dashed var(--danger);
-    outline-offset: 1px;
+    outline-offset: -2px;
   }
   .sb-card.is-swap-target {
-    box-shadow: 0 0 0 3px var(--ok);
+    box-shadow: 0 0 0 2.5px var(--ok);
   }
   .sb-card.is-multi-selected {
     box-shadow:
@@ -867,8 +1002,13 @@
   .sb-card[aria-pressed="true"] {
     z-index: 1;
     box-shadow:
-      0 0 0 3px var(--highlight),
-      0 0 0 4px var(--ink-2);
+      0 0 0 2.5px var(--highlight),
+      0 0 0 3.5px var(--ink-2);
+  }
+  .sb-card:focus-visible {
+    z-index: 4;
+    outline: 2px solid var(--focus, var(--accent));
+    outline-offset: 1px;
   }
   .sb-card.is-preview {
     cursor: default;
@@ -1052,6 +1192,12 @@
   .has-sections tbody td {
     height: 32px;
     padding-block: 2px;
+  }
+  /* Even a short roster or a full window already has an auto-height table.
+     Trim the spaces between cards without shrinking the controls. */
+  .sb-table.is-compact tbody td {
+    height: 32px;
+    padding-block: 1px;
   }
   .has-sections .sb-person,
   .has-sections .sb-open-name {
@@ -1245,6 +1391,7 @@
     min-height: 28px;
     padding: 4px 2px;
     font-size: 14px;
+    font-weight: 500;
     cursor: pointer;
   }
   /* Scope view check styling inside the dedicated View popover. */
@@ -1260,23 +1407,38 @@
     display: block;
     color: var(--ink-2);
     font-size: 12px;
+    font-weight: 400;
   }
 
   /* Focus + Context Table Lens (Surface 5 Bold) */
   .sb-table.is-focus-context .sb-col-context {
-    width: 30px;
+    width: var(--sb-context-w);
   }
   .sb-table.is-focus-context .sb-col-focus {
     width: auto;
   }
   .sb-table.is-focus-context thead th.is-context-day {
-    cursor: pointer;
-    opacity: 0.8;
-    padding-inline: 1px;
+    opacity: 0.85;
+    padding: 0;
   }
-  .sb-table.is-focus-context thead th.is-context-day:hover {
-    opacity: 1;
+  .sb-day-focus-btn {
+    display: grid;
+    place-items: center;
+    width: 100%;
+    height: 100%;
+    min-height: 36px;
+    padding: 2px 1px;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+  .sb-day-focus-btn:hover {
     background: var(--highlight-soft);
+  }
+  .sb-day-focus-btn:focus-visible {
+    outline-offset: -2px;
   }
   .sb-table.is-focus-context td.is-context-day {
     padding: 2px 1px;
@@ -1284,7 +1446,7 @@
   }
   .sb-table.is-focus-context td.is-context-day .sb-card {
     min-height: 24px;
-    padding: 0 2px;
+    padding: 0;
     justify-content: center;
     font-size: 11px;
   }
@@ -1303,15 +1465,19 @@
     padding: 3px;
   }
   .sb-table.is-focus-context td.is-focused-week-day .sb-card {
-    flex-direction: row;
+    flex-flow: row wrap;
     align-items: center;
+    align-content: center;
     justify-content: flex-start;
-    gap: 6px;
-    min-height: 26px;
-    padding: 2px 6px 2px 7px;
+    gap: 0 6px;
+    min-height: 34px;
+    padding: 1px 3px;
     border-left: 3.5px solid var(--tod-line, var(--rule-strong));
     font-size: 13px;
     text-align: left;
+  }
+  .sb-table.is-focus-context td.is-focused-week-day .sb-card small {
+    display: block;
   }
   .sb-table.is-focus-context td.is-focused-week-day .sb-card.is-open {
     border: 1.5px dashed var(--open-line);
@@ -1380,10 +1546,20 @@
   @container board (max-width: 1230px) {
     .sb-table.is-w2 {
       --sb-name-w: 164px;
+      --sb-day-w: 64px;
       min-width: 0;
     }
     .sb-table.is-w1 {
       --sb-name-w: 294px;
+      --sb-day-w: 80px;
+    }
+    .is-w1 .sb-card {
+      flex-direction: column;
+      align-items: flex-start;
+      justify-content: center;
+      gap: 0;
+      min-height: 34px;
+      padding-inline: 5px 1px;
     }
     .sb-table.is-w4 {
       --sb-name-w: 156px;
@@ -1415,14 +1591,6 @@
     .sb-table.is-w1 {
       --sb-name-w: 200px;
     }
-    .is-w1 .sb-card {
-      flex-direction: column;
-      align-items: flex-start;
-      justify-content: center;
-      gap: 0;
-      min-height: 34px;
-      padding-inline: 5px 1px;
-    }
     .is-w1 .sb-person {
       flex-flow: column nowrap;
       align-items: stretch;
@@ -1430,6 +1598,7 @@
     }
     .sb-table.is-w2 {
       --sb-name-w: 160px;
+      --sb-day-w: 42px;
       min-width: 740px;
     }
     .is-w2 .sb-card {
@@ -1448,10 +1617,15 @@
     }
     .sb-table.is-w4 {
       --sb-name-w: 132px;
-      min-width: 960px;
+      min-width: 820px;
     }
     .sb-table.is-w6 {
-      --sb-name-w: 128px;
+      --sb-name-w: 124px;
+      --sb-total-w: 40px;
+      min-width: 960px;
+    }
+    .sb-table:not([data-lens="hours"]) :is(.sb-col-total, .sb-total) {
+      display: none;
     }
     .is-w1 .sb-person small {
       font-size: 11.5px;
@@ -1499,23 +1673,23 @@
     bottom: 126px;
   }
 
-  /* Floating Non-Shifting Edit Timeline Scrubber (above StatusRail) */
+  /* Floating Non-Shifting Edit Timeline Scrubber */
   .tm-scrubber {
     position: fixed;
     left: var(--pane-center, 50%);
-    bottom: calc(var(--rail-bottom, 30px) + 12px);
+    bottom: 14px;
     transform: translateX(-50%);
-    z-index: 39;
-    width: min(920px, calc(100vw - var(--rail-w, 56px) - 28px));
-    max-height: min(44dvh, 320px);
+    z-index: var(--z-dock);
+    width: min(880px, calc(100vw - var(--rail-w, 56px) - 28px));
+    max-height: min(40dvh, 280px);
     overflow-y: auto;
     display: grid;
     gap: 8px;
     padding: 10px 14px;
     border: 1px solid var(--rule-strong);
-    border-radius: 11px;
+    border-radius: var(--radius-lg);
     background: var(--board);
-    box-shadow: var(--overlay-shadow);
+    box-shadow: var(--shadow-pop);
   }
   .tm-head {
     display: flex;

@@ -123,7 +123,20 @@
   .import-names button[aria-current="true"] {
     background: var(--highlight-soft);
   }
+  .import-preskip-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 0;
+    padding: 6px 10px;
+  }
+  .import-skip-all {
+    display: grid;
+    gap: 4px;
+  }
   .import-names .tag {
+    display: block;
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -138,9 +151,11 @@
     max-height: min(42dvh, 470px);
     overflow: auto;
     overscroll-behavior-x: none;
+    scroll-padding-top: 32px;
   }
   .import-calendar table {
     width: 100%;
+    min-width: 560px;
     table-layout: fixed;
     border-collapse: separate;
     border-spacing: 3px;
@@ -151,11 +166,15 @@
     padding-bottom: 4px;
   }
   .import-calendar th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--board);
     font-size: 12px;
     font-weight: 600;
     color: var(--ink-2);
     text-align: left;
-    padding-inline: 6px;
+    padding: 3px 6px;
   }
   .import-day {
     display: grid;
@@ -214,6 +233,18 @@
     padding-top: 10px;
     border-top: 1px solid var(--rule);
   }
+  .import-connect-row {
+    align-items: flex-end;
+  }
+  .import-connect-row label {
+    display: grid;
+    gap: 4px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .import-staff-filter input {
+    width: 190px;
+  }
   .import-connect label {
     font-weight: 600;
   }
@@ -255,6 +286,10 @@
   .import-suggestions small {
     font-weight: 400;
     color: var(--ink-2);
+  }
+  .import-suggestions .btn-primary small {
+    color: inherit;
+    opacity: 0.88;
   }
   @media (max-width: 760px) {
     .import-match {

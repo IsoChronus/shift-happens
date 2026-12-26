@@ -7,7 +7,7 @@
     padding: 0;
     overflow: hidden;
     border: 1px solid var(--rule-strong);
-    border-radius: 14px;
+    border-radius: var(--radius-xl);
     background: var(--board);
     color: var(--ink);
     box-shadow: var(--overlay-shadow);
@@ -44,9 +44,10 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 5px 10px;
+    min-height: var(--ctrl-sm);
+    padding: 4px 10px;
     border: 0;
-    border-radius: 999px;
+    border-radius: var(--radius-pill);
     background: transparent;
     color: var(--ink-2);
     font-size: 12.5px;
@@ -66,7 +67,7 @@
     place-items: center;
     width: 18px;
     height: 18px;
-    border-radius: 999px;
+    border-radius: var(--radius-pill);
     background: color-mix(in oklab, currentColor 16%, transparent);
     font-size: 11px;
   }
@@ -74,7 +75,8 @@
     flex: 1;
     overflow-y: auto;
     overscroll-behavior-x: none;
-    padding: 22px 24px;
+    scrollbar-gutter: stable;
+    padding: 20px 24px;
   }
   .welcome-pane {
     display: grid;
@@ -90,7 +92,7 @@
     border-radius: 9px;
   }
   .welcome-pane h2 {
-    font-size: 22px;
+    font-size: 21px;
     margin-bottom: 6px;
   }
   .welcome-lede {
@@ -99,31 +101,14 @@
     line-height: 1.55;
     max-width: 68ch;
   }
-  .welcome-theme-box {
-    display: grid;
-    gap: 12px;
-  }
-  .welcome-theme-head h3 {
-    font-size: 15px;
-    margin-bottom: 4px;
-  }
-  .welcome-circadian-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12.5px;
-    font-weight: 600;
-    color: var(--ink-2);
-    cursor: pointer;
-  }
   .welcome-theme-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(154px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 190px), 1fr));
     gap: 10px;
   }
   .welcome-tour-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
     gap: 12px;
   }
   .welcome-tour-card {
@@ -132,7 +117,7 @@
     align-content: start;
     padding: 14px 16px;
     border: 1px solid var(--rule);
-    border-radius: 10px;
+    border-radius: var(--radius-lg);
     background: var(--board-2);
   }
   .welcome-tour-card h3 {
@@ -153,41 +138,24 @@
     background: var(--board);
     cursor: pointer;
     transition:
-      border-color 120ms ease,
-      color 120ms ease;
+      border-color var(--dur-fast) ease,
+      color var(--dur-fast) ease;
   }
   .welcome-route-chip:hover {
     border-color: var(--marker);
     color: var(--marker);
-  }
-  .welcome-progress {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-  }
-  .welcome-progress-bar {
-    flex: 1;
-    height: 8px;
-    border-radius: 999px;
-    background: var(--board-2);
-    overflow: hidden;
-  }
-  .welcome-progress-fill {
-    height: 100%;
-    border-radius: 999px;
-    background: var(--ok);
-    transition: width 220ms ease;
   }
   .welcome-progress-label {
     font-size: 12.5px;
     font-weight: 600;
     color: var(--ink-2);
     white-space: nowrap;
+    font-variant-numeric: tabular-nums;
   }
   .welcome-checklist {
     display: grid;
     gap: 8px;
-    margin: 0;
+    margin: 10px 0 0;
     padding: 0;
     list-style: none;
   }
@@ -200,37 +168,13 @@
     padding: 10px 12px;
     border: 1px solid var(--rule);
     border-radius: 9px;
-    background: var(--board-2);
+    background: var(--board);
   }
   .welcome-check-copy {
     display: grid;
     gap: 3px;
     min-width: 0;
     flex: 1 1 240px;
-  }
-  .welcome-shortcuts {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-    gap: 8px;
-  }
-  .welcome-shortcut-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 9px 12px;
-    border: 1px solid var(--rule);
-    border-radius: 8px;
-    background: var(--board-2);
-    font-size: 13px;
-  }
-  .welcome-shortcut-row kbd {
-    flex: none;
-  }
-  .welcome-start-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px;
   }
   .welcome-footer {
     display: flex;

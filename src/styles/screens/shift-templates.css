@@ -23,23 +23,31 @@
     font-size: 13.5px;
   }
   .shift-summary-text {
-    flex: 1 1 240px;
+    flex: 1 1 220px;
     font-weight: 500;
+  }
+  .shift-summary-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .shift-search-input {
+    width: 190px;
+    min-height: 28px;
+    padding: 3px 10px;
+    font-size: 13px;
   }
 
   /* ---------- Clock ---------- */
   .shift-axis {
     display: flex;
     align-items: center;
-    min-height: 34px;
-  }
-  .shift-axis input {
-    flex: none;
-    width: calc(var(--shift-name) - 34px);
     min-height: 28px;
-    margin-right: 34px;
-    padding: 3px 10px;
-    font-size: 13px;
+  }
+  .shift-axis-spacer {
+    flex: none;
+    width: var(--shift-name);
   }
   .shift-axis > div {
     position: relative;
@@ -50,9 +58,15 @@
     font-size: 12.5px;
     font-variant-numeric: tabular-nums;
   }
-  .shift-axis span {
+  .shift-axis > div span {
     position: absolute;
     transform: translateX(-50%);
+  }
+  .shift-axis > div span:first-child {
+    transform: translateX(0);
+  }
+  .shift-axis > div span:last-child {
+    transform: translateX(-100%);
   }
   .shift-clock section {
     border-top: 1px solid var(--rule-strong);
@@ -91,7 +105,7 @@
     position: relative;
     display: flex;
     align-items: stretch;
-    min-height: clamp(42px, 4.9vh, 58px);
+    min-height: clamp(42px, 4.9dvh, 58px);
     border-top: 1px solid var(--rule);
     /* Room for the bar at the bottom when focus scrolls a lane into view. */
     scroll-margin: 40px 0 120px;
@@ -187,9 +201,15 @@
   .shift-inspector {
     position: sticky;
     top: 12px;
+    max-height: calc(100dvh - 104px);
+    overflow-y: auto;
+    overscroll-behavior-x: none;
     display: grid;
     gap: 12px;
     min-width: 0;
+  }
+  .shift-clock:has(.is-moving, .is-dragging) {
+    user-select: none;
   }
   .shift-inspector-empty {
     padding: 14px 16px;
@@ -202,6 +222,8 @@
     user-select: none;
   }
   .shift-drag-body {
+    touch-action: none;
+    user-select: none;
     position: absolute;
     z-index: 2;
     top: 6px;
@@ -216,6 +238,8 @@
     user-select: none;
   }
   .shift-drag-handle {
+    touch-action: none;
+    user-select: none;
     position: absolute;
     z-index: 3;
     top: 4px;
@@ -420,11 +444,20 @@
     color: var(--ink-2);
     font-size: 13px;
   }
+  .shift-core-fields {
+    display: grid;
+    gap: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--rule-alpha);
+  }
+  .shift-core-fields .segmented {
+    justify-self: start;
+  }
   .shift-more {
     display: grid;
-    gap: 16px;
-    margin-top: 12px;
-    padding-top: 14px;
+    gap: 14px;
+    margin-top: 10px;
+    padding-top: 12px;
     border-top: 1px solid var(--rule-alpha);
   }
   .shift-more[hidden] {
@@ -437,7 +470,7 @@
     padding-block: 10px;
   }
   .shift-more .fluent-row > div:first-child {
-    flex: 1 1 300px;
+    flex: 1 1 180px;
   }
   .shift-more .fluent-row .field-help {
     display: block;
@@ -451,7 +484,8 @@
   .shift-more > .btn-danger {
     justify-self: start;
   }
-  .shift-add {
+  .shift-add,
+  .shift-add > fieldset {
     display: grid;
     gap: 16px;
   }
@@ -551,7 +585,7 @@
   .restriction-matrix-wrap {
     max-height: clamp(22rem, 100dvh - 22rem, 72dvh);
     /* Keep keyboard focus clear of the pinned header and employee column. */
-    scroll-padding: 60px 6px 6px 192px;
+    scroll-padding: 60px 6px 6px 248px;
   }
   .restriction-matrix thead th {
     position: sticky;
@@ -564,6 +598,7 @@
     left: 0;
     z-index: 2;
     min-width: 185px;
+    max-width: 240px;
     background: var(--board);
     border-right: 1px solid var(--rule);
   }
@@ -637,12 +672,28 @@
     color: var(--danger);
     border-color: color-mix(in oklab, var(--danger) 42%, var(--rule-alpha));
   }
+  /* Blocked shifts and positions carry the "off" hatch directly after base toggle fills. */
+  .restriction-chip.hatch-off,
+  .rm-toggle.hatch-off {
+    background: repeating-linear-gradient(
+      135deg,
+      var(--board-2) 0 5px,
+      var(--hatch) 5px 6px
+    );
+    color: var(--ink);
+  }
+  .restriction-chip.hatch-off .restriction-chip-edit:not(:hover) {
+    background: var(--board-2);
+  }
   .rm-toggle[aria-disabled="true"] {
     cursor: default;
   }
   .rm-toggle:hover:not([aria-disabled="true"]) {
     border-color: var(--rule-strong);
     color: var(--ink);
+  }
+  .restriction-matrix[aria-busy="true"] .rm-toggle {
+    cursor: wait;
   }
   .restriction-form {
     margin-top: 16px;
@@ -678,12 +729,12 @@
   .shift-lane-name {
     scroll-margin-bottom: 150px;
   }
-  .shift-axis span:nth-child(even) {
+  .shift-axis > div span:nth-child(even) {
     display: none;
   }
-  .shift-axis input {
-    width: calc(var(--shift-name) - 22px);
-    margin-right: 22px;
+  .shift-search-input {
+    width: 100%;
+    max-width: 240px;
   }
 }
 

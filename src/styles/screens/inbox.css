@@ -51,21 +51,31 @@
     border: 1px solid var(--rule);
     border-radius: 10px;
   }
-  .inbox-card.is-tier-danger {
-    border-left: 4px solid var(--danger);
-  }
-  .inbox-card.is-tier-warn {
-    border-left: 4px solid var(--warn);
-  }
-  .inbox-card.is-tier-ok {
-    border-left: 4px solid var(--ok);
-  }
   .inbox-card > h3 {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     margin: 0;
     padding: 11px 18px;
     background: var(--board-2);
     font-size: 14.5px;
     font-weight: 700;
+  }
+  .inbox-card:is(.is-tier-danger, .is-tier-warn, .is-tier-ok) > h3::before {
+    content: "";
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    flex: none;
+  }
+  .inbox-card.is-tier-danger > h3::before {
+    background: var(--danger);
+  }
+  .inbox-card.is-tier-warn > h3::before {
+    background: var(--warn);
+  }
+  .inbox-card.is-tier-ok > h3::before {
+    background: var(--ok);
   }
   .inbox-card > .notice {
     margin: 0;
@@ -206,6 +216,9 @@
     border-radius: 10px;
     background: var(--board-2);
   }
+  .stopped-panel.is-refreshing {
+    opacity: 0.72;
+  }
   .stopped-schedule-bar {
     display: flex;
     flex-wrap: wrap;
@@ -265,6 +278,7 @@
   }
   .mini-board {
     width: 100%;
+    min-width: 500px;
     border: 1px solid var(--rule);
     border-radius: 8px;
     border-collapse: separate;
@@ -353,8 +367,15 @@
   .mini-cell .tod-card,
   .stopped-list .tod-card {
     align-items: center;
-    padding: 0 2px;
-    font-size: 14.5px;
+    padding: 0 4px;
+    font-size: 12.5px;
+  }
+  .mini-cell .tod-card b,
+  .stopped-list .tod-card b {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .mini-cell .tod-card {
     min-height: 41px;
@@ -362,11 +383,20 @@
   .mini-cell .tod-card:not(:only-child) {
     min-height: 24px;
   }
-  .mini-cell > small {
-    color: var(--ink-2);
-    font-size: 12px;
-    line-height: 1.1;
+  .mini-more-link {
+    display: block;
+    color: var(--marker);
+    font-size: 11.5px;
+    font-weight: 700;
+    line-height: 1.2;
     text-align: center;
+    text-decoration: none;
+  }
+  .mini-more-link:hover {
+    text-decoration: underline;
+  }
+  .mini-month {
+    font-weight: 600;
   }
   .stopped-more {
     margin: 22px 0 4px;
@@ -397,6 +427,7 @@
   .stopped-list .tod-card {
     flex: none;
     min-width: 40px;
+    max-width: 40%;
     min-height: 28px;
   }
   .stopped-list em {
@@ -412,6 +443,12 @@
     gap: 10px;
     align-content: start;
   }
+  .inbox-desk-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 32px;
+  }
   .inbox-desk-switch {
     justify-self: start;
   }
@@ -422,7 +459,7 @@
     border: 1px solid var(--rule-strong);
     border-radius: 10px;
     background: var(--board);
-    box-shadow: var(--shadow-sm, 0 2px 8px rgb(0 0 0 / 0.06));
+    box-shadow: var(--card-shadow, 0 2px 8px rgb(0 0 0 / 0.06));
   }
   .inbox-desk-head {
     display: flex;
@@ -482,6 +519,14 @@
   .inbox-desk-shifts a:hover {
     border-color: var(--highlight);
     background: var(--highlight-soft);
+  }
+  .inbox-desk-shifts span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .inbox-shift-plan {
+    display: block;
+    color: var(--ink-2);
   }
   .inbox-desk-shifts em {
     margin-left: auto;

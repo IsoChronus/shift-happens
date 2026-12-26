@@ -1,12 +1,9 @@
 @layer components {
-  /* Unified Adaptive Canvas Shell: single-source geometry tokens + 30px Clinical Telemetry Rail. */
+  /* Unified 2-state sidebar shell (zero bottom StatusRail, flush content canvas). */
   .app-shell {
-    --rail-w: 76px;
-    --setup-nav-w: 0px;
-    --rail-bottom: 30px;
-    --pane-center: calc(50vw + (var(--rail-w) + var(--setup-nav-w)) / 2);
+    --rail-w: var(--rail-w-compact);
     display: grid;
-    grid-template-rows: minmax(0, 1fr) var(--rail-bottom);
+    grid-template-rows: minmax(0, 1fr);
     height: 100dvh;
     background: var(--wall);
   }
@@ -15,207 +12,24 @@
     display: grid;
     grid-template-columns: var(--rail-w) minmax(0, 1fr);
     min-height: 0;
-    transition: grid-template-columns 150ms ease;
+    transition: grid-template-columns var(--dur-base) ease;
   }
   .app-shell.is-rail-expanded {
-    --rail-w: 204px;
-  }
-  .app-shell.is-rail-auto {
-    --rail-w: 12px;
-  }
-
-  /* Permanent 30px Clinical Telemetry Rail (zero duplication with AppRail) */
-  .status-rail {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    height: var(--rail-bottom);
-    padding: 0 12px;
-    border-top: 1px solid var(--rule);
-    background: var(--board-2);
-    color: var(--ink-2);
-    font-size: 12px;
-    font-variant-numeric: tabular-nums;
-    user-select: none;
-    z-index: 25;
-  }
-  .status-rail-phase {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    color: var(--ink);
-    font-size: 11.5px;
-    font-weight: 600;
-    white-space: nowrap;
-  }
-  .status-rail-quiet {
-    color: var(--ink-3);
-    font-size: 11.5px;
-    white-space: nowrap;
-  }
-  .status-rail-dirty {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 22px;
-    padding: 0 9px;
-    border: 1px solid var(--highlight);
-    border-radius: 999px;
-    background: var(--highlight-soft);
-    color: var(--ink);
-    font-size: 11.5px;
-    font-weight: 650;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-  .status-rail-dirty:hover {
-    filter: brightness(1.06);
-  }
-  .status-rail-dirty kbd {
-    font-size: 10px;
-    padding: 0 4px;
-  }
-  .status-rail-group {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-  .status-rail-group.is-right {
-    flex: none;
-  }
-  .status-rail-center {
-    flex: 1 1 auto;
-    display: flex;
-    justify-content: center;
-    min-width: 0;
-    overflow: hidden;
-  }
-  .status-rail-btn,
-  .status-rail-link {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 22px;
-    padding: 0 7px;
-    border: 0;
-    border-radius: 5px;
-    background: transparent;
-    color: var(--ink-2);
-    font-size: 11.5px;
-    font-weight: 500;
-    text-decoration: none;
-    white-space: nowrap;
-  }
-  .status-rail-btn:hover,
-  .status-rail-link:hover {
-    background: color-mix(in oklab, var(--board) 85%, transparent);
-    color: var(--ink);
-    text-decoration: none;
-  }
-  .status-rail-btn svg,
-  .status-rail-link svg {
-    width: 13px;
-    height: 13px;
-    flex: none;
-  }
-  .status-rail-btn kbd {
-    font-size: 10px;
-    padding: 0 4px;
-  }
-  .status-rail-sep {
-    width: 1px;
-    height: 14px;
-    background: var(--rule);
-    flex: none;
-  }
-  .status-rail-crumb {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    overflow: hidden;
-    white-space: nowrap;
-  }
-  .status-rail-crumb strong {
-    color: var(--ink);
-    font-weight: 600;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .status-rail-detail {
-    color: var(--ink-3);
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .status-rail-pill {
-    padding: 0 6px;
-    border-radius: 999px;
-    font-size: 10.5px;
-    font-weight: 650;
-    background: var(--board);
-    color: var(--ink-2);
-  }
-  .status-rail-pill.is-ok {
-    background: var(--ok-soft);
-    color: var(--ok);
-  }
-  .status-rail-pill.is-warn {
-    background: var(--warn-soft);
-    color: var(--warn);
-  }
-  .status-rail-pill.is-danger {
-    background: var(--danger-soft);
-    color: var(--danger);
-  }
-  .status-rail-toast {
-    padding: 1px 10px;
-    border-radius: 999px;
-    font-size: 11.5px;
-    font-weight: 600;
-    background: var(--ok-soft);
-    color: var(--ok);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .status-rail-toast.is-warn {
-    background: var(--warn-soft);
-    color: var(--warn);
-  }
-  .status-rail-toast.is-error {
-    background: var(--danger-soft);
-    color: var(--danger);
-  }
-  .status-rail-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 999px;
-    flex: none;
-  }
-  .status-rail-dot.is-ok {
-    background: var(--ok);
-  }
-  .status-rail-dot.is-warn {
-    background: var(--warn);
-  }
-  .status-rail-link.is-warn {
-    color: var(--warn);
-    font-weight: 600;
+    --rail-w: var(--rail-w-expanded);
   }
 
   .skip-link {
     position: fixed;
     top: 8px;
     left: 8px;
-    z-index: 20;
+    z-index: var(--z-skip);
     padding: 10px 14px;
-    border: 0;
-    border-radius: 6px;
+    border: 1px solid var(--highlight-border);
+    border-radius: var(--radius-md);
     background: var(--highlight);
     color: var(--on-highlight);
     font-weight: 600;
+    text-decoration: none;
     transform: translateY(-160%);
   }
   .skip-link:focus {
@@ -243,30 +57,26 @@
     white-space: nowrap;
   }
 
-  /* Floating zero-layout-shift unsaved-changes pill docked above the StatusRail */
+  /* Container-scoped sticky unsaved-changes footer bar (never viewport-fixed over nav). */
   .dirty-bar {
-    position: fixed;
-    bottom: calc(var(--rail-bottom, 30px) + 12px);
-    left: var(--pane-center, 50%);
-    transform: translateX(-50%);
-    z-index: 32;
+    position: sticky;
+    bottom: 12px;
+    z-index: var(--z-dock);
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 10px 18px;
-    width: min(540px, calc(100vw - var(--rail-w, 76px) - 32px));
+    width: min(560px, 100%);
+    margin: 16px auto 0;
     padding: 9px 14px;
-    border: 1px solid var(--highlight);
-    border-radius: 999px;
+    border: 1px solid var(--highlight-border);
+    border-radius: var(--radius-pill);
     background: var(--board-2);
     color: var(--ink);
     font-size: 13px;
     font-weight: 600;
-    box-shadow: var(--overlay-shadow);
-  }
-  :is(form, section):has(> .dirty-bar) {
-    padding-bottom: 72px;
+    box-shadow: var(--shadow-pop);
   }
   .dirty-bar-label {
     display: inline-flex;
@@ -284,9 +94,7 @@
     color: var(--accent-ink);
     font-size: 11px;
   }
-  /* Every pane that can scroll under the bar: only the element that scrolls
-     keeps a focused field clear of it. */
-  :is(.main-content, .setup-shell, .setup-pane, .people-sheet):has(.dirty-bar) {
+  :is(.main-content, .setup-pane, .people-sheet):has(.dirty-bar) {
     scroll-padding-bottom: 84px;
   }
   .dirty-dot {
@@ -294,8 +102,168 @@
     flex: 0 0 auto;
     width: 8px;
     height: 8px;
-    border-radius: 999px;
-    background: var(--highlight);
+    border-radius: var(--radius-pill);
+    background: var(--highlight-border);
+  }
+
+  .dialog.theme-modal {
+    width: min(760px, calc(100vw - 32px));
+    padding: 0;
+    overflow: auto;
+    overscroll-behavior-x: none;
+    scroll-padding-top: 76px;
+  }
+  .theme-modal-head {
+    position: sticky;
+    top: 0;
+    z-index: var(--z-sticky);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 16px 24px 12px;
+    border-bottom: 1px solid var(--rule);
+    background: var(--board);
+  }
+  .theme-modal-head h2 {
+    margin: 0;
+  }
+  .theme-modal > .notice {
+    margin: 14px 24px 0;
+  }
+  .theme-modal-sections {
+    display: grid;
+    gap: 16px;
+    padding: 16px 24px 24px;
+  }
+  .theme-modal-section {
+    display: grid;
+    gap: 8px;
+  }
+  .theme-modal-cat {
+    margin: 0;
+    color: var(--ink-3);
+    font-family: var(--font-display);
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .theme-modal-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr));
+    gap: 10px;
+  }
+
+  .window-close-error {
+    position: fixed;
+    top: 12px;
+    right: 12px;
+    z-index: var(--z-toast);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    max-width: min(460px, calc(100vw - 24px));
+    margin: 0;
+    box-shadow: var(--shadow-pop);
+  }
+
+  /* Flush-docked main canvas against the sidebar (no 8px trough). */
+  .main-content {
+    position: relative;
+    min-width: 0;
+    min-height: 0;
+    margin: 0;
+    overflow: auto;
+    overscroll-behavior: none;
+    scrollbar-gutter: stable;
+    border-left: 1px solid var(--rule);
+    background: var(--board);
+  }
+  :root[data-theme^="high-contrast"] .main-content {
+    border-left-color: var(--rule-strong);
+  }
+
+  /* Floating async shell notices hosted outside <main>. */
+  .shell-notices {
+    position: fixed;
+    top: 14px;
+    right: 18px;
+    z-index: var(--z-toast);
+    display: grid;
+    gap: 8px;
+    width: min(460px, calc(100vw - 36px));
+    pointer-events: none;
+  }
+  .shell-notices .notice {
+    margin: 0;
+    pointer-events: auto;
+    box-shadow: var(--shadow-pop);
+  }
+
+  /* ---------- Command Palette (Ctrl+K) ---------- */
+  .cmdk-dialog {
+    width: min(620px, calc(100vw - 32px));
+    max-height: min(540px, calc(100dvh - 16dvh));
+    margin: 8dvh auto auto;
+    padding: 0;
+    overflow: hidden;
+    border: 1px solid var(--rule-strong);
+    border-radius: var(--radius-xl);
+    background: var(--board);
+    color: var(--ink);
+    box-shadow: var(--overlay-shadow);
+  }
+  .cmdk-dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+  .cmdk-dialog::backdrop {
+    background: var(--backdrop);
+  }
+  .cmdk-shell {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    flex: 1 1 auto;
+  }
+  .cmdk-input-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--rule);
+    flex: none;
+  }
+  .cmdk-search-icon {
+    display: inline-flex;
+    align-items: center;
+    color: var(--ink-3);
+    flex: none;
+  }
+  .cmdk-input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    padding: 4px 0;
+    min-height: 28px;
+    font-size: 14px;
+  }
+  .cmdk-input::-webkit-search-cancel-button {
+    display: none;
+  }
+  .cmdk-input:focus-visible {
+    outline: none;
+    box-shadow: none;
+    border-color: transparent;
+  }
+  /* Visible focus indicator on the row, including Windows High Contrast. */
+  .cmdk-input-row:has(.cmdk-input:focus-visible) {
+    border-bottom: 2px solid var(--focus);
+    margin-bottom: -1px;
   }
   .cmdk-group-label {
     padding: 6px 10px 3px;
@@ -305,194 +273,18 @@
     letter-spacing: 0.06em;
     text-transform: uppercase;
   }
-
-  .dialog.theme-modal {
-    width: min(860px, 94vw);
-    overflow: auto;
-    overscroll-behavior-x: none;
-  }
-  .theme-modal-head {
-    position: sticky;
-    top: -24px;
-    z-index: 3;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    margin: -24px -24px 14px;
-    padding: 16px 24px 12px;
-    border-bottom: 1px solid var(--rule);
-    background: var(--board);
-  }
-  .theme-modal-sections {
-    display: grid;
-    gap: 14px;
-  }
-  .theme-modal-section {
-    display: grid;
-    gap: 7px;
-  }
-  .theme-modal-cat {
-    margin: 0;
-    color: var(--ink-3);
-    font-family: var(--font-display);
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.07em;
-    text-transform: uppercase;
-  }
-  .theme-modal-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
-    gap: 10px;
-  }
-  .window-close-error {
-    position: fixed;
-    top: 12px;
-    right: 12px;
-    z-index: 60;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    max-width: min(460px, calc(100vw - 24px));
-    margin: 0;
-    box-shadow: var(--overlay-shadow);
-  }
-  .main-content {
-    position: relative;
-    min-width: 0;
-    min-height: 0;
-    margin: 8px 8px 8px 0;
-    overflow: auto;
-    overscroll-behavior: none;
-    border: 1px solid color-mix(in oklab, var(--rule) 72%, transparent);
-    border-radius: 12px;
-    background: var(--board);
-  }
-  :root[data-theme^="high-contrast"] .main-content {
-    border-color: var(--rule-strong);
-  }
-  /* Floating async shell notices never push the active page downward. */
-  .shell-notices {
-    position: fixed;
-    top: 14px;
-    right: 18px;
-    z-index: 44;
-    display: grid;
-    gap: 8px;
-    width: min(460px, calc(100vw - 36px));
-    pointer-events: none;
-  }
-  .shell-notices .notice {
-    margin: 0;
-    pointer-events: auto;
-    box-shadow: var(--overlay-shadow);
-  }
-
-  /* ---------- Command Palette (Ctrl+K) ---------- */
-  .cmdk-dialog {
-    width: min(760px, calc(100vw - 32px));
-    margin: 10vh auto auto;
-    padding: 0;
-    overflow: hidden;
-    border: 1px solid var(--rule-strong);
-    border-radius: 12px;
-    background: var(--board);
-    color: var(--ink);
-    box-shadow: var(--overlay-shadow);
-  }
-  .cmdk-body-split {
-    display: grid;
-    grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.95fr);
-    min-height: 0;
-  }
-  .cmdk-preview-pane {
-    display: grid;
-    gap: 10px;
-    align-content: start;
-    padding: 14px 16px;
-    border-left: 1px solid var(--rule);
-    background: var(--board-2);
-    font-size: 13px;
-    line-height: 1.5;
-  }
-  .cmdk-preview-kicker {
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
-    color: var(--ink-3);
-  }
-  .cmdk-preview-pane h3 {
-    margin: 0;
-    font-size: 15px;
-    color: var(--ink);
-  }
-  .cmdk-preview-pane p {
-    margin: 0;
-    color: var(--ink-2);
-  }
-  .cmdk-preview-swatches {
-    display: flex;
-    gap: 6px;
-    padding: 8px;
-    border-radius: 8px;
-    border: 1px solid var(--rule);
-    background: var(--board);
-  }
-  .cmdk-preview-swatch {
-    flex: 1;
-    height: 24px;
-    border-radius: 5px;
-    border: 1px solid var(--rule-alpha);
-  }
-  @media (max-width: 680px) {
-    .cmdk-body-split {
-      grid-template-columns: minmax(0, 1fr);
-    }
-    .cmdk-preview-pane {
-      border-left: 0;
-      border-top: 1px solid var(--rule);
-    }
-  }
-  .cmdk-dialog::backdrop {
-    background: var(--backdrop);
-  }
-  .cmdk-shell {
-    display: grid;
-  }
-  .cmdk-input-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 10px 14px;
-    border-bottom: 1px solid var(--rule);
-  }
-  .cmdk-input {
-    flex: 1;
-    min-width: 0;
-    border: 0 !important;
-    background: transparent !important;
-    padding: 4px 0 !important;
-    font-size: 14px;
-  }
-  .cmdk-input:focus {
-    outline: none;
-  }
-  /* The field has no box of its own, so the row shows where the focus is. */
-  .cmdk-input-row:has(.cmdk-input:focus-visible) {
-    box-shadow: inset 0 -2px 0 var(--focus);
-  }
   .cmdk-list[hidden] {
     display: none;
   }
   .cmdk-list {
-    max-height: 360px;
+    flex: 1 1 auto;
+    min-height: 0;
     overflow-y: auto;
     overscroll-behavior-x: none;
+    scrollbar-gutter: stable;
     padding: 6px;
     display: grid;
+    align-content: start;
     gap: 2px;
   }
   .cmdk-item {
@@ -503,7 +295,7 @@
     width: 100%;
     padding: 8px 10px;
     border: 0;
-    border-radius: 7px;
+    border-radius: var(--radius-md);
     background: transparent;
     color: var(--ink);
     text-align: left;
@@ -511,7 +303,7 @@
   }
   .cmdk-item.is-active {
     background: var(--highlight-soft);
-    box-shadow: inset 3px 0 0 var(--highlight);
+    box-shadow: inset 3px 0 0 var(--highlight-border);
   }
   .cmdk-item-main {
     display: grid;
@@ -541,7 +333,25 @@
     color: var(--ink-3);
     font-size: 13px;
   }
+  .cmdk-help-preview {
+    flex: none;
+    padding: 10px 14px;
+    border-top: 1px solid var(--rule);
+    background: var(--board-2);
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+  .cmdk-help-preview strong {
+    display: block;
+    margin-bottom: 2px;
+    color: var(--ink);
+  }
+  .cmdk-help-preview p {
+    margin: 0;
+    color: var(--ink-2);
+  }
   .cmdk-footer {
+    flex: none;
     display: flex;
     flex-wrap: wrap;
     justify-content: space-between;
@@ -581,11 +391,15 @@
   .startup-recovery-stack > .startup-card .fluent-card-body {
     padding: 0;
   }
-  .startup-recovery-stack > .page,
-  .startup-recovery-stack > .section {
+  .startup-step-wrap {
+    display: grid;
+    gap: 8px;
+  }
+  .startup-step-wrap > :is(.page, .section),
+  .startup-recovery-stack > :is(.page, .section) {
     padding: 20px 24px;
     border: 1px solid var(--rule-alpha);
-    border-radius: 14px;
+    border-radius: var(--radius-xl);
     background: var(--board);
     min-height: 0;
   }
@@ -593,7 +407,7 @@
     width: min(580px, 100%);
     padding: 28px;
     border: 1px solid var(--rule-alpha);
-    border-radius: 14px;
+    border-radius: var(--radius-xl);
     background: var(--board);
     box-shadow: var(--overlay-shadow);
   }
@@ -615,12 +429,12 @@
     gap: 10px;
   }
   .startup-step-badge {
+    justify-self: start;
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    margin-bottom: 10px;
     padding: 2px 9px;
-    border-radius: 999px;
+    border-radius: var(--radius-pill);
     background: var(--board-2);
     border: 1px solid var(--rule);
     color: var(--ink-2);
@@ -629,41 +443,36 @@
     letter-spacing: 0.03em;
     text-transform: uppercase;
   }
-}
 
-@media (max-width: 900px) {
-  .page:not(.page-workspace) {
-    padding: 22px 20px 32px;
+  @media (forced-colors: active) {
+    .cmdk-input-row:has(.cmdk-input:focus-visible) {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+      border-bottom-color: Highlight;
+    }
   }
-  .shell-notices {
-    right: 12px;
-    width: calc(100vw - 24px);
-  }
-  .status-rail-detail,
-  .status-rail-phase {
-    display: none;
-  }
-}
 
-@media (max-width: 560px) {
-  .app-shell,
-  .app-shell.is-rail,
-  .app-shell.is-rail-expanded,
-  .app-shell.is-rail-auto {
-    --rail-w: 0px;
-    --setup-nav-w: 0px;
-    --pane-center: 50vw;
+  @media (max-width: 900px) {
+    .page:not(.page-workspace) {
+      padding: 22px 20px 32px;
+    }
+    .shell-notices {
+      right: 12px;
+      width: calc(100vw - 24px);
+    }
   }
-  .app-shell-body {
-    grid-template-columns: minmax(0, 1fr) !important;
-    grid-template-rows: auto minmax(0, 1fr);
-  }
-  .main-content {
-    margin: 0;
-    border: 0;
-    border-radius: 0;
-  }
-  .dirty-bar {
-    width: calc(100vw - 24px);
+
+  @media (max-width: 560px) {
+    .app-shell,
+    .app-shell.is-rail-expanded {
+      --rail-w: 0px;
+    }
+    .app-shell-body {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: auto minmax(0, 1fr);
+    }
+    .main-content {
+      border-left: 0;
+    }
   }
 }

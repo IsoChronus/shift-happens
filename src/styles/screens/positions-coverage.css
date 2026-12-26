@@ -84,6 +84,11 @@
   .pc-form {
     margin-top: 20px;
   }
+  .pc-sync-preview {
+    margin: 14px 0;
+    padding: 8px 12px;
+    font-size: 13px;
+  }
   .pc-preview {
     display: grid;
     gap: 10px;

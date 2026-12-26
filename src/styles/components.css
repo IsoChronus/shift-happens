@@ -108,7 +108,30 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: var(--space-2);
+  }
+  .cluster-tight {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .cluster-between {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+  }
+  .cluster-end {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--space-2);
+  }
+  .push {
+    margin-left: auto;
   }
 
   /* ---------- Master / detail ---------- */
@@ -129,6 +152,8 @@
     min-width: 0;
     overflow-y: auto;
     overscroll-behavior-x: none;
+    scrollbar-gutter: stable;
+    scroll-padding-top: 44px;
     border-right: 1px solid var(--rule-alpha);
     border-radius: 10px 0 0 10px;
     background: var(--board-2);
@@ -190,7 +215,7 @@
   .record-item.is-selected,
   .record-item.is-selected:hover:not(:disabled) {
     background: var(--highlight-soft);
-    box-shadow: inset 3px 0 0 var(--highlight);
+    box-shadow: inset 3px 0 0 var(--highlight-border);
   }
   .record-item:disabled {
     cursor: not-allowed;
@@ -310,10 +335,10 @@
     align-items: center;
     justify-content: center;
     gap: 7px;
-    min-height: 32px;
+    min-height: var(--ctrl-md);
     padding: 5px 13px;
     border: 1px solid var(--rule-strong);
-    border-radius: 6px;
+    border-radius: var(--radius-md);
     background: var(--board);
     color: var(--ink);
     font-size: 13.5px;
@@ -322,23 +347,26 @@
     text-align: center;
     text-decoration: none;
     transition:
-      background-color 120ms ease,
-      border-color 120ms ease;
+      background-color var(--dur-fast) ease,
+      border-color var(--dur-fast) ease;
   }
   .btn:hover:not(:disabled, [aria-disabled="true"]) {
     border-color: var(--ink-3);
     background: var(--board-2);
     text-decoration: none;
   }
+  .btn:active:not(:disabled, [aria-disabled="true"]) {
+    background: color-mix(in oklab, var(--rule) 42%, var(--board-2));
+  }
+  .btn.is-on {
+    border-color: var(--ink-2);
+    background: var(--highlight-soft);
+  }
   .btn:disabled,
   .btn[aria-disabled="true"],
   .btn-link:disabled,
   .btn-link[aria-disabled="true"] {
     opacity: 0.45;
-  }
-  .btn[aria-disabled="true"],
-  .btn-link[aria-disabled="true"] {
-    cursor: not-allowed;
   }
   .btn-primary {
     border-color: var(--accent-fill, var(--accent));
@@ -348,6 +376,9 @@
   .btn-primary:hover:not(:disabled, [aria-disabled="true"]) {
     border-color: var(--accent-hover);
     background: var(--accent-hover);
+  }
+  .btn-primary:active:not(:disabled, [aria-disabled="true"]) {
+    filter: brightness(0.94);
   }
   .btn-quiet {
     border-color: transparent;
@@ -369,7 +400,7 @@
     background: var(--danger-soft);
   }
   .btn-sm {
-    min-height: 28px;
+    min-height: var(--ctrl-sm);
     padding: 3px 10px;
     font-size: 12.5px;
   }
@@ -399,6 +430,8 @@
 
   .segmented {
     display: inline-flex;
+    flex-wrap: wrap;
+    max-width: 100%;
     padding: 2px;
     gap: 2px;
     border: 1px solid var(--rule);
@@ -406,21 +439,21 @@
     background: var(--well);
   }
   .segmented button {
-    min-height: 26px;
+    min-height: var(--ctrl-sm);
     padding: 3px 11px;
     border: 1px solid transparent;
-    border-radius: 6px;
+    border-radius: var(--radius-md);
     background: transparent;
     color: var(--ink-2);
     font-size: 13px;
     font-weight: 600;
     transition:
-      background-color 120ms ease,
-      color 120ms ease,
-      border-color 120ms ease;
+      background-color var(--dur-fast) ease,
+      color var(--dur-fast) ease,
+      border-color var(--dur-fast) ease;
   }
   .segmented
-    button:not([aria-pressed="true"]):hover:not(
+    button:not([aria-pressed="true"], [aria-selected="true"]):hover:not(
       :disabled,
       [aria-disabled="true"]
     ) {
@@ -429,18 +462,48 @@
   }
   .segmented button[aria-disabled="true"] {
     opacity: 0.45;
-    cursor: not-allowed;
   }
-  .segmented button[aria-pressed="true"] {
+  .segmented button[aria-pressed="true"],
+  .segmented button[aria-selected="true"] {
     border-color: var(--rule-strong);
     background: var(--board-2);
     color: var(--ink);
-    box-shadow: 0 1px 2px rgb(0 0 0 / 0.14);
+    box-shadow: var(--shadow-sm);
   }
-  :root[data-theme^="high-contrast"] .segmented button[aria-pressed="true"] {
+  :root[data-theme^="high-contrast"] .segmented button[aria-pressed="true"],
+  :root[data-theme^="high-contrast"] .segmented button[aria-selected="true"] {
     background: var(--ink);
     color: var(--ink-inverse);
     border-color: var(--ink);
+  }
+  .sb-weeks-zoom {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .table-sort-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-weight: 700;
+    cursor: pointer;
+    text-align: left;
+  }
+  .table-sort-btn .sort-idle {
+    opacity: 0.45;
+    font-weight: 400;
+  }
+  .table-sort-btn:hover,
+  .table-sort-btn.is-active {
+    color: var(--ink);
+  }
+  .table-sort-btn:hover .sort-idle {
+    opacity: 0.85;
   }
 
   /* ---------- Tags (statuses) ---------- */
@@ -614,8 +677,9 @@
 
   /* ---------- Tables ---------- */
   .table-wrap {
-    /* Keeps visually hidden labels inside, so they can't widen the page. */
+    /* Keeps visually hidden labels inside and isolates sticky headers. */
     position: relative;
+    isolation: isolate;
     width: 100%;
     overflow-x: auto;
     overscroll-behavior-x: none;
@@ -637,7 +701,7 @@
   }
   .data-table thead th {
     padding: 8px 12px;
-    border-bottom: 1px solid var(--rule-alpha);
+    border-bottom: 1px solid var(--rule);
     background: var(--board-2);
     color: var(--ink-2);
     font-size: 12.5px;
@@ -713,11 +777,15 @@
     padding: 24px;
     overflow-y: auto;
     overscroll-behavior-x: none;
-    border: 1px solid var(--rule-alpha);
-    border-radius: 12px;
+    scrollbar-gutter: stable;
+    border: 1px solid var(--rule-strong);
+    border-radius: var(--radius-xl);
     background: var(--board);
     box-shadow: var(--overlay-shadow);
     line-height: 1.55;
+  }
+  .dialog:has(.dialog-actions) {
+    scroll-padding-bottom: 76px;
   }
   .dialog::backdrop {
     background: var(--backdrop);
@@ -763,6 +831,7 @@
   .dialog-actions {
     position: sticky;
     bottom: -24px;
+    z-index: 5;
     display: flex;
     flex-wrap: wrap;
     justify-content: flex-end;
@@ -806,6 +875,7 @@
     padding: 0;
     overflow: hidden;
     clip: rect(0 0 0 0);
+    clip-path: inset(50%);
     white-space: nowrap;
     border: 0;
   }
@@ -896,7 +966,7 @@
   }
   .tab[aria-selected="true"],
   .tab.is-active {
-    border-bottom-color: var(--highlight);
+    border-bottom-color: var(--highlight-border);
     color: var(--ink);
   }
   /* Names the selected tab's content for screen readers without adding a box
@@ -908,9 +978,8 @@
   /* ---------- Shared Fluent cards, switches & KPI strips ---------- */
   .fluent-card {
     border: 1px solid var(--rule-alpha);
-    border-radius: 10px;
+    border-radius: var(--radius-lg);
     background: var(--board);
-    overflow: hidden;
   }
   .fluent-card + .fluent-card {
     margin-top: 14px;
@@ -923,13 +992,15 @@
     gap: 8px 12px;
     padding: 12px 16px;
     border-bottom: 1px solid var(--rule-alpha);
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
     background: var(--board-2);
   }
   .fluent-card-head h2,
-  .fluent-card-head h3 {
+  .fluent-card-head h3,
+  .fluent-card-head h4 {
     margin: 0;
     font-size: 14.5px;
-    font-weight: 650;
+    font-weight: 600;
   }
   .fluent-card-body {
     padding: 14px 16px;
@@ -950,29 +1021,29 @@
   .fluent-switch {
     position: relative;
     flex: none;
-    width: 38px;
-    height: 22px;
+    width: 40px;
+    height: 24px;
     padding: 0;
     border: 1px solid var(--rule-strong);
-    border-radius: 999px;
+    border-radius: var(--radius-pill);
     background: var(--well);
     cursor: pointer;
     transition:
-      background-color 140ms ease,
-      border-color 140ms ease;
+      background-color var(--dur-base) ease,
+      border-color var(--dur-base) ease;
   }
   .fluent-switch::after {
     content: "";
     position: absolute;
-    top: 2px;
-    left: 2px;
+    top: 3px;
+    left: 3px;
     width: 16px;
     height: 16px;
     border-radius: 50%;
     background: var(--ink-2);
     transition:
-      transform 140ms ease,
-      background-color 140ms ease;
+      transform var(--dur-base) ease,
+      background-color var(--dur-base) ease;
   }
   .fluent-switch[aria-checked="true"] {
     background: var(--accent-fill, var(--accent));
@@ -984,7 +1055,6 @@
   }
   .fluent-switch:disabled {
     opacity: 0.5;
-    cursor: not-allowed;
   }
   .kpi-strip {
     display: grid;
@@ -1149,7 +1219,7 @@
     border-color: var(--rule-strong);
   }
   .theme-card.is-active {
-    border-color: var(--highlight);
+    border-color: var(--highlight-border);
     background: var(--highlight-soft);
   }
   .theme-card-mini-ui {
@@ -1253,7 +1323,11 @@
     background: var(--warn-soft);
     color: var(--warn);
   }
-  .pill.is-warn:hover {
+  .pill.is-warn:hover:not(
+      [aria-pressed="true"],
+      [aria-selected="true"],
+      .is-active
+    ) {
     border-color: var(--warn);
     background: color-mix(in oklab, var(--warn-soft) 80%, var(--board));
     color: var(--warn);
@@ -1263,129 +1337,224 @@
     background: var(--danger-soft);
     color: var(--danger);
   }
+  .pill.is-danger:hover:not(
+      [aria-pressed="true"],
+      [aria-selected="true"],
+      .is-active
+    ) {
+    border-color: var(--danger);
+    background: color-mix(in oklab, var(--danger-soft) 80%, var(--board));
+    color: var(--danger);
+  }
   .pill[aria-pressed="true"],
   .pill[aria-selected="true"],
   .pill.is-active {
-    border-color: var(--highlight);
+    border-color: var(--highlight-border);
     background: var(--highlight);
     color: var(--on-highlight);
   }
-}
+  .pill:is(:disabled, [aria-disabled="true"]) {
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
+  .pill.is-warn:not([aria-pressed="true"]):hover:not(
+      :disabled,
+      [aria-disabled="true"]
+    ) {
+    border-color: var(--warn);
+    background: color-mix(in oklab, var(--warn-soft) 80%, var(--board));
+  }
+  .pill.is-danger:not([aria-pressed="true"]):hover:not(
+      :disabled,
+      [aria-disabled="true"]
+    ) {
+    border-color: var(--danger);
+    background: color-mix(in oklab, var(--danger-soft) 80%, var(--board));
+  }
 
-@media (max-width: 980px) {
-  .split {
-    grid-template-columns: minmax(0, 1fr);
+  /* Finalization celebration inline badge */
+  .celebration-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    margin-right: 7px;
+    border-radius: var(--radius-pill);
+    background: var(--ok);
+    color: var(--ink-inverse);
+    font-size: 12px;
+    font-weight: 700;
+    vertical-align: -2px;
   }
-  .split-list {
-    position: static;
-    max-height: 300px;
-    border-right: 0;
-    border-bottom: 1px solid var(--rule);
-    border-radius: 10px 10px 0 0;
-  }
-  .split-detail {
-    padding: 20px;
-  }
-  .fields-2 {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-/* Windows contrast themes drop backgrounds and shadows, so states shown only
-   by a fill, a ring or an inset stripe get an outline in the system highlight
-   colour. */
-@media (forced-colors: active) {
-  /* System colors replace the transparent ones that hide these buttons. */
-  .board-empty-btn:not(
-    .has-ghost,
-    :focus-visible,
-    [aria-expanded="true"],
-    td:hover > *
-  ) {
-    opacity: 0;
-  }
-  /* A warning, not a choice, so it must not look like one. */
-  :is(
-    .sb-card.is-fatigue,
-    .sb-card.is-flagged,
-    .magnet[class*="is-fatigue-"]
-  ):where(:not(:focus-visible)) {
-    outline: 2px dotted CanvasText;
-  }
-  /* A pressed card of a draft is not here: it is locked, and outlined as such. */
-  .magnet[aria-pressed="true"],
-  .magnet.is-multi-selected,
-  .magnet.is-changed,
-  .magnet.is-swap-target,
-  .sb-card[aria-pressed="true"]:not(.draft-board *),
-  .sb-card.is-multi-selected,
-  .sb-card.is-changed,
-  .sb-card.is-preview,
-  .sb-card.is-swap-target,
-  .sb-table thead th.is-marked-day,
-  .sb-table td.is-drop-target,
-  .is-marked,
-  .stamp[aria-pressed="true"],
-  .off-count[aria-pressed="true"],
-  .off-card.is-selected,
-  .off-table tbody td.is-chosen,
-  .cmdk-item.is-active,
-  .record-item[aria-pressed="true"],
-  .record-item.is-selected,
-  .plan-picker-item[aria-current="true"],
-  .fc-week-btn.is-active,
-  .welcome-step-btn[aria-current="step"],
-  .import-names button[aria-current="true"],
-  .weekday-choices .btn[aria-pressed="true"],
-  .segmented button[aria-pressed="true"],
-  .tab[aria-selected="true"],
-  .tab.is-active,
-  .pill[aria-pressed="true"],
-  .pill[aria-selected="true"],
-  .pill.is-active,
-  .entry-pill[aria-pressed="true"],
-  .nav-link.active,
-  .rail-item.is-active,
-  .setup-nav-item.is-active,
-  .week-tile[aria-pressed="true"],
-  .help-nav-item[aria-current="true"],
-  .theme-card.is-active,
-  .time-preset.is-active,
-  .pc-template-pill.is-active,
-  .hol-set-filter-btn.is-selected,
-  .hol-month-pill.is-selected,
-  .import-day[aria-pressed="true"],
-  .board-tb-btn[aria-pressed="true"],
-  .mw-day-tile[aria-pressed="true"],
-  .handoff-day-pill[aria-pressed="true"],
-  .as-row.is-on,
-  .onduty-card.is-selected,
-  .mw-rhythm-table .is-selected-col,
-  .avail-table tbody tr.is-selected {
-    outline: 2px solid Highlight;
-    outline-offset: -2px;
-    /* This outline replaces the focus ring, so focus makes it thicker. So does
-       a card held over a day. */
-    &:is(:focus-visible, [data-drag-over]) {
-      outline-width: 4px;
-    }
-    /* The shift to swap is not always the selected one. */
-    &.is-swap-target {
-      outline-style: dashed;
+  @media (prefers-reduced-motion: no-preference) {
+    .celebration-badge {
+      animation: celebration-pop 420ms cubic-bezier(0.2, 0.9, 0.3, 1.25) both;
     }
   }
-  /* The dot still tells a locked card that was also just changed. */
-  .draft-board .sb-card.is-locked::after {
-    background: ButtonText;
+  @keyframes celebration-pop {
+    0% {
+      transform: scale(0.4) rotate(-20deg);
+      opacity: 0;
+    }
+    100% {
+      transform: none;
+      opacity: 1;
+    }
   }
-  .fluent-switch[aria-checked="true"] {
-    border-color: Highlight;
-    background: Highlight;
+
+  @media (max-width: 980px) {
+    .split {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .split-list {
+      position: static;
+      max-height: 300px;
+      border-right: 0;
+      border-bottom: 1px solid var(--rule);
+      border-radius: 10px 10px 0 0;
+    }
+    .split-detail {
+      padding: 20px;
+    }
+    .fields-2 {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
-  .fluent-switch::after {
-    background: ButtonText;
+  @container setup-pane (max-width: 820px) {
+    .split {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .split-list {
+      position: static;
+      max-height: 300px;
+      border-right: 0;
+      border-bottom: 1px solid var(--rule);
+      border-radius: 10px 10px 0 0;
+    }
+    .split-detail {
+      padding: 20px;
+    }
   }
-  .fluent-switch[aria-checked="true"]::after {
-    background: HighlightText;
+
+  /* Windows contrast themes drop backgrounds and shadows, so states shown only
+     by a fill, a ring or an inset stripe get an outline in the system highlight
+     colour. */
+  @media (forced-colors: active) {
+    .sb-empty:not(
+      .has-ghost,
+      :focus-visible,
+      [aria-expanded="true"],
+      td:hover > *
+    ) {
+      opacity: 0;
+    }
+    .sb-card:is(.is-fatigue, .is-flagged):where(:not(:focus-visible)) {
+      outline: 2px dotted CanvasText;
+    }
+    .sb-card[aria-pressed="true"]:not(.draft-board *),
+    .sb-card.is-multi-selected,
+    .sb-card.is-changed,
+    .sb-card.is-preview,
+    .sb-card.is-swap-target,
+    .sb-table thead th.is-marked-day,
+    .sb-table td.is-drop-target,
+    .is-marked,
+    .stamp[aria-pressed="true"],
+    .off-count[aria-pressed="true"],
+    .off-card.is-selected,
+    .off-table tbody td.is-chosen,
+    .cmdk-item.is-active,
+    .record-item[aria-pressed="true"],
+    .record-item.is-selected,
+    .plan-picker-item[aria-current="true"],
+    .welcome-step-btn[aria-current="step"],
+    .import-names button[aria-current="true"],
+    .weekday-choices .btn[aria-pressed="true"],
+    .segmented button[aria-pressed="true"],
+    .segmented button[aria-selected="true"],
+    .tab[aria-selected="true"],
+    .tab.is-active,
+    .pill[aria-pressed="true"],
+    .pill[aria-selected="true"],
+    .pill.is-active,
+    .entry-pill[aria-pressed="true"],
+    .rail-item.is-active,
+    .setup-subnav-item.is-active,
+    .week-tile[aria-pressed="true"],
+    .help-nav-item[aria-current="true"],
+    .theme-card.is-active,
+    .time-preset.is-active,
+    .pc-template-pill.is-active,
+    .hol-set-filter-btn.is-selected,
+    .hol-month-pill.is-selected,
+    .import-day[aria-pressed="true"],
+    .handoff-day-pill[aria-pressed="true"],
+    .as-row.is-on,
+    .onduty-card.is-selected,
+    .avail-table tbody tr.is-selected,
+    .inbox-row.is-selected,
+    .wn-cell.is-active,
+    .print-studio-tab[aria-selected="true"],
+    .print-preset-btn[aria-pressed="true"],
+    .phone-cal-staff-item[aria-current="true"],
+    .phone-cal-shift-btn[aria-pressed="true"],
+    .first-launch-swatch[aria-pressed="true"],
+    .first-launch-preset-btn[aria-pressed="true"],
+    .sb-lens-pill[aria-pressed="true"],
+    .cause-filter-pill[aria-pressed="true"],
+    .tm-step[aria-current="step"],
+    .set-layout[aria-pressed="true"] {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+      &:is(:focus-visible, [data-drag-over]) {
+        outline-width: 4px;
+      }
+      &.is-swap-target {
+        outline-style: dashed;
+      }
+    }
+    .draft-board .sb-card.is-locked::after {
+      background: ButtonText;
+    }
+    .fluent-switch[aria-checked="true"] {
+      border-color: Highlight;
+      background: Highlight;
+    }
+    .fluent-switch::after {
+      background: ButtonText;
+    }
+    .fluent-switch[aria-checked="true"]::after {
+      background: HighlightText;
+    }
+    /* Progress tracks, capacity meters, and status dots in Windows HCM */
+    .welcome-progress-bar,
+    .setup-progress-track,
+    .sb-cap-track,
+    .wn-bar-track,
+    .bk-bar-track {
+      border: 1px solid CanvasText;
+    }
+    .welcome-progress-fill,
+    .setup-progress-fill,
+    .sb-cap-fill,
+    .wn-bar-fill,
+    .bk-bar-fill {
+      background: Highlight;
+      forced-color-adjust: none;
+    }
+    .dirty-dot,
+    .rail-alert-dot,
+    .setup-subnav-dot,
+    .fairness-dot {
+      border: 2px solid Highlight;
+      background: Highlight;
+      forced-color-adjust: none;
+    }
+    .type-it,
+    .print-studio-dock {
+      background: Canvas;
+      border-color: CanvasText;
+    }
   }
 }

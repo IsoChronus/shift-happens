@@ -204,15 +204,20 @@
     margin-left: auto;
     padding-bottom: 2px;
   }
-  .avail-form .avail-sticky-footer {
-    position: sticky;
-    bottom: 0;
-    z-index: 3;
-    margin-top: 16px;
-    margin-inline: -20px;
-    padding: 12px 20px;
-    border-top: 1px solid var(--rule-alpha);
-    background: var(--board);
+  .entry-status-disclosure {
+    padding: 8px 10px;
+    border: 1px solid var(--rule-alpha);
+    border-radius: 7px;
+    background: var(--board-2);
+  }
+  .entry-status-disclosure summary {
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink-2);
+  }
+  .entry-status-disclosure[open] summary {
+    margin-bottom: 8px;
   }
   .recurrence-dates-disclosure {
     margin-top: 6px;
@@ -220,5 +225,27 @@
     border: 1px solid var(--rule-alpha);
     border-radius: 7px;
     background: var(--board);
+  }
+  .recurrence-months {
+    display: grid;
+    gap: 10px;
+    max-height: 220px;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+  .recurrence-months .recurrence-dates {
+    max-height: none;
+    overflow: visible;
+  }
+  .recurrence-month-group {
+    display: grid;
+    gap: 4px;
+  }
+  .recurrence-month-label {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--ink-2);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
   }
 }

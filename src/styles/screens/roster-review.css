@@ -307,10 +307,15 @@
     gap: 4px;
     justify-items: start;
   }
+  .roster-source-switch {
+    display: flex;
+    align-items: center;
+  }
   .import-scroll {
-    max-height: 45vh;
+    max-height: 45dvh;
     overflow: auto;
     overscroll-behavior-x: none;
+    scroll-padding-top: 40px;
   }
   .import-scroll table {
     width: 100%;
@@ -332,6 +337,9 @@
   }
   .import-scroll select {
     min-width: 136px;
+  }
+  .import-scroll .roster-inline-fix-meta select {
+    min-width: 96px;
   }
   .roster-inline-label {
     margin-top: 6px;

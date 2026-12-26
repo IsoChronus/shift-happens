@@ -38,11 +38,9 @@
     min-height: 0;
   }
   .co-head {
-    /* The result bar centers under this, and so stays clear of the list. */
-    anchor-name: --ws-board;
     grid-area: head;
     min-width: 0;
-    padding: 14px 16px 0 22px;
+    padding: 12px 16px 0 20px;
   }
   .co-back-btn {
     margin-bottom: 6px;
@@ -94,17 +92,17 @@
   .co-start h2 {
     margin: 0;
     font-family: var(--font-display);
-    font-size: 30px;
+    font-size: 22px;
     font-weight: 700;
-    line-height: 1.15;
+    line-height: 1.2;
     overflow-wrap: anywhere;
   }
   .co-head > p,
   .co-start > header p {
     max-width: 90ch;
-    margin: 4px 0 0;
+    margin: 3px 0 0;
     color: var(--ink-2);
-    font-size: 16px;
+    font-size: 14px;
   }
   .co-none {
     display: flex;
@@ -168,34 +166,37 @@
     min-width: 0;
     min-height: 0;
     overflow: auto;
+    scroll-padding-top: 32px;
+    scroll-padding-bottom: 108px;
   }
   .co-stage > .co-clock {
     grid-area: auto;
     flex: 1 0 auto;
     overflow: visible;
   }
-  .co-stage > .domino-canvas {
-    margin: 12px 16px 0 22px;
-  }
   .co-quick-banner {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 8px 10px;
-    margin: 10px 16px 0 22px;
-    padding: 8px 12px;
+    margin: 8px 16px 0 20px;
+    padding: 7px 10px;
     border: 1px solid var(--rule-strong);
-    border-radius: 9px;
+    border-radius: var(--radius-lg);
     background: var(--board-2);
     font-size: 13px;
   }
   .co-quick-banner > .btn {
     margin-left: auto;
   }
+  .co-list-controls {
+    display: grid;
+    gap: 6px;
+    padding: 0 14px 8px;
+  }
   .co-progress-box {
     display: grid;
-    gap: 5px;
-    padding: 0 16px 10px;
+    gap: 4px;
   }
   .co-progress-top {
     display: flex;
@@ -226,10 +227,12 @@
     flex-direction: column;
     min-width: 0;
     min-height: 0;
-    margin: 18px 6px 10px 12px;
-    padding: 0 26px 0 calc(var(--co-gutter) + 10px);
+    margin: 10px 6px 8px 12px;
+    padding: 0 24px 0 calc(var(--co-gutter) + 10px);
     overflow: auto;
-    font-size: 15px;
+    scroll-padding-top: 32px;
+    scroll-padding-bottom: 108px;
+    font-size: 14.5px;
   }
   .co-axis {
     position: sticky;
@@ -411,7 +414,7 @@
   }
   .co-chart {
     position: relative;
-    height: 112px;
+    height: 64px;
     border-bottom: 1px solid var(--rule-strong);
   }
   .co-chart > div {
@@ -469,10 +472,11 @@
     font-size: 14px;
   }
   .co-find {
-    padding: 0 16px 10px;
+    padding: 0;
   }
   .co-find input {
     width: 100%;
+    min-height: 30px;
   }
   .co-list {
     margin: 0;
@@ -482,8 +486,8 @@
   .co-list > li {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
-    gap: 6px 10px;
-    padding: 11px 16px 12px;
+    gap: 4px 10px;
+    padding: 7px 14px 8px;
     border-top: 1px solid var(--rule);
     scroll-margin-block: 60px;
   }
@@ -627,7 +631,11 @@
     font-size: 13px;
     font-weight: 600;
   }
+  .co-date-jump span {
+    white-space: nowrap;
+  }
   .co-date-jump input {
+    width: auto;
     min-height: 32px;
   }
   .co-start > .notice {
@@ -674,9 +682,6 @@
     }
     .co-stage {
       overflow: visible;
-    }
-    .co-stage > .domino-canvas {
-      margin: 12px 16px 0;
     }
     .co-panel {
       margin: 14px 16px 0;
@@ -730,11 +735,10 @@
       outline-offset: -2px;
     }
   }
-}
-
-@media (max-height: 700px) {
-  /* Too low for a chart that stays in place over the lanes. */
-  .co-people {
-    position: relative;
+  @media (max-height: 700px) {
+    /* Too low for a chart that stays in place over the lanes. */
+    .co-people {
+      position: relative;
+    }
   }
 }

@@ -166,6 +166,9 @@
     background: var(--board-2);
     font-size: 12.5px;
   }
+  .bk-tm-col:only-child {
+    grid-column: 1 / -1;
+  }
   .bk-tm-head {
     color: var(--ink-3);
     font-size: 11px;
@@ -205,9 +208,15 @@
   }
   .bk-tm-sched-name {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 4px 8px;
+    min-width: 0;
+  }
+  .bk-tm-sched-name > strong {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .bk-tm-sched-meta {
     color: var(--ink-2);
@@ -250,5 +259,11 @@
   }
   .bk-intro .muted {
     font-size: 13.5px;
+  }
+
+  @media (max-width: 520px) {
+    .bk-tm-compare {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 }

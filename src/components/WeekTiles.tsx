@@ -71,6 +71,7 @@ export function WeekTiles({
       role="group"
       aria-label={label}
       data-weeks={tiles.length}
+      data-density={tiles.length >= 5 ? "compact" : "wide"}
     >
       {tiles.map((tile, index) => {
         const [from, to] = tile.title.split(" – ");

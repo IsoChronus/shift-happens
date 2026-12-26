@@ -268,10 +268,11 @@ change.
 - **Themes & styling:** `src/styles/tokens.css` and `src/lib/themes.ts` define
   19 curated color themes (`system`, `dark`, `light`, 6 low-glare clinical and
   light themes, 7 focused dark themes, and 3 accessibility themes including WCAG
-  AAA high-contrast and Okabe-Ito colorblind-safe). `magnetStyle()` always
-  explicitly pairs custom shift colors with WCAG AA text ink so board magnets
-  stay legible across every theme. Fonts use native Windows system faces
-  (Bahnschrift and Segoe UI Variable).
+  AAA high-contrast and Okabe-Ito colorblind-safe). The board and handoff
+  views use the text and background colors in `src/styles/time-of-day.css`.
+  Draft comparisons use a shift's saved color for the border and tint, with
+  text in the theme's foreground color. Fonts use native Windows system
+  faces (Bahnschrift and Segoe UI Variable).
 - **Finalization celebration:** Shown briefly only after a backend-confirmed,
   zero-error, zero-warning finalization. Reduced-motion mode uses a static
   display, and the outcome is always stated in text.

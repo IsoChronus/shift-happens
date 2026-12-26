@@ -5,7 +5,7 @@
  */
 @layer components {
   .wn-page {
-    padding: 20px 28px 16px;
+    padding: 20px 28px 64px;
   }
   .wn-subtabs {
     margin-bottom: 12px;
@@ -61,20 +61,42 @@
     font-family: var(--font-mono);
     font-size: 11px;
   }
-  .wn-split-pips {
-    position: absolute;
-    right: 4px;
-    bottom: 3px;
+  .wn-curve-legend {
     display: inline-flex;
-    gap: 2px;
+    align-items: center;
+    gap: 5px;
+  }
+  .wn-curve-legend i {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    margin-left: 4px;
+    border-radius: 2px;
+  }
+  .wn-curve-legend i.is-day {
+    background: color-mix(in oklab, var(--tod-day-line) 55%, var(--tod-day));
+  }
+  .wn-curve-legend i.is-evening {
+    background: color-mix(in oklab, var(--tod-eve-line) 55%, var(--tod-eve));
+  }
+  .wn-curve-legend i.is-night {
+    background: color-mix(in oklab, var(--tod-nig-line) 75%, var(--tod-nig));
+  }
+  .wn-split-badge {
+    position: absolute;
+    right: 3px;
+    bottom: 1px;
+    padding: 0 3px;
+    border-radius: 3px;
+    background: color-mix(in oklab, var(--board) 82%, transparent);
+    color: var(--ink);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1.3;
     pointer-events: none;
   }
-  .wn-split-pips > i {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: var(--tod-line, var(--ink-2));
-    box-shadow: 0 0 0 1px var(--board);
+  .wn-cell.is-active .wn-split-badge {
+    right: 34px;
   }
   .wn-exception-chips {
     margin-top: -4px;
@@ -90,12 +112,13 @@
   /* ---------- Hours supplied and hours needed ---------- */
   .wn-supply {
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(120px, 1fr) auto;
     align-items: center;
-    gap: 4px 18px;
-    margin-bottom: 12px;
-    padding: 10px 18px;
-    border-radius: 10px;
+    gap: 4px 14px;
+    margin-bottom: 10px;
+    padding: 8px 14px;
+    border: 1px solid var(--rule-alpha);
+    border-radius: 9px;
     background: var(--cell-soft);
   }
   .wn-supply p {
@@ -103,20 +126,21 @@
   }
   .wn-supply-amount {
     color: var(--ink-2);
-    font-size: 15px;
+    font-size: 13.5px;
+    white-space: nowrap;
   }
   .wn-supply-amount b {
-    margin-right: 3px;
+    margin-right: 2px;
     color: var(--ink);
     font-family: var(--font-display);
-    font-size: 25px;
-    line-height: 1.3;
+    font-size: 18px;
+    line-height: 1.25;
     font-variant-numeric: tabular-nums;
   }
   .wn-meter {
     position: relative;
     display: flex;
-    height: 16px;
+    height: 12px;
     border: 1px solid var(--rule-strong);
     border-radius: 4px;
     overflow: hidden;
@@ -144,11 +168,11 @@
   .wn-supply-line {
     grid-column: 1 / -1;
     color: var(--ink-2);
-    font-size: 14px;
+    font-size: 13px;
   }
   .wn-supply-line strong {
     color: var(--ok);
-    font-size: 15.5px;
+    font-size: 13.5px;
     font-weight: 600;
   }
   .wn-supply.is-short .wn-supply-line strong {
@@ -196,6 +220,8 @@
   /* Holds the names for screen readers, so they can't widen the page. */
   .wn-grid-scroll {
     position: relative;
+    overscroll-behavior-x: none;
+    scroll-padding: 48px 8px 8px 184px;
   }
   .wn-grid {
     width: 100%;
@@ -203,6 +229,9 @@
     border-spacing: 0;
     table-layout: fixed;
     font-variant-numeric: tabular-nums;
+  }
+  .wn-grid.is-filling {
+    user-select: none;
   }
   .wn-col-position {
     width: 236px;
@@ -229,7 +258,7 @@
   .wn-grid thead th {
     position: sticky;
     top: 0;
-    z-index: 2;
+    z-index: 4;
     height: 32px;
     font-size: 14px;
     font-weight: 700;
@@ -250,6 +279,7 @@
     flex: none;
     width: 44px;
     overflow: hidden;
+    white-space: nowrap;
     font-size: 16px;
     font-weight: 700;
     text-overflow: ellipsis;
@@ -299,10 +329,12 @@
     box-shadow: inset 0 0 0 2px var(--highlight);
   }
   .wn-fill-handle {
+    touch-action: none;
+    user-select: none;
     position: absolute;
     right: -3px;
     bottom: -3px;
-    z-index: 3;
+    z-index: 1;
     width: 10px;
     height: 10px;
     border: 1.5px solid var(--board);
@@ -324,6 +356,7 @@
     font-size: 17px;
     font-weight: 700;
     cursor: pointer;
+    scroll-margin-top: 54px;
   }
   .wn-cell:not(.is-active) .wn-number:hover {
     box-shadow: inset 0 0 0 1.5px var(--rule-strong);
@@ -354,20 +387,28 @@
     box-shadow: none;
   }
   .wn-step {
-    flex: none;
-    width: 30px;
-    height: 30px;
-    margin: 0 3px;
+    position: absolute;
+    top: 50%;
+    z-index: 2;
+    transform: translateY(-50%);
+    width: 28px;
+    height: 28px;
     padding: 0;
     border: 0;
     border-radius: 5px;
     background: color-mix(in oklab, white 82%, var(--highlight));
     color: var(--on-highlight);
     font: inherit;
-    font-size: 18px;
+    font-size: 17px;
     font-weight: 700;
     line-height: 1;
     cursor: pointer;
+  }
+  .wn-step.is-minus {
+    left: 3px;
+  }
+  .wn-step.is-plus {
+    right: 3px;
   }
   .wn-step:hover {
     background: white;
@@ -414,11 +455,14 @@
   /* Room for two digits between − and + in a narrow day. */
   @container (max-width: 1100px) {
     .wn-step {
-      width: 25px;
-      margin: 0 1px 0 2px;
+      width: 24px;
+      height: 26px;
     }
-    .wn-number + .wn-step {
-      margin: 0 2px 0 1px;
+    .wn-step.is-minus {
+      left: 2px;
+    }
+    .wn-step.is-plus {
+      right: 2px;
     }
     .wn-cell.is-active .wn-number {
       font-size: 17px;
@@ -447,10 +491,11 @@
     .wn-grid thead th:first-child {
       position: sticky;
       left: 0;
-      z-index: 1;
+      z-index: 3;
+      border-right: 1px solid var(--rule);
     }
     .wn-grid thead th:first-child {
-      z-index: 2;
+      z-index: 5;
     }
   }
 
@@ -507,6 +552,13 @@
     padding: 0;
     border: 0;
   }
+  .wn-copy-presets {
+    flex-basis: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 4px;
+  }
   .wn-copy-to legend {
     margin-bottom: 4px;
     font-weight: 600;
@@ -520,10 +572,10 @@
   }
 }
 
-@media (max-width: 900px) {
+@container setup-pane (max-width: 820px) {
   .wn-supply {
     grid-template-columns: minmax(0, 1fr) auto;
-    padding: 10px 14px;
+    padding: 8px 12px;
   }
   .wn-supply .wn-meter {
     order: 3;
@@ -532,14 +584,6 @@
   .wn-supply .wn-supply-line {
     order: 4;
   }
-  .wn-supply .wn-supply-amount b {
-    font-size: 21px;
-  }
-}
-/* The bar for unsaved changes floats over the end of these views. Not in the
-   layer, because shell.css sets the padding of a narrow window outside it. */
-.wn-page.is-form {
-  padding-bottom: 72px;
 }
 :root[data-theme^="high-contrast"] .wn-cell:not(.is-active, .is-changed) {
   box-shadow: inset 0 0 0 1px var(--tod-line, transparent);

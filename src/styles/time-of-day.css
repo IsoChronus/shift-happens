@@ -5,23 +5,23 @@
  * outline always means an open shift and diagonal lines always mean time off.
  *
  * Each fill carries its own ink, so text contrast does not depend on the
- * theme. `-line` marks the card's leading edge or outline; `-sub` is the
- * smaller time text.
+ * theme. `-line` marks the card's leading edge or outline with >= 3:1 contrast
+ * against its card background; `-sub` is the smaller time text.
  */
 :root {
   /* Dark schemes */
   --tod-day: #a9c6ee;
   --tod-day-ink: #0f2036;
-  --tod-day-sub: #24415f;
-  --tod-day-line: #dbe8fb;
+  --tod-day-sub: #1c3652;
+  --tod-day-line: #1d4e89;
   --tod-eve: #5e4a9c;
   --tod-eve-ink: #ffffff;
   --tod-eve-sub: #e6defa;
-  --tod-eve-line: #b9a6ee;
+  --tod-eve-line: #cbbcf5;
   --tod-nig: #07101a;
   --tod-nig-ink: #eef4f8;
   --tod-nig-sub: #c3d1dc;
-  --tod-nig-line: #7d97ad;
+  --tod-nig-line: #89a6bd;
 
   --open-line: #f3b95f;
   --open-ink: #f8cf8e;
@@ -29,50 +29,31 @@
   --open-row: color-mix(in oklab, var(--warn) 9%, var(--board));
   --hatch: color-mix(in oklab, var(--ink) 26%, transparent);
   --hatch-asked: color-mix(in oklab, var(--open-line) 62%, transparent);
-
-  /* The grid the cards sit on */
-  --cell: var(--board);
-  --cell-soft: var(--weekend);
-  --cell-line: color-mix(in oklab, var(--rule) 78%, transparent);
-  --cell-hover: color-mix(in oklab, var(--accent) 14%, var(--board));
-  --week-line: var(--rule-strong);
-  --tick: color-mix(in oklab, var(--ink) 34%, var(--board));
-  --raised: color-mix(in oklab, var(--ink) 11%, var(--board));
-  --bar: #e8eef2;
-  --bar-ink: #16202a;
 }
 
 :root[data-color-scheme="light"] {
   --tod-day: #d6e4f8;
   --tod-day-ink: #16202a;
-  --tod-day-sub: #34485f;
-  --tod-day-line: #2a5b9a;
+  --tod-day-sub: #304459;
+  --tod-day-line: #24528d;
   --tod-eve: #c9b9ec;
   --tod-eve-ink: #1d1236;
-  --tod-eve-sub: #3a2b61;
+  --tod-eve-sub: #37285c;
   --tod-eve-line: #4b3587;
   --tod-nig: #22384b;
   --tod-nig-ink: #ffffff;
   --tod-nig-sub: #d5e0e9;
-  --tod-nig-line: #22384b;
+  --tod-nig-line: #7eaad0;
 
   --open-line: #b26a00;
   --open-ink: #6b4200;
   --open-fill: var(--well);
   --open-row: color-mix(in oklab, #f0a020 7%, var(--well));
   --hatch: color-mix(in oklab, var(--ink) 25%, transparent);
-  --hatch-asked: #e3bd7e;
-
-  --cell: var(--well);
-  --cell-line: color-mix(in oklab, var(--rule) 88%, transparent);
-  --cell-hover: color-mix(in oklab, var(--accent) 7%, var(--well));
-  --tick: color-mix(in oklab, var(--ink) 30%, var(--well));
-  --raised: var(--well);
-  --bar: #16202a;
-  --bar-ink: #ffffff;
+  --hatch-asked: #d49d46;
 }
 
-/* Classic Light has the whitest board, so its day fill can stay quieter. */
+/* Crisp Light has the whitest board, so its day fill can stay quieter. */
 :root[data-theme="light"] {
   --tod-day: #dfe9f8;
   --tod-eve: #cdbfeb;
@@ -82,8 +63,9 @@
   --tod-day: #cfe2ff;
   --tod-day-ink: #000000;
   --tod-day-sub: #000000;
-  --tod-day-line: #ffffff;
+  --tod-day-line: #003a8c;
   --tod-eve: #5a3fae;
+  --tod-eve-ink: #ffffff;
   --tod-eve-sub: #ffffff;
   --tod-eve-line: #ffffff;
   --tod-nig: #000000;
@@ -95,8 +77,6 @@
   --hatch: #9a9a9a;
   --cell-line: var(--rule);
   --tick: #a8a8a8;
-  --bar: #ffffff;
-  --bar-ink: #000000;
 }
 
 :root[data-theme="high-contrast-light"] {
@@ -111,13 +91,12 @@
   --tod-nig: #000000;
   --tod-nig-ink: #ffffff;
   --tod-nig-sub: #ffffff;
-  --tod-nig-line: #000000;
+  --tod-nig-line: #7cc0ff;
   --open-line: #7a3d00;
   --open-ink: #3d1f00;
   --hatch: #6a6a6a;
   --cell-line: var(--rule);
   --tick: #6a6a6a;
-  --bar: #000000;
 }
 
 /* Okabe-Ito colorblind-safe shift fills: sky blue Day, warm amber Evening,
@@ -127,15 +106,15 @@
   --tod-day: #d6eef8;
   --tod-day-ink: #0d1b2a;
   --tod-day-sub: #1c3a54;
-  --tod-day-line: #0072b2;
+  --tod-day-line: #005f99;
   --tod-eve: #fde6b8;
   --tod-eve-ink: #2b1900;
   --tod-eve-sub: #5c3600;
-  --tod-eve-line: #d55e00;
+  --tod-eve-line: #b54d00;
   --tod-nig: #0d2238;
   --tod-nig-ink: #ffffff;
   --tod-nig-sub: #d2e1ee;
-  --tod-nig-line: #0d2238;
+  --tod-nig-line: #56b4e9;
   --open-line: #8f3700;
   --open-ink: #6b2900;
   --open-fill: #fff8f2;

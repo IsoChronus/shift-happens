@@ -51,6 +51,7 @@
   .employee-schedule {
     /* Leaves "Hide shifts" in sight when the list scrolls into view. */
     scroll-margin-top: 56px;
+    container-type: inline-size;
     display: grid;
     gap: 18px;
     font-size: 13px;
@@ -82,13 +83,26 @@
   }
   .emp-shift-link {
     display: grid;
-    grid-template-columns: 88px 104px minmax(60px, 1fr) auto;
+    grid-template-columns: 88px 104px minmax(120px, 1fr) auto;
     align-items: center;
     gap: 6px 12px;
     text-decoration: none;
     padding: 7px 14px;
     color: var(--ink);
     font-variant-numeric: tabular-nums;
+  }
+  @container (max-width: 520px) {
+    .emp-shift-link {
+      grid-template-columns: 88px minmax(0, 1fr);
+      gap: 4px 10px;
+    }
+    .emp-shift-role {
+      grid-column: 1 / -1;
+    }
+    .emp-shift-tags {
+      grid-column: 1 / -1;
+      justify-content: flex-start;
+    }
   }
   .emp-shift-date {
     font-weight: 600;
@@ -184,10 +198,22 @@
     grid-template-columns: repeat(7, minmax(0, 1fr));
     gap: 6px;
   }
-  @container (max-width: 680px) {
+  @container (max-width: 540px) {
     .set-schedule-strip {
       grid-template-columns: repeat(auto-fill, minmax(124px, 1fr));
     }
+  }
+  .set-schedule-undo {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+  }
+  .set-schedule-actions {
+    padding-top: 8px;
+    border-top: 1px solid var(--rule-alpha);
   }
   .set-day-card {
     position: relative;
@@ -247,7 +273,7 @@
     width: 100%;
     min-width: 0;
     margin-top: 2px;
-    padding: 4px 6px;
+    padding: 4px 28px 4px 6px;
     font-size: 12px;
   }
   .employee-schedule section > .notice {
@@ -310,6 +336,10 @@
     background: var(--danger-soft);
     color: var(--danger);
   }
+  .import-alias-confirm {
+    color: var(--danger);
+    font-size: 11.5px;
+  }
   .import-alias-error {
     color: var(--danger);
     font-size: 12px;
@@ -352,8 +382,10 @@
     font-weight: 700;
   }
   .role-matrix-wrap {
+    --rm-group-h: 28px;
     overflow: auto;
     overscroll-behavior-x: none;
+    scroll-padding: 76px 8px 42px 248px;
     max-height: max(320px, calc(100dvh - 230px));
     border: 1px solid var(--rule-strong);
     border-radius: 10px;
@@ -368,14 +400,15 @@
   }
   .role-matrix-table thead tr.rm-group-row th {
     top: 0;
-    padding: 5px 8px;
+    height: var(--rm-group-h);
+    padding: 4px 8px;
     font-size: 12px;
     font-weight: 600;
     color: var(--ink-2);
     border-bottom: 1px solid var(--rule-alpha);
   }
   .role-matrix-table thead tr:nth-child(2) th {
-    top: 26px;
+    top: var(--rm-group-h);
   }
   .role-matrix-table thead th {
     position: sticky;
@@ -396,6 +429,7 @@
     text-align: left;
     padding-left: 12px;
     min-width: 190px;
+    max-width: 240px;
   }
   .role-matrix-table thead th.rm-pos-col {
     min-width: 68px;
@@ -420,6 +454,7 @@
     position: sticky;
     left: 0;
     z-index: 2;
+    max-width: 240px;
     padding: 5px 10px 5px 12px;
     border-right: 1px solid var(--rule-strong);
     border-bottom: 1px solid var(--rule);
@@ -430,6 +465,7 @@
   .rm-staff-link {
     display: grid;
     gap: 1px;
+    max-width: 100%;
     padding: 0;
     border: 0;
     background: transparent;
@@ -444,6 +480,9 @@
   .rm-staff-name {
     font-size: 13px;
     font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .rm-staff-type {
     font-size: 11px;
@@ -460,11 +499,11 @@
   .role-matrix-table tbody tr:hover th.rm-staff-head {
     background: color-mix(in oklab, var(--cell-hover) 72%, var(--board));
   }
-  .role-matrix-table :is(th, td).is-col-hover {
+  .role-matrix-table :is(th, td)[data-hover-col] {
     background: color-mix(in oklab, var(--highlight-soft) 55%, var(--board));
   }
-  .role-matrix-table thead th.is-col-hover,
-  .role-matrix-table tfoot td.is-col-hover {
+  .role-matrix-table thead th[data-hover-col],
+  .role-matrix-table tfoot td[data-hover-col] {
     background: color-mix(in oklab, var(--highlight-soft) 75%, var(--board-2));
   }
   .role-matrix-table thead th.is-spof-col {
@@ -500,27 +539,13 @@
   .rm-cell-btn[aria-disabled="true"] {
     cursor: default;
   }
-  /* Blocked shifts and positions carry the "off" hatch. Both rules win over the
-     plain backgrounds that shift-templates.css sets later. */
-  .restriction-chip.hatch-off,
-  .rm-toggle.hatch-off {
-    background: repeating-linear-gradient(
-      135deg,
-      var(--board-2) 0 5px,
-      var(--hatch) 5px 6px
-    );
-    color: var(--ink);
-  }
-  .restriction-chip.hatch-off .restriction-chip-edit:not(:hover) {
-    background: var(--board-2);
-  }
   .restriction-matrix .rm-col-count {
     color: var(--ink-2);
   }
-  .restriction-matrix :is(th, td).is-col-hover {
+  .restriction-matrix :is(th, td)[data-hover-col] {
     background: color-mix(in oklab, var(--highlight-soft) 55%, var(--board));
   }
-  .restriction-matrix thead th.is-col-hover {
+  .restriction-matrix thead th[data-hover-col] {
     background: color-mix(in oklab, var(--highlight-soft) 75%, var(--board-2));
   }
   .role-matrix-table tfoot th,
@@ -585,6 +610,11 @@
     bottom: 0;
     background: var(--danger);
     opacity: 0.75;
+  }
+  .emp-block-clock-day {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-2);
   }
   .emp-block-clock-ticks {
     display: flex;

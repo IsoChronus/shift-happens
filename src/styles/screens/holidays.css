@@ -19,11 +19,17 @@
     padding-inline: 10px;
   }
   .hol-year-stepper input {
-    width: 78px;
+    width: 74px;
     min-height: 32px;
     text-align: center;
     font-family: var(--font-display);
     font-weight: 600;
+    appearance: textfield;
+  }
+  .hol-year-stepper input::-webkit-inner-spin-button,
+  .hol-year-stepper input::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
   }
 
   /* Distinct semantic Set A vs Set B badges */

@@ -53,7 +53,7 @@
   }
   .hw-person-filter select {
     min-height: 28px;
-    padding: 2px 8px;
+    padding: 2px 28px 2px 8px;
     font-size: 12.5px;
   }
   .hw-person-pill {
@@ -527,11 +527,29 @@
     flex: 1 1 160px;
     max-width: 280px;
     min-height: 24px;
-    padding: 0 !important;
-    border: 0 !important;
-    background: transparent !important;
-    accent-color: var(--highlight);
+    padding: 0;
+    border: 0;
+    background: transparent;
     cursor: ew-resize;
+  }
+  .handoff-transfers-fold {
+    margin-bottom: 8px;
+    padding: 4px 10px;
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-md);
+    background: var(--board-2);
+  }
+  .handoff-transfers-fold > summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    font-weight: 650;
+    color: var(--ink-2);
+    cursor: pointer;
+  }
+  .handoff-transfers-fold[open] .handoff-transfers {
+    margin-top: 6px;
   }
   .handoff-presets {
     display: inline-flex;
@@ -547,6 +565,7 @@
 
   .handoff-main {
     min-width: 0;
+    container: handoff-main / inline-size;
   }
   .handoff-body-grid {
     display: grid;
@@ -571,7 +590,7 @@
     width: 196px;
     height: 196px;
   }
-  @media (max-width: 1240px) {
+  @container handoff-main (max-width: 960px) {
     .handoff-body-grid.has-dial {
       grid-template-columns: minmax(0, 1fr);
     }
@@ -727,9 +746,9 @@
     text-align: left;
     font-size: 12px;
     border-radius: 6px;
-    border: 1px solid var(--magnet-edge);
-    background: var(--magnet, var(--magnet-default));
-    color: var(--magnet-ink);
+    border: 1px solid var(--tod-line);
+    background: var(--tod);
+    color: var(--tod-ink);
     transition:
       opacity 120ms ease,
       box-shadow 120ms ease;
@@ -756,36 +775,18 @@
     margin-left: 4px;
     vertical-align: -1px;
   }
-  .handoff-bar.warning,
-  .handoff-bar.is-open {
-    background: var(--warn-soft);
-    border: 1px dashed var(--warn);
-    color: var(--ink);
-  }
-  .handoff-bar.is-open {
-    background: repeating-linear-gradient(
-      45deg,
-      var(--warn-soft) 0 5px,
-      var(--board) 5px 9px
-    );
-  }
   .handoff-bar.error {
     background: var(--danger-soft);
     border: 2px solid var(--danger);
     color: var(--ink);
   }
-  .handoff-bar.is-tod:not(.error):not(.warning) {
-    border: 1px solid var(--tod-line);
-    background: var(--tod);
-    color: var(--tod-ink);
-  }
-  .handoff-bar.is-tod.warning:not(.error) {
+  .handoff-bar.warning {
     border: 1.5px dashed var(--warn);
     background: color-mix(in oklab, var(--warn-soft) 68%, var(--tod));
     color: var(--ink);
     box-shadow: inset 3px 0 0 var(--warn);
   }
-  .handoff-bar.is-tod.is-open:not(.error) {
+  .handoff-bar.is-open:not(.error) {
     border: 1.5px dashed var(--open-line);
     background: var(--open-fill);
     color: var(--open-ink);
@@ -829,18 +830,34 @@
   .handoff-mode {
     margin-bottom: 0;
   }
-  :root .onduty-cards-grid .onduty-card.is-tod {
+  .onduty-cards-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .onduty-card {
+    display: grid;
+    gap: 3px;
+    padding: 9px 11px;
+    border-radius: 8px;
+    text-align: left;
+    cursor: pointer;
     border: 1px solid var(--tod-line);
     border-left-width: 4px;
     background: var(--tod);
     color: var(--tod-ink);
   }
-  .onduty-card.is-tod :is(.fine-print, .tag) {
+  .onduty-card :is(.fine-print, .tag) {
     border-color: currentcolor;
     background: none;
     color: inherit;
   }
-  :root .onduty-cards-grid .onduty-card.is-tod.is-open {
+  .onduty-card.is-selected {
+    /* Draw inside the card to preserve the focus outline. */
+    box-shadow: inset 0 0 0 2px var(--highlight);
+  }
+  .onduty-card.is-open {
     border: 1.5px dashed var(--open-line);
     background: var(--open-fill);
     color: var(--open-ink);
@@ -895,7 +912,6 @@
   }
   .duty-cursor {
     width: 100%;
-    accent-color: var(--highlight);
     cursor: ew-resize;
     padding: 0;
   }
@@ -930,7 +946,14 @@
     margin-right: 4px;
   }
   .handoff-transfer-pill {
+    max-width: 100%;
+    border-radius: 14px;
     font-size: 12.5px;
     font-variant-numeric: tabular-nums;
+    text-align: left;
+  }
+  .handoff-transfer-pill span {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 }

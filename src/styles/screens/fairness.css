@@ -29,13 +29,37 @@
     flex: 1 1 0;
     min-height: 420px;
   }
+  .fairness-summary-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px 14px;
+  }
   .fairness-heading {
     margin: 0;
     font-family: var(--font-display);
-    font-size: 25px;
+    font-size: 18px;
     font-weight: 700;
-    line-height: 1.2;
-    text-wrap: balance;
+    line-height: 1.25;
+  }
+  .fairness-metrics-inline {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 14px;
+    color: var(--ink-2);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+  .fairness-metrics-inline b {
+    color: var(--ink);
+  }
+  .fairness-metrics-inline .is-warn b {
+    color: var(--warn);
+  }
+  .fairness-metrics-inline .is-danger b {
+    color: var(--danger);
   }
   .fairness-tools {
     display: flex;
@@ -43,10 +67,11 @@
     align-items: center;
     gap: 6px 8px;
   }
-  .fairness-tools > p {
-    flex: 1 1 300px;
-    margin: 0;
-    color: var(--ink-2);
+  .board-filter-input {
+    width: 180px;
+    min-width: 140px;
+    min-height: 30px;
+    padding: 4px 9px;
     font-size: 13px;
   }
   .fairness-view > .notice {
@@ -60,6 +85,8 @@
     min-height: 0;
     overflow: auto;
     overscroll-behavior-x: none;
+    scroll-padding-top: 56px;
+    scroll-padding-left: 190px;
   }
   .fairness-table {
     width: 100%;
@@ -85,6 +112,7 @@
     top: 0;
     z-index: 2;
     padding-block: 0 4px;
+    border-bottom: 1px solid var(--rule);
     background: var(--board);
     font-size: 13.5px;
     font-weight: 700;
@@ -139,6 +167,7 @@
     left: 0;
     z-index: 1;
     padding-left: 2px;
+    border-right: 1px solid var(--rule);
     background: var(--board);
   }
   .fairness-table thead tr > th:first-child {
@@ -296,72 +325,6 @@
     color: var(--danger);
   }
 
-  /* Interactive Team Equity Dot Plot strip */
-  .fairness-dot-strip {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-    gap: 8px 14px;
-    padding: 8px 12px;
-    border: 1px solid var(--rule-alpha);
-    border-radius: 9px;
-    background: var(--board-2);
-  }
-  .fairness-dot-lane {
-    display: grid;
-    grid-template-columns: 78px minmax(0, 1fr);
-    align-items: center;
-    gap: 10px;
-  }
-  .fairness-dot-label {
-    display: grid;
-    line-height: 1.2;
-    font-size: 12px;
-  }
-  .fairness-dot-label small {
-    color: var(--ink-3);
-    font-size: 11px;
-    font-variant-numeric: tabular-nums;
-  }
-  .fairness-dot-track {
-    position: relative;
-    height: 22px;
-    border-radius: 999px;
-    background: color-mix(in oklab, var(--rule) 45%, var(--board));
-  }
-  .fairness-dot-median {
-    position: absolute;
-    top: 2px;
-    bottom: 2px;
-    width: 2px;
-    background: var(--ink-2);
-    opacity: 0.65;
-    transform: translateX(-50%);
-  }
-  .fairness-dot {
-    position: absolute;
-    top: 50%;
-    width: 10px;
-    height: 10px;
-    padding: 0;
-    border: 1.5px solid var(--board);
-    border-radius: 50%;
-    background: var(--accent);
-    transform: translate(-50%, -50%);
-    cursor: pointer;
-    transition: transform 100ms ease;
-  }
-  .fairness-dot:hover,
-  .fairness-dot.is-selected {
-    z-index: 3;
-    transform: translate(-50%, -50%) scale(1.45);
-    border-color: var(--highlight);
-  }
-  .fairness-dot.is-warn {
-    background: var(--warn);
-  }
-  .fairness-dot.is-ot {
-    background: var(--danger);
-  }
   .fairness-shift-btn {
     cursor: pointer;
     font: inherit;

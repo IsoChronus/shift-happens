@@ -4,10 +4,14 @@
   .page.time-off {
     padding: 14px 28px 16px;
   }
-  /* Where the People page has the same tabs. */
-  .time-off > .people-tabs {
-    width: max-content;
-    margin: 0 0 8px 0;
+  /* Top navigation + view switcher row matching Staff page chrome. */
+  .off-top-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    margin: 0 0 10px;
   }
   .time-off .view-head {
     margin-bottom: 12px;
@@ -31,12 +35,21 @@
     text-underline-offset: 2px;
   }
   .off-chosen {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     max-width: 220px;
-    overflow: hidden;
     border-color: var(--rule-strong);
     background: var(--highlight-soft);
+  }
+  .off-chosen-name {
+    min-width: 0;
+    overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .off-chosen-x {
+    flex: none;
   }
   .off-go {
     display: flex;
@@ -47,7 +60,8 @@
     white-space: nowrap;
   }
   .off-go input {
-    width: 136px;
+    min-width: 152px;
+    width: auto;
     min-height: 32px;
   }
   .off-filter {
@@ -140,70 +154,30 @@
     box-shadow: var(--overlay-shadow);
     white-space: nowrap;
   }
-  .off-floor-row > th,
-  .off-floor-row > td {
-    height: 30px;
-    padding: 3px 2px;
-    border-top: 1px solid var(--rule);
-    border-bottom: 1.5px solid var(--rule-strong);
+  .off-month-row th {
+    height: 24px;
+    padding: 2px 6px;
+    border-bottom: 1px solid var(--rule);
     background: var(--board-2);
-    vertical-align: middle;
-  }
-  .off-floor-head {
-    display: grid;
-    gap: 1px;
-    padding: 2px 8px 2px 4px;
-    text-align: left;
-    line-height: 1.15;
-  }
-  .off-floor-head strong {
+    color: var(--ink-2);
     font-size: 11px;
     font-weight: 700;
-    color: var(--ink);
-  }
-  .off-floor-head small {
-    color: var(--ink-3);
-    font-size: 10px;
-  }
-  .off-floor-bar {
-    display: flex;
-    align-items: flex-end;
-    width: 100%;
-    height: 22px;
-    padding: 0;
-    border: 0;
-    border-radius: 3px;
-    background: color-mix(in oklab, var(--rule) 45%, transparent);
-    cursor: pointer;
-    overflow: hidden;
-  }
-  .off-floor-bar:hover,
-  .off-floor-bar.is-active {
-    outline: 1.5px solid var(--ink);
-    outline-offset: 0;
-  }
-  .off-floor-fill {
-    display: block;
-    width: 100%;
-    border-radius: 2px 2px 0 0;
-    background: var(--ok);
-    opacity: 0.72;
-  }
-  .off-floor-bar.is-warn .off-floor-fill {
-    background: var(--warn);
-    opacity: 0.9;
-  }
-  .off-floor-bar.is-danger .off-floor-fill {
-    background: var(--danger);
-    opacity: 0.95;
-  }
-  .off-month-eyebrow {
-    display: block;
-    color: var(--marker);
-    font-size: 10px;
-    font-weight: 700;
     letter-spacing: 0.03em;
-    line-height: 1.1;
+    text-align: left;
+    text-transform: uppercase;
+  }
+  .off-month-corner {
+    font-weight: 600;
+    text-transform: none;
+    letter-spacing: 0;
+    color: var(--ink-3);
+  }
+  .off-add-menu .menu-group-label {
+    padding: 4px 10px 2px;
+    color: var(--ink-3);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
     text-transform: uppercase;
   }
   .off-open-window-bar {
@@ -233,11 +207,13 @@
     border-color: var(--ok);
   }
   .off-scroll {
-    --off-col: 20px;
+    --off-col: 22px;
+    --off-thead-h: 70px;
+    --off-tfoot-h: 76px;
     position: relative;
     overflow: auto;
     overscroll-behavior: contain;
-    scroll-padding: 82px 0 76px var(--off-name);
+    scroll-padding: var(--off-thead-h) 0 var(--off-tfoot-h) var(--off-name);
   }
   .off-scroll[data-days="7"] {
     --off-col: 64px;
@@ -294,6 +270,14 @@
     position: sticky;
     left: 0;
     z-index: 3;
+    background: var(--board);
+    box-shadow: 1px 0 0 var(--rule);
+  }
+  .off-table thead tr.off-month-row > :first-child {
+    background: var(--board-2);
+  }
+  .off-table.is-dragging {
+    user-select: none;
   }
   .off-table .off-no-staff {
     position: static;
@@ -302,8 +286,9 @@
     color: var(--ink-2);
   }
 
-  .off-table thead th {
-    height: 46px;
+  .off-table thead tr.off-day-row th {
+    height: 44px;
+    border-bottom: 1.5px solid var(--rule-strong);
     color: var(--ink-2);
     text-align: center;
     vertical-align: middle;
@@ -358,7 +343,7 @@
   .off-table tbody th a {
     display: flex;
     align-items: center;
-    min-height: max(30px, calc(var(--lanes) * 18px + 8px));
+    min-height: max(36px, calc(var(--lanes) * 24px + 12px));
     padding-right: 8px;
     color: var(--ink);
     font-size: 14px;
@@ -396,18 +381,25 @@
     padding-left: 10px;
   }
 
-  /* The shifts stay in the background, under the entries. */
+  /* Dedicated 5px shift sub-track along the cell floor so bars never cover shifts. */
   .off-shifts {
     position: absolute;
     right: 2px;
-    bottom: 5px;
+    bottom: 2px;
     left: 2px;
     display: flex;
     gap: 1px;
-    opacity: 0.72;
+    opacity: 0.8;
     pointer-events: none;
   }
-  .off-shifts > i,
+  .off-shifts > i {
+    flex: 1;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--tod);
+    box-shadow: inset 0 0 0 1px
+      color-mix(in oklab, var(--tod-line) 65%, transparent);
+  }
   .off-legend-shifts > i {
     flex: 1;
     height: 9px;
@@ -419,7 +411,7 @@
   }
   /* On a dark page the day shifts shine and the nights sink. */
   :root:not([data-color-scheme="light"]) .off-shifts {
-    opacity: 0.6;
+    opacity: 0.7;
   }
   :root:not([data-color-scheme="light"])
     :is(.off-shifts, .off-legend-shifts)
@@ -430,7 +422,7 @@
 
   .off-bar {
     position: absolute;
-    top: calc(4px + var(--lane) * (100% - 8px) / var(--lanes));
+    top: calc(3px + var(--lane) * (100% - 12px) / var(--lanes));
     left: 2px;
     z-index: 1;
     display: flex;
@@ -438,15 +430,18 @@
     justify-content: center;
     gap: 5px;
     width: calc(var(--span) * (100% + 1px) - 5px);
-    height: calc((100% - 8px) / var(--lanes) - (var(--lanes) - 1) * 0.5px);
-    min-height: 0;
+    height: max(
+      18px,
+      calc((100% - 12px) / var(--lanes) - (var(--lanes) - 1) * 1px)
+    );
+    min-height: 18px;
     padding: 0 2px;
     overflow: hidden;
     border: 1.5px solid transparent;
     border-radius: 6px;
     background-color: transparent;
     color: var(--ink);
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 700;
     line-height: 1;
     white-space: nowrap;
@@ -544,20 +539,27 @@
     background-color: color-mix(in oklab, var(--ok-soft) 65%, transparent);
     color: var(--ok);
   }
+  .off-bar.is-can.is-preferred,
+  .off-swatch.is-can.is-preferred {
+    border-style: dashed;
+    border-color: color-mix(in oklab, var(--highlight) 70%, var(--ink));
+    background-color: color-mix(
+      in oklab,
+      var(--highlight-soft) 75%,
+      transparent
+    );
+    color: var(--highlight-ink);
+  }
   .off-bar.is-off {
     justify-content: flex-start;
     padding-left: 5px;
   }
-  /* Its word stays clear of the shift under it. */
-  .off-bar.is-off:has(+ .off-shifts) {
-    align-items: flex-start;
-    padding-top: 1px;
-  }
-  /* Only part of the day. */
+  /* Only part of the day: keep >= 18px legible height. */
   .off-bar.is-part {
-    height: calc(((100% - 8px) / var(--lanes)) * 0.62);
+    height: max(18px, calc(((100% - 12px) / var(--lanes)) * 0.72));
+    min-height: 18px;
     border-radius: 4px;
-    font-size: 12.5px;
+    font-size: 11px;
   }
 
   /* A bar too narrow for its word shows a mark. */
@@ -646,6 +648,21 @@
     font-size: 13px;
     line-height: 1.2;
   }
+  .off-count.is-warn:not([aria-pressed="true"]) {
+    box-shadow: inset 0 3px 0 var(--warn);
+  }
+  .off-count.is-danger:not([aria-pressed="true"]) {
+    box-shadow: inset 0 3px 0 var(--danger);
+    color: var(--danger);
+  }
+  .off-count.is-warn:not([aria-pressed="true"]) .off-stack > i:not(.is-asked) {
+    background: var(--warn);
+  }
+  .off-count.is-danger:not([aria-pressed="true"])
+    .off-stack
+    > i:not(.is-asked) {
+    background: var(--danger);
+  }
   .off-count:hover {
     background: var(--cell-hover);
   }
@@ -732,6 +749,14 @@
   .off-day-card-body b {
     color: var(--ink);
   }
+  .off-day-links a {
+    color: inherit;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .off-day-links a:hover {
+    color: var(--ink);
+  }
   .off-hint {
     margin: 0;
     min-height: 1.35em;
@@ -769,26 +794,14 @@
     position: relative;
     margin-left: auto;
   }
-  .off-keys summary {
-    padding: 2px 4px;
-    border-radius: 4px;
-    cursor: pointer;
-  }
-  .off-keys p {
-    position: absolute;
-    right: 0;
-    bottom: calc(100% + 6px);
-    z-index: 5;
+  .off-keys-popover {
     width: 330px;
-    margin: 0;
     padding: 12px 14px;
-    border: 1px solid var(--rule-strong);
-    border-radius: 8px;
-    background: var(--raised);
-    color: var(--ink);
-    font-size: 14px;
+    font-size: 13.5px;
     line-height: 1.45;
-    box-shadow: var(--overlay-shadow);
+  }
+  .off-keys-popover p {
+    margin: 0;
   }
 
   /* ---------- Requests ---------- */
@@ -894,12 +907,12 @@
 
   .off-answer {
     position: fixed;
-    right: 0;
+    right: 16px;
     bottom: calc(var(--rail-bottom, 30px) + 12px);
-    left: 0;
+    left: calc(var(--rail-w, 0px) + 16px);
     z-index: 38;
     margin-inline: auto;
-    max-width: min(900px, calc(100vw - 32px));
+    max-width: min(900px, calc(100vw - var(--rail-w, 0px) - 32px));
   }
   .off-answer > span {
     min-width: 0;
@@ -935,10 +948,33 @@
   }
   .off-chooser-foot {
     display: flex;
-    justify-content: flex-end;
+    justify-content: flex-start;
     margin-top: 8px;
     padding-top: 8px;
     border-top: 1px solid var(--rule-alpha);
+  }
+  .off-chooser-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--ink-2);
+    cursor: pointer;
+  }
+  .off-chooser-groups {
+    display: grid;
+    gap: 8px;
+  }
+  .off-chooser-group {
+    display: grid;
+    gap: 4px;
+  }
+  .off-chooser-group-label {
+    color: var(--ink-3);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
   }
   .off-chooser > header {
     display: flex;
@@ -1094,7 +1130,7 @@
 /* 14 people still fit in the window's first size, 1180 by 800. */
 @media (min-width: 1081px) and (min-height: 680px) and (max-height: 859px) {
   .off-table tbody th a {
-    min-height: max(26px, calc(var(--lanes) * 17px + 6px));
+    min-height: max(32px, calc(var(--lanes) * 22px + 10px));
   }
   .off-table .off-away-row > * {
     height: 43px;

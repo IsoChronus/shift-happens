@@ -34,10 +34,35 @@
     height: 100%;
     min-height: 0;
   }
+  .people-shell {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+  }
+  .people-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+    padding: 10px 18px;
+    border-bottom: 1px solid var(--rule);
+    background: var(--board);
+  }
+  .people-empty-full {
+    flex: 1;
+    display: grid;
+    align-content: center;
+    gap: 14px;
+    max-width: 560px;
+    margin: 0 auto;
+    padding: 32px 24px;
+  }
   .people-panes {
     display: grid;
-    grid-template-columns: minmax(400px, 470px) minmax(0, 1fr);
-    height: 100%;
+    grid-template-columns: minmax(360px, 440px) minmax(0, 1fr);
+    flex: 1;
+    min-height: 0;
   }
   .people-pane {
     display: flex;
@@ -51,17 +76,11 @@
   .people-pane > * {
     margin-inline: 14px;
   }
-  .people-top,
-  .people-head,
   .people-controls {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 6px 8px;
-  }
-  .people-top .btn {
-    padding-inline: 8px;
-    font-size: 12.5px;
   }
   .people-controls .people-search {
     flex: 1 1 130px;
@@ -74,6 +93,11 @@
   .people-controls .btn {
     min-height: 32px;
   }
+  .people-active-chips .pill {
+    min-height: 24px;
+    padding: 1px 8px;
+    font-size: 11.5px;
+  }
   .people-meta-row {
     display: flex;
     flex-wrap: wrap;
@@ -81,21 +105,9 @@
     justify-content: space-between;
     gap: 6px 10px;
   }
-  .people-group-pills .pill {
-    min-height: 24px;
-    padding: 1px 8px;
-    font-size: 11.5px;
-  }
   .people-meta-row .people-count {
     min-height: 0;
     font-size: 12px;
-  }
-  .people-head h1 {
-    margin: 0 6px 0 0;
-    font-family: var(--font-display);
-    font-size: 26px;
-    font-weight: 700;
-    line-height: 1.15;
   }
   .people-search {
     position: relative;
@@ -116,12 +128,6 @@
     min-height: 36px;
     padding-left: 34px;
   }
-  .people-head .btn.is-on,
-  .people-matrix .btn.is-on,
-  .off-tools .btn.is-on {
-    border-color: var(--ink-2);
-    background: var(--highlight-soft);
-  }
   .people-count {
     display: flex;
     flex-wrap: wrap;
@@ -131,12 +137,11 @@
     color: var(--ink-2);
     font-size: 13px;
   }
-  .people-quick-bar {
+  .people-filter-foot {
     display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px 10px;
+    justify-content: flex-end;
+    padding-top: 8px;
+    border-top: 1px solid var(--rule-alpha);
   }
   .people-sort {
     display: inline-flex;
@@ -148,7 +153,7 @@
   }
   .people-sort select {
     min-height: 28px;
-    padding: 2px 8px;
+    padding: 2px 28px 2px 8px;
     font-size: 12.5px;
   }
   .people-none {
@@ -185,7 +190,7 @@
   .people-columns,
   .people-row {
     display: grid;
-    grid-template-columns: minmax(130px, 1fr) 104px 92px;
+    grid-template-columns: minmax(130px, 1fr) 96px minmax(76px, auto);
     gap: 8px;
     align-items: center;
     padding-inline: 14px;
@@ -258,7 +263,14 @@
   }
   .people-can {
     display: flex;
+    align-items: center;
     gap: 3px;
+  }
+  .people-can-none {
+    color: var(--ink-3);
+    font-size: 15px;
+    font-weight: 700;
+    padding-inline: 4px;
   }
   .people-can i {
     display: inline-grid;
@@ -331,12 +343,31 @@
   }
   .person-head h2 {
     min-width: 0;
-    font-size: 30px;
+    font-size: 28px;
     font-weight: 700;
-    line-height: 1.12;
+    line-height: 1.15;
+    overflow-wrap: anywhere;
   }
-  .person-head > .push {
-    margin-left: auto;
+  .person-summary-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 12px;
+    margin-top: -8px;
+    color: var(--ink-2);
+    font-size: 13.5px;
+  }
+  .person-summary-line .is-short {
+    color: var(--warn);
+    font-weight: 700;
+  }
+  .person-sheet-tabs {
+    justify-self: start;
+  }
+  .person-tab-panel {
+    display: grid;
+    gap: 14px;
+    min-width: 0;
   }
   .person-back {
     display: none;
@@ -471,79 +502,6 @@
     background-color: var(--cell);
   }
 
-  /* The same week with buttons, to block and open its parts. */
-  .person-parts-card {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 8px;
-    margin-bottom: 12px;
-  }
-  .person-parts-card .notice {
-    margin: 0;
-  }
-  .person-parts-top {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 4px 12px;
-  }
-  .person-parts-top .fine-print {
-    margin-left: 8px;
-  }
-  /* The padding leaves room for focus rings, and the position keeps the
-   * hidden labels from widening the page. */
-  .person-parts {
-    position: relative;
-    display: grid;
-    grid-template-columns: minmax(70px, 88px) repeat(7, minmax(56px, 1fr));
-    gap: 4px;
-    padding: 4px;
-    overflow-x: auto;
-  }
-  .person-parts-head,
-  .person-parts-cell {
-    min-height: 34px;
-    padding: 4px;
-    border: 1px solid transparent;
-    border-radius: 6px;
-    color: var(--ink);
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-  button.person-parts-head {
-    background: var(--board);
-    border-color: var(--rule);
-  }
-  .person-parts-head small {
-    display: block;
-    color: var(--ink-2);
-    font-size: 11.5px;
-    font-weight: 500;
-    white-space: nowrap;
-  }
-  .person-parts-cell {
-    border-color: var(--cell-line);
-    background-color: var(--cell);
-    color: var(--ink-2);
-  }
-  .person-parts-cell.is-blocked {
-    border-color: var(--rule-strong);
-    color: var(--ink);
-    font-weight: 700;
-  }
-  .person-parts-cell.is-partial {
-    border-color: var(--rule-strong);
-    color: var(--ink);
-  }
-  .person-parts button:hover:not([aria-disabled="true"], :disabled) {
-    border-color: var(--ink);
-  }
-  .person-parts button:is([aria-disabled="true"], :disabled) {
-    cursor: default;
-  }
-
   .person-week-hdr-btn {
     width: 100%;
     padding: 3px 4px;
@@ -591,18 +549,6 @@
     flex-basis: 100%;
     margin: 0;
   }
-  /* Keep SetScheduleSection's DirtyBar docked cleanly inside the person sheet
-     rather than floating over the left staff pane split line. */
-  .person-panel .dirty-bar {
-    position: sticky;
-    bottom: 0;
-    left: auto;
-    right: auto;
-    transform: none;
-    width: 100%;
-    max-width: none;
-    margin: 0;
-  }
   /* ---------- Facts ---------- */
   .person-facts {
     display: grid;
@@ -617,8 +563,8 @@
   }
   .person-fact dt {
     color: var(--ink-2);
-    font-size: 14.5px;
-    font-weight: 400;
+    font-size: 13.5px;
+    font-weight: 500;
   }
   .person-fact dd {
     display: flex;
@@ -626,7 +572,7 @@
     align-items: baseline;
     min-width: 0;
     margin: 0;
-    font-size: 16px;
+    font-size: 14px;
   }
   .person-fact-text {
     flex: 1;
@@ -796,18 +742,21 @@
   }
   .person-day {
     position: relative;
-    display: grid;
-    place-items: end center;
-    height: 44px;
-    padding: 0 1px 4px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    align-items: stretch;
+    min-height: 48px;
+    padding: 3px 4px 4px;
     border: 1px solid var(--cell-line);
     border-radius: 5px;
     background-color: var(--cell);
     color: var(--ink-2);
-    font-size: 14px;
-    line-height: 1.1;
+    font-size: 13px;
+    line-height: 1.15;
     text-align: center;
     text-decoration: none;
+    overflow: hidden;
   }
   .person-day.is-worked {
     border-color: var(--tod-line);
@@ -817,17 +766,57 @@
   .person-day.is-worked:hover {
     box-shadow: 0 0 0 2px var(--highlight);
   }
+  .person-day.is-away-conflict {
+    box-shadow: inset 0 0 0 2px var(--warn);
+  }
+  .person-day.is-partial-off {
+    background: linear-gradient(
+      to top,
+      color-mix(in oklab, var(--warn-soft) 70%, var(--cell)) 0 38%,
+      var(--cell) 38% 100%
+    );
+  }
+  .person-day-partial-dot {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--warn);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .person-day-multi {
+    display: grid;
+    gap: 2px;
+    margin-top: 2px;
+  }
+  .person-day-chip {
+    display: block;
+    padding: 1px 3px;
+    border: 1px solid var(--tod-line);
+    border-radius: 3px;
+    background: var(--tod);
+    color: var(--tod-ink);
+    font-size: 11px;
+    font-weight: 700;
+    text-decoration: none;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .person-day-chip:hover {
+    box-shadow: 0 0 0 1px var(--highlight);
+  }
   .person-day b {
     max-width: 100%;
     overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
   }
   .person-day-number {
-    position: absolute;
-    top: 2px;
-    left: 4px;
-    font-size: 12px;
+    align-self: flex-start;
+    font-size: 11.5px;
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
   .person-day-number.is-month-start {
     font-size: 10.5px;
@@ -853,8 +842,9 @@
   }
   .roster-inline-fix-meta select {
     flex: 1 1 84px;
+    min-width: 96px;
     min-height: 28px;
-    padding: 2px 6px;
+    padding: 2px 28px 2px 6px;
     font-size: 12.5px;
   }
   .roster-review-match {
@@ -868,11 +858,11 @@
   /* ---------- Smaller windows ---------- */
   @container people (width < 1180px) {
     .people-panes {
-      grid-template-columns: minmax(360px, 40%) minmax(0, 1fr);
+      grid-template-columns: minmax(340px, 38%) minmax(0, 1fr);
     }
     .people-columns,
     .people-row {
-      grid-template-columns: minmax(0, 1fr) 116px 96px;
+      grid-template-columns: minmax(110px, 1fr) 92px minmax(72px, auto);
       gap: 6px;
       padding-inline: 12px;
     }
@@ -892,7 +882,7 @@
     }
     .people-columns,
     .people-row {
-      grid-template-columns: minmax(0, 1fr) 124px 116px;
+      grid-template-columns: minmax(120px, 1fr) 96px minmax(76px, auto);
     }
     .people-panes:not(.has-person) > .people-sheet,
     .people-panes.has-person > .people-pane {
@@ -917,12 +907,6 @@
     .person-fact {
       grid-template-columns: 92px minmax(0, 1fr);
       gap: 10px;
-    }
-  }
-
-  @media print {
-    .person-parts {
-      overflow: visible;
     }
   }
 

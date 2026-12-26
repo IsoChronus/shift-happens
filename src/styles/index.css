@@ -1,8 +1,10 @@
-@import "tailwindcss";
+@layer base, components, screens, focus;
+
 @import "./tokens.css";
 @import "./time-of-day.css";
 @import "./base.css";
 @import "./components.css";
+@import "./overlays.css";
 @import "./shell.css";
 @import "./kit.css";
 @import "./screens/first-launch.css";
@@ -25,7 +27,6 @@
 @import "./screens/roster-review.css";
 @import "./screens/plan-review.css";
 @import "./screens/schedule-import.css";
-@import "./upgrades.css";
 @import "./screens/board-new.css";
 @import "./screens/gap-view.css";
 @import "./screens/stamps.css";

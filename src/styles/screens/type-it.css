@@ -1,4 +1,4 @@
-/* "Type the change": floating bottom-center omni-composer with zero board layout shift. */
+/* "Type the change": compact bottom-center omni-composer with solid surface. */
 @layer components {
   .ws-tool-bar:has(> .type-it) {
     height: 0;
@@ -6,23 +6,20 @@
     padding: 0;
     overflow: visible;
   }
-  /* Spotlight Glass Command Dock */
   .type-it {
     --line: var(--rule-strong);
-    anchor-name: --ws-type-it;
     position: fixed;
-    bottom: calc(var(--rail-bottom, 30px) + 12px);
+    bottom: 16px;
     left: var(--pane-center, 50%);
     z-index: 42;
     transform: translateX(-50%);
-    width: min(860px, calc(100vw - var(--rail-w, 76px) - 32px));
+    width: min(820px, calc(100vw - var(--rail-w, 72px) - 32px));
     display: grid;
-    gap: 10px;
-    padding: 12px 14px;
+    gap: 8px;
+    padding: 10px 12px;
     border: 1px solid var(--rule-strong);
-    border-radius: 14px;
-    background: color-mix(in oklab, var(--board) 95%, transparent);
-    backdrop-filter: blur(12px);
+    border-radius: 12px;
+    background: var(--board);
     box-shadow: var(--overlay-shadow);
     color: var(--ink);
   }
@@ -30,18 +27,18 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px 18px;
+    gap: 8px 14px;
   }
 
   /* The field */
   .type-it-find {
     position: relative;
     display: flex;
-    flex: 0 1 420px;
-    min-width: min(300px, 100%);
-    height: 50px;
-    border: 2px solid var(--accent);
-    border-radius: 9px;
+    flex: 0 1 380px;
+    min-width: min(260px, 100%);
+    height: 40px;
+    border: 1.5px solid var(--accent);
+    border-radius: 8px;
     background: var(--cell);
   }
   .type-it-find:focus-within {
@@ -52,28 +49,28 @@
     display: flex;
     flex: 1;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
     min-width: 0;
-    padding-left: 14px;
+    padding-left: 11px;
     color: var(--ink-2);
     cursor: text;
   }
   .type-it-field .icon {
     flex: none;
-    width: 20px;
-    height: 20px;
+    width: 17px;
+    height: 17px;
   }
   .type-it-field input {
     flex: 1;
     min-width: 0;
-    height: 44px;
+    height: 34px;
     padding: 0;
     border: 0;
     outline: 0;
     background: none;
     box-shadow: none;
     color: var(--ink);
-    font: 600 19px var(--font-sans);
+    font: 500 14.5px var(--font-sans);
   }
   .type-it-field input::placeholder {
     color: var(--ink-3);
@@ -82,12 +79,12 @@
   }
   .type-it-more {
     flex: none;
-    width: 38px;
+    width: 34px;
     border: 0;
-    border-radius: 7px;
+    border-radius: 6px;
     background: none;
     color: var(--ink-2);
-    font-size: 15px;
+    font-size: 14px;
     cursor: pointer;
   }
   .type-it-more:hover,
@@ -97,7 +94,7 @@
   }
   .type-it-more:focus-visible {
     outline: 2px solid var(--focus);
-    outline-offset: -4px;
+    outline-offset: -3px;
   }
 
   /* Pages and actions open upward from the floating composer */
@@ -107,7 +104,7 @@
     top: auto;
     left: -2px;
     z-index: 45;
-    width: min(520px, 100vw - 40px);
+    width: min(500px, 100vw - 40px);
     overflow: hidden;
     border: 1px solid var(--rule-strong);
     border-radius: 9px;
@@ -116,32 +113,44 @@
     box-shadow: var(--overlay-shadow);
   }
   .type-it-pages .cmdk-list {
-    max-height: min(360px, 100vh - 260px);
+    max-height: min(340px, 100dvh - 240px);
   }
   .type-it-pages > p {
     margin: 0;
-    padding: 6px 16px 10px;
+    padding: 6px 14px 10px;
     color: var(--ink-2);
     font-size: 12.5px;
+  }
+  .cmdk-swatches {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex: none;
+  }
+  .cmdk-swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 999px;
+    border: 1px solid var(--rule-strong);
   }
 
   /* What was understood, and what it does */
   .type-it-result {
-    flex: 1 1 300px;
+    flex: 1 1 260px;
     min-width: 0;
   }
   .type-it-chips {
     display: flex;
     flex-wrap: wrap;
     gap: 4px 6px;
-    margin: 0 0 3px;
+    margin: 0 0 2px;
   }
   .type-it-chips b {
-    padding: 2px 10px;
+    padding: 1px 8px;
     border-radius: 5px;
     background: var(--cell);
     box-shadow: inset 0 0 0 1px var(--line);
-    font-size: 14px;
+    font-size: 12.5px;
     font-variant-numeric: tabular-nums;
   }
   .type-it-chips b.chip-who {
@@ -159,17 +168,17 @@
     box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--ok) 45%, var(--rule));
   }
   .type-it-stage-btn {
-    min-height: 46px;
-    padding: 0 12px !important;
-    font-size: 13.5px !important;
+    min-height: 36px;
+    padding: 0 10px;
+    font-size: 13px;
   }
   .type-it-staged {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px 12px;
-    padding: 8px 10px;
+    gap: 6px 10px;
+    padding: 6px 8px;
     border: 1px solid var(--rule-alpha);
     border-radius: 8px;
     background: var(--cell);
@@ -182,22 +191,43 @@
     min-width: 0;
   }
   .type-it-staged-label {
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 700;
     color: var(--ink-2);
   }
   .type-it-staged-pill {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 4px;
     padding: 2px 8px;
     border: 1px solid var(--rule-strong);
     border-radius: 999px;
     background: var(--board-2);
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 600;
   }
-  .type-it-staged-pill button {
+  .type-it-staged-pill.is-applying {
+    border-color: var(--accent);
+    background: var(--highlight-soft);
+  }
+  .type-it-staged-pill.is-paused {
+    border-color: var(--danger);
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+  .type-it-staged-pill-edit {
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    padding: 0;
+    cursor: pointer;
+    text-align: left;
+  }
+  .type-it-staged-pill-edit:hover {
+    text-decoration: underline;
+  }
+  .type-it-staged-pill-remove {
     border: 0;
     background: transparent;
     color: var(--ink-3);
@@ -206,13 +236,13 @@
     padding: 0 2px;
     cursor: pointer;
   }
-  .type-it-staged-pill button:hover {
+  .type-it-staged-pill-remove:hover {
     color: var(--danger);
   }
   .type-it-text {
     margin: 0;
-    font-size: 14.5px;
-    line-height: 20px;
+    font-size: 13.5px;
+    line-height: 19px;
     font-variant-numeric: tabular-nums;
     overflow-wrap: anywhere;
     color: var(--ink-2);
@@ -231,19 +261,19 @@
   }
   .type-it-main > .btn {
     flex: none;
-    min-height: 46px;
-    padding: 0 16px;
-    font-size: 15px;
+    min-height: 36px;
+    padding: 0 13px;
+    font-size: 13.5px;
   }
   .type-it-main kbd {
-    margin-left: 8px;
-    padding: 1px 7px;
-    border: 1px solid color-mix(in srgb, currentcolor 50%, transparent);
+    margin-left: 6px;
+    padding: 1px 6px;
+    border: 1px solid color-mix(in srgb, currentcolor 45%, transparent);
     border-radius: 4px;
     background: none;
     box-shadow: none;
     color: inherit;
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 600;
   }
 
@@ -252,25 +282,25 @@
     display: flex;
     align-items: flex-start;
     gap: 6px;
-    min-height: 28px;
+    min-height: 26px;
     color: var(--ink-2);
-    font-size: 13.5px;
+    font-size: 13px;
   }
   .type-it-try > span {
     margin: 0 4px 0 2px;
-    line-height: 28px;
+    line-height: 26px;
     white-space: nowrap;
   }
   .type-it-try [role="listbox"] {
     display: flex;
     flex: 1;
     flex-wrap: wrap;
-    gap: 6px;
+    gap: 5px;
     min-width: 0;
   }
   .type-it-try [role="option"] {
-    min-height: 28px;
-    padding: 3px 11px;
+    min-height: 26px;
+    padding: 2px 10px;
     border: 1px solid var(--line);
     border-radius: 6px;
     background: var(--cell);
@@ -298,38 +328,34 @@
   @media (max-height: 620px) {
     .type-it {
       gap: 6px;
-      padding: 8px;
+      padding: 8px 10px;
     }
     .type-it-find {
-      height: 40px;
+      height: 36px;
     }
     .type-it-field input {
-      height: 34px;
-      font-size: 16px;
+      height: 30px;
+      font-size: 14px;
     }
     .type-it-main > .btn {
-      min-height: 38px;
+      min-height: 34px;
     }
     .type-it-chips b {
       padding-block: 0;
-      font-size: 13.5px;
+      font-size: 12px;
     }
     .type-it-text {
-      font-size: 14px;
-      line-height: 18px;
+      font-size: 13px;
+      line-height: 17px;
     }
   }
 
-  /* Keep result bar cleanly above the floating composer regardless of staged queue height. */
+  /* Keep the result bar clear of the bottom composer without anchor fragility. */
   .ws-result-bar:has(+ .ws-tool-bar > .type-it) {
     top: auto;
-    bottom: max(
-      186px,
-      calc(
-        anchor(--ws-type-it bottom, 42px) +
-          anchor-size(--ws-type-it height, 134px) + 12px
-      )
-    );
-    position-try-fallbacks: none;
+    bottom: 176px;
+  }
+  .ws-result-bar:has(+ .ws-tool-bar > .type-it .type-it-staged) {
+    bottom: 224px;
   }
 }

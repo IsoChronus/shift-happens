@@ -58,7 +58,11 @@
   .yr-row,
   .yr-foot {
     display: grid;
-    grid-template-columns: 204px minmax(0, 1fr) 360px;
+    grid-template-columns: clamp(170px, 18%, 210px) minmax(0, 1fr) clamp(
+        220px,
+        24%,
+        280px
+      );
   }
   .yr-head > .yr-track,
   .yr-foot > .yr-track {
@@ -86,6 +90,11 @@
     padding-left: 6px;
     white-space: nowrap;
   }
+  .yr-head span.is-right {
+    padding-left: 0;
+    padding-right: 6px;
+    transform: translateX(-100%);
+  }
   .yr-rows {
     display: flex;
     flex: 1;
@@ -95,19 +104,21 @@
     list-style: none;
   }
   .yr-row {
-    flex: 1 0 auto;
+    flex: 0 0 auto;
     align-items: center;
-    min-height: 78px;
-    max-height: 104px;
+    min-height: 62px;
     border-top: 1px solid var(--rule);
+    transition: background-color var(--dur-fast) ease;
   }
-  .yr-row:has(> .yr-name > small ~ small ~ small) {
-    max-height: none;
+  .yr-row:hover {
+    background: color-mix(in oklab, var(--well) 60%, transparent);
   }
   .yr-row.is-next {
-    margin: 0 -10px;
-    padding: 0 10px;
     background: var(--highlight-soft);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  .yr-row.is-next .yr-name {
+    padding-left: 10px;
   }
   .yr-row > .yr-track {
     align-self: stretch;
@@ -121,6 +132,7 @@
     font-size: 18px;
     font-weight: 700;
     line-height: 1.3;
+    text-wrap: balance;
   }
   .yr-name > a {
     display: flex;
@@ -172,10 +184,22 @@
     position: absolute;
     top: 50%;
     z-index: 1;
-    height: 46px;
+    height: 38px;
     overflow: hidden;
     border-radius: 7px;
     transform: translateY(-50%);
+    transition:
+      filter var(--dur-fast) ease,
+      box-shadow var(--dur-fast) ease,
+      border-color var(--dur-fast) ease;
+  }
+  .yr-bar:hover {
+    filter: brightness(1.06);
+    box-shadow: 0 0 0 2px var(--accent);
+  }
+  .yr-bar.is-open:hover {
+    border-color: var(--accent);
+    background: var(--info-soft);
   }
   .yr-bar.is-draft,
   .yr-bar.is-final {
@@ -212,16 +236,18 @@
       transparent 3px 7px
     );
     transform: translateY(-50%);
+    pointer-events: none;
   }
   .yr-mark {
     position: absolute;
     top: 50%;
     z-index: 2;
-    width: 17px;
-    height: 17px;
+    width: 15px;
+    height: 15px;
     border-radius: 3px;
     background: var(--accent);
     transform: translate(-50%, -50%) rotate(45deg);
+    pointer-events: none;
   }
   .yr-mark.is-late {
     background: var(--well);
@@ -233,21 +259,40 @@
   }
   .yr-star {
     position: absolute;
-    top: 0;
+    top: 2px;
     z-index: 4;
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    padding: 0 2px;
+    border-radius: 4px;
     color: var(--ink);
-    font-size: 15px;
+    font-size: 13px;
     font-style: normal;
-    line-height: 1;
+    line-height: 1.1;
     transform: translateX(-50%);
   }
+  .yr-star.is-cluster {
+    padding: 1px 4px;
+    background: var(--board-2);
+    border: 1px solid var(--rule-strong);
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .yr-star.is-right {
+    transform: translateX(-100%);
+  }
+  .yr-star:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
+  }
   .yr-row .yr-star {
-    top: calc(50% - 41px);
+    top: 2px;
   }
   .yr-head .yr-star {
     top: auto;
-    bottom: 0;
-    font-size: 12px;
+    bottom: 2px;
+    font-size: 11px;
   }
   .yr-do {
     display: grid;
@@ -317,10 +362,10 @@
   .yr-legend {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px 22px;
-    margin: 10px 0 0 204px;
+    gap: 8px 20px;
+    margin: 10px 0 0 clamp(170px, 18%, 210px);
     color: var(--ink-2);
-    font-size: 13.5px;
+    font-size: 13px;
   }
   .yr-legend > span {
     display: flex;
@@ -488,8 +533,14 @@
     .yr-bar.is-draft {
       border: 1px solid CanvasText;
     }
-    .yr-bar.is-final {
+    .yr-bar.is-final.is-pub {
       border: 3px solid CanvasText;
+    }
+    .yr-bar.is-final.is-unpub {
+      border: 3px double CanvasText;
+    }
+    .yr-bar.is-open {
+      border: 1.5px dashed CanvasText;
     }
     .yr-bar > i,
     .yr-now,

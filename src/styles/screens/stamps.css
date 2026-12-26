@@ -7,9 +7,10 @@
   }
   .stamp-tray-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
-    flex: none;
+    max-width: 100%;
   }
   .stamp-band-filter button {
     min-height: 24px;
@@ -50,17 +51,16 @@
   }
   .stamp-list {
     display: flex;
-    flex: 0 1 auto;
-    flex-wrap: wrap;
-    gap: 6px 8px;
+    flex: 1 1 260px;
+    flex-wrap: nowrap;
+    gap: 6px;
     min-width: 0;
-    /* Stays beside "Fill" */
-    max-width: calc(100% - 40px);
-    /* Two lines. The focus outline needs the space around them. */
-    max-height: 80px;
-    margin: -4px;
-    padding: 4px;
-    overflow-y: auto;
+    max-width: 100%;
+    max-height: 42px;
+    margin: -3px;
+    padding: 3px;
+    overflow-x: auto;
+    overflow-y: hidden;
     scroll-padding: 4px;
   }
   .stamp {
@@ -133,13 +133,6 @@
     .stamp-list {
       max-height: 40px;
     }
-  }
-
-  /* Over the board's last line, so that it hides nobody who is lit. */
-  .ws-result-bar:has(+ .ws-tool-bar > .stamp-bar) {
-    top: auto;
-    bottom: calc(var(--rail-bottom, 30px) + 12px);
-    position-try-fallbacks: none;
   }
 
   /* The marks */

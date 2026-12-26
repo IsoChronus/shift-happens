@@ -6,8 +6,8 @@
     margin: auto;
     padding: 0;
     overflow: hidden;
-    border: 1px solid var(--rule-alpha);
-    border-radius: 12px;
+    border: 1px solid var(--rule-strong);
+    border-radius: var(--radius-xl);
     background: var(--board);
     box-shadow: var(--overlay-shadow);
   }
@@ -86,16 +86,17 @@
   .help-search-clear {
     position: absolute;
     top: 50%;
-    right: 4px;
+    right: 3px;
     transform: translateY(-50%);
-    min-width: 24px;
-    min-height: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: var(--ctrl-sm);
+    min-height: var(--ctrl-sm);
     border: 0;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     background: transparent;
     color: var(--ink-2);
-    font-size: 16px;
-    line-height: 1;
     cursor: pointer;
   }
   .help-search-clear:hover {
@@ -128,7 +129,7 @@
   }
   .help-nav-item[aria-current="true"] {
     background: var(--board);
-    box-shadow: inset 3px 0 0 var(--highlight);
+    box-shadow: inset 3px 0 0 var(--highlight-border);
     color: var(--ink);
     font-weight: 600;
   }
@@ -136,6 +137,7 @@
     padding: 20px 28px 28px;
     overflow-y: auto;
     overscroll-behavior-x: none;
+    scrollbar-gutter: stable;
   }
   .help-section h3 {
     margin-bottom: 10px;
@@ -224,6 +226,12 @@
   .help-quick-reference {
     display: none;
   }
+  .help-qr-cols {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    align-items: start;
+  }
   /* Visual Legend Specimen Grid & Collapsible Task Accordions */
   .help-legend-grid {
     display: grid;
@@ -268,7 +276,7 @@
     box-shadow: 0 0 0 1px var(--highlight);
   }
   .help-accordion > summary {
-    display: block;
+    display: list-item;
     width: 100%;
     padding: 10px 13px;
     margin: 0;
