@@ -1,7 +1,6 @@
 import {
   Fragment,
   memo,
-  useCallback,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -13,8 +12,15 @@ import {
   type RefObject,
 } from "react";
 import { Link } from "react-router";
-import { dateSpanLabel, isOpen } from "../lib/board";
-import { shortWeekdays } from "../lib/calendar";
+import { MoreHorizontalIcon } from "../components/icons";
+import { useColumnHover } from "../hooks/useColumnHover";
+import {
+  compactBoardLabels,
+  dateSpanLabel,
+  isOpen,
+  positionTitle,
+} from "../lib/board";
+import { rangeWithYear, shortWeekdays } from "../lib/calendar";
 import type { StaffCircadianProfile } from "../lib/circadian";
 import { hoursText } from "../lib/duration";
 import type { Employee, TimeOfDay } from "../lib/employees";
@@ -22,9 +28,10 @@ import { useLighterLoadIds } from "../lib/lighterLoad";
 import { displayFriendlyDate } from "../lib/localDate";
 import type { PeriodWeeks } from "../lib/periods";
 import { scheduleHref, type Assignment, type Schedule } from "../lib/schedules";
-import type {
-  FatigueHighlight,
-  StaffWindowMetrics,
+import {
+  nightsAndWeekends,
+  type FatigueHighlight,
+  type StaffWindowMetrics,
 } from "../lib/schedulingPolicy";
 import { plural } from "../lib/text";
 import { TIMES_OF_DAY, timeOfDayClass, timeOfDayTitle } from "../lib/timeOfDay";
@@ -36,7 +43,7 @@ import {
   type BoardFocus,
   type BoardTone,
 } from "./boardFocus";
-import { nightsAndWeekends, staffHoursLine, staffKindLine } from "./boardStaff";
+import { staffHoursLine, staffKindLine } from "./boardStaff";
 import type { NeighborSide } from "./boardWeeks";
 import { Magnet } from "./Magnet";
 import type { CellGhost } from "./useAvailabilityOverlay";
@@ -109,6 +116,7 @@ interface Shared {
   readonly focusedWeekIdx: number;
   readonly bulletScale: number;
   readonly horizon: BoardHorizon;
+  readonly compactLabel: ReturnType<typeof compactBoardLabels> | undefined;
   readonly view: BoardView;
   readonly markedDate: string | undefined;
   readonly focus: RowFocus;
@@ -118,7 +126,7 @@ interface Shared {
   readonly circadian: ReadonlyMap<string, StaffCircadianProfile> | null;
   readonly lighterIds: ReadonlySet<string>;
   readonly openCollapsed: boolean;
-  readonly onToggleOpenCollapsed: () => void;
+  readonly onToggleOpenCollapsed: (() => void) | undefined;
   readonly ghosts: ReadonlyMap<string, CellGhost>;
   readonly showAvailable: boolean;
   readonly dragging: Assignment | null;
@@ -303,28 +311,22 @@ const WeekRow = memo(function WeekRow({
   const circadianProfile = person ? shared.circadian?.get(row.key) : undefined;
   const isLighterLoad = person && shared.lighterIds.has(row.key);
   const shownMetrics = projected ?? metrics;
-  const targetMin =
-    shownMetrics?.targetMinutes ??
-    (employee?.minimum_paid_minutes
-      ? employee.minimum_period === "two_week"
-        ? Math.round((employee.minimum_paid_minutes / 2) * weeks)
-        : employee.minimum_paid_minutes * weeks
-      : null);
+  const targetMin = shownMetrics?.targetMinutes ?? null;
   const bulletScale = shared.bulletScale;
   const bulletFillPct = shownMetrics
     ? Math.min(100, (shownMetrics.visiblePaidMinutes / bulletScale) * 100)
     : 0;
   const bulletTargetPct =
     targetMin !== null ? Math.min(96, (targetMin / bulletScale) * 100) : null;
-  const hasOvertime = Boolean(shownMetrics && shownMetrics.overtimeMinutes > 0);
-  const hasTimeOff =
-    person &&
-    days.some(
-      (day) =>
-        day.inRange &&
-        ghosts.get(boardCellKey(row.key, day.date))?.kind === "pto-approved",
-    );
-  const line = staffHoursLine(employee, metrics, projected, hasTimeOff);
+  const hasOvertime = Boolean(
+    (shownMetrics && shownMetrics.overtimeMinutes > 0) ||
+    (projected &&
+      metrics &&
+      projected.workweekOvertimeMinutes > metrics.workweekOvertimeMinutes),
+  );
+  const line = staffHoursLine(employee, metrics, projected);
+  const hoursTitle =
+    line.detail ?? (line.alert ? `${line.text} · ${line.alert}` : line.text);
   const names = row.copyNames && [...row.copyNames].join(" / ");
   // Where the full name starts in "Alex M. · Alex Moore", which tells two
   // people called "Alex M." apart.
@@ -354,10 +356,13 @@ const WeekRow = memo(function WeekRow({
           data-board-key="open-toggle"
           tabIndex={-1}
           aria-expanded={!shared.openCollapsed}
+          disabled={!shared.onToggleOpenCollapsed}
           title={
-            shared.openCollapsed
-              ? "Expand pinned open shifts row"
-              : "Collapse pinned open shifts row"
+            !shared.onToggleOpenCollapsed
+              ? "Previewing moves to open shifts"
+              : shared.openCollapsed
+                ? "Expand pinned open shifts row"
+                : "Collapse pinned open shifts row"
           }
           onClick={shared.onToggleOpenCollapsed}
         >
@@ -365,15 +370,23 @@ const WeekRow = memo(function WeekRow({
         </button>
         <b>Open shifts</b>
         {openInWindow !== null && (
-          <span className={`sb-open-count${openInWindow ? "" : " is-none"}`}>
+          <span
+            className={`sb-open-count${openInWindow ? "" : " is-none"}`}
+            title="Open shifts in the visible days of this schedule"
+          >
             {openInWindow}
-            <span className="visually-hidden"> in view</span>
+            <span className="visually-hidden">
+              {" "}
+              in the visible days of this schedule
+            </span>
           </span>
         )}
         {shared.onToggleStamps && (
           <button
             type="button"
             className="sb-stamp"
+            data-board-key="open-stamp"
+            tabIndex={-1}
             aria-label="Stamp open shifts"
             aria-pressed={shared.stamping}
             title="Stamp open shifts onto people (B)"
@@ -414,26 +427,26 @@ const WeekRow = memo(function WeekRow({
                 row.label
               )}
             </span>
-            {isLighterLoad && (
-              <span
-                className="sb-strain-pip is-lighter"
-                title="Marked for lighter load in Fairness history"
-              >
-                Lighter
-              </span>
-            )}
-            {circadianProfile && (
+            {circadianProfile ? (
               <span
                 className={`sb-battery-pip is-${circadianProfile.level}`}
-                title={`14d recovery: ${circadianProfile.recoveryScore}% · ${circadianProfile.quickTurnarounds} quick turns, ${circadianProfile.circadianFlips} flips`}
+                title={`14-day recovery through ${circadianProfile.through} based on known shifts · ${circadianProfile.recoveryScore}% · ${circadianProfile.quickTurnarounds} quick turns, ${circadianProfile.circadianFlips} flips`}
               >
                 {circadianProfile.recoveryScore}%
               </span>
-            )}
-            {!circadianProfile && hasOvertime && (
+            ) : hasOvertime ? (
               <span className="sb-strain-pip is-ot" title="Weekly overtime">
                 OT
               </span>
+            ) : (
+              isLighterLoad && (
+                <span
+                  className="sb-strain-pip is-lighter"
+                  title="Marked for lighter load in Fairness history"
+                >
+                  Lighter
+                </span>
+              )
             )}
           </span>
           {reason ? (
@@ -445,17 +458,12 @@ const WeekRow = memo(function WeekRow({
             </small>
           ) : (
             ownDays && (
-              <span className="sb-telemetry-line">
-                {shownMetrics && (!short || !withTotals) && (
-                  <span
-                    className="sb-bullet"
-                    aria-hidden="true"
-                    title={
-                      line.alert
-                        ? `${line.text} · ${line.alert}`
-                        : line.text || staffKindLine(employee)
-                    }
-                  >
+              <span
+                className="sb-telemetry-line"
+                title={hoursTitle || staffKindLine(employee)}
+              >
+                {shownMetrics && shared.boardLens === "hours" && (
+                  <span className="sb-bullet" aria-hidden="true">
                     <span
                       className={`sb-bullet-fill${hasOvertime ? " is-ot" : line.alert ? " is-short" : ""}`}
                       style={{ width: `${bulletFillPct}%` }}
@@ -498,15 +506,21 @@ const WeekRow = memo(function WeekRow({
             data-board-key={`more-${row.key}`}
             onClick={(event) => openStaffMenu(event, row.key, row.label)}
           >
-            <span aria-hidden="true">⋯</span>
+            <MoreHorizontalIcon />
           </button>
         )}
       </>
     );
-  else
+  else {
+    // Match the shift that supplied the row code, even for a position
+    // present only in a neighboring schedule.
+    const first = row.items[0] ?? beside?.values().next().value?.[0];
     head = (
       <span className="sb-person">
-        <span className="sb-person-name" title={row.label}>
+        <span
+          className="sb-person-name"
+          title={first ? positionTitle(first) : row.label}
+        >
           {row.label}
         </span>
         {ownDays && !short && (
@@ -514,6 +528,7 @@ const WeekRow = memo(function WeekRow({
         )}
       </span>
     );
+  }
 
   return (
     <tr
@@ -557,11 +572,14 @@ const WeekRow = memo(function WeekRow({
           : isContextDay
             ? "6w"
             : horizon;
+        const compactLabel = isFocusedDay ? undefined : shared.compactLabel;
         const cellKey = boardCellKey(row.key, date);
         const own = row.byDate.get(date) ?? none;
         const near = beside?.get(date) ?? none;
+        const count = own.length + near.length;
+        const benchDrop = day.inRange ? shared.onDropBenchEmployee : undefined;
         const moves = incoming?.get(date);
-        const hasCards = Boolean(own.length || near.length || moves);
+        const hasCards = Boolean(count || moves);
         const narrow =
           (short || isContextDay) && !isFocusedDay && date !== askedDate;
         const wanted = person ? focus.marks?.get(cellKey) : undefined;
@@ -608,16 +626,31 @@ const WeekRow = memo(function WeekRow({
             : null;
         const cards_ =
           row.open && shared.openCollapsed ? (
-            own.length > 0 && (
+            count > 0 && (
               <button
                 type="button"
                 className="sb-open-day-pill"
                 data-board-key={`open-pill-${date}`}
                 tabIndex={-1}
-                title={`${own.length} open ${own.length === 1 ? "shift" : "shifts"} on ${dayNames[index]} — click to expand open row`}
+                aria-label={`Show ${count} open ${count === 1 ? "shift" : "shifts"} on ${dayNames[index]}`}
+                title="Expand open shifts"
                 onClick={shared.onToggleOpenCollapsed}
+                onDragOver={(event) => {
+                  if (
+                    event.dataTransfer.types.includes(
+                      "application/x-shifthappens-bench-employee",
+                    ) ||
+                    event.dataTransfer.types.includes(
+                      "application/x-shifthappens-shift",
+                    )
+                  ) {
+                    event.preventDefault();
+                    shared.onToggleOpenCollapsed?.();
+                  }
+                }}
               >
-                {own.length} open
+                {count}
+                <span>&nbsp;open</span>
               </button>
             )
           ) : (
@@ -625,9 +658,10 @@ const WeekRow = memo(function WeekRow({
               {moves?.map((move) => (
                 <Magnet
                   key={`move-${move.assignment.id}`}
-                  byTime
-                  isPreview
+                  previewHolder={row.open ? "Open shift" : row.label}
                   assignment={move.assignment}
+                  rowLabel={row.label}
+                  compactLabel={compactLabel?.(move.assignment)}
                   view={view}
                   selected={false}
                   horizon={cellHorizon}
@@ -640,8 +674,9 @@ const WeekRow = memo(function WeekRow({
                 return (
                   <Magnet
                     key={a.id}
-                    byTime
                     assignment={a}
+                    rowLabel={row.label}
+                    compactLabel={compactLabel?.(a)}
                     view={view}
                     horizon={cellHorizon}
                     selected={a.id === selectedId}
@@ -653,14 +688,9 @@ const WeekRow = memo(function WeekRow({
                     issueSeverity={
                       isOpen(a) && issue?.openOnly ? undefined : issue?.severity
                     }
-                    issueLabel={issue?.labels[0]}
                     issueMessages={issue?.messages}
                     fatigueHighlight={fatigue?.get(a.id)}
-                    circadianBridge={
-                      bridge && bridge.flipLabel
-                        ? { label: bridge.flipLabel, severity: bridge.severity }
-                        : undefined
-                    }
+                    circadianBridge={bridge}
                     ring={
                       focus.changed?.has(a.id)
                         ? "changed"
@@ -670,9 +700,7 @@ const WeekRow = memo(function WeekRow({
                     }
                     stamping={shared.stamping}
                     onDropBenchEmployee={
-                      row.open && !a.locked && isOpen(a)
-                        ? shared.onDropBenchEmployee
-                        : undefined
+                      !a.locked && isOpen(a) ? benchDrop : undefined
                     }
                     {...cards}
                   />
@@ -681,8 +709,9 @@ const WeekRow = memo(function WeekRow({
               {near.map((a) => (
                 <Magnet
                   key={a.id}
-                  byTime
                   assignment={a}
+                  rowLabel={row.label}
+                  compactLabel={compactLabel?.(a)}
                   view={view}
                   horizon={cellHorizon}
                   selected={false}
@@ -694,11 +723,13 @@ const WeekRow = memo(function WeekRow({
               ))}
             </>
           );
-        const canDropBench =
-          row.open &&
-          day.inRange &&
-          Boolean(shared.onDropBenchEmployee) &&
-          own.some((s) => !s.locked);
+        // A drop between cards or on the collapsed count must identify one
+        // shift. With several cards, require the person to pick one directly.
+        const single = row.open && own.length === 1 ? own[0] : null;
+        const benchTarget =
+          benchDrop && single && !single.locked && isOpen(single)
+            ? single
+            : null;
         return (
           <td
             key={date}
@@ -722,7 +753,7 @@ const WeekRow = memo(function WeekRow({
             onDragOver={
               canDropHere
                 ? (event) => actions.dragOverCell(event, row.key)
-                : canDropBench
+                : benchTarget
                   ? (event) => {
                       if (
                         event.dataTransfer.types.includes(
@@ -742,8 +773,13 @@ const WeekRow = memo(function WeekRow({
             onDragLeave={
               canDropHere
                 ? (event) => actions.leaveCell(event, row.key)
-                : canDropBench
+                : benchTarget
                   ? (event) => {
+                      if (
+                        event.relatedTarget instanceof Node &&
+                        event.currentTarget.contains(event.relatedTarget)
+                      )
+                        return;
                       event.currentTarget.removeAttribute(
                         "data-bench-cell-over",
                       );
@@ -753,7 +789,7 @@ const WeekRow = memo(function WeekRow({
             onDrop={
               canDropHere
                 ? (event) => actions.dropOnCell(event, row.key)
-                : canDropBench
+                : benchTarget
                   ? (event) => {
                       event.currentTarget.removeAttribute(
                         "data-bench-cell-over",
@@ -761,10 +797,9 @@ const WeekRow = memo(function WeekRow({
                       const empId = event.dataTransfer.getData(
                         "application/x-shifthappens-bench-employee",
                       );
-                      const firstUnlocked = own.find((s) => !s.locked);
-                      if (empId && firstUnlocked) {
+                      if (empId) {
                         event.preventDefault();
-                        shared.onDropBenchEmployee?.(firstUnlocked, empId);
+                        benchDrop?.(benchTarget, empId);
                       }
                     }
                   : undefined
@@ -827,11 +862,7 @@ const WeekRow = memo(function WeekRow({
           <>
             <td
               className={classes("sb-total is-first", line.alert && "is-short")}
-              title={
-                line.alert
-                  ? `${line.text}, ${line.alert}`
-                  : line.text || undefined
-              }
+              title={hoursTitle || undefined}
             >
               {hoursText((projected ?? metrics).visiblePaidMinutes)}
               {line.alert && (
@@ -1098,7 +1129,8 @@ function ScheduleLabels({
                       {i > 0 && ", "}
                       <Link
                         to={scheduleHref(s.id)}
-                        title={`Open ${dateSpanLabel(s.start_date, s.end_date)}`}
+                        tabIndex={-1}
+                        title={`Open ${rangeWithYear(s.start_date, s.end_date)}`}
                       >
                         {dateSpanLabel(
                           s.start_date > first ? s.start_date : first,
@@ -1138,11 +1170,12 @@ export function WeekGrid({
   weeks,
   totalColumns = false,
   boardLens = "shifts",
-  openCollapsed: controlledOpenCollapsed,
-  onToggleOpenCollapsed: controlledToggleOpenCollapsed,
+  openCollapsed,
+  onToggleOpenCollapsed: toggleOpenCollapsed,
   focusedWeekIdx = -1,
   onFocusWeek,
-  horizon,
+  assignments,
+  adjacent,
   view,
   today,
   rows,
@@ -1195,12 +1228,14 @@ export function WeekGrid({
   /** Shows the row totals in one and two weeks too. */
   totalColumns?: boolean;
   boardLens?: BoardLens;
-  openCollapsed?: boolean | undefined;
-  onToggleOpenCollapsed?: (() => void) | undefined;
+  openCollapsed: boolean;
+  onToggleOpenCollapsed: (() => void) | undefined;
   /** Active focused week chunk index when Focus+Context lens is enabled (-1 when off). */
   focusedWeekIdx?: number;
   onFocusWeek?: ((date: string) => void) | undefined;
-  horizon: BoardHorizon;
+  /** Qualified, unfiltered shifts for stable card labels. */
+  assignments: readonly Assignment[];
+  adjacent: readonly Assignment[];
   view: BoardView;
   today: string;
   rows: readonly BoardRow[];
@@ -1251,15 +1286,18 @@ export function WeekGrid({
   onDragStartCapture: (event: DragEvent<HTMLElement>) => void;
 }) {
   const staff = view === "employees";
-  const [localOpenCollapsed, setLocalOpenCollapsed] = useState(false);
-  const openCollapsed = controlledOpenCollapsed ?? localOpenCollapsed;
-  const toggleOpenCollapsed = useCallback(() => {
-    if (controlledToggleOpenCollapsed) controlledToggleOpenCollapsed();
-    else setLocalOpenCollapsed((v) => !v);
-  }, [controlledToggleOpenCollapsed]);
+  const horizon: BoardHorizon = `${weeks}w`;
+  const limit = weeks === 1 ? null : weeks === 2 && focusedWeekIdx < 0 ? 5 : 3;
+  const compactLabel = useMemo(
+    () =>
+      limit === null
+        ? undefined
+        : compactBoardLabels(assignments, adjacent, !staff, limit),
+    [assignments, adjacent, staff, limit],
+  );
   const tableRef = useRef<HTMLTableElement>(null);
   const theadRef = useRef<HTMLTableSectionElement>(null);
-  const hoveredColRef = useRef<number | null>(null);
+  const columnHover = useColumnHover(".sb-schedules, .sb-section", days.length);
   const [headHeight, setHeadHeight] = useState<number | null>(null);
   const [openRowHeight, setOpenRowHeight] = useState(0);
   const lighterIds = useLighterLoadIds();
@@ -1280,6 +1318,7 @@ export function WeekGrid({
     }
     return maxVal;
   }, [metrics, projected, weeks]);
+  const hasOpenRow = rows.some((r) => r.open);
   useLayoutEffect(() => {
     const thead = theadRef.current;
     const table = tableRef.current;
@@ -1300,29 +1339,8 @@ export function WeekGrid({
     ro.observe(thead);
     if (openRow) ro.observe(openRow);
     return () => ro.disconnect();
-  }, [weeks, compact, days.length, openCollapsed, rows]);
+  }, [weeks, compact, days.length, openCollapsed, hasOpenRow]);
 
-  function setHoverCol(nextCol: number | null) {
-    if (hoveredColRef.current === nextCol) return;
-    const table = tableRef.current;
-    if (table && hoveredColRef.current !== null) {
-      for (const el of table.querySelectorAll("[data-hover-col]")) {
-        el.removeAttribute("data-hover-col");
-      }
-    }
-    hoveredColRef.current = nextCol;
-    if (table && nextCol !== null && nextCol >= 1 && nextCol <= days.length) {
-      for (const tr of table.rows) {
-        if (
-          tr.classList.contains("sb-schedules") ||
-          tr.classList.contains("sb-section")
-        )
-          continue;
-        const cell = tr.cells[nextCol];
-        if (cell) cell.setAttribute("data-hover-col", "true");
-      }
-    }
-  }
   const dayNames = useMemo(
     () => days.map((day) => displayFriendlyDate(day.date)),
     [days],
@@ -1393,6 +1411,7 @@ export function WeekGrid({
       focusedWeekIdx,
       bulletScale,
       horizon,
+      compactLabel,
       view,
       markedDate,
       focus: {
@@ -1443,6 +1462,7 @@ export function WeekGrid({
       focusedWeekIdx,
       bulletScale,
       horizon,
+      compactLabel,
       view,
       markedDate,
       source,
@@ -1530,7 +1550,12 @@ export function WeekGrid({
   // On a narrow board the longest view starts at this schedule, or at the day
   // a tool asks about, and not in the weeks before it.
   const firstOwn = days.find((day) => day.inRange)?.date;
-  const seen = markedDate ?? (days[0]?.inRange ? undefined : firstOwn);
+  const focusStart = focusedWeekIdx * 7;
+  const focusedDays =
+    focusStart < 0 ? 0 : Math.min(7, days.length - focusStart);
+  const focusedDate = days[focusStart]?.date;
+  const seen =
+    markedDate ?? focusedDate ?? (days[0]?.inRange ? undefined : firstOwn);
   useLayoutEffect(() => {
     const wrap = wrapRef.current;
     if (!wrap || !seen || wrap.scrollWidth <= wrap.clientWidth) return;
@@ -1541,10 +1566,11 @@ export function WeekGrid({
     if (
       left < wrap.scrollLeft ||
       cell.offsetLeft + cell.offsetWidth > wrap.scrollLeft + wrap.clientWidth ||
-      seen === firstOwn
+      seen === firstOwn ||
+      seen === focusedDate
     )
       wrap.scrollLeft = left;
-  }, [wrapRef, seen, firstOwn, weeks]);
+  }, [wrapRef, seen, firstOwn, focusedDate, weeks]);
 
   // This schedule's only, like the count in the top row.
   const ownDays = days.filter((day) => day.side === null);
@@ -1566,6 +1592,9 @@ export function WeekGrid({
         {
           ...(headHeight !== null ? { "--sb-head-h": `${headHeight}px` } : {}),
           "--sb-open-h": `${openRowHeight}px`,
+          "--sb-total-count": totals,
+          "--sb-context-days": days.length - focusedDays,
+          "--sb-focused-days": focusedDays,
         } as React.CSSProperties
       }
       onDragStartCapture={onDragStartCapture}
@@ -1575,25 +1604,7 @@ export function WeekGrid({
         className={`sb-table is-w${weeks}${compact ? " is-compact" : ""}${besideOthers ? " has-schedules" : ""}${bands ? " has-bands" : ""}${sections?.length ? " has-sections" : ""}${asksWho ? " is-asking" : stamps ? " is-stamping" : ""}${rows.length < 11 ? " is-few" : ""}${focusedWeekIdx >= 0 ? " is-focus-context" : ""}`}
         data-lens={boardLens}
         aria-label={caption}
-        onMouseOver={(event) => {
-          const cell =
-            event.target instanceof Element
-              ? event.target.closest<HTMLTableCellElement>("td, th")
-              : null;
-          const tr = cell?.closest("tr");
-          if (
-            !cell ||
-            !tr ||
-            tr.classList.contains("sb-schedules") ||
-            tr.classList.contains("sb-section")
-          ) {
-            setHoverCol(null);
-            return;
-          }
-          const idx = cell.cellIndex;
-          setHoverCol(idx >= 1 && idx <= days.length ? idx : null);
-        }}
-        onMouseLeave={() => setHoverCol(null)}
+        {...columnHover}
       >
         <caption className="visually-hidden">{caption}</caption>
         <colgroup>
@@ -1657,28 +1668,45 @@ export function WeekGrid({
                   ]
                     .filter(Boolean)
                     .join(", ")}
-                  onClick={
-                    isContextDay && onFocusWeek
-                      ? () => onFocusWeek(day.date)
-                      : undefined
-                  }
                 >
-                  <span className="sb-day" aria-hidden="true">
-                    <span>
-                      {useShortLetter
-                        ? letters[day.weekday]
-                        : shortWeekdays[day.weekday]}
-                    </span>{" "}
-                    <b>{Number(day.date.slice(8, 10))}</b>
-                    {holiday && (!useShortLetter || isFocusedDay) && (
-                      <small>{holiday}</small>
-                    )}
-                  </span>
-                  <span className="visually-hidden">
-                    {dayNames[index]}
-                    {day.date === today && ", today"}
-                    {holiday && `, ${holiday}`}
-                  </span>
+                  {isContextDay && onFocusWeek ? (
+                    <button
+                      type="button"
+                      className="sb-day-focus-btn"
+                      data-board-key={`focus-day-${day.date}`}
+                      tabIndex={-1}
+                      aria-label={`Expand week of ${dayNames[index]}`}
+                      onClick={() => onFocusWeek(day.date)}
+                    >
+                      <span className="sb-day" aria-hidden="true">
+                        <span>
+                          {useShortLetter
+                            ? letters[day.weekday]
+                            : shortWeekdays[day.weekday]}
+                        </span>{" "}
+                        <b>{Number(day.date.slice(8, 10))}</b>
+                      </span>
+                    </button>
+                  ) : (
+                    <>
+                      <span className="sb-day" aria-hidden="true">
+                        <span>
+                          {useShortLetter
+                            ? letters[day.weekday]
+                            : shortWeekdays[day.weekday]}
+                        </span>{" "}
+                        <b>{Number(day.date.slice(8, 10))}</b>
+                        {holiday && (!useShortLetter || isFocusedDay) && (
+                          <small>{holiday}</small>
+                        )}
+                      </span>
+                      <span className="visually-hidden">
+                        {dayNames[index]}
+                        {day.date === today && ", today"}
+                        {holiday && `, ${holiday}`}
+                      </span>
+                    </>
+                  )}
                 </th>
               );
             })}

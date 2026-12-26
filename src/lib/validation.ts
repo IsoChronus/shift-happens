@@ -1,5 +1,11 @@
-import { desktopInvoke, readCommandResult } from "./ipc";
-import { getSchedule, listAssignments, type Schedule } from "./schedules";
+import { CommandError, desktopInvoke, readCommandResult } from "./ipc";
+import { normalizedNote } from "./text";
+import {
+  getSchedule,
+  listAssignments,
+  type Assignment,
+  type Schedule,
+} from "./schedules";
 export type ValidationCode =
   | "invalid_schedule_state"
   | "corrupt_assignment_state"
@@ -59,17 +65,17 @@ const validationCodeLabels: Readonly<Record<ValidationCode, string>> = {
   missing_reference: "Missing referenced record",
   hard_rule_data_incomplete: "Required eligibility data incomplete",
   approved_pto_conflict: "Approved PTO conflict",
-  availability_hard_conflict: "Unavailable / hard-block conflict",
+  availability_hard_conflict: "Unavailable / blocked conflict",
   explicit_availability_missing: "Explicit availability required",
-  employee_restriction_conflict: "Employee time or shift-type restriction",
+  employee_restriction_conflict: "Staff time or shift-type restriction",
   shift_template_restriction_conflict: "Shift restriction",
   position_restriction_conflict: "Position restriction",
   day_shift_ineligible: "Day shift ineligible",
   evening_shift_ineligible: "Evening shift ineligible",
   night_shift_ineligible: "Night shift ineligible",
-  ortho_or_ineligible: "ORTHO & OR ineligible",
+  ortho_or_ineligible: "Specialty position training missing",
   inactive_or_archived_employee_assigned:
-    "Inactive or archived employee assigned",
+    "Inactive or archived person assigned",
   weekend_ineligible: "Weekend ineligible",
   holiday_ineligible: "Holiday ineligible",
   validation_input_limit_exceeded: "Validation input limit exceeded",
@@ -91,7 +97,7 @@ const validationCodeLabels: Readonly<Record<ValidationCode, string>> = {
   assignment_overlap_conflict: "Overlapping shift assignments",
   minimum_rest_violation: "Minimum rest between shifts not met",
   recovery_rule_violation: "Post-shift recovery time not met",
-  two_week_anchor_missing: "Two-week pay period anchor missing",
+  two_week_anchor_missing: "Two-week pay period start missing",
   incomplete_data: "Incomplete rule data",
 };
 
@@ -113,8 +119,8 @@ export interface Finding {
   readonly message: string;
   readonly context: Readonly<Record<string, unknown>>;
 }
-/** Minimum and scheduled paid minutes over the same whole workweeks and the
- * same people, so the two can be compared. Where time off explains a missed
+/** Paid minutes required by complete periods and supplied by all shifts
+ * within the same dates. Where time off explains a missed
  * minimum, only the hours the person has count. */
 export interface HoursBalance {
   readonly start_date: string;
@@ -144,11 +150,15 @@ export interface CheckedFacts {
   /** False when only shifts that need recovery are followed by a rest. */
   readonly rest_after_every_shift: boolean;
   readonly hours: HoursBalance | null;
+  /** Minimal date ranges with too few paid hours, which can overlap. */
+  readonly hours_shortages: readonly HoursBalance[];
   /** Ids of minimums missed only because of approved time off. */
   readonly time_off_findings: readonly string[];
 }
 export interface ValidationResult {
   readonly schedule_id: string;
+  /** Revision checked before any finalization. Null if the header or revision was invalid. */
+  readonly schedule_revision: number | null;
   readonly findings: readonly Finding[];
   readonly error_count: number;
   readonly warning_count: number;
@@ -191,31 +201,49 @@ export interface AcceptedFinding {
 export type AcceptedFindings = ReadonlyMap<string, AcceptedFinding>;
 export const byFinding = (rows: readonly AcceptedFinding[]): AcceptedFindings =>
   new Map(rows.map((row) => [row.finding_id, row]));
-export const ACCEPT_NOTE_LIMIT = 300;
 
 export const listAcceptedFindings = (scheduleId: string) =>
   desktopInvoke<readonly AcceptedFinding[]>("list_accepted_findings", {
     request: { schedule_id: scheduleId },
   });
-/** Answers with the rows it saved, not every accepted one. */
-export const saveAcceptedFindings = (
+export interface WarningDecision {
+  readonly findings: readonly Finding[];
+  readonly note: string;
+}
+
+export const warningCount = (
+  groups: readonly Pick<WarningDecision, "findings">[],
+) => groups.reduce((count, group) => count + group.findings.length, 0);
+
+/** All groups save together. The response contains just the rows saved. */
+export function saveAcceptedFindings(
   scheduleId: string,
-  findings: readonly Finding[],
-  note: string | null,
-) =>
-  desktopInvoke<readonly AcceptedFinding[]>("save_accepted_findings", {
+  expectedRevision: number,
+  decisions: readonly WarningDecision[],
+) {
+  const groups = decisions.map(({ findings, note }) => ({
+    findings: findings.map(({ id, code }) => ({ id, code })),
+    note: normalizedNote(note) || null,
+  }));
+  return desktopInvoke<readonly AcceptedFinding[]>("save_accepted_findings", {
     request: {
       schedule_id: scheduleId,
-      findings: findings.map(({ id, code }) => ({ id, code })),
-      note,
+      expected_revision: expectedRevision,
+      ...(groups.length === 1 ? groups[0] : { groups }),
     },
   });
+}
 export const removeAcceptedFindings = (
   scheduleId: string,
+  expectedRevision: number,
   findingIds: readonly string[],
 ) =>
   desktopInvoke<null>("remove_accepted_findings", {
-    request: { schedule_id: scheduleId, finding_ids: findingIds },
+    request: {
+      schedule_id: scheduleId,
+      expected_revision: expectedRevision,
+      finding_ids: findingIds,
+    },
   });
 
 /** Findings that need nothing more: accepted, or explained by time off. */
@@ -255,16 +283,32 @@ export function countFindings(
   return { toFix, toCheck, open };
 }
 
+export interface SavedDraft {
+  schedule: Schedule;
+  rows: readonly Assignment[];
+}
+
 /** The assignment list is revision-bound, but validation uses a separate
  * snapshot. Recheck the selected schedule after both reads have finished. */
 export async function loadReviewedAssignments(
   schedule: Schedule,
-  carryInDate?: string,
+  source?: { carryInDate: string } | SavedDraft,
+  changedMessage = "A draft changed. Try again to refresh the comparison.",
 ) {
+  const carryInDate =
+    source && "carryInDate" in source ? source.carryInDate : undefined;
+  const saved =
+    source &&
+    "rows" in source &&
+    source.schedule.id === schedule.id &&
+    source.schedule.revision === schedule.revision
+      ? source.rows
+      : null;
   const [rows, validation] = await Promise.all([
-    listAssignments(schedule.id, carryInDate, schedule.revision).then(
-      readCommandResult,
-    ),
+    saved ??
+      listAssignments(schedule.id, carryInDate, schedule.revision).then(
+        readCommandResult,
+      ),
     validateSchedule(schedule.id).then(readCommandResult),
   ]);
   const latest = readCommandResult(await getSchedule(schedule.id));
@@ -273,12 +317,30 @@ export async function loadReviewedAssignments(
     latest.status !== schedule.status ||
     latest.archived_at
   )
-    throw new Error(
-      carryInDate
-        ? "The previous schedule changed. Reopen the board to choose a current final."
-        : "A draft changed. Reopen the comparison.",
-    );
+    throw new CommandError({
+      code: "stale_revision",
+      message: changedMessage,
+      context: {},
+    });
   return { rows, validation };
+}
+
+/** On duty requests carry-in for one date. Hour by hour already has the
+ * neighboring shifts at the listed revision, but needs their blocking errors. */
+export async function adjacentCoverage(
+  schedule: Schedule,
+  source: { carryInDate: string } | SavedDraft,
+) {
+  const { rows, validation } = await loadReviewedAssignments(
+    schedule,
+    source,
+    "An adjacent schedule changed. Reload schedules to check coverage.",
+  );
+  return {
+    rows,
+    blocked: blockingAssignments(validation),
+    provisional: provisionalCoverage(validation),
+  };
 }
 
 export interface FinalizationOutcome {

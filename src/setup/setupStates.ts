@@ -1,23 +1,29 @@
 import { useSyncExternalStore } from "react";
+import { onLocalMinute } from "../hooks/useLocalToday";
 import { onAppEvent } from "../lib/appEvents";
 import {
+  BACKUP_FAILED,
+  BACKUP_TOO_LARGE,
+  NO_BACKUP,
   BACKUP_STALE_DAYS,
   backupAgeDays,
   getBackupScreen,
 } from "../lib/backup";
 import { shortMonths } from "../lib/calendar";
 import { formatHours } from "../lib/duration";
-import { listHolidays } from "../lib/holidays";
+import {
+  followingHolidayYears,
+  holidaysPath,
+  listHolidays,
+} from "../lib/holidays";
 import { getSettings, readCommandResult } from "../lib/ipc";
 import { localToday } from "../lib/localDate";
-import { readPreference } from "../lib/preferences";
 import { isActive } from "../lib/records";
 import { policyFromSettings } from "../lib/schedulingPolicy";
+import { setShellSetupAlert } from "../lib/shellStatus";
 import { listShiftTemplates } from "../lib/shiftTemplates";
 import { plural } from "../lib/text";
-import { CIRCADIAN_AUTO_KEY } from "../lib/theme";
-import { getThemeDefinition, isThemePreference } from "../lib/themes";
-import { loadWeeklyUsage } from "../shift-templates/shiftUsage";
+import { loadWeeklySummary } from "../shift-templates/shiftUsage";
 
 /** The line under one entry of the Setup list. */
 export interface SetupLine {
@@ -27,10 +33,12 @@ export interface SetupLine {
 }
 
 const loaders = {
-  shifts: async (): Promise<SetupLine> => {
+  shifts: async (
+    weekly: ReturnType<typeof loadWeeklySummary>,
+  ): Promise<SetupLine> => {
     const [shifts, usage] = await Promise.all([
       listShiftTemplates("active").then(readCommandResult),
-      loadWeeklyUsage().catch(() => null),
+      weekly.catch(() => null),
     ]);
     if (shifts.length === 0) return { alert: "No active shifts" };
     const unused = usage
@@ -41,17 +49,20 @@ const loaders = {
       ...(unused > 0 && { alert: `${unused} not used` }),
     };
   },
-  needs: async (): Promise<SetupLine> => {
-    const usage = await loadWeeklyUsage();
+  needs: async (
+    weekly: ReturnType<typeof loadWeeklySummary>,
+  ): Promise<SetupLine> => {
+    const usage = await weekly;
     return usage.total === 0
       ? { alert: "No shifts set" }
       : { text: `${plural(usage.total, "shift")} a week` };
   },
   rules: async (): Promise<SetupLine> => {
     const policy = policyFromSettings(readCommandResult(await getSettings()));
-    const rest = policy.quickTurnaroundRuleEnabled
-      ? `${formatHours(policy.minimumRestMinutes)} rest`
-      : "No rest rule";
+    const rest =
+      policy.minimumRestMinutes === 0
+        ? "No minimum rest"
+        : `${formatHours(policy.minimumRestMinutes)} rest${policy.quickTurnaroundRuleEnabled ? "" : " after marked shifts"}`;
     return {
       text: `${rest}, ${plural(policy.maxConsecutiveWorkdays, "day")} in a row`,
       ...(policy.twoWeekAnchorDate === null && {
@@ -61,9 +72,13 @@ const loaders = {
   },
   holidays: async (): Promise<SetupLine> => {
     const year = Number(localToday().slice(0, 4));
-    const rows = readCommandResult(await listHolidays(year)).filter(
-      (row) => isActive(row) && row.resolved_date !== null,
-    );
+    // Share the calendar's in-flight read on Holidays. Other Setup pages
+    // need only the dates for the current year.
+    const onCalendar =
+      window.location.hash.split("?")[0] === `#${holidaysPath()}`;
+    const rows = readCommandResult(
+      await listHolidays(year, onCalendar ? followingHolidayYears(year) : 0),
+    ).filter((row) => isActive(row) && row.resolved_date !== null);
     const groups = new Set(
       rows.map((row) => row.holiday_set).filter((set) => set !== "none"),
     ).size;
@@ -85,8 +100,9 @@ const loaders = {
     if (!backups.history_available) return {};
     const saved = backups.last_successful_backup;
     if (backups.last_manual_backup?.status === "failed")
-      return { alert: "Last backup failed" };
-    if (!saved) return { alert: "Never saved" };
+      return { alert: BACKUP_FAILED };
+    if (backups.restore_size_warning) return { alert: BACKUP_TOO_LARGE };
+    if (!saved) return { alert: NO_BACKUP };
     const at = new Date(saved.completed_at);
     const age = backupAgeDays(saved.completed_at);
     if (age === null) return {};
@@ -99,67 +115,147 @@ const loaders = {
       ? { alert: `${text}, ${age} days ago` }
       : { text };
   },
-  appearance: async (): Promise<SetupLine> => {
-    const auto = readPreference(CIRCADIAN_AUTO_KEY) === "true";
-    const saved = readCommandResult(await getSettings()).find(
-      ({ key }) => key === "theme_preference",
-    )?.value?.value;
-    const shown = document.documentElement.dataset.theme;
-    const theme =
-      saved === "system" && (shown === "light" || shown === "dark")
-        ? saved
-        : shown;
-    if (!isThemePreference(theme)) return {};
-    const name = getThemeDefinition(theme).name;
-    return { text: auto ? `Auto · ${name}` : name };
-  },
 };
 type LoadedKey = keyof typeof loaders;
-export type SetupKey = LoadedKey | "about";
+export type SetupKey = LoadedKey | "about" | "appearance";
 type SetupLines = Readonly<Partial<Record<SetupKey, SetupLine>>>;
 
 const about: SetupLines = { about: { text: `Version ${__APP_VERSION__}` } };
 let lines = about;
 const listeners = new Set<() => void>();
+// A token covers an in-flight or successful read across Setup page changes.
 const newest = new Map<LoadedKey, symbol>();
 
 function show(next: SetupLines) {
   lines = next;
+  // The rail stays mounted after Save & continue. Inbox owns backup warnings.
+  setShellSetupAlert(
+    Object.entries(lines).some(
+      ([key, line]) => key !== "backup" && Boolean(line?.alert),
+    ),
+  );
   for (const listener of listeners) listener();
 }
 
-function load(key: LoadedKey) {
+function load(key: LoadedKey, result: Promise<SetupLine>) {
   const request = Symbol();
   newest.set(key, request);
   const write = (line: SetupLine) => {
-    if (newest.get(key) === request) show({ ...lines, [key]: line });
+    if (newest.get(key) !== request) return;
+    // Retry failures and unavailable backup history on the next visit.
+    if (!line.text && !line.alert) newest.delete(key);
+    show({ ...lines, [key]: line });
   };
-  loaders[key]().then(write, () => write({}));
+  result.then(write, () => write({}));
 }
-function loadAll() {
-  for (const key of Object.keys(loaders) as LoadedKey[]) load(key);
+// The needs token covers this read too. Failure or a change to usage clears
+// the token, even when a shift save resets the same refresh timer.
+let weeklySummary: ReturnType<typeof loadWeeklySummary> | undefined;
+function loadWeeklyLines() {
+  if (!weeklySummary || !newest.has("needs")) {
+    weeklySummary = loadWeeklySummary();
+    load("needs", loaders.needs(weeklySummary));
+  }
+  load("shifts", loaders.shifts(weeklySummary));
+}
+
+function refreshBackup() {
+  if (listeners.size) load("backup", loaders.backup());
+  else {
+    newest.delete("backup");
+    show({ ...lines, backup: {} });
+  }
 }
 
 let watching = false;
+let today = localToday();
+let weeklyTimer: number | undefined;
+let rulesTimer: number | undefined;
+
+function checkDay() {
+  const next = localToday();
+  if (next === today) return;
+  if (next.slice(0, 4) !== today.slice(0, 4))
+    load("holidays", loaders.holidays());
+  refreshBackup();
+  today = next;
+}
 
 function watch() {
   if (watching) return;
   watching = true;
-  const changed = () => {
-    if (listeners.size) return loadAll();
-    lines = about;
-    newest.clear();
-  };
-  onAppEvent("operation", changed);
-  new MutationObserver(() => {
-    if (listeners.size) load("appearance");
-  }).observe(document.documentElement, { attributeFilter: ["data-theme"] });
+  onLocalMinute(checkDay);
+  onAppEvent(
+    "operation",
+    ({
+      command,
+      id,
+      status,
+      origin,
+      changesBackupHistory,
+      keepWeeklyLines,
+    }) => {
+      if (
+        !changesBackupHistory &&
+        status !== "success" &&
+        status !== "stale_revision"
+      )
+        return;
+      if (changesBackupHistory) {
+        refreshBackup();
+      } else if (command === "update_manager_setting") {
+        if (
+          id === "minimum_rest_minutes_between_shifts" ||
+          id === "quick_turnaround_rule_enabled" ||
+          id === "max_consecutive_workdays" ||
+          id === "two_week_period_anchor_date"
+        ) {
+          // Several rules can be saved together.
+          newest.delete("rules");
+          window.clearTimeout(rulesTimer);
+          rulesTimer = window.setTimeout(
+            () => load("rules", loaders.rules()),
+            220,
+          );
+        }
+      } else if (command.endsWith("_holiday")) {
+        load("holidays", loaders.holidays());
+      } else if (
+        command.endsWith("_coverage_item") ||
+        command.endsWith("_coverage_template") ||
+        command.endsWith("_shift_template")
+      ) {
+        const localSave =
+          status === "success" && origin === window.location.hash;
+        if (localSave && keepWeeklyLines) return;
+        // A weekly save can write dozens of cells in succession.
+        newest.delete("shifts");
+        // A local shift edit can change the active list, but not its usage.
+        if (!localSave || !command.endsWith("_shift_template"))
+          newest.delete("needs");
+        window.clearTimeout(weeklyTimer);
+        weeklyTimer = window.setTimeout(loadWeeklyLines, 220);
+      }
+    },
+  );
 }
 
 function subscribe(listener: () => void) {
   watch();
   listeners.add(listener);
-  loadAll();
+  if (listeners.size === 1) {
+    checkDay();
+    if (!newest.has("shifts") || !newest.has("needs")) {
+      window.clearTimeout(weeklyTimer);
+      loadWeeklyLines();
+    }
+    if (!newest.has("rules")) {
+      window.clearTimeout(rulesTimer);
+      load("rules", loaders.rules());
+    }
+    if (!newest.has("holidays")) load("holidays", loaders.holidays());
+    if (!newest.has("backup")) load("backup", loaders.backup());
+  }
   return () => {
     listeners.delete(listener);
   };

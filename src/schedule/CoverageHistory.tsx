@@ -1,8 +1,9 @@
 import { shortWeekdays, weekdayNames } from "../lib/calendar";
+import { positionDescription } from "../lib/board";
 import { Activity, useMemo, useRef, useState } from "react";
-import { useCommandQuery } from "../hooks/useCommandQuery";
+import type { useCommandQuery } from "../hooks/useCommandQuery";
 import { useLocalToday } from "../hooks/useLocalToday";
-import { desktopInvoke } from "../lib/ipc";
+import { REVIEW_PAGE_SIZE, useReviewPages } from "../hooks/useReviewPages";
 import {
   displayLocalDate,
   localWeekday,
@@ -10,80 +11,31 @@ import {
 } from "../lib/localDate";
 
 import type { Schedule } from "../lib/schedules";
-import {
-  buildSafeCsv,
-  chooseCsvDestination,
-  downloadTextFallback,
-  exportReportCsv,
-} from "../lib/calendarExport";
-import { Confirmation, HowItWorks, LoadError } from "../RecordControls";
-import { CopyPath } from "../components/CopyPath";
+import { shiftShare } from "../lib/schedulingPolicy";
+import { buildSafeCsv } from "../lib/calendarExport";
+import { useHistoryCsv } from "./useHistoryCsv";
+import { HowItWorks, LoadError } from "../RecordControls";
 import { useAnnouncement } from "../lib/announce";
 import { Publication } from "./Publication";
 
 interface PositionDay {
   date: string;
   position_id: string;
-  position: string;
   slots: number;
   open_slots: number;
   edited: number;
 }
-interface Report {
+export interface CoverageReport {
   days: PositionDay[];
+  positions: Record<string, { name: string; title: string }>;
   publications: Record<string, string>;
 }
-/**
- * One label per position: its name on the latest date. Position names need
- * not be unique, so positions that share one are numbered in the order they
- * first appear.
- */
-function positionLabels(
-  rows: readonly {
-    positionId: string;
-    name: string;
-    first: string;
-    latest: string;
-  }[],
-) {
-  const positions = new Map<
-    string,
-    { name: string; first: string; latest: string }
-  >();
-  for (const row of rows) {
-    const seen = positions.get(row.positionId);
-    if (!seen) {
-      const { name, first, latest } = row;
-      positions.set(row.positionId, { name, first, latest });
-      continue;
-    }
-    if (row.latest > seen.latest) {
-      seen.latest = row.latest;
-      seen.name = row.name;
-    }
-    if (row.first < seen.first) seen.first = row.first;
-  }
-  const byName = new Map<string, [string, string][]>();
-  for (const [id, { name, first }] of positions)
-    byName.set(name, [...(byName.get(name) ?? []), [id, first]]);
-  const labels = new Map<string, string>();
-  for (const [name, ids] of byName) {
-    ids.sort((a, b) => a[1].localeCompare(b[1]) || a[0].localeCompare(b[0]));
-    ids.forEach(([id], index) =>
-      labels.set(id, ids.length > 1 ? `${name} (${index + 1})` : name),
-    );
-  }
-  return labels;
-}
 
-function summarize(days: PositionDay[]) {
+function summarize({ days, positions }: CoverageReport) {
   const groups = new Map<
     string,
     {
       positionId: string;
-      name: string;
-      first: string;
-      latest: string;
       weekday: number;
       dates: number;
       gaps: string[];
@@ -95,16 +47,21 @@ function summarize(days: PositionDay[]) {
   let slots = 0,
     open = 0,
     edited = 0;
+  // A year has at most 366 dates but can have 100,000 position-days.
+  const weekdays = new Map<string, number>();
+  const labelsByDate = new Map<string, string>();
   for (const day of days) {
-    const date = parseLocalDate(day.date);
-    if (!date.ok) return null;
-    const weekday = localWeekday(date.value);
+    let weekday = weekdays.get(day.date);
+    if (weekday === undefined) {
+      const date = parseLocalDate(day.date);
+      if (!date.ok) return null;
+      weekday = localWeekday(date.value);
+      weekdays.set(day.date, weekday);
+      labelsByDate.set(day.date, displayLocalDate(day.date));
+    }
     const key = weekday + ":" + day.position_id;
     const row = groups.get(key) ?? {
       positionId: day.position_id,
-      name: day.position,
-      first: day.date,
-      latest: day.date,
       weekday,
       dates: 0,
       gaps: [],
@@ -112,11 +69,6 @@ function summarize(days: PositionDay[]) {
       open: 0,
       edited: 0,
     };
-    if (day.date > row.latest) {
-      row.latest = day.date;
-      row.name = day.position;
-    }
-    if (day.date < row.first) row.first = day.date;
     row.dates++;
     if (day.open_slots) row.gaps.push(day.date);
     row.slots += day.slots;
@@ -127,9 +79,12 @@ function summarize(days: PositionDay[]) {
     edited += day.edited;
     groups.set(key, row);
   }
-  const labels = positionLabels([...groups.values()]);
   const rows = [...groups.values()]
-    .map((row) => ({ ...row, name: labels.get(row.positionId) ?? row.name }))
+    .map((row) => ({
+      ...row,
+      ...positions[row.positionId]!,
+      gaps: row.gaps.sort().map((date) => labelsByDate.get(date)!),
+    }))
     .sort(
       (a, b) =>
         b.gaps.length - a.gaps.length ||
@@ -137,56 +92,69 @@ function summarize(days: PositionDay[]) {
         a.name.localeCompare(b.name) ||
         a.weekday - b.weekday,
     );
-  return { slots, open, edited, rows };
+  const repeated = rows.filter((row) => row.gaps.length >= 2);
+  return { slots, open, edited, rows, repeated };
+}
+
+function GapDates({ gaps, dates }: { gaps: readonly string[]; dates: number }) {
+  const [expanded, setExpanded] = useState(false);
+  if (!gaps.length)
+    return <span className="tag tag-ok display">0 of {dates}</span>;
+  return (
+    <details
+      className="fairness-dates"
+      onToggle={(event) => setExpanded(event.currentTarget.open)}
+    >
+      <summary>
+        <span
+          className={`tag ${gaps.length >= 2 ? "tag-danger" : "tag-warn"} display`}
+        >
+          {gaps.length} of {dates}
+        </span>
+      </summary>
+      {expanded && <div>{gaps.join(", ")}</div>}
+    </details>
+  );
 }
 
 export function CoverageHistory({
+  report,
   plans,
   details,
   start,
   end,
+  saving,
   onDirty,
+  onPublicationSaved,
   onBusy,
 }: {
+  report: ReturnType<typeof useCommandQuery<CoverageReport>>;
   plans: Schedule[];
   details: ReadonlyMap<string, string>;
   start: string;
   end: string;
+  saving: boolean;
   onDirty: (id: string, dirty: boolean) => void;
+  onPublicationSaved: () => void;
   onBusy: (busy: boolean) => void;
 }) {
   const today = useLocalToday();
-  const request = {
-    schedules: plans.map((p) => ({ id: p.id, expected_revision: p.revision })),
-    start,
-    end,
-  };
-  const report = useCommandQuery(
-    JSON.stringify(request),
-    () => desktopInvoke<Report>("get_coverage_history", { request }),
-    250,
-  );
   const [gapsOnly, setGapsOnly] = useState(false);
   const [showFullTable, setShowFullTable] = useState(false);
   const [selectedCell, setSelectedCell] = useState<{
     positionId: string;
     weekday: number | null;
   } | null>(null);
-  const [csvFeedback, setCsvFeedback] = useState<{
-    message: string;
-    path?: string | undefined;
-    failed: boolean;
-  } | null>(null);
-  const [overwritePending, setOverwritePending] = useState<{
-    path: string;
-    csv: string;
-    token: string;
-  } | null>(null);
-  const [exportingCsv, setExportingCsv] = useState(false);
   const selectedToggle = useRef<HTMLButtonElement>(null);
   const [subTab, setSubTab] = useState<"gaps" | "publications">("gaps");
+  const [openedPublications, setOpenedPublications] = useState(false);
+  const csvSource = useMemo(
+    () => ({ data: report.currentData, gapsOnly, selectedCell, subTab }),
+    [report.currentData, gapsOnly, selectedCell, subTab],
+  );
+  const csv = useHistoryCsv("Coverage", csvSource, onBusy);
   const summary = useMemo(
-    () => (report.data ? summarize(report.data.days) : null),
+    () => (report.data ? summarize(report.data) : null),
     [report.data],
   );
   const heatmap = useMemo(() => {
@@ -195,34 +163,66 @@ export function CoverageHistory({
       string,
       {
         name: string;
-        weekdays: Map<number, { open: number; slots: number; gapDays: number }>;
+        title: string;
+        weekdays: Map<number, (typeof summary.rows)[number]>;
       }
     >();
     for (const r of summary.rows) {
       let pos = byPos.get(r.positionId);
       if (!pos) {
-        pos = { name: r.name, weekdays: new Map() };
+        pos = { name: r.name, title: r.title, weekdays: new Map() };
         byPos.set(r.positionId, pos);
       }
-      const prev = pos.weekdays.get(r.weekday) ?? {
-        open: 0,
-        slots: 0,
-        gapDays: 0,
-      };
-      pos.weekdays.set(r.weekday, {
-        open: prev.open + r.open,
-        slots: prev.slots + r.slots,
-        gapDays: prev.gapDays + r.gaps.length,
-      });
+      pos.weekdays.set(r.weekday, r);
     }
     return [...byPos.entries()]
       .map(([id, pos]) => ({ id, ...pos }))
       .sort((a, b) => a.name.localeCompare(b.name));
   }, [summary]);
-  // Publication rows read their saved dates once, on mount, so they wait for
-  // the report that matches these schedules rather than show an older one.
-  const waiting = report.loading || report.stale || !report.data;
-  useAnnouncement(!report.error && waiting ? "Loading coverage…" : null);
+  // A new window can keep a position but omit its selected weekday.
+  // A cell with no repeated gaps is still a valid selection.
+  const selectedIndex = useMemo(
+    () =>
+      selectedCell
+        ? heatmap.findIndex(
+            (p) =>
+              p.id === selectedCell.positionId &&
+              (selectedCell.weekday === null ||
+                p.weekdays.has(selectedCell.weekday)),
+          )
+        : -1,
+    [heatmap, selectedCell],
+  );
+  const selected = heatmap[selectedIndex];
+  const [previousSummary, setPreviousSummary] = useState(summary);
+  const [heatPage, setHeatPage] = useState(0);
+  const [tablePage, setTablePage] = useState(0);
+  if (summary !== previousSummary) {
+    setPreviousSummary(summary);
+    setHeatPage(Math.floor(Math.max(0, selectedIndex) / REVIEW_PAGE_SIZE));
+    setTablePage(0);
+  }
+  const heatPages = useReviewPages(
+    heatmap,
+    heatPage,
+    setHeatPage,
+    "positions",
+    csv.busy,
+  );
+  const baseRows = (gapsOnly ? summary?.repeated : summary?.rows) ?? [];
+  const tablePages = useReviewPages(
+    baseRows,
+    tablePage,
+    setTablePage,
+    "rows",
+    csv.busy,
+  );
+  // Keep the report mounted during routine refreshes so open Publication edits
+  // and expanded disclosures are never destroyed.
+  const waiting = report.stale || !report.data;
+  useAnnouncement(
+    !report.error && (waiting || report.loading) ? "Loading coverage…" : null,
+  );
   useAnnouncement(
     !report.error && !waiting && !summary
       ? "A shift has an invalid operational date."
@@ -238,61 +238,32 @@ export function CoverageHistory({
         A shift has an invalid operational date.
       </p>
     );
-  const repeated = summary.rows.filter((r) => r.gaps.length >= 2);
-  // Round down so any open slot keeps the rate below 100%.
+  const { repeated } = summary;
   const fillRate =
     summary.slots > 0
-      ? Math.floor(((summary.slots - summary.open) * 100) / summary.slots)
-      : 100;
-  const baseRows = gapsOnly ? repeated : summary.rows;
-  // Another window or set of rosters may not include the chosen position.
-  const selected = selectedCell
-    ? heatmap.find((p) => p.id === selectedCell.positionId)
-    : undefined;
+      ? shiftShare(summary.slots - summary.open, summary.slots)
+      : "100%";
+  const fillClass = summary.open > 0 ? "kpi-tile is-warn" : "kpi-tile is-ok";
+  if (selectedCell && !selected) setSelectedCell(null);
+  // Weekdays were inserted in breakdown order. Selection needs at most seven.
   const rows = selected
-    ? baseRows.filter(
+    ? [...selected.weekdays.values()].filter(
         (r) =>
-          r.positionId === selected.id &&
+          (!gapsOnly || r.gaps.length >= 2) &&
           (selectedCell?.weekday === null ||
             r.weekday === selectedCell?.weekday),
       )
     : baseRows;
 
-  async function finishCsvExport(
-    path: string,
-    csv: string,
-    token: string | null,
-  ) {
-    setExportingCsv(true);
-    try {
-      const res = await exportReportCsv(path, csv, token);
-      if (res.status === "requires_overwrite") {
-        setOverwritePending({ path, csv, token: res.overwrite_token });
-        return;
-      }
-      setOverwritePending(null);
-      if (res.status === "success") {
-        setCsvFeedback({
-          message: "Saved coverage history CSV.",
-          path: res.data.destination_path,
-          failed: false,
-        });
-      } else {
-        setCsvFeedback({
-          message:
-            "error" in res ? res.error.message : "CSV export could not finish.",
-          failed: true,
-        });
-      }
-    } finally {
-      setExportingCsv(false);
-    }
+  function clearSelection(preventScroll = false) {
+    // The selected position may be on another page of the heatmap.
+    const target = selectedToggle.current ?? heatPages.firstPager.current;
+    target?.focus({ preventScroll });
+    setSelectedCell(null);
   }
 
-  async function handleExportCsv() {
-    if (!rows.length || exportingCsv) return;
-    setCsvFeedback(null);
-    const csv = buildSafeCsv(
+  function buildCsv() {
+    return buildSafeCsv(
       [
         "Position",
         "Weekday",
@@ -311,30 +282,22 @@ export function CoverageHistory({
         r.open,
         r.slots,
         r.edited,
-        [...r.gaps].sort().map(displayLocalDate).join("; "),
+        r.gaps.join("; "),
       ]),
     );
-    const filename = `Coverage history ${start} to ${end}.csv`;
-    if (downloadTextFallback(filename, csv, "text/csv;charset=utf-8")) {
-      setCsvFeedback({ message: `Downloaded ${filename}`, failed: false });
-      return;
-    }
-    const path = await chooseCsvDestination(filename);
-    if (!path) return;
-    await finishCsvExport(path, csv, null);
   }
   return (
-    <>
+    <div aria-busy={report.loading || undefined}>
       <div className="kpi-strip">
-        <div className={`kpi-tile${fillRate === 100 ? " is-ok" : " is-warn"}`}>
+        <div className={fillClass}>
           <span className="kpi-label">Fill rate</span>
-          <span className="kpi-value">{fillRate}%</span>
+          <span className="kpi-value">{fillRate}</span>
         </div>
         <div className="kpi-tile">
           <span className="kpi-label">Shifts needed</span>
           <span className="kpi-value">{summary.slots}</span>
         </div>
-        <div className={`kpi-tile${summary.open > 0 ? " is-warn" : " is-ok"}`}>
+        <div className={fillClass}>
           <span className="kpi-label">Open shifts</span>
           <span className="kpi-value">{summary.open}</span>
         </div>
@@ -359,14 +322,19 @@ export function CoverageHistory({
           <button
             type="button"
             aria-pressed={subTab === "gaps"}
+            disabled={saving}
             onClick={() => setSubTab("gaps")}
           >
-            Coverage gaps ({summary.rows.length})
+            Coverage by weekday ({summary.rows.length})
           </button>
           <button
             type="button"
             aria-pressed={subTab === "publications"}
-            onClick={() => setSubTab("publications")}
+            disabled={csv.busy}
+            onClick={() => {
+              setOpenedPublications(true);
+              setSubTab("publications");
+            }}
           >
             Publication lead times ({plans.length})
           </button>
@@ -377,55 +345,36 @@ export function CoverageHistory({
               <input
                 type="checkbox"
                 checked={gapsOnly}
-                onChange={(e) => setGapsOnly(e.target.checked)}
+                disabled={csv.busy}
+                onChange={(e) => {
+                  setGapsOnly(e.target.checked);
+                  setTablePage(0);
+                }}
               />
               Repeated gaps only ({repeated.length})
             </label>
             <button
               type="button"
               className="btn btn-sm"
-              disabled={!rows.length}
-              onClick={() => void handleExportCsv()}
+              disabled={!rows.length || csv.busy}
+              onClick={() => void csv.save(start, end, buildCsv)}
             >
-              Export CSV
+              {selected ? "Export selected CSV" : "Export CSV"}
             </button>
           </div>
         )}
       </div>
-      {csvFeedback && (
-        <div
-          className={`notice ${csvFeedback.failed ? "notice-error" : "notice-success"}`}
-          role={csvFeedback.failed ? "alert" : "status"}
-        >
-          <p>{csvFeedback.message}</p>
-          {csvFeedback.path && <CopyPath path={csvFeedback.path} />}
-        </div>
-      )}
-      {overwritePending && (
-        <Confirmation
-          title="Replace existing CSV?"
-          confirmLabel="Replace file"
-          busy={exportingCsv}
-          onCancel={() => setOverwritePending(null)}
-          onConfirm={() =>
-            void finishCsvExport(
-              overwritePending.path,
-              overwritePending.csv,
-              overwritePending.token,
-            )
-          }
-        >
-          <p>
-            A file already exists at <code>{overwritePending.path}</code>.
-            Replace it with this coverage history export?
-          </p>
-        </Confirmation>
-      )}
+      {csv.feedback}
 
       {/* Hidden, not unmounted, so open publication edits survive a tab switch. */}
       <Activity mode={subTab === "gaps" ? "visible" : "hidden"}>
         {heatmap.length > 0 && (
-          <div style={{ marginBottom: 14 }}>
+          <div
+            className="review-results"
+            role="region"
+            aria-label="Open shifts by position and weekday"
+            style={{ marginBottom: 14 }}
+          >
             <div
               className="cluster"
               style={{ justifyContent: "space-between", marginBottom: 6 }}
@@ -437,14 +386,10 @@ export function CoverageHistory({
                 <button
                   type="button"
                   className="btn btn-sm btn-quiet"
-                  onClick={(event) => {
-                    selectedToggle.current?.focus({
-                      preventScroll: event.detail > 0,
-                    });
-                    setSelectedCell(null);
-                  }}
+                  disabled={csv.busy}
+                  onClick={(event) => clearSelection(event.detail > 0)}
                 >
-                  Showing {selected.name}
+                  Showing <span title={selected.title}>{selected.name}</span>
                   {selectedCell?.weekday !== null &&
                   selectedCell?.weekday !== undefined
                     ? ` · ${weekdayNames[selectedCell.weekday]}`
@@ -453,7 +398,8 @@ export function CoverageHistory({
                 </button>
               )}
             </div>
-            <div className="table-wrap">
+            {heatPages.top}
+            <div className="table-wrap" key={heatPages.page}>
               <table className="data-table">
                 <thead>
                   <tr>
@@ -466,69 +412,92 @@ export function CoverageHistory({
                   </tr>
                 </thead>
                 <tbody>
-                  {heatmap.map(({ id, name: pos, weekdays: wk }) => (
-                    <tr key={id}>
-                      <td>
-                        <button
-                          ref={selected?.id === id ? selectedToggle : undefined}
-                          type="button"
-                          className="btn-link"
-                          aria-pressed={
+                  {heatPages.visible.map(
+                    ({ id, name: pos, title, weekdays: wk }) => (
+                      <tr key={id}>
+                        <td>
+                          <button
+                            ref={
+                              selected?.id === id ? selectedToggle : undefined
+                            }
+                            type="button"
+                            className="btn-link"
+                            title={title}
+                            aria-label={positionDescription(pos, title)}
+                            disabled={csv.busy}
+                            aria-pressed={
+                              selectedCell?.positionId === id &&
+                              selectedCell.weekday === null
+                            }
+                            onClick={() =>
+                              setSelectedCell((cur) =>
+                                cur?.positionId === id && cur.weekday === null
+                                  ? null
+                                  : { positionId: id, weekday: null },
+                              )
+                            }
+                          >
+                            <strong>{pos}</strong>
+                          </button>
+                        </td>
+                        {shortWeekdays.map((_, wd) => {
+                          const cell = wk.get(wd);
+                          const isCellSelected =
                             selectedCell?.positionId === id &&
-                            selectedCell.weekday === null
-                          }
-                          onClick={() =>
-                            setSelectedCell((cur) =>
-                              cur?.positionId === id && cur.weekday === null
-                                ? null
-                                : { positionId: id, weekday: null },
-                            )
-                          }
-                        >
-                          <strong>{pos}</strong>
-                        </button>
-                      </td>
-                      {shortWeekdays.map((_, wd) => {
-                        const cell = wk.get(wd);
-                        const isCellSelected =
-                          selectedCell?.positionId === id &&
-                          selectedCell.weekday === wd;
-                        const tone = !cell
-                          ? ""
-                          : cell.gapDays >= 2
-                            ? "tag-danger"
-                            : cell.open > 0
-                              ? "tag-warn"
-                              : "tag-ok";
-                        return (
-                          <td key={wd} className="num">
-                            {cell ? (
-                              <button
-                                type="button"
-                                className={`tag ${tone} display hist-heat-btn${isCellSelected ? " is-selected" : ""}`}
-                                aria-pressed={isCellSelected}
-                                title={`${pos} on ${weekdayNames[wd]}: ${cell.open} of ${cell.slots} shifts open, on ${cell.gapDays} ${cell.gapDays === 1 ? "date" : "dates"}. Click to filter table.`}
-                                onClick={() =>
-                                  setSelectedCell((cur) =>
-                                    cur?.positionId === id && cur.weekday === wd
-                                      ? null
-                                      : { positionId: id, weekday: wd },
-                                  )
-                                }
-                              >
-                                {cell.open > 0 ? `${cell.open} open` : "✓"}
-                              </button>
-                            ) : (
-                              <span className="muted">—</span>
-                            )}
-                          </td>
-                        );
-                      })}
-                    </tr>
-                  ))}
+                            selectedCell.weekday === wd;
+                          const dimmed =
+                            Boolean(cell) && gapsOnly && cell!.gaps.length < 2;
+                          const tone = !cell
+                            ? ""
+                            : cell.gaps.length >= 2
+                              ? "tag-danger"
+                              : cell.open > 0
+                                ? "tag-warn"
+                                : "tag-ok";
+                          const detail =
+                            cell &&
+                            `${title} on ${weekdayNames[wd]}: ${cell.open} of ${cell.slots} shifts open, on ${cell.gaps.length} ${cell.gaps.length === 1 ? "date" : "dates"}.`;
+                          return (
+                            <td key={wd} className="num">
+                              {cell ? (
+                                <button
+                                  type="button"
+                                  className={`tag ${tone} display hist-heat-btn${isCellSelected ? " is-selected" : ""}`}
+                                  style={dimmed ? { opacity: 0.32 } : undefined}
+                                  aria-pressed={isCellSelected}
+                                  disabled={csv.busy || dimmed}
+                                  title={
+                                    dimmed
+                                      ? `${detail} Hidden by Repeated gaps only.`
+                                      : `${detail} Click to filter table.`
+                                  }
+                                  aria-label={
+                                    pos === title ? detail : `${pos}, ${detail}`
+                                  }
+                                  onClick={() =>
+                                    setSelectedCell((cur) =>
+                                      cur?.positionId === id &&
+                                      cur.weekday === wd
+                                        ? null
+                                        : { positionId: id, weekday: wd },
+                                    )
+                                  }
+                                >
+                                  {cell.open > 0 ? `${cell.open} open` : "✓"}
+                                </button>
+                              ) : (
+                                <span className="muted">—</span>
+                              )}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ),
+                  )}
                 </tbody>
               </table>
             </div>
+            {heatPages.bottom}
           </div>
         )}
         {selected ? (
@@ -541,7 +510,7 @@ export function CoverageHistory({
               className="cluster"
               style={{ justifyContent: "space-between", marginBottom: 8 }}
             >
-              <strong>
+              <strong title={selected.title}>
                 {selected.name}
                 {selectedCell?.weekday !== null &&
                 selectedCell?.weekday !== undefined
@@ -551,10 +520,8 @@ export function CoverageHistory({
               <button
                 type="button"
                 className="btn btn-sm btn-quiet"
-                onClick={() => {
-                  selectedToggle.current?.focus();
-                  setSelectedCell(null);
-                }}
+                disabled={csv.busy}
+                onClick={() => clearSelection()}
               >
                 Close breakdown
               </button>
@@ -580,11 +547,7 @@ export function CoverageHistory({
                     </div>
                     {r.gaps.length > 0 && (
                       <p className="fine-print" style={{ marginTop: 4 }}>
-                        Gap dates:{" "}
-                        {[...r.gaps]
-                          .sort()
-                          .map((d) => displayLocalDate(d))
-                          .join(", ")}
+                        Gap dates: {r.gaps.join(", ")}
                       </p>
                     )}
                   </li>
@@ -613,8 +576,13 @@ export function CoverageHistory({
           )
         )}
         {!selected && showFullTable && rows.length > 0 && (
-          <div className="review-results">
-            <div className="table-wrap">
+          <div
+            className="review-results"
+            role="region"
+            aria-label="Full coverage breakdown"
+          >
+            {tablePages.top}
+            <div className="table-wrap" key={`${gapsOnly}:${tablePages.page}`}>
               <table className="data-table">
                 <thead>
                   <tr>
@@ -633,34 +601,14 @@ export function CoverageHistory({
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((r) => (
+                  {tablePages.visible.map((r) => (
                     <tr key={`${r.weekday}:${r.positionId}`}>
                       <td>
-                        <strong>{r.name}</strong>
+                        <strong title={r.title}>{r.name}</strong>
                       </td>
                       <td>{weekdayNames[r.weekday]}</td>
                       <td>
-                        {r.gaps.length ? (
-                          <details className="fairness-dates">
-                            <summary>
-                              <span
-                                className={`tag ${r.gaps.length >= 2 ? "tag-danger" : "tag-warn"} display`}
-                              >
-                                {r.gaps.length} of {r.dates}
-                              </span>
-                            </summary>
-                            <div>
-                              {[...r.gaps]
-                                .sort()
-                                .map((d) => displayLocalDate(d))
-                                .join(", ")}
-                            </div>
-                          </details>
-                        ) : (
-                          <span className="tag tag-ok display">
-                            0 of {r.dates}
-                          </span>
-                        )}
+                        <GapDates gaps={r.gaps} dates={r.dates} />
                       </td>
                       <td className="num display">{r.open}</td>
                       <td className="num display">{r.slots}</td>
@@ -670,6 +618,7 @@ export function CoverageHistory({
                 </tbody>
               </table>
             </div>
+            {tablePages.bottom}
           </div>
         )}
         {!rows.length && !selected && (
@@ -696,19 +645,21 @@ export function CoverageHistory({
             staff comparison. Reopening resets the date but keeps the
             comparison. Archived dates are read-only.
           </p>
-          {plans.map((plan) => (
-            <Publication
-              key={plan.id + ":" + plan.revision}
-              plan={plan}
-              detail={details.get(plan.id)}
-              initial={report.data?.publications[plan.id] ?? null}
-              today={today}
-              onDirty={(dirty) => onDirty(plan.id, dirty)}
-              onBusy={onBusy}
-            />
-          ))}
+          {openedPublications &&
+            plans.map((plan) => (
+              <Publication
+                key={plan.id + ":" + plan.revision}
+                plan={plan}
+                detail={details.get(plan.id)}
+                initial={report.data?.publications[plan.id] ?? null}
+                today={today}
+                onSaved={onPublicationSaved}
+                onDirty={(dirty) => onDirty(plan.id, dirty)}
+                onBusy={onBusy}
+              />
+            ))}
         </section>
       </Activity>
-    </>
+    </div>
   );
 }

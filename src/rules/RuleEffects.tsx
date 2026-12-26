@@ -1,34 +1,31 @@
 import { Link } from "react-router";
 import type { CSSProperties } from "react";
 import { LoadError } from "../RecordControls";
-import { shortWeekdays } from "../lib/calendar";
+import { rangeWithYear, shortMonths, shortWeekdays } from "../lib/calendar";
 import { formatHours } from "../lib/duration";
 import { dayTitle } from "../lib/handoffWeeks";
 import {
   addLocalDays,
+  daysBetween,
   formatLocalDate,
   localWeekday,
   parseLocalDate,
 } from "../lib/localDate";
-import { scheduleHref, type Schedule } from "../lib/schedules";
+import { scheduleHref } from "../lib/schedules";
 import type { SchedulingPolicy } from "../lib/schedulingPolicy";
-import { plural } from "../lib/text";
+import { peopleCount, plural } from "../lib/text";
 import {
   ownName,
-  periodLabel,
+  periodLabelWithYear,
   periodOf,
-  publishWords,
   scheduleWords,
-  type Reminder,
 } from "../year/yearPlan";
 import {
-  nextToPublish,
-  peopleCount,
+  longRunCount,
+  type publicationPreview,
   restText,
   runText,
-  tooLong,
-  tooShort,
-  unique,
+  shortRestCount,
   type PeriodCheck,
   type PeriodProblem,
   type Rest,
@@ -79,8 +76,8 @@ function limitNotes(roster: Roster) {
   return notes;
 }
 
-const personHref = (scheduleId: string, personName: string) =>
-  `/?id=${encodeURIComponent(scheduleId)}&q=${encodeURIComponent(personName)}`;
+const personHref = (scheduleId: string, employee: string, start: string) =>
+  `${scheduleHref(scheduleId)}&${new URLSearchParams({ open: "staff", employee, start })}`;
 
 const restItem =
   (scheduleId: string) =>
@@ -88,7 +85,11 @@ const restItem =
     id: `${rest.person.id}:${rest.next.actual_start_datetime}`,
     name: rest.person.name,
     detail: restText(rest),
-    to: personHref(scheduleId, rest.person.name),
+    to: personHref(
+      scheduleId,
+      rest.person.id,
+      rest.next.where === "here" ? rest.next.date : rest.prior.date,
+    ),
   });
 
 export function RestEffect({
@@ -112,8 +113,8 @@ export function RestEffect({
   changed: boolean;
   onPick: (minutes: number) => void;
 }) {
-  const short = tooShort(rests, limit);
-  const before = tooShort(savedRests, savedLimit).length;
+  const short = shortRestCount(rests, limit);
+  const before = changed ? shortRestCount(savedRests, savedLimit) : 0;
   const notes = limitNotes(roster);
   if (roster.byHand)
     notes.push(
@@ -125,8 +126,8 @@ export function RestEffect({
       title={
         !rests.length
           ? "No rests to check"
-          : short.length
-            ? `${plural(short.length, "rest")} shorter than ${formatHours(limit)}`
+          : short
+            ? `${plural(short, "rest")} shorter than ${formatHours(limit)}`
             : `No rest is shorter than ${formatHours(limit)}`
       }
       notes={notes}
@@ -143,20 +144,21 @@ export function RestEffect({
         </p>
       )}
       {rests.length > 0 && (
-        <LimitChart
-          rests={rests.map(({ minutes }) => minutes)}
-          limit={limit}
-          onPick={onPick}
-        />
+        <LimitChart rests={rests} limit={limit} onPick={onPick} />
       )}
-      {short.length > 0 ? (
-        <EffectList items={short.map(restItem(roster.schedule.id))} />
+      {short > 0 ? (
+        <EffectList
+          items={rests}
+          count={short}
+          format={restItem(roster.schedule.id)}
+        />
       ) : (
         rests.length > 0 && (
           <>
             <h3>The shortest now</h3>
             <EffectList
-              items={rests.slice(0, NEAREST).map(restItem(roster.schedule.id))}
+              items={rests.slice(0, NEAREST)}
+              format={restItem(roster.schedule.id)}
             />
           </>
         )
@@ -171,7 +173,7 @@ const runItem =
     id: `${run.person.id}:${run.start}`,
     name: run.person.name,
     detail: runText(run),
-    to: personHref(scheduleId, run.person.name),
+    to: personHref(scheduleId, run.person.id, run.start),
   });
 
 function RunsChart({
@@ -188,9 +190,10 @@ function RunsChart({
   const countCols = 7;
   const columns = Array.from({ length: countCols }, (_, i) => {
     const days = first + i;
-    return { days, count: runs.filter((run) => run.days > days).length };
+    return { days, count: longRunCount(runs, days) };
   });
-  const most = Math.max(1, ...columns.map(({ count }) => count));
+  const most = Math.max(0, ...columns.map(({ count }) => count));
+  if (most === 0) return null;
   return (
     <figure className="rules-chart">
       <figcaption>Stretches longer than each number of days</figcaption>
@@ -243,15 +246,15 @@ export function RunsEffect({
   savedLimit: number;
   onPick: (days: number) => void;
 }) {
-  const long = tooLong(runs, limit);
-  const before = tooLong(runs, savedLimit).length;
+  const long = longRunCount(runs, limit);
   const changed = limit !== savedLimit;
+  const before = changed ? longRunCount(runs, savedLimit) : 0;
   return (
     <EffectPanel
       when={whenText(roster, changed)}
       title={
-        long.length
-          ? `${plural(long.length, "stretch", "stretches")} longer than ${plural(limit, "day")}`
+        long
+          ? `${plural(long, "stretch", "stretches")} longer than ${plural(limit, "day")}`
           : `Nobody works more than ${plural(limit, "day")} in a row`
       }
       notes={limitNotes(roster)}
@@ -270,14 +273,19 @@ export function RunsEffect({
       {runs.length > 0 && (
         <RunsChart runs={runs} limit={limit} onPick={onPick} />
       )}
-      {long.length > 0 ? (
-        <EffectList items={long.map(runItem(roster.schedule.id))} />
+      {long > 0 ? (
+        <EffectList
+          items={runs}
+          count={long}
+          format={runItem(roster.schedule.id)}
+        />
       ) : (
         runs.length > 0 && (
           <>
             <h3>The longest now</h3>
             <EffectList
-              items={runs.slice(0, NEAREST).map(runItem(roster.schedule.id))}
+              items={runs.slice(0, NEAREST)}
+              format={runItem(roster.schedule.id)}
             />
           </>
         )
@@ -287,38 +295,32 @@ export function RunsEffect({
 }
 
 export function PublishEffect({
-  schedules,
-  reminder,
+  preview,
   savedLead,
   changed,
   today,
 }: {
-  schedules: readonly Schedule[];
-  reminder: Reminder;
+  preview: ReturnType<typeof publicationPreview>;
   savedLead: number | null;
   changed: boolean;
   today: string;
 }) {
-  const next = nextToPublish(schedules, today);
-  const words = next && publishWords(next.start, reminder, today);
-  const listed = schedules
-    .filter((s) => !s.archived_at && s.end_date >= today)
-    .sort((a, b) => a.start_date.localeCompare(b.start_date));
+  const { next, listed, reminder } = preview;
   return (
     <EffectPanel
       when={changed ? "If you save this" : "As it is now"}
       title={
         reminder.kind === "off"
           ? "No reminders to publish"
-          : words
-            ? `Next: ${words.head.charAt(0).toLowerCase()}${words.head.slice(1)}`
+          : next
+            ? `Next: ${next.head.charAt(0).toLowerCase()}${next.head.slice(1)}`
             : "No schedule to publish yet"
       }
       notes={["This is only a reminder. It never stops you."]}
     >
-      {reminder.kind === "on" && next && words && (
+      {reminder.kind === "on" && next && (
         <p>
-          {`${words.tone === "late" ? `${words.sub},` : "That is"} ${plural(reminder.lead, "day")} before ${dayTitle(next.start)}, when ${next.name} starts.`}
+          {`${next.tone === "late" ? `${next.sub},` : "That is"} ${reminder.lead === 0 ? "on the start date of" : `${plural(reminder.lead, "day")} before the start of`} ${next.name}.`}
         </p>
       )}
       {changed && (
@@ -330,16 +332,17 @@ export function PublishEffect({
       )}
       {listed.length > 0 && (
         <EffectList
-          items={listed.map((schedule) => {
+          items={listed}
+          format={(schedule) => {
             const { head, sub } = scheduleWords(schedule, reminder, today);
             const name = ownName(schedule);
             return {
               id: schedule.id,
-              name: `${periodLabel(periodOf(schedule))}${name ? `, ${name}` : ""}`,
+              name: `${periodLabelWithYear(periodOf(schedule))}${name ? `, ${name}` : ""}`,
               detail: `${head}. ${sub}.`,
               to: scheduleHref(schedule.id),
             };
-          })}
+          }}
         />
       )}
     </EffectPanel>
@@ -361,19 +364,30 @@ export function HoursEffect({
   policy,
   savedRule,
   changed,
+  invalid = false,
 }: {
   roster: Roster;
   period: PeriodProblem["period"];
   now: HoursCheck;
   saved: PeriodCheck | null;
   policy: SchedulingPolicy;
-  /** What is saved today, such as "Sunday". */
-  savedRule: string;
+  /** The saved weekday or pay period start. Null if no start is set. */
+  savedRule: string | null;
   changed: boolean;
+  invalid?: boolean | undefined;
 }) {
   const week = period === "week";
   const when = whenText(roster, changed);
-  if (!week && !policy.twoWeekAnchorDate)
+  if (invalid)
+    return (
+      <EffectPanel when={when} title="Fix the date to preview hours">
+        <p>
+          Enter a complete pay-period start date to preview how two-week limits
+          and minimums apply.
+        </p>
+      </EffectPanel>
+    );
+  if (!week && (!policy.twoWeekAnchorDate || now.check?.startMissing))
     return (
       <EffectPanel when={when} title="No pay periods yet">
         <p>
@@ -392,73 +406,120 @@ export function HoursEffect({
       </EffectPanel>
     );
   const overtime = formatHours(policy.weeklyOvertimeThresholdMinutes);
-  const counted = ({ problems }: PeriodCheck) =>
-    problems.filter((p) => p.period === period);
-  const headline = (found: readonly PeriodProblem[]) => {
-    const people = unique(
-      found
-        .filter(({ kind }) => !week || kind === "overtime")
-        .map(({ person }) => person),
-    ).length;
-    const what = week
-      ? `over ${overtime} in a week`
-      : "over or under their two-week hours";
-    return people ? `${peopleCount(people)} ${what}` : `Nobody is ${what}`;
+  const headline = (check: PeriodCheck) => {
+    const { people } = check[period];
+    if (!week) {
+      return people.size
+        ? `${peopleCount(people.size)} over or under their two-week hours`
+        : "Nobody is over or under their two-week hours";
+    }
+    const personal = check.weeklyLimitCount;
+    if (people.size > 0) {
+      return `${peopleCount(people.size)} over ${overtime} in a week`;
+    }
+    if (personal > 0) {
+      return `Nobody is over ${overtime}; ${peopleCount(personal)} outside personal weekly limits`;
+    }
+    return `Nobody is over ${overtime} in a week`;
   };
-  const found = counted(now.check);
+  const found = now.check[period].problems;
+  const overtimeFound = week ? found.filter((p) => p.kind === "overtime") : [];
+  const personalFound = week
+    ? found.filter((p) => p.kind !== "overtime")
+    : found;
+  const title = now.check.complete
+    ? headline(now.check)
+    : `${week ? "Weekly" : "Two-week"} hours check incomplete`;
   const notes = [
-    `This counts only ${roster.dates}. ${week ? "Weeks" : "Pay periods"} cut off by its first or last day count only the days inside it.`,
+    `This counts only ${roster.dates}. Minimums require a full ${week ? "week" : "pay period"}. ${week ? "Overtime and maximums count" : "Maximums count"} even in partial periods.`,
   ];
   if (!now.check.complete)
     notes.push(
-      "Some hours could not be checked, so there can be more. Review the schedule to see why.",
+      "Some people or periods may be missing. Review the schedule for details.",
     );
+  const formatProblem = ({ id, person, text, start }: PeriodProblem) => ({
+    id,
+    name: roster.name(person),
+    detail: text,
+    to: personHref(roster.schedule.id, person, start),
+  });
   return (
-    <EffectPanel when={when} title={headline(found)} notes={notes}>
+    <EffectPanel when={when} title={title} notes={notes}>
       {changed && saved && (
         <p>
-          {!week && saved.startMissing
+          {!week && (savedRule === null || saved.startMissing)
             ? "No date is set today, so two-week hours are not checked."
-            : `Your rule today is ${savedRule}. ${headline(counted(saved))} with it.`}
+            : saved.complete
+              ? `Your rule today is ${savedRule}. ${headline(saved)} with it.`
+              : `Your rule today is ${savedRule}. The check for that rule is incomplete.`}
         </p>
       )}
       {!week && policy.twoWeekAnchorDate && (
-        <TwoWeekBoundaryPreview anchorDate={policy.twoWeekAnchorDate} />
-      )}
-      {found.length > 0 && (
-        <EffectList
-          items={found.map(({ id, person, text }) => {
-            const name = roster.name(person);
-            return {
-              id,
-              name,
-              detail: text,
-              to: personHref(roster.schedule.id, name),
-            };
-          })}
+        <TwoWeekBoundaryPreview
+          anchorDate={policy.twoWeekAnchorDate}
+          referenceDate={roster.schedule.start_date}
         />
+      )}
+      {week ? (
+        <>
+          {overtimeFound.length > 0 && (
+            <>
+              <h3>Overtime (over {overtime})</h3>
+              <EffectList items={overtimeFound} format={formatProblem} />
+            </>
+          )}
+          {personalFound.length > 0 && (
+            <>
+              <h3>Personal weekly minimums &amp; maximums</h3>
+              <EffectList items={personalFound} format={formatProblem} />
+            </>
+          )}
+        </>
+      ) : (
+        personalFound.length > 0 && (
+          <EffectList items={personalFound} format={formatProblem} />
+        )
       )}
     </EffectPanel>
   );
 }
 
-/** Visual 28-day mini-calendar showing Pay Period 1 vs Pay Period 2 blocks around the anchor date. */
-export function TwoWeekBoundaryPreview({ anchorDate }: { anchorDate: string }) {
-  const parsed = parseLocalDate(anchorDate);
-  if (!parsed.ok) return null;
+/** Visual 28-day mini-calendar showing Pay Period 1 vs Pay Period 2 blocks projected onto the active schedule or today. */
+export function TwoWeekBoundaryPreview({
+  anchorDate,
+  referenceDate,
+}: {
+  anchorDate: string;
+  referenceDate?: string | undefined;
+}) {
+  const parsedAnchor = parseLocalDate(anchorDate);
+  if (!parsedAnchor.ok) return null;
+  let start = parsedAnchor.value;
+  if (referenceDate && parseLocalDate(referenceDate).ok) {
+    const delta = daysBetween(anchorDate, referenceDate);
+    const periodsShift = Math.floor(delta / 14);
+    const shifted = addLocalDays(parsedAnchor.value, periodsShift * 14);
+    if (shifted.ok) start = shifted.value;
+  }
   const days = Array.from({ length: 28 }, (_, i) => {
-    const next = addLocalDays(parsed.value, i);
+    const next = addLocalDays(start, i);
     if (!next.ok) return null;
     const iso = formatLocalDate(next.value);
+    const dayNum = Number(iso.slice(8));
+    const monthNum = Number(iso.slice(5, 7));
     return {
       iso,
-      dayNum: Number(iso.slice(8)),
+      dayNum,
+      label:
+        i === 0 || dayNum === 1
+          ? `${shortMonths[monthNum - 1]} ${dayNum}`
+          : String(dayNum),
       period: i < 14 ? 1 : 2,
       isStart: i === 0 || i === 14,
     };
   }).filter((d): d is NonNullable<typeof d> => d !== null);
   if (days.length < 28) return null;
-  const startDow = localWeekday(parsed.value);
+  const startDow = localWeekday(start);
   const headers = [
     ...shortWeekdays.slice(startDow),
     ...shortWeekdays.slice(0, startDow),
@@ -470,10 +531,12 @@ export function TwoWeekBoundaryPreview({ anchorDate }: { anchorDate: string }) {
       aria-label="Two-week pay period boundary preview"
     >
       <div className="rules-period-cal-head">
-        <strong>Pay-period boundary preview</strong>
-        <span className="fine-print">
-          P1: {dayTitle(days[0]!.iso)}–{dayTitle(days[13]!.iso)} · P2:{" "}
-          {dayTitle(days[14]!.iso)}–{dayTitle(days[27]!.iso)}
+        <strong>Pay-period boundaries</strong>
+        <span className="rules-period-legend fine-print">
+          <i className="is-p1" aria-hidden="true" /> P1:{" "}
+          {rangeWithYear(days[0]!.iso, days[13]!.iso, dayTitle)} ·{" "}
+          <i className="is-p2" aria-hidden="true" /> P2:{" "}
+          {rangeWithYear(days[14]!.iso, days[27]!.iso, dayTitle)}
         </span>
       </div>
       <div className="rules-period-grid" aria-hidden="true">
@@ -488,7 +551,7 @@ export function TwoWeekBoundaryPreview({ anchorDate }: { anchorDate: string }) {
             className={`rules-period-day is-p${d.period}${d.isStart ? " is-anchor" : ""}`}
             title={`${dayTitle(d.iso)} (Period ${d.period})`}
           >
-            {d.dayNum}
+            {d.label}
           </span>
         ))}
       </div>
@@ -500,10 +563,12 @@ export function TwoWeekBoundaryPreview({ anchorDate }: { anchorDate: string }) {
 export function NoEffect({
   error,
   loading,
+  hasSchedules,
   retry,
 }: {
   error: string;
   loading: boolean;
+  hasSchedules?: boolean | undefined;
   retry: () => void;
 }) {
   if (error)
@@ -517,11 +582,15 @@ export function NoEffect({
   return (
     <EffectPanel title="Nothing to compare with">
       <p>
-        There is no current schedule. Choose one to see here what a rule does to
-        it before you save.
+        {hasSchedules === false
+          ? "No schedules exist yet. Build your first schedule to see how rules affect live shifts."
+          : "There is no current schedule. Choose one to see here what a rule does to it before you save."}
       </p>
-      <Link className="btn" to="/schedules">
-        All schedules
+      <Link
+        className="btn"
+        to={hasSchedules === false ? "/?open=generate" : "/schedules"}
+      >
+        {hasSchedules === false ? "Build your first schedule" : "All schedules"}
       </Link>
     </EffectPanel>
   );

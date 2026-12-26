@@ -1,21 +1,25 @@
 import { useEffect, useRef } from "react";
 import { Link } from "react-router";
 import { BackupFailure, BackupWarnings } from "../components/BackupNotices";
-import { useFileSave } from "../hooks/useFileSave";
-import { useAnnouncement } from "../lib/announce";
+import { useBackupAnnouncements, useFileSave } from "../hooks/useFileSave";
 import type { AttentionSummary } from "../lib/attentionSignals";
 import {
+  BACKUP_FAILED,
+  BACKUP_TOO_LARGE,
+  NO_BACKUP,
+  backupAgeDays,
   chooseBackupDestination,
   createManualBackup,
-  getBackupScreen,
+  hasRestoreSizeWarning,
+  useBackupTask,
   type BackupFile,
 } from "../lib/backup";
-import { readCommandResult } from "../lib/ipc";
 import { plural } from "../lib/text";
 import { Confirmation } from "../RecordControls";
 
 function reason({
   backupLastFailed,
+  backupRestoreWarning,
   backupNeverSaved,
   backupAgeDays: age,
 }: AttentionSummary) {
@@ -23,21 +27,28 @@ function reason({
     age === null
       ? null
       : age === 0
-        ? "The last good copy is from today."
-        : `The last good copy is ${plural(age, "day")} old.`;
+        ? "The last verified copy on record is from today."
+        : `The last verified copy on record is ${plural(age, "day")} old.`;
+  if (backupRestoreWarning)
+    return {
+      title: backupLastFailed ? BACKUP_FAILED : BACKUP_TOO_LARGE,
+      text: backupLastFailed
+        ? "The last saved copy is too large to restore."
+        : saved,
+    };
   if (backupLastFailed)
     return {
-      title: "The last backup failed",
-      text: saved ?? "Your schedules exist only on this computer.",
+      title: BACKUP_FAILED,
+      text: saved ?? "Save a new copy to protect your workspace.",
     };
   if (backupNeverSaved || age === null)
     return {
-      title: "No backup yet",
-      text: "Your schedules exist only on this computer.",
+      title: NO_BACKUP,
+      text: "Save a copy to protect your schedules.",
     };
   return {
-    title: `Last backup was ${plural(age, "day")} ago`,
-    text: "Changes since then exist only on this computer.",
+    title: `Last recorded backup was ${plural(age, "day")} ago`,
+    text: "Save a fresh copy to include recent changes.",
   };
 }
 
@@ -45,42 +56,64 @@ function reason({
  * is still shown after the summary loads again. */
 export function BackupCard({
   summary,
+  today,
   selectedKey,
 }: {
   summary: AttentionSummary;
+  today: string;
   selectedKey?: string | null | undefined;
 }) {
   const save = useFileSave<BackupFile>("Backup");
-  const { busy, file, notice, failure, confirmation, warnings } = save;
+  const { busy, notice, failure, confirmation } = save;
+  const task = useBackupTask();
+  const waiting = busy || !!task || !!confirmation;
+  // Inbox can stay open across days. Passing `today` ensures yesterday's
+  // receipt expires at midnight and never masks a newly due backup.
+  const file =
+    save.file && backupAgeDays(save.file.completed_at, today) === 0
+      ? save.file
+      : null;
+  const warnings = file ? save.warnings : [];
+  const tooLarge = file
+    ? hasRestoreSizeWarning(warnings)
+    : !!summary.backupRestoreWarning;
+  const hasFkWarning = warnings.some(
+    (w) => w.code === "foreign_key_violations_preserved",
+  );
+  const hasSavedWarnings = warnings.length > 0;
+  const cleanSaved = Boolean(file && !tooLarge && !hasSavedWarnings);
   const title = useRef<HTMLHeadingElement>(null);
   // The button goes away once the copy is saved.
   useEffect(() => {
     const active = document.activeElement;
     if (file && (!active || active === document.body)) title.current?.focus();
   }, [file]);
-  useAnnouncement(file ? "Backup saved and verified." : null, "polite", file);
-  useAnnouncement(notice);
-  useAnnouncement(failure?.message, "assertive", failure);
-  useAnnouncement(warnings.map((warning) => warning.message).join(" "));
-  if (!summary.backupStale && !file && !busy && !notice && !failure)
+  useBackupAnnouncements({ file, notice, failure, warnings });
+  if (
+    !summary.backupStale &&
+    !file &&
+    !busy &&
+    !notice &&
+    !failure &&
+    !confirmation
+  )
     return null;
 
-  const start = () =>
-    save.start(
-      async () =>
-        chooseBackupDestination(
-          readCommandResult(await getBackupScreen()).default_filename,
-        ),
-      createManualBackup,
-    );
+  const start = () => save.start(chooseBackupDestination, createManualBackup);
 
   const { title: heading, text } = file
-    ? { title: "Backup saved", text: "Today" }
+    ? {
+        title: hasFkWarning
+          ? "Backup saved with database warnings"
+          : hasSavedWarnings
+            ? "Backup saved with warnings"
+            : "Backup saved",
+        text: "Today",
+      }
     : reason(summary);
-  const broken = (file?.foreign_keys.violation_count ?? 0) > 0;
-  const tierClass = file
+  const tierClass = cleanSaved
     ? "is-tier-ok"
-    : summary.backupLastFailed || summary.backupNeverSaved
+    : hasFkWarning || summary.backupLastFailed || summary.backupNeverSaved
       ? "is-tier-danger"
       : "is-tier-warn";
   return (
@@ -92,19 +125,23 @@ export function BackupCard({
         Backup
       </h3>
       <div
-        className={`inbox-row${file ? " is-decided" : ""}${selectedKey === "backup" ? " is-selected" : ""}`}
+        className={`inbox-row${cleanSaved ? " is-decided" : ""}${selectedKey === "backup" ? " is-selected" : ""}`}
         data-inbox-row="backup"
         role="group"
-        aria-labelledby="inbox-backup"
+        aria-labelledby="inbox-backup-row"
         tabIndex={-1}
       >
         <div className="inbox-row-text">
           <div className="inbox-row-titleline">
-            <p>
+            <p id="inbox-backup-row">
               <b>{heading}</b>
             </p>
-            {!file && summary.backupLastFailed && (
-              <span className="tag tag-danger">Failed</span>
+            {file && hasSavedWarnings && (
+              <span
+                className={`tag ${hasFkWarning ? "tag-danger" : "tag-warn"}`}
+              >
+                {hasFkWarning ? "Check links" : "Warning"}
+              </span>
             )}
           </div>
           <small>
@@ -114,20 +151,28 @@ export function BackupCard({
           </small>
         </div>
         <div className="inbox-row-actions">
-          {file ? (
+          {tooLarge || hasSavedWarnings ? (
+            <Link className="btn" to="/backup" data-inbox-open>
+              Open Backup
+            </Link>
+          ) : cleanSaved ? (
             <span className="tag tag-ok">Done</span>
           ) : (
             <button
               type="button"
               className={`btn${summary.backupLastFailed || summary.backupNeverSaved ? " btn-primary" : ""}`}
               // Stays focusable while it works, so focus is not lost.
-              aria-disabled={busy || confirmation !== null}
+              aria-disabled={waiting}
               data-inbox-open
               onClick={() => {
-                if (!busy && !confirmation) void start();
+                if (!waiting) void start();
               }}
             >
-              {busy ? "Backing up…" : "Back up now"}
+              {busy || task === "backup"
+                ? "Backing up…"
+                : task === "checking"
+                  ? "Checking backup…"
+                  : "Back up now"}
             </button>
           )}
         </div>
@@ -137,20 +182,9 @@ export function BackupCard({
           <Link to="/backup">Open the Backup page</Link>
         </BackupFailure>
       )}
-      {broken && (
-        <div className="notice notice-error">
-          <p>
-            This copy was saved, but the database has broken links between some
-            records. Keep this file for recovery.
-          </p>
-          <Link to="/backup">Open the Backup page</Link>
-        </div>
-      )}
-      {warnings.length > 0 && (
-        <div className="notice notice-warn">
-          <BackupWarnings warnings={warnings} />
-        </div>
-      )}
+      <BackupWarnings warnings={warnings}>
+        <Link to="/backup">Open the Backup page</Link>
+      </BackupWarnings>
       {confirmation && (
         <Confirmation
           title="Replace this existing backup file?"

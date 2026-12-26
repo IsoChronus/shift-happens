@@ -17,12 +17,16 @@ import {
 import { flushSync } from "react-dom";
 import { useNavigate } from "react-router";
 import { SearchIcon } from "../components/icons";
+import { useCommandQuery } from "../hooks/useCommandQuery";
 import { useLocalToday } from "../hooks/useLocalToday";
-import { useAnnouncement } from "../lib/announce";
+import { announce, useAnnouncement } from "../lib/announce";
 import type { AssignmentIndex } from "../lib/board";
+import { hasPrimaryModifier } from "../lib/dialogFocus";
+import { getOpenCandidates } from "../lib/scheduleEditor";
 import { scheduleHref, type Assignment, type Schedule } from "../lib/schedules";
 import { plural } from "../lib/text";
 import type { BoardFocus } from "../schedule/boardFocus";
+import { useRejectedAssignment } from "../schedule/useAssignmentCandidates";
 import type { useAssignmentEdits } from "../schedule/useAssignmentEdits";
 import type { BoardView } from "../schedule/useBoardPreferences";
 import type { RunOperation } from "../schedule/useWorkspaceOperation";
@@ -30,21 +34,24 @@ import { CommandActionsContext } from "./commandActions";
 import { CommandOptions } from "./CommandOptions";
 import {
   hasWord,
+  isHelpQuery,
   readRecents,
   recordRecent,
   searchCommands,
+  stripCommandPrefix,
   useCommandItems,
   type CommandItem,
 } from "./commands";
-import { examplesFor } from "./examples";
+import { exampleOpenings, examplesFor } from "./examples";
 import { carriedText, carryText } from "./opener";
-import { movesOf, outcomeOf, sameRequest, spoken } from "./outcome";
+import { movesOf, outcomeOf, spoken } from "./outcome";
 import { buildBook, parse } from "./parse";
 import { previewKey, previewOf } from "./preview";
 import { resolve, type ReadOnly } from "./resolve";
 import { useChangeCheck } from "./useChangeCheck";
 import { backText, useSaving, type OpenPlan } from "./useSaving";
-import type { TypeItHandle } from "./useTypeIt";
+import type { TypeItHandle, useTypeIt } from "./useTypeIt";
+import { fold } from "./words";
 
 /** The board follows once typing pauses, because it can be large. Every letter
  * starts this wait and the next one again, also one that changes nothing. */
@@ -93,13 +100,6 @@ function whyReadOnly({ status, archived_at }: Schedule): ReadOnly | null {
     : null;
 }
 
-interface StagedCommand {
-  readonly effect: string;
-  readonly id: number;
-  readonly text: string;
-  readonly label: string;
-}
-
 const isStageableKind = (kind: string | undefined): boolean =>
   kind === "assign" || kind === "open" || kind === "swap" || kind === "off";
 
@@ -110,9 +110,10 @@ const isStageableKind = (kind: string | undefined): boolean =>
  * rule checks.
  */
 export function TypeItBar({
-  ref,
+  handle,
   plan,
-  schedules,
+  batch: { staged, setStaged, batchState, setBatchState, applyingBatch },
+  schedules: availableSchedules,
   view,
   busy,
   refresh,
@@ -128,9 +129,10 @@ export function TypeItBar({
   onFound,
   onClose,
 }: {
-  ref: Ref<TypeItHandle>;
+  handle: Ref<TypeItHandle>;
   plan: OpenPlan;
-  schedules: readonly Schedule[];
+  batch: ReturnType<typeof useTypeIt>["batch"];
+  schedules: readonly Schedule[] | undefined;
   view: BoardView;
   busy: boolean;
   /** Null while what decides who can work is being read again. */
@@ -155,14 +157,18 @@ export function TypeItBar({
   const { schedule, roster, policy } = plan;
   const actions = use(CommandActionsContext);
   if (!actions) throw new Error("The field needs the shell's actions.");
+  const { items, isLoading, hasFailed, schedules } = useCommandItems(
+    actions,
+    availableSchedules,
+  );
   const navigate = useNavigate();
   const id = useId();
   const today = useLocalToday();
   const [text, setText] = useState(() => carriedText(schedule.id) ?? "");
   /** Typed in since the field opened or the last change was saved. */
   const [isTouched, setTouched] = useState(false);
-  /** The highlighted option. Null for the usual one, -1 for none. */
-  const [cursor, setCursor] = useState<number | null>(null);
+  /** Selected ID, null for the default or an empty string for no selection. */
+  const [cursor, setCursor] = useState<string | null>(null);
   /** "auto" lists pages and actions when the text is not a change. */
   const [list, setList] = useState<"auto" | "open" | "closed">("auto");
   const [recentIds] = useState(readRecents);
@@ -170,12 +176,7 @@ export function TypeItBar({
   const isKeyboard = useRef(false);
   /** The view that a preview left. It comes back if nothing is saved. */
   const [leftView, setLeftView] = useState<BoardView | null>(null);
-  /** Multi-action staged queue executed sequentially with fresh revisions. */
-  const [staged, setStaged] = useState<readonly StagedCommand[]>([]);
-  const [applyingBatch, setApplyingBatch] = useState(false);
-  const [confirmDiscardStaged, setConfirmDiscardStaged] = useState(false);
-  const attemptedBatchId = useRef<number | null>(null);
-  const nextStageId = useRef(1);
+  const paused = batchState === "paused";
   const typed = text.trim();
 
   useEffect(() => field.current?.focus(), [field]);
@@ -191,40 +192,77 @@ export function TypeItBar({
     () => schedules.filter((s) => s.id !== schedule.id && !s.archived_at),
     [schedules, schedule.id],
   );
+  // Help queries can contain complete edit commands. Never treat them as edits.
+  const help = isHelpQuery(typed);
+  const change = help ? "" : typed;
   const reading = useMemo(
-    () => resolve(parse(typed, book), book, others, readOnly),
-    [typed, book, others, readOnly],
+    () => resolve(parse(change, book), book, others, readOnly),
+    [change, book, others, readOnly],
   );
-  const check = useChangeCheck(reading, schedule, roster, policy, refresh);
-  const outcome = outcomeOf(reading, check, book, readOnly === null);
-  const examples = useMemo(
-    () => examplesFor(book, readOnly === null),
-    [book, readOnly],
+  // Let a directly typed change start its own check first. Suggestions
+  // share one delayed read and never block the field or a staged batch.
+  const openings = useMemo(
+    () => (readOnly || applyingBatch ? [] : exampleOpenings(book)),
+    [book, readOnly, applyingBatch],
+  );
+  const { currentData: lists, reload: reloadExamples } = useCommandQuery(
+    refresh !== null && openings.length
+      ? JSON.stringify([schedule.id, schedule.revision, refresh, openings])
+      : null,
+    () => getOpenCandidates(schedule, openings),
+    300,
+  );
+  useRejectedAssignment((id) => {
+    if (refresh !== null && openings.includes(id)) reloadExamples();
+  });
+  const { examples, checked } = useMemo(
+    () => examplesFor(book, readOnly ? null : plan, lists),
+    [book, readOnly, plan, lists],
+  );
+  const check = useChangeCheck(
+    reading,
+    schedule,
+    roster,
+    policy,
+    refresh,
+    checked,
+  );
+  const outcome = useMemo(
+    () => outcomeOf(reading, check, book, readOnly === null),
+    [reading, check, book, readOnly],
   );
 
-  const { save, forget, timeOff, withShifts, takeBack } = useSaving({
+  const {
+    save,
+    saved: shiftsSaved,
+    forget,
+    timeOff,
+    withShifts,
+    takeBack,
+  } = useSaving({
     plan,
     busy,
     runOperation,
     setFeedback,
     edits,
-    onSaved: (saved) => {
+    onSaved: (saved, pause) => {
       if (text !== saved) return;
       setLeftView(null);
-      if (applyingBatch) {
-        attemptedBatchId.current = null;
-        const rest = staged.slice(1);
-        const nextItem = rest[0];
-        if (nextItem) {
+      if (batchState !== "idle") {
+        // Keep the original command staged until its write succeeds, even
+        // when the preview changes or the confirmation dialog is canceled.
+        setStaged(staged.slice(1));
+        const nextItem = staged[1];
+        const automatic =
+          batchState === "checking" ||
+          batchState === "saving" ||
+          batchState === "retrying";
+        if (automatic && nextItem && !pause) {
+          setBatchState("checking");
           setText(nextItem.text);
-        } else {
-          setApplyingBatch(false);
-          setText("");
-          setTouched(false);
-          setCursor(null);
+          return;
         }
-        setStaged(rest);
-        return;
+        setBatchState("idle");
       }
       setText("");
       setTouched(false);
@@ -233,9 +271,9 @@ export function TypeItBar({
   });
 
   function write(next: string) {
+    if (applyingBatch) return;
+    if (paused && !next.trim()) setBatchState("idle");
     forget();
-    if (applyingBatch) setApplyingBatch(false);
-    if (confirmDiscardStaged) setConfirmDiscardStaged(false);
     setText(next);
     setTouched(true);
     setCursor(null);
@@ -258,10 +296,8 @@ export function TypeItBar({
       roster.get(id)?.assigned_employee_id,
       to,
     ]);
-    const request =
-      action.kind === "off" && check.timeOff
-        ? sameRequest(check.timeOff, action)
-        : null;
+    const request = check.timeOff?.exactRequest;
+    if (request === "ambiguous") return null;
     const timeOff =
       action.kind === "off"
         ? [
@@ -274,18 +310,44 @@ export function TypeItBar({
             check.timeOff?.elsewhere.map((r) => r.id),
           ]
         : null;
-    const warnings = (
-      check.swap ?? (check.person ? [check.person] : [])
-    ).flatMap((person) => person.candidate.warnings.map((w) => w.warning_id));
+    const peopleChecked = check.swap ?? (check.person ? [check.person] : []);
+    const warnings = peopleChecked.flatMap((person) =>
+      person.candidate.warnings.map((w) => w.warning_id || w.code),
+    );
+    // Hash structural reasons and tones rather than raw hour text so queuing
+    // two shifts for the same person does not false-pause when weekly hours rise.
+    const reasonKeys = peopleChecked.flatMap((person) => [
+      person.employeeId,
+      person.tone,
+      person.assignable,
+      ...person.reasons.map((r) => `${r.kind}:${r.tag}`),
+    ]);
     return JSON.stringify([
       schedule.id,
       action.kind,
       moves,
       timeOff,
       warnings,
+      reasonKeys,
       outcome.tone,
     ]);
   }
+  const currentTargetIds = (): readonly string[] => {
+    const { action } = reading;
+    if (!action) return [];
+    switch (action.kind) {
+      case "assign":
+        return [action.row.id];
+      case "open":
+        return action.rows.map((row) => row.id);
+      case "swap":
+        return [action.first.id, action.second.id];
+      case "off":
+        return [`off:${action.id}:${action.first}:${action.last}`];
+      default:
+        return [];
+    }
+  };
   const canStage =
     typed !== "" &&
     !busy &&
@@ -299,13 +361,37 @@ export function TypeItBar({
     const summaryLabel =
       [reading.who, reading.what, reading.when].filter(Boolean).join(" · ") ||
       typed;
-    const entry: StagedCommand = {
+    const targetIds = currentTargetIds();
+    const targetSet = new Set(targetIds);
+    const entry = {
       effect,
-      id: nextStageId.current++,
       text: typed,
       label: summaryLabel,
+      targetIds,
     };
-    setStaged((prev) => [...prev, entry]);
+    let replaced = false;
+    let nextCount = 0;
+    setStaged((prev) => {
+      if (paused && prev[0]) {
+        replaced = true;
+        nextCount = prev.length;
+        return [{ ...entry, id: prev[0].id }, ...prev.slice(1)];
+      }
+      const filtered = prev.filter(
+        (existing) => !existing.targetIds.some((tid) => targetSet.has(tid)),
+      );
+      replaced = filtered.length < prev.length;
+      nextCount = filtered.length + 1;
+      return [...filtered, { ...entry, id: (prev.at(-1)?.id ?? 0) + 1 }];
+    });
+    announce(
+      replaced
+        ? paused
+          ? `Updated staged change: ${summaryLabel}.`
+          : `Replaced earlier staged edit for the same shift (${plural(nextCount, "change")} staged).`
+        : `Staged ${summaryLabel} (${plural(nextCount, "change")} staged).`,
+    );
+    setBatchState("idle");
     forget();
     setText("");
     setTouched(false);
@@ -314,30 +400,28 @@ export function TypeItBar({
   }
 
   function startBatchApply() {
-    if (staged.length === 0 || busy) return;
-    attemptedBatchId.current = null;
-    setApplyingBatch(true);
+    if (staged.length === 0 || busy || applyingBatch || typed) return;
+    field.current?.focus();
+    setBatchState("checking");
     setText(staged[0]!.text);
     setCursor(null);
     setList("closed");
   }
 
-  // Advance sequential batch apply once rules check completes for the active staged item.
-  // Each staged item is attempted at most once so a save error or warning-gated confirmation
-  // pauses cleanly instead of looping every 40ms.
+  // A successful save advances the field in onSaved. If the editor is idle
+  // and still showing the submitted command, the save failed or was canceled.
   const runBatchStep = useEffectEvent(() => {
     if (!applyingBatch || busy || check.isChecking) return;
-    const head = staged[0];
-    if (!head || text !== head.text) return;
-    if (attemptedBatchId.current === head.id) {
-      setApplyingBatch(false);
+    if (batchState === "saving" || batchState === "retrying") {
+      setBatchState("paused");
       return;
     }
+    const head = staged[0];
+    if (!head || text !== head.text) return;
     const { action } = reading;
     if (!action || stagedEffect() !== head.effect) {
       // Leave the changed command in the field for explicit review.
-      setApplyingBatch(false);
-      setStaged(staged.slice(1));
+      setBatchState("paused");
       setFeedback({
         message:
           "Batch paused. The next change no longer matches its preview. Review it before saving.",
@@ -347,18 +431,33 @@ export function TypeItBar({
       field.current?.focus();
       return;
     }
-    attemptedBatchId.current = head.id;
+    setBatchState("saving");
     save(action, check, book, text);
   });
   useEffect(() => {
-    if (!applyingBatch) return;
+    if (!applyingBatch || busy || check.isChecking) return;
     const timer = window.setTimeout(() => runBatchStep(), 40);
     return () => window.clearTimeout(timer);
-  }, [applyingBatch, busy, check.isChecking, text, outcome.isReady]);
+  }, [
+    applyingBatch,
+    batchState,
+    busy,
+    check.isChecking,
+    text,
+    outcome.isReady,
+  ]);
 
   // The board shows it before it is saved
-  const preview = typed ? previewOf(reading, check, book) : null;
-  const key = previewKey(preview);
+  const preview = useMemo(() => {
+    if (!change) return null;
+    if (
+      reading.action?.kind === "off" &&
+      (!check.timeOff || check.timeOff.exactRequest === "ambiguous")
+    )
+      return null;
+    return previewOf(reading, check, book);
+  }, [change, reading, check, book]);
+  const key = useMemo(() => previewKey(preview), [preview]);
   const shownKey = useRef<string | null>(null);
   function present() {
     if (shownKey.current === key) return;
@@ -395,7 +494,6 @@ export function TypeItBar({
   );
 
   // Pages and actions
-  const { items, isLoading, hasFailed } = useCommandItems(true, actions);
   const found = useMemo(
     () => searchCommands(items, typed, recentIds),
     [items, typed, recentIds],
@@ -405,25 +503,30 @@ export function TypeItBar({
     [items, recentIds],
   );
   // The button always has something to list, also beside a typed change.
-  const isUsual = list === "open" && found.length === 0;
+  const isUsual = !help && list === "open" && found.length === 0;
   const matches = isUsual ? usualItems : found;
   const [best] = found;
+  const typedFolded = fold(typed);
   const startsPage =
-    best?.label.toLowerCase().startsWith(typed.toLowerCase()) ?? false;
+    best !== undefined &&
+    typedFolded !== "" &&
+    (fold(best.label).startsWith(typedFolded) ||
+      fold(stripCommandPrefix(best.label)).startsWith(typedFolded));
   const isPlainQuestion =
     typed !== "" &&
     !reading.action &&
     !reading.rank &&
     // A page called "Weekly needs" is a better guess than the word "weekday",
-    // and a light theme than "night".
+    // and "light theme" than "night".
     (outcome.choices.length === 0 ||
       (reading.isUnknown &&
-        (startsPage ||
-          (reading.isOther && best !== undefined && hasWord(best, typed)))));
-  const isCommand = isPlainQuestion && (reading.isOther || reading.isUnknown);
+        (startsPage || (best !== undefined && hasWord(best, typed)))));
+  const isCommand =
+    help || (isPlainQuestion && (reading.isOther || reading.isUnknown));
   const isAuto =
     list === "auto" && (isCommand || (isPlainQuestion && startsPage));
   const isListOpen =
+    !applyingBatch &&
     (list === "open" || isAuto) &&
     (matches.length > 0 || isLoading || hasFailed);
 
@@ -456,17 +559,25 @@ export function TypeItBar({
       ]
     : [];
   const hasChoices = choices.length > 0;
-  const options = hasChoices
-    ? choices
-    : examples.map((example, index): Option => ({
-        id: String(index),
-        label: example,
-        run: () => write(example),
-      }));
+  const options =
+    help || applyingBatch || check.timeOff?.exactRequest === "ambiguous"
+      ? []
+      : hasChoices
+        ? choices
+        : examples.map((example): Option => ({
+            id: `example-${encodeURIComponent(example.text)}`,
+            label: example.label,
+            run: () => write(example.text),
+          }));
 
-  const count = isListOpen ? matches.length : options.length;
-  const usual = isAuto ? 0 : -1;
-  const at = Math.min(cursor ?? usual, count - 1);
+  const shown = isListOpen ? matches : options;
+  const count = shown.length;
+  const at =
+    cursor === null
+      ? isAuto && count > 0
+        ? 0
+        : -1
+      : shown.findIndex((item) => item.id === cursor);
   const activeId =
     at < 0
       ? undefined
@@ -475,12 +586,16 @@ export function TypeItBar({
         : `${id}-option-${options[at]!.id}`;
 
   function leave() {
+    if (applyingBatch) return;
+    if (staged.length > 0)
+      announce(`Closed Type. Kept ${plural(staged.length, "staged change")}.`);
     if (leftView && view === "employees") onView(leftView);
     onClose();
   }
-  useImperativeHandle(ref, () => ({ leave }));
+  useImperativeHandle(handle, () => ({ leave, saved: shiftsSaved }));
 
   function choose(item: CommandItem) {
+    if (applyingBatch) return;
     recordRecent(item.id);
     // Closing first gives the focus back, so that a dialog the command opens
     // returns it there.
@@ -508,6 +623,7 @@ export function TypeItBar({
         onCallOff(action.row.id, action.id);
         return;
       default:
+        if (paused) setBatchState("retrying");
         save(action, check, book, text);
     }
   }
@@ -517,8 +633,8 @@ export function TypeItBar({
     const next = at + step;
     if (next >= count && !isListOpen && matches.length > 0) {
       setList("open");
-      setCursor(0);
-    } else setCursor(next < -1 ? count - 1 : next >= count ? -1 : next);
+      setCursor(matches[0]!.id);
+    } else setCursor(shown[next < -1 ? count - 1 : next]?.id ?? "");
   }
 
   function onFieldKey(event: KeyboardEvent<HTMLInputElement>) {
@@ -526,8 +642,14 @@ export function TypeItBar({
     if (event.key === "Enter") {
       event.preventDefault();
       if (event.repeat || applyingBatch) return;
-      if (event.shiftKey && canStage) {
-        stageCurrent();
+      if (event.shiftKey) {
+        if (canStage) stageCurrent();
+        else if (typed) announce("Finish the change before staging it.");
+        return;
+      }
+      if (cursor && at < 0) {
+        // A vanished choice must not submit the typed change instead.
+        setCursor(null);
         return;
       }
       if (at >= 0) {
@@ -540,6 +662,7 @@ export function TypeItBar({
       else act();
       return;
     }
+    if (applyingBatch) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       move(event.key === "ArrowDown" ? 1 : -1);
@@ -547,7 +670,7 @@ export function TypeItBar({
     }
     const letter = event.key.toLowerCase();
     if (
-      event.ctrlKey &&
+      hasPrimaryModifier(event) &&
       !event.altKey &&
       (letter === "z" || letter === "y") &&
       !text &&
@@ -567,9 +690,7 @@ export function TypeItBar({
     isListOpen && (isAuto || isCommand) && at >= 0 ? matches[at] : null;
   const isWaiting = !isEmpty && (busy || check.isChecking);
   let sentence = outcome.text;
-  if (confirmDiscardStaged && staged.length > 0)
-    sentence = `Press Esc again to close and discard ${plural(staged.length, "staged change")}, or Enter to apply.`;
-  else if (isEmpty && staged.length > 0 && !applyingBatch)
+  if (isEmpty && staged.length > 0 && !applyingBatch)
     sentence = `${plural(staged.length, "change")} staged. Press Enter to apply all, or keep typing to add another.`;
   else if (isEmpty)
     sentence = readOnly
@@ -579,13 +700,18 @@ export function TypeItBar({
     sentence = lastOff.isBack
       ? backText(lastOff)
       : `${lastOff.name} is off ${lastOff.days}. Undo doesn’t cover time off.`;
-  if (lastOff && !lastOff.isBack && lastOff.steps > 0 && !busy)
-    sentence +=
-      lastOff.revision === null
-        ? " The shifts on those days didn’t open."
-        : withShifts
-          ? " Taking it back returns the shifts too."
-          : " Taking it back leaves the shifts as they are now.";
+  if (lastOff && !lastOff.isBack && lastOff.planned > 0 && !busy) {
+    if (lastOff.opened < lastOff.planned)
+      sentence += ` Opened ${lastOff.opened} of ${plural(lastOff.planned, "shift")}.`;
+    if (lastOff.opened)
+      sentence += withShifts
+        ? " Taking it back returns the shifts it opened."
+        : " Taking it back leaves the shifts as they are now.";
+  }
+  if (help)
+    sentence = found.length
+      ? "Choose a Help answer."
+      : "No matching Help answers.";
   if (command) sentence = `Press Enter for “${command.label}”.`;
 
   const said = isEmpty
@@ -594,7 +720,9 @@ export function TypeItBar({
       ? ""
       : isListOpen && matches.length > 0 && (isAuto || isCommand)
         ? `${plural(matches.length, "page or action", "pages and actions")} found. ${sentence}`
-        : spoken(reading, outcome);
+        : help
+          ? sentence
+          : spoken(reading, outcome);
   const [told, setTold] = useState("");
   useEffect(() => {
     const timer = window.setTimeout(() => setTold(said), SPEAK_DELAY_MS);
@@ -627,22 +755,31 @@ export function TypeItBar({
       className="type-it"
       aria-label="Type the change"
       onKeyDown={(event) => {
-        if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+        if (event.key !== "Escape" || event.defaultPrevented) return;
+        // Leave composition to the IME without canceling a board selection.
+        if (event.nativeEvent.isComposing) {
+          event.stopPropagation();
+          return;
+        }
         event.preventDefault();
+        if (event.repeat || applyingBatch) return;
         if (isListOpen) {
           field.current?.focus();
           setList("closed");
           setCursor(null);
-        } else if (text.trim() !== "") {
+        } else if (
+          document.activeElement === field.current &&
+          text.trim() !== ""
+        ) {
           write("");
           field.current?.focus();
-        } else if (staged.length > 0 && !confirmDiscardStaged) {
-          setConfirmDiscardStaged(true);
         } else leave();
       }}
       onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget))
+        if (!event.currentTarget.contains(event.relatedTarget)) {
           setList("closed");
+          setCursor(null);
+        }
       }}
     >
       <div className="type-it-main">
@@ -656,12 +793,19 @@ export function TypeItBar({
               aria-label="Find or type a change"
               aria-autocomplete="list"
               aria-expanded={isListOpen || options.length > 0}
-              aria-controls={isListOpen ? `${id}-pages` : `${id}-options`}
+              aria-controls={
+                isListOpen
+                  ? `${id}-pages`
+                  : options.length
+                    ? `${id}-options`
+                    : undefined
+              }
               aria-activedescendant={activeId}
               aria-describedby={`${id}-result`}
               autoComplete="off"
               spellCheck={false}
               placeholder="Find, or type a change"
+              readOnly={applyingBatch}
               value={text}
               onChange={(event) => write(event.target.value)}
               onKeyDown={onFieldKey}
@@ -670,10 +814,11 @@ export function TypeItBar({
           <button
             type="button"
             className="type-it-more"
+            disabled={applyingBatch}
             aria-label="Pages and actions"
             title="Pages and actions"
             aria-expanded={isListOpen}
-            aria-controls={`${id}-pages`}
+            aria-controls={isListOpen ? `${id}-pages` : undefined}
             onMouseDown={keepFocus}
             onClick={() => {
               field.current?.focus();
@@ -698,6 +843,7 @@ export function TypeItBar({
                 activeCommandItem.detail && (
                   <div
                     className="cmdk-help-preview"
+                    role="region"
                     aria-label="Help answer preview"
                   >
                     <strong>{activeCommandItem.label}</strong>
@@ -740,6 +886,7 @@ export function TypeItBar({
             className="btn"
             aria-disabled={busy}
             onClick={() => {
+              if (busy) return;
               field.current?.focus();
               takeBack();
             }}
@@ -763,10 +910,15 @@ export function TypeItBar({
           <button
             type="button"
             className="btn type-it-stage-btn"
-            title="Queue this change and keep typing more (Shift+Enter)"
+            title={
+              paused
+                ? "Replace the paused change (Shift+Enter)"
+                : "Queue this change and keep typing more (Shift+Enter)"
+            }
             onClick={stageCurrent}
           >
-            + Stage <kbd aria-hidden="true">Shift+Enter</kbd>
+            {paused ? "Update staged" : "+ Stage"}{" "}
+            <kbd aria-hidden="true">Shift+Enter</kbd>
           </button>
         )}
         {!isEmpty && !command && outcome.button && (
@@ -776,6 +928,7 @@ export function TypeItBar({
             className="btn btn-primary"
             aria-disabled={busy || applyingBatch || !outcome.isReady}
             onClick={() => {
+              if (busy || applyingBatch || !outcome.isReady) return;
               field.current?.focus();
               act();
             }}
@@ -797,43 +950,80 @@ export function TypeItBar({
             <span className="type-it-staged-label">
               Staged ({staged.length}):
             </span>
-            {staged.map((item, idx) => (
-              <span key={item.id} className="type-it-staged-pill">
-                <span>
-                  {idx + 1}. {item.label}
+            {staged.map((item, idx) => {
+              const isActiveStep = idx === 0 && applyingBatch;
+              const isPausedStep = idx === 0 && paused;
+              return (
+                <span
+                  key={item.id}
+                  title={item.text}
+                  className={`type-it-staged-pill${isActiveStep ? " is-applying" : ""}${isPausedStep ? " is-paused" : ""}`}
+                >
+                  {!applyingBatch ? (
+                    <button
+                      type="button"
+                      className="type-it-staged-pill-edit"
+                      title={`Edit: ${item.text}`}
+                      onClick={() => {
+                        setStaged((prev) =>
+                          prev.filter((s) => s.id !== item.id),
+                        );
+                        setBatchState("idle");
+                        write(item.text);
+                        field.current?.focus();
+                      }}
+                    >
+                      {idx + 1}. {item.label}
+                    </button>
+                  ) : (
+                    <span>
+                      {idx + 1}. {item.label}
+                    </span>
+                  )}
+                  {!applyingBatch && (
+                    <button
+                      type="button"
+                      className="type-it-staged-pill-remove"
+                      aria-label={`Remove staged change ${item.label}`}
+                      onClick={() => {
+                        field.current?.focus();
+                        if (paused && idx === 0) write("");
+                        setStaged((prev) =>
+                          prev.filter((s) => s.id !== item.id),
+                        );
+                      }}
+                    >
+                      ×
+                    </button>
+                  )}
                 </span>
-                {!applyingBatch && (
-                  <button
-                    type="button"
-                    aria-label={`Remove staged change ${item.label}`}
-                    onClick={() =>
-                      setStaged((prev) => prev.filter((s) => s.id !== item.id))
-                    }
-                  >
-                    ×
-                  </button>
-                )}
-              </span>
-            ))}
+              );
+            })}
           </div>
           <div className="cluster" style={{ gap: 6 }}>
             <button
               type="button"
               className="btn btn-sm btn-quiet"
               disabled={applyingBatch}
-              onClick={() => setStaged([])}
+              onClick={() => {
+                field.current?.focus();
+                if (paused) write("");
+                setStaged([]);
+              }}
             >
-              Clear
+              Clear staged
             </button>
             <button
               type="button"
               className="btn btn-sm btn-primary"
-              disabled={busy || applyingBatch}
+              disabled={busy || applyingBatch || !isEmpty}
               onClick={startBatchApply}
             >
               {applyingBatch
                 ? `Applying (${staged.length} left)…`
-                : `Apply all ${staged.length} ${staged.length === 1 ? "change" : "changes"}`}
+                : !isEmpty
+                  ? "Stage or clear the text to apply all"
+                  : `Apply all ${plural(staged.length, "change")}`}
             </button>
           </div>
         </div>
@@ -867,7 +1057,12 @@ export function TypeItBar({
         <button
           type="button"
           className="btn btn-sm btn-quiet"
-          title="Close (Esc)"
+          title={
+            staged.length
+              ? "Close and keep staged changes (Esc)"
+              : "Close (Esc)"
+          }
+          disabled={applyingBatch}
           onClick={leave}
         >
           Close

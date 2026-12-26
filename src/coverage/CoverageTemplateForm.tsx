@@ -11,6 +11,7 @@ import {
 
 export function CoverageTemplateForm({
   row,
+  hasActiveItems,
   edits,
   initial,
   busy,
@@ -20,6 +21,7 @@ export function CoverageTemplateForm({
   onCancel,
 }: {
   row: CoverageTemplate | null;
+  hasActiveItems: boolean;
   edits: DraftSwitch;
   initial: CoverageTemplateData;
   busy: boolean;
@@ -31,11 +33,13 @@ export function CoverageTemplateForm({
   onCancel: () => void;
 }) {
   const [data, setData] = useGuardedDraft(initial, edits);
+  const cannotDeactivate = hasActiveItems && initial.active_status === "active";
+  const blocked = hasActiveItems && data.active_status === "inactive";
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        onSave(data);
+        if (!busy && !blocked) onSave(data);
       }}
     >
       <div className="detail-header">
@@ -47,6 +51,12 @@ export function CoverageTemplateForm({
             <p className="fine-print pc-form-note">
               A default plan keeps its day and stays active until another plan
               replaces it.
+            </p>
+          )}
+          {!row?.is_default && cannotDeactivate && (
+            <p className="fine-print pc-form-note">
+              Move, deactivate, or archive this plan&rsquo;s active coverage
+              items before making it inactive.
             </p>
           )}
         </div>
@@ -77,7 +87,7 @@ export function CoverageTemplateForm({
           </label>
           <StatusAndNotesFields
             value={data}
-            statusDisabled={!!row?.is_default}
+            statusDisabled={!!row?.is_default || cannotDeactivate}
             onChange={(patch) =>
               setData((previous) => ({ ...previous, ...patch }))
             }
@@ -93,7 +103,11 @@ export function CoverageTemplateForm({
         >
           Cancel
         </button>
-        <button type="submit" className="btn btn-primary" disabled={busy}>
+        <button
+          type="submit"
+          className="btn btn-primary"
+          disabled={busy || blocked}
+        >
           {busy ? "Saving…" : "Save plan"}
         </button>
       </div>

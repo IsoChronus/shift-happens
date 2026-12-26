@@ -1,12 +1,19 @@
 // The rule check lists one finding per shift, person or week. Many of them can
 // come from one fact, so the panel and the review read them by cause instead.
-import { positionLabel, shiftClock, type AssignmentIndex } from "../lib/board";
-import { formatHours, hoursText } from "../lib/duration";
-import { dayTitle } from "../lib/handoffWeeks";
+import { calendarHref } from "../lib/availabilityPto";
+import {
+  positionLabel,
+  positionWithSlot,
+  boardShiftClock,
+  type AssignmentIndex,
+} from "../lib/board";
+import { formatHours } from "../lib/duration";
+import { dayTitle, monthDay } from "../lib/calendar";
 import { moveDate } from "../lib/localDate";
-import type { Assignment } from "../lib/schedules";
+import type { Assignment, Schedule } from "../lib/schedules";
 import { shortNames } from "../lib/shortNames";
-import { plural } from "../lib/text";
+import { shiftShare } from "../lib/schedulingPolicy";
+import { normalizedNote, plural } from "../lib/text";
 import {
   affectedAssignments,
   validationCodeLabel,
@@ -18,6 +25,7 @@ import {
   type ValidationResult,
 } from "../lib/validation";
 import { boardCellKey, type BoardFocus } from "./boardFocus";
+import { periodLabel, periodLabelWithYear, periodOf } from "../year/yearPlan";
 
 /** In the order they are listed, after errors. */
 const CAUSE_KINDS = [
@@ -97,11 +105,17 @@ const kindOfCode: Readonly<Record<ValidationCode, CauseKind>> = {
 export interface Cause {
   /** The same for as long as the cause itself lasts. */
   readonly id: string;
+  /** A decision note applies only to this set of findings. */
+  readonly noteKey: string;
   readonly kind: CauseKind;
   readonly severity: Severity;
   /** Explained by approved time off, so there is nothing to do. */
   readonly state: "open" | "accepted" | "explained";
   readonly findings: readonly Finding[];
+}
+
+export function noteKeyFor(findings: readonly Finding[]) {
+  return JSON.stringify(findings.map(({ id }) => id).sort());
 }
 
 function kindOf(finding: Finding): CauseKind {
@@ -142,7 +156,10 @@ export function groupCauses(
   accepted: AcceptedFindings,
 ): Cause[] {
   const explained = new Set(result.checked?.time_off_findings);
-  const causes = new Map<string, Cause & { findings: Finding[] }>();
+  const causes = new Map<
+    string,
+    Omit<Cause, "noteKey"> & { findings: Finding[] }
+  >();
   for (const finding of result.findings) {
     const { severity } = finding;
     const state =
@@ -166,7 +183,9 @@ export function groupCauses(
     (cause.severity === "error" ? 0 : cause.state === "explained" ? 200 : 100) +
     CAUSE_KINDS.indexOf(cause.kind);
   // Sorting is stable, so cases of one kind stay in date order.
-  return [...causes.values()].sort((a, b) => rank(a) - rank(b));
+  return [...causes.values()]
+    .map((cause) => ({ ...cause, noteKey: noteKeyFor(cause.findings) }))
+    .sort((a, b) => rank(a) - rank(b));
 }
 
 /** Who and what the sentences name. */
@@ -192,18 +211,24 @@ export function causeNames(roster: AssignmentIndex | undefined): CauseNames {
 const text = (value: unknown) => (typeof value === "string" ? value : "");
 const amount = (value: unknown) => Number(value) || 0;
 
-/** Each person once, whoever has the most findings first. */
-function causePeople(cause: Cause): string[] {
+function peopleCounts(cause: Cause) {
   const counts = new Map<string, number>();
   for (const { employee_id: id } of cause.findings)
     if (id) counts.set(id, (counts.get(id) ?? 0) + 1);
-  return [...counts].sort((a, b) => b[1] - a[1]).map(([id]) => id);
+  return counts;
 }
 
-const andMore = (items: readonly string[], limit: number) =>
+const andMore = <T>(
+  items: readonly T[],
+  limit: number,
+  label: (item: T) => string = String,
+) =>
   items.length > limit
-    ? `${items.slice(0, limit - 1).join(", ")} and ${items.length - limit + 1} more`
-    : items.join(", ");
+    ? `${items
+        .slice(0, limit - 1)
+        .map(label)
+        .join(", ")} and ${items.length - limit + 1} more`
+    : items.map(label).join(", ");
 
 /** "Carmen, Hana and Femi" */
 export function nameList(names: readonly string[], limit = 4): string {
@@ -214,33 +239,17 @@ export function nameList(names: readonly string[], limit = 4): string {
     : last;
 }
 
-function peopleSummary(cause: Cause, names: CauseNames) {
-  const counts = new Map<string, number>();
-  for (const { employee_id: id } of cause.findings)
-    if (id) counts.set(id, (counts.get(id) ?? 0) + 1);
-  return andMore(
-    causePeople(cause).map((id) => {
-      const times = counts.get(id) ?? 1;
-      const name = names.short(id);
-      if (times === 1) return name;
-      return times === 2 ? `${name} twice` : `${name} ${times} times`;
-    }),
-    4,
-  );
-}
+/** The review can span a year or compare schedules across New Year's. */
+export const scheduleDates = (
+  schedule: Pick<Schedule, "start_date" | "end_date">,
+) => periodLabelWithYear(periodOf(schedule));
 
-/** "Jan 9" */
-export const monthDay = (date: string) => dayTitle(date).replace(/^\S+ /u, "");
-/** The dates a schedule covers, as "Jan 3 – Jan 30". */
-export const scheduleDates = (schedule: {
-  start_date: string;
-  end_date: string;
-}) => `${monthDay(schedule.start_date)} – ${monthDay(schedule.end_date)}`;
+/** Include the clock and slot when several openings share a position and day. */
+export const shiftChip = (row: Assignment) =>
+  `${positionWithSlot(row)}, ${dayTitle(row.schedule_date)} ${boardShiftClock(row)}`;
 
-/** "OR, Sat Jan 9 0645–1515" */
 function shiftText(row: Assignment | undefined, date: string | null) {
-  if (row)
-    return `${positionLabel(row)}, ${dayTitle(row.schedule_date)} ${shiftClock(row)}`;
+  if (row) return shiftChip(row);
   return date ? dayTitle(date) : "";
 }
 
@@ -338,7 +347,7 @@ function shiftProblemText(finding: Finding, names: CauseNames): string {
     case "weekday":
       return `${name} is not set up for weekdays, and their available times do not cover this shift.`;
     case "rest":
-      return `${name} has ${formatHours(amount(finding.context.gap_minutes))} between two shifts. ${findingText(finding, names)}.`;
+      return `${name} has ${formatHours(amount(finding.context.gap_minutes))} between generated shifts. ${findingText(finding, names)}.`;
     case "run":
     case "overtime":
     case "maximum":
@@ -412,42 +421,57 @@ function skillTitle(finding: Finding, names: CauseNames) {
   }
 }
 
-/** Hours a week, whatever period the check compared. */
-const weekly = (minutes: number, balance: HoursBalance) =>
-  (minutes * 7) / balance.days;
-
-/** How far the shifts fall short of the minimums. Null when they do not, or
- * when the two could not be compared. All in minutes a week. */
-export function hoursShortage(result: ValidationResult) {
-  const balance = result.checked?.hours;
-  if (!balance || balance.days <= 0) return null;
-  const minimum = weekly(balance.minimum_minutes, balance);
-  const shifts = weekly(balance.shift_minutes, balance);
-  const short = minimum - shifts;
-  if (short <= 0) return null;
+/** A shortage only explains a finding when its whole period is inside
+ * the dates compared. A surplus elsewhere cannot make up the difference. */
+function hoursShortage(result: ValidationResult, cause: Cause) {
+  const windows = result.checked?.hours_shortages;
+  if (!windows?.length || cause.state === "explained") return null;
+  const covers = (window: HoursBalance, { context }: Finding) =>
+    text(context.period_start) >= window.start_date &&
+    text(context.period_end_exclusive) <= window.end_date_exclusive;
+  const relevant = windows.filter((window) =>
+    cause.findings.some((finding) => covers(window, finding)),
+  );
+  const balance = relevant[0];
+  if (!balance) return null;
+  const minimum = balance.minimum_minutes;
+  const shifts = balance.shift_minutes;
+  const dates = (window: HoursBalance) =>
+    periodLabelWithYear({
+      start: window.start_date,
+      end: moveDate(window.end_date_exclusive, -1),
+    });
+  // Report one range at a time. Adding overlapping gaps would count
+  // the same shortage twice.
+  const range = dates(balance);
+  const next = relevant[1];
+  const others =
+    next && relevant.length === 2
+      ? ` ${dates(next)} is short by at least ${formatHours(next.minimum_minutes - next.shift_minutes)}.`
+      : relevant.length > 2
+        ? ` ${relevant.length - 1} other periods also fall short.`
+        : "";
   return {
     minimum,
     shifts,
-    short,
-    /** The whole hours, "33". Null for small amounts. */
-    about: short >= 600 ? hoursText(Math.round(short / 60) * 60) : null,
+    short: minimum - shifts,
+    range,
+    start: balance.start_date,
+    lead: `Minimums for those dates total ${formatHours(minimum)}. All shifts together provide ${formatHours(shifts)}.${others}`,
+    coversAll: cause.findings.every((finding) =>
+      relevant.some((window) => covers(window, finding)),
+    ),
   };
 }
 
-export const aboutHours = (shortage: {
-  readonly short: number;
-  readonly about: string | null;
-}) => (shortage.about ? `${shortage.about} h` : formatHours(shortage.short));
-
-/** The share of the whole schedule's shifts at a preferred time, accepted
- * misses included. Rounded down: it never says 100 while one does not match. */
+/** Count accepted misses too, using the same display precision as Fairness. */
 function preferenceShare(result: ValidationResult) {
   const total = result.checked?.preference_shifts ?? 0;
   const misses = result.findings.filter(
     (finding) => kindOf(finding) === "preference",
   ).length;
   return total > 0 && misses <= total
-    ? Math.floor(((total - misses) / total) * 100)
+    ? shiftShare(total - misses, total)
     : null;
 }
 
@@ -465,25 +489,60 @@ export interface CauseText {
   readonly title: string;
   /** The figures behind it. */
   readonly lead: string;
+  /** Wording specific to the decision before finalizing. */
+  readonly reviewTitle?: string;
+  readonly suggestion?: string;
+  /** The same comparison drives the heading, bars and suggested note. */
+  readonly shortage?: ReturnType<typeof hoursShortage>;
 }
 
-/** "Sat 9" */
-const weekdayAndDay = (date: string) => {
-  const [weekday = "", , day = ""] = dayTitle(date).split(" ");
-  return `${weekday} ${day}`;
-};
+/** Count actual dates before abbreviating them. "Sat 9" can repeat across months. */
+function openDays(findings: readonly Finding[]) {
+  const dates = new Set<string>();
+  for (const { operational_date } of findings)
+    if (operational_date) dates.add(operational_date);
+  const days = [...dates];
+  const month = days[0]?.slice(0, 7);
+  if (days.some((day) => day.slice(0, 7) !== month))
+    return andMore(days, 4, dayTitle);
+  return andMore(days, 5, (date) => {
+    const [weekday, , day] = dayTitle(date).split(" ");
+    return `${weekday} ${day}`;
+  });
+}
 
-export function causeText(
+/** Share the check-wide preference count across open and accepted causes. */
+export function causeTexts(
+  causes: readonly Cause[],
+  result: ValidationResult | null,
+  names: CauseNames,
+): ReadonlyMap<Cause, CauseText> {
+  const texts = new Map<Cause, CauseText>();
+  if (!result) return texts;
+  const share = causes.some((cause) => cause.kind === "preference")
+    ? preferenceShare(result)
+    : null;
+  for (const cause of causes)
+    texts.set(cause, causeText(cause, result, names, share));
+  return texts;
+}
+
+function causeText(
   cause: Cause,
   result: ValidationResult,
   names: CauseNames,
+  share: string | null,
 ): CauseText {
   const { findings, kind } = cause;
   const first = findings[0]!;
   const n = findings.length;
-  const people = causePeople(cause);
+  const people = [...peopleCounts(cause)].sort((a, b) => b[1] - a[1]);
   const name = names.short(first.employee_id);
-  const who = peopleSummary(cause, names);
+  const who = andMore(people, 4, ([id, times]) => {
+    const label = names.short(id);
+    if (times === 1) return label;
+    return times === 2 ? `${label} twice` : `${label} ${times} times`;
+  });
   // "3 people are" or, for one, "Ben is"
   const subject = (one: string, many: string) =>
     people.length === 1
@@ -501,40 +560,40 @@ export function causeText(
       label: "Explained by time off",
       summary: who,
       title: `${n} ${n === 1 ? "is" : "are"} explained by time off`,
-      lead: `${nameList(people.map(names.short))} ${people.length === 1 ? "is" : "are"} under their minimum in a week when they have approved time off. Nothing to do.`,
+      lead: `${nameList(people.map(([id]) => names.short(id)))} ${people.length === 1 ? "is" : "are"} under their minimum in a period with approved time off. Nothing to do.`,
     };
 
   switch (kind) {
     case "open":
       return {
         label: "Open shifts",
-        summary: andMore(
-          [
-            ...new Set(
-              findings.map((f) => weekdayAndDay(f.operational_date ?? "")),
-            ),
-          ],
-          5,
-        ),
+        summary: openDays(findings),
         title: shifts("is still open", "are still open"),
+        reviewTitle: shifts("has nobody yet", "have nobody yet"),
         lead: openLead(n),
+        // No number: the note stays when some of these shifts are filled later.
+        suggestion: "Finalize with these shifts open.",
       };
     case "hours": {
-      const shortage = hoursShortage(result);
+      const shortage = hoursShortage(result, cause);
       const balance = result.checked?.hours;
       return {
         label: "Hours under a minimum",
-        summary: shortage ? "One cause: too few shifts" : who,
+        shortage,
+        suggestion: shortage?.coversAll
+          ? "Not enough shifts to meet every minimum."
+          : "",
+        summary: shortage ? "Too few hours in the schedule" : who,
         title: shortage
-          ? "There are not enough hours to go round"
+          ? `At least ${formatHours(shortage.short)} short for ${shortage.range}`
           : subject(
               "is under their minimum hours",
               "are under their minimum hours",
             ),
         lead: shortage
-          ? `Weekly minimums add up to ${formatHours(shortage.minimum)}. The shifts add up to ${formatHours(shortage.shifts)}. About ${aboutHours(shortage)} a week stays short, whoever works what.`
+          ? shortage.lead
           : balance
-            ? "The schedule holds enough hours for every minimum, so moving shifts may fix this."
+            ? "Check each person’s week or pay period before moving shifts."
             : message,
       };
     }
@@ -548,8 +607,7 @@ export function causeText(
         ),
         lead: "",
       };
-    case "preference": {
-      const share = preferenceShare(result);
+    case "preference":
       return {
         label: "Not their preferred time",
         summary: who,
@@ -557,15 +615,18 @@ export function causeText(
           "is at a time they would not pick",
           "are at a time they would not pick",
         ),
-        lead: `A preference, not a rule.${share === null ? "" : ` ${share}% of shifts across the schedule match.`}`,
+        reviewTitle: shifts(
+          "is at a time they wouldn’t pick",
+          "are at a time they wouldn’t pick",
+        ),
+        lead: `Time of day is a preference.${share === null ? "" : ` ${share} of shifts for people with a stated preference match it.`}`,
       };
-    }
     case "rest":
       return {
         label: "Short rest",
         summary: `${name}, ${formatHours(amount(first.context.gap_minutes))}`,
         title: onDay(
-          `${name} has ${formatHours(amount(first.context.gap_minutes))} between two shifts`,
+          `${name} has ${formatHours(amount(first.context.gap_minutes))} between generated shifts`,
         ),
         lead: `${findingText(first, names)}.`,
       };
@@ -700,7 +761,7 @@ export function causeText(
       return {
         label: "Weekdays",
         summary: who,
-        title: `${plural(n, "weekday shift")} ${n === 1 ? "is" : "are"} with people not set up for weekdays`,
+        title: `${plural(n, "weekday shift")} ${n === 1 ? "is with someone" : "are with people"} not set up for weekdays`,
         lead: `Their available times do not cover ${n === 1 ? "this shift" : "these shifts"} either.`,
       };
     case "unchecked":
@@ -726,76 +787,47 @@ export function causeText(
   }
 }
 
-/** What to call a shift on a small label: "T4, Sat Jan 9". */
-export const shiftChip = (row: Assignment) =>
-  `${positionLabel(row)}, ${dayTitle(row.schedule_date)}`;
-
-/** Rows of "Hours short, by week": people by the weeks of their minimums. */
-export interface ShortHoursTable {
-  /** The first day of each week. */
-  readonly weeks: readonly string[];
-  readonly rows: readonly {
-    readonly employeeId: string;
-    /** Minutes over all the weeks shown. */
-    readonly total: number;
-    readonly cells: readonly {
-      /** Which week it starts in, counted from 0. */
-      readonly week: number;
-      readonly span: number;
-      readonly short: number;
-    }[];
-  }[];
-}
-
-const DAY = 86_400_000;
-const daysBetween = (from: string, to: string) =>
-  Math.round((Date.parse(to) - Date.parse(from)) / DAY);
-
-export function shortHoursTable(cause: Cause): ShortHoursTable {
-  const periods = cause.findings.flatMap(({ employee_id, context }) => {
-    const start = text(context.period_start);
-    const end = text(context.period_end_exclusive);
-    return employee_id && start && end
-      ? [{ employee_id, start, end, short: amount(context.shortfall) }]
-      : [];
-  });
-  const from = periods.reduce(
-    (min, p) => (!min || p.start < min ? p.start : min),
-    "",
-  );
-  const to = periods.reduce((max, p) => (p.end > max ? p.end : max), "");
-  const count = from ? Math.ceil(daysBetween(from, to) / 7) : 0;
-  const weeks = Array.from({ length: count }, (_, i) => moveDate(from, i * 7));
+/** Weekly and two-week minimums may have different start weekdays.
+ * Give each distinct period its own column with the exact dates. */
+export function shortHoursTable(cause: Cause) {
+  const columns = new Map<string, string>();
   const rows = new Map<
     string,
     {
       employeeId: string;
       total: number;
-      cells: { week: number; span: number; short: number }[];
+      cells: Map<string, number>;
     }
   >();
-  for (const { employee_id, start, end, short } of periods) {
-    const row = rows.get(employee_id) ?? {
-      employeeId: employee_id,
+  for (const { employee_id: id, context } of cause.findings) {
+    const start = text(context.period_start);
+    const until = text(context.period_end_exclusive);
+    if (!id || !start || !until) continue;
+    const key = `${start}/${until}`;
+    if (!columns.has(key))
+      columns.set(key, periodLabel({ start, end: moveDate(until, -1) }));
+    const row = rows.get(id) ?? {
+      employeeId: id,
       total: 0,
-      cells: [],
+      cells: new Map<string, number>(),
     };
+    const short = amount(context.shortfall);
     row.total += short;
-    row.cells.push({
-      week: Math.floor(daysBetween(from, start) / 7),
-      span: Math.max(1, Math.round(daysBetween(start, end) / 7)),
-      short,
-    });
-    rows.set(employee_id, row);
+    row.cells.set(key, short);
+    rows.set(id, row);
   }
-  for (const row of rows.values()) row.cells.sort((a, b) => a.week - b.week);
-  return { weeks, rows: [...rows.values()].sort((a, b) => b.total - a.total) };
+  return {
+    columns: [...columns.keys()]
+      .sort()
+      .map((key) => ({ key, label: columns.get(key)! })),
+    rows: [...rows.values()].sort((a, b) => b.total - a.total),
+  };
 }
 
 /** What a cause lights up on the board. */
 export function causeFocus(cause: Cause): BoardFocus {
   const flagged = new Set(cause.findings.flatMap(affectedAssignments));
-  const people = causePeople(cause);
+  const people = peopleCounts(cause);
   const weeks = new Set<string>();
   if (["hours", "shift-count", "overtime", "maximum"].includes(cause.kind))
     for (const { employee_id: id, context } of cause.findings) {
@@ -810,7 +842,7 @@ export function causeFocus(cause: Cause): BoardFocus {
   return {
     source: "causes",
     // An open shift belongs to nobody, so nobody fades.
-    ...(people.length ? { litEmployees: new Set(people) } : {}),
+    ...(people.size ? { litEmployees: new Set(people.keys()) } : {}),
     ...(flagged.size ? { flagged } : {}),
     ...(weeks.size ? { weeks } : {}),
   };
@@ -852,28 +884,31 @@ export function reopenedNote(
   accepted: AcceptedFindings,
   typed = "",
 ): string {
-  const notes = new Set([...causeNotes(cause, accepted), typed.trim()]);
+  const notes = new Set([
+    ...causeNotes(cause, accepted),
+    normalizedNote(typed),
+  ]);
   notes.delete("");
   return [...notes]
     .map((note, index) => (index < notes.size - 1 ? asSentence(note) : note))
     .join(" ");
 }
 
-/** Whether a typed note still has an open warning to be kept with. Until a check
- * has finished, every note counts. */
-export function hasUsableNote(
-  notes: ReadonlyMap<string, string>,
-  result: ValidationResult | null,
-  accepted: AcceptedFindings,
-): boolean {
-  const typed = [...notes].filter(([, note]) => note.trim());
-  if (!typed.length || !result) return typed.length > 0;
-  const open = new Set(
-    groupCauses(result, accepted)
-      .filter(({ state }) => state === "open")
-      .map(({ id }) => causeKey(id)),
-  );
-  return typed.some(([key]) => open.has(key));
+/** An overnight conflict can come from an entry on either side of midnight. */
+function availabilityLink(first: Finding, person: string | null) {
+  const intervals = first.context.intervals as
+    | { source_intervals?: readonly { source_id: string; start: string }[] }
+    | undefined;
+  const source = intervals?.source_intervals?.[0];
+  return calendarHref({
+    employee_id: person,
+    id: source?.source_id ?? null,
+    // Missing availability may have no entry. Open the actual shift date.
+    start_date:
+      source?.start.slice(0, 10) ??
+      first.actual_datetime?.slice(0, 10) ??
+      first.operational_date,
+  });
 }
 
 /** Where the facts behind a cause can be changed. */
@@ -891,7 +926,7 @@ export function causeLink(
         to: `/employees?employee=${encodeURIComponent(shortHoursTable(cause).rows[0]?.employeeId ?? person ?? "")}`,
       };
     case "maximum":
-      return person && causePeople(cause).length === 1
+      return person && peopleCounts(cause).size === 1
         ? {
             label: "Change their maximum",
             to: `/employees?employee=${encodeURIComponent(person)}`,
@@ -918,25 +953,25 @@ export function causeLink(
     case "unavailable":
     case "preferred-availability":
     case "weekday": {
-      const many = causePeople(cause).length > 1;
+      const many = peopleCounts(cause).size > 1;
       return {
         label:
           cause.kind === "time-off" || cause.kind === "asked-off"
             ? "See the time off"
             : "See available times",
-        to:
-          person && !many
-            ? `/availability-pto?employee=${encodeURIComponent(person)}`
-            : "/availability-pto",
+        to: availabilityLink(first, many ? null : person),
       };
     }
-    case "inactive":
-      return person && causePeople(cause).length === 1
+    case "inactive": {
+      const archived =
+        first.context.archived === true || /\barchived\b/i.test(first.message);
+      return person && peopleCounts(cause).size === 1
         ? {
             label: "Open their page",
-            to: `/employees?employee=${encodeURIComponent(person)}&show=archived`,
+            to: `/employees?employee=${encodeURIComponent(person)}${archived ? "&show=archived" : ""}`,
           }
         : null;
+    }
     case "holiday-group":
       return { label: "See the holidays", to: "/holidays" };
     case "open":
@@ -966,7 +1001,7 @@ export function fineChecks(result: ValidationResult): string[] {
       `${
         checked.rest_after_every_shift
           ? `At least ${formatHours(checked.rest_minutes)} rest between shifts`
-          : "Enough rest after every night shift"
+          : `At least ${formatHours(checked.rest_minutes)} rest after marked shifts`
       }${exempt > 0 ? `, not counting ${plural(exempt, "shift")} placed by hand` : ""}`,
     );
   }
@@ -988,7 +1023,7 @@ export function fineChecks(result: ValidationResult): string[] {
   const low = checked.time_off_findings.length;
   if (low > 0)
     fine.push(
-      `${plural(low, "low week")} ${low === 1 ? "is" : "are"} explained by time off`,
+      `${plural(low, "missed minimum")} ${low === 1 ? "is" : "are"} explained by time off`,
     );
   return fine;
 }
@@ -1003,40 +1038,4 @@ export function saysEverything({ kind, findings }: Cause): boolean {
     !first?.assignment_id &&
     !first?.employee_id
   );
-}
-
-/** The same cause, worded as a decision to make before finalizing. */
-export function reviewText(
-  cause: Cause,
-  result: ValidationResult,
-  names: CauseNames,
-): Pick<CauseText, "title" | "lead"> {
-  const n = cause.findings.length;
-  const shortage = cause.kind === "hours" ? hoursShortage(result) : null;
-  if (cause.kind === "open")
-    return {
-      title: `${plural(n, "shift")} ${n === 1 ? "has" : "have"} nobody yet`,
-      lead: openLead(n),
-    };
-  if (shortage)
-    return {
-      title: `About ${shortage.about ? `${shortage.about} hours` : formatHours(shortage.short)} a week can’t be met`,
-      lead: "Your weekly minimums add up to more than your shifts do. Moving people around only changes who is short.",
-    };
-  const { title, lead } = causeText(cause, result, names);
-  return cause.kind === "preference"
-    ? {
-        title: `${plural(n, "shift")} ${n === 1 ? "is" : "are"} at a time they wouldn’t pick`,
-        lead,
-      }
-    : { title, lead };
-}
-
-/** A note to start from, where the facts alone say why it is accepted. */
-export function suggestedNote(cause: Cause, result: ValidationResult) {
-  // No number: the note stays when some of these shifts are filled later.
-  if (cause.kind === "open") return "Finalize with these shifts open.";
-  return cause.kind === "hours" && hoursShortage(result)
-    ? "Not enough shifts to meet every minimum."
-    : "";
 }

@@ -1,10 +1,17 @@
+import { appendToGroup } from "./grouping";
 import { weekdayOffset } from "./calendar";
 import type { SettingView, Weekday } from "./ipc";
-import type { AssignmentIndex } from "./board";
+import { canWorkShiftType } from "./timeOfDay";
+import {
+  hasPositionTraining,
+  shiftsForRest,
+  type AssignmentIndex,
+} from "./board";
 import { formatHours } from "./duration";
 import type { Employee } from "./employees";
 import {
   addLocalDays,
+  dateBoundary,
   type LocalDate,
   formatLocalDate,
   localDateOrdinal,
@@ -13,8 +20,9 @@ import {
   parseLocalDate,
 } from "./localDate";
 import { wallClockMinutes } from "./localDateTime";
+import { scheduleDays } from "./periods";
 import { isActive } from "./records";
-import type { Assignment } from "./schedules";
+import type { Assignment, DashboardData, Schedule } from "./schedules";
 
 export interface SchedulingPolicy {
   readonly maxConsecutiveWorkdays: number;
@@ -125,20 +133,22 @@ export function anchoredTwoWeekRange(
   return weekAlignedRange(parsed.value, workweekStart, 14);
 }
 
-function isPeriodComplete(
-  period: PeriodRange,
-  scheduleStart: string,
-  scheduleEnd: string,
-): boolean {
-  return period.start >= scheduleStart && period.endInclusive <= scheduleEnd;
-}
-
 const shareFormat = new Intl.NumberFormat(undefined, {
   style: "percent",
   maximumFractionDigits: 1,
 });
+const preciseShare = new Intl.NumberFormat(undefined, {
+  style: "percent",
+  maximumFractionDigits: 5,
+});
 export function shiftShare(count: number, total: number) {
-  return total ? shareFormat.format(count / total) : "—";
+  if (!total) return "—";
+  const share = count / total;
+  // A single match or miss on a long schedule must not round to 0% or 100%.
+  const edge = Math.min(share, 1 - share);
+  return (edge > 0 && edge <= 0.0005 ? preciseShare : shareFormat).format(
+    share,
+  );
 }
 
 export function isWeekendOperationalDate(date: string): boolean {
@@ -148,24 +158,45 @@ export function isWeekendOperationalDate(date: string): boolean {
   return wd === 0 || wd === 6;
 }
 
-export interface StaffWindowMetrics {
-  readonly visiblePaidMinutes: number;
-  readonly visibleShiftCount: number;
-  readonly targetMinutes: number | null;
-  readonly overtimeMinutes: number;
-  readonly underMinimum: boolean;
-  readonly maxConsecutiveDays: number;
-  readonly maxNightStreak: number;
-  readonly quickTurnaroundCount: number;
-  readonly shortestQuickTurnaroundMinutes: number | null;
-  readonly employmentType: Employee["employment_type"] | null;
+export function employeeMatchesShiftBasics(
+  emp: Employee,
+  shift: Assignment,
+): boolean {
+  // Only the editor knows whether entered availability covers this shift.
+  if (
+    !canWorkShiftType(
+      emp,
+      shift.shift_category_snapshot,
+      shift.shift_night_snapshot,
+    )
+  )
+    return false;
+  if (!hasPositionTraining(emp, shift.position_seed_key_snapshot)) return false;
+  if (shift.holiday_name_snapshot && !emp.can_work_holidays) return false;
+  return (
+    emp.can_work_weekends || !isWeekendOperationalDate(shift.schedule_date)
+  );
 }
 
-interface CircadianStrain {
-  readonly maxConsecutiveDays: number;
-  readonly maxNightStreak: number;
-  readonly quickTurnaroundCount: number;
-  readonly shortestQuickTurnaroundMinutes: number | null;
+export function nightsAndWeekends(shifts: readonly Assignment[]) {
+  let nights = 0;
+  let weekends = 0;
+  for (const shift of shifts) {
+    if (shift.shift_night_snapshot) nights++;
+    if (isWeekendOperationalDate(shift.schedule_date)) weekends++;
+  }
+  return { nights, weekends };
+}
+
+export interface StaffWindowMetrics {
+  readonly visiblePaidMinutes: number;
+  readonly targetMinutes: number | null;
+  /** Paid time over the weekly threshold on the dates shown. */
+  readonly overtimeMinutes: number;
+  /** Include off-page hours when projecting the impact of a move. */
+  readonly workweekOvertimeMinutes: number;
+  /** Deficit across comparable pay periods, before time off explanations. */
+  readonly shortfallMinutes: number;
 }
 
 type RestShift = Pick<
@@ -188,14 +219,25 @@ export function shortRestMinutes(
   next: RestShift,
   policy: SchedulingPolicy,
 ): number | null {
+  return shortGap(prior, next, policy);
+}
+
+// The roster sweep already parsed both clocks to order and validate shifts.
+function shortGap(
+  prior: RestShift,
+  next: RestShift,
+  policy: SchedulingPolicy,
+  priorEnd?: number | null,
+  nextStart?: number | null,
+): number | null {
   // Assignment timestamps are fixed-width local datetimes.
   if (
     prior.actual_end_datetime > next.actual_start_datetime ||
     (!policy.quickTurnaroundRuleEnabled && !prior.shift_recovery_snapshot)
   )
     return null;
-  const end = wallClockMinutes(prior.actual_end_datetime);
-  const start = wallClockMinutes(next.actual_start_datetime);
+  const end = priorEnd ?? wallClockMinutes(prior.actual_end_datetime);
+  const start = nextStart ?? wallClockMinutes(next.actual_start_datetime);
   if (end === null || start === null) return null;
   const gap = start - end;
   return gap < policy.minimumRestMinutes ? gap : null;
@@ -234,8 +276,10 @@ export function stretchEnd<T extends RestShift>(
  * lasts from 1 minute to under a day; otherwise null. Validation measures no
  * rest across a shift without such an interval.
  */
-function restIntervalEnd(shift: RestShift): number | null {
-  const start = wallClockMinutes(shift.actual_start_datetime);
+function restIntervalEnd(
+  shift: RestShift,
+  start: number | null,
+): number | null {
   const end = wallClockMinutes(shift.actual_end_datetime);
   if (start === null || end === null) return null;
   return end - start >= 1 && end - start <= 1439 ? end : null;
@@ -265,11 +309,10 @@ function shortRests<T extends RestShift>(
 ): { prior: T; next: T; minutes: number }[] {
   const keyed = [...shifts]
     .filter((shift) => !shift.open_shift)
-    .map((shift) => ({
-      shift,
-      start: wallClockMinutes(shift.actual_start_datetime),
-      end: restIntervalEnd(shift),
-    }));
+    .map((shift) => {
+      const start = wallClockMinutes(shift.actual_start_datetime);
+      return { shift, start, end: restIntervalEnd(shift, start) };
+    });
   if (keyed.some(({ start }) => start === null)) return [];
   // Validation's order: start, generated before manual, then end.
   keyed.sort(
@@ -280,39 +323,36 @@ function shortRests<T extends RestShift>(
       compareKnown(a.end, b.end),
   );
   const found: { prior: T; next: T; minutes: number }[] = [];
-  let latest: T | undefined;
-  for (const { shift: next, end } of keyed) {
-    if (end === null) {
+  let latest: (typeof keyed)[number] | undefined;
+  for (const current of keyed) {
+    if (current.end === null) {
       latest = undefined;
       continue;
     }
+    const next = current.shift;
     if (next.assignment_source === "manual") continue;
-    const minutes = latest ? shortRestMinutes(latest, next, policy) : null;
-    if (latest && minutes !== null)
-      found.push({ prior: latest, next, minutes });
-    latest = stretchEnd(latest, next, policy);
+    if (latest) {
+      const minutes = shortGap(
+        latest.shift,
+        next,
+        policy,
+        latest.end,
+        current.start,
+      );
+      if (minutes !== null) found.push({ prior: latest.shift, next, minutes });
+    }
+    if (stretchEnd(latest?.shift, next, policy) === next) latest = current;
   }
   return found;
 }
 
-/** Every rest in one person's shifts that the rest rule applies to, long or
- * short, measured as `shortRests` does. The rule applies after every shift,
- * or only after recovery shifts. */
-export function ruledRests<T extends RestShift>(
-  shifts: Iterable<T>,
-  everyShift: boolean,
-) {
+/** All gaps between a person's generated shifts, including long rests. */
+export function ruledRests<T extends RestShift>(shifts: Iterable<T>) {
   return shortRests(shifts, {
     ...DEFAULT_POLICY,
-    quickTurnaroundRuleEnabled: everyShift,
+    quickTurnaroundRuleEnabled: true,
     minimumRestMinutes: Infinity,
   });
-}
-
-function append<K, V>(map: Map<K, V[]>, key: K, value: V) {
-  const list = map.get(key);
-  if (list) list.push(value);
-  else map.set(key, [value]);
 }
 
 /** One person's staffed shifts by operational-day ordinal: all, and nights. */
@@ -324,8 +364,8 @@ function shiftsByDay(shifts: readonly Assignment[]) {
     const parsed = parseLocalDate(a.schedule_date);
     if (!parsed.ok) continue;
     const ord = localDateOrdinal(parsed.value);
-    append(all, ord, a);
-    if (a.shift_night_snapshot) append(nights, ord, a);
+    appendToGroup(all, ord, a);
+    if (a.shift_night_snapshot) appendToGroup(nights, ord, a);
   }
   return { all, nights };
 }
@@ -355,6 +395,12 @@ export function workRuns(dates: Iterable<string>) {
   }));
 }
 
+export function longestRun(dates: Iterable<string>) {
+  let longest = 0;
+  for (const run of workRuns(dates)) longest = Math.max(longest, run.days);
+  return longest;
+}
+
 /** How many days in a row someone works once a shift on `date` joins the ones
  * they keep. */
 export function daysInARowWith(
@@ -376,29 +422,6 @@ export function daysInARowWith(
   return count;
 }
 
-/**
- * Computes circadian & fatigue strain metrics (consecutive workdays, consecutive
- * night shifts, and quick turnarounds shorter than `policy.minimumRestMinutes`)
- * for one employee's shifts.
- */
-function computeCircadianStrain(
-  shifts: readonly Assignment[],
-  policy: SchedulingPolicy,
-): CircadianStrain {
-  const { all, nights } = shiftsByDay(shifts);
-  const longestStreak = (days: ReadonlyMap<number, unknown>) =>
-    Math.max(0, ...consecutiveRuns(days.keys()).map((run) => run.length));
-  const rests = shortRests(shifts, policy);
-  return {
-    maxConsecutiveDays: longestStreak(all),
-    maxNightStreak: longestStreak(nights),
-    quickTurnaroundCount: rests.length,
-    shortestQuickTurnaroundMinutes: rests.length
-      ? Math.min(...rests.map((r) => r.minutes))
-      : null,
-  };
-}
-
 /** The shortest run of workdays flagged as a long streak. */
 function longStreakDays(policy: SchedulingPolicy) {
   return Math.max(4, policy.maxConsecutiveWorkdays);
@@ -406,7 +429,6 @@ function longStreakDays(policy: SchedulingPolicy) {
 
 export interface FatigueHighlight {
   readonly kind: "clopening" | "night_streak" | "consecutive_streak";
-  readonly label: string;
   readonly detail: string;
 }
 
@@ -417,7 +439,7 @@ export interface FatigueHighlight {
  * 1W, 2W, Focus+Context, and the 4W/6W Code Grid.
  */
 export function computeFatigueHighlights(
-  byPerson: ReadonlyMap<string, readonly Assignment[]>,
+  roster: Pick<AssignmentIndex, "byPerson" | "beside">,
   policy: SchedulingPolicy,
 ): Map<string, FatigueHighlight> {
   const result = new Map<string, FatigueHighlight>();
@@ -434,7 +456,6 @@ export function computeFatigueHighlights(
           if (result.has(a.id)) continue;
           result.set(a.id, {
             kind,
-            label: kind === "night_streak" ? `${len}N` : `${len}d`,
             detail:
               kind === "night_streak"
                 ? `${len} consecutive night shifts`
@@ -445,7 +466,8 @@ export function computeFatigueHighlights(
     }
   };
 
-  for (const shifts of byPerson.values()) {
+  for (const id of roster.byPerson.keys()) {
+    const shifts = shiftsForRest(roster, id);
     // 1. Consecutive working days & consecutive nights
     const { all, nights } = shiftsByDay(shifts);
     markRuns(nights, 3, "night_streak");
@@ -456,8 +478,7 @@ export function computeFatigueHighlights(
       const rest = formatHours(minutes);
       const flag: FatigueHighlight = {
         kind: "clopening",
-        label: `${rest} rest`,
-        detail: `Quick turnaround: only ${rest} rest between consecutive shifts`,
+        detail: `${rest} between generated shifts. The minimum is ${formatHours(policy.minimumRestMinutes)}.`,
       };
       result.set(prior.id, flag);
       result.set(next.id, flag);
@@ -466,21 +487,12 @@ export function computeFatigueHighlights(
   return result;
 }
 
-// Resolve periods once per operational date, including days with no assignments.
-// Complete periods count toward minimums even when someone worked zero shifts.
-function periodCalendar(
-  dates: readonly string[],
-  policy: SchedulingPolicy,
-  start: string,
-  end: string,
-) {
-  const weeks = new Map<string, PeriodRange>();
-  const twoWeeks = new Map<string, PeriodRange>();
+function periodLookup(policy: SchedulingPolicy) {
   const byDate = new Map<
     string,
     { week: PeriodRange | null; twoWeek: PeriodRange | null }
   >();
-  function lookup(date: string) {
+  return function lookup(date: string) {
     const cached = byDate.get(date);
     if (cached) return cached;
     const periods = {
@@ -495,16 +507,29 @@ function periodCalendar(
     };
     byDate.set(date, periods);
     return periods;
-  }
+  };
+}
+
+// Resolve periods once per operational date, including days with no assignments.
+// Complete periods count toward minimums even when someone worked zero shifts.
+function periodCalendar(dates: readonly string[], policy: SchedulingPolicy) {
+  const first = dates[0];
+  const last = dates.at(-1);
+  const weeks = new Map<string, PeriodRange>();
+  const twoWeeks = new Map<string, PeriodRange>();
+  const lookup = periodLookup(policy);
   for (const date of dates) {
     const { week, twoWeek } = lookup(date);
     if (week) weeks.set(week.start, week);
     if (twoWeek) twoWeeks.set(twoWeek.start, twoWeek);
   }
-  const complete = (range: PeriodRange) => isPeriodComplete(range, start, end);
+  // Both the full schedule and its visible slice have consecutive dates.
+  const complete = (range: PeriodRange) =>
+    first && last && range.start >= first && range.endInclusive <= last;
   return {
     lookup,
     weeks,
+    days: dates.length,
     completeWeeks: [...weeks.values()].filter(complete),
     completeTwoWeeks: [...twoWeeks.values()].filter(complete),
   };
@@ -513,11 +538,51 @@ function periodCalendar(
 type PaidShift = Pick<
   Assignment,
   | "assigned_employee_id"
+  | "schedule_date"
   | "actual_start_datetime"
   | "actual_end_datetime"
   | "shift_paid_minutes_snapshot"
 > &
   Partial<Pick<Assignment, "open_shift">>;
+
+function paidShifts<T extends PaidShift>(assignments: Iterable<T>) {
+  type Timed = { a: T; start: number | null; end: number | null };
+  const byPerson = new Map<string, Timed[]>();
+  for (const a of assignments) {
+    const id = a.assigned_employee_id;
+    if (a.open_shift || !id) continue;
+    const start = wallClockMinutes(a.actual_start_datetime);
+    const end = wallClockMinutes(a.actual_end_datetime);
+    // Unreadable intervals keep their captured pay. Coverage needs the
+    // start and the elapsed minutes, so keep these rows in the group too.
+    appendToGroup(byPerson, id, { a, start, end });
+  }
+  const paid = new Map<T, number>();
+  for (const list of byPerson.values()) {
+    if (list.length < 2) continue;
+    // Identical intervals can belong to different operational dates when
+    // one starts after midnight. Credit the earlier date as validation does.
+    list.sort(
+      (x, y) =>
+        (x.start ?? 0) - (y.start ?? 0) ||
+        (y.end ?? 0) - (x.end ?? 0) ||
+        x.a.schedule_date.localeCompare(y.a.schedule_date),
+    );
+    let reach = -Infinity;
+    for (const { a, start, end } of list) {
+      if (start === null || end === null) continue;
+      if (reach > start) {
+        const shared = Math.min(reach, end) - start;
+        paid.set(a, Math.max(0, a.shift_paid_minutes_snapshot - shared));
+      }
+      reach = Math.max(reach, end);
+    }
+  }
+  return {
+    byPerson,
+    minutes: (a: T) => paid.get(a) ?? a.shift_paid_minutes_snapshot,
+  };
+}
 
 /**
  * Paid minutes for each shift, paying time two of a person's shifts share
@@ -528,114 +593,181 @@ type PaidShift = Pick<
 export function paidOnce<T extends PaidShift>(
   assignments: Iterable<T>,
 ): (a: T) => number {
-  type Timed = { a: T; start: number; end: number };
-  const byPerson = new Map<string, Timed[]>();
-  for (const a of assignments) {
-    const id = a.assigned_employee_id;
-    const start = wallClockMinutes(a.actual_start_datetime);
-    const end = wallClockMinutes(a.actual_end_datetime);
-    if (a.open_shift || !id || start === null || end === null) continue;
-    append(byPerson, id, { a, start, end });
-  }
-  const paid = new Map<T, number>();
-  for (const list of byPerson.values()) {
-    if (list.length < 2) continue;
-    list.sort((x, y) => x.start - y.start || y.end - x.end);
-    let reach = -Infinity;
-    for (const { a, start, end } of list) {
-      if (reach > start) {
-        const shared = Math.min(reach, end) - start;
-        paid.set(a, Math.max(0, a.shift_paid_minutes_snapshot - shared));
-      }
-      reach = Math.max(reach, end);
-    }
-  }
-  return (a) => paid.get(a) ?? a.shift_paid_minutes_snapshot;
+  return paidShifts(assignments).minutes;
+}
+
+export function totalPaidMinutes(shifts: readonly Assignment[]) {
+  const paid = paidOnce(shifts);
+  return shifts.reduce((sum, shift) => sum + paid(shift), 0);
 }
 
 type Totals = Map<string, { minutes: number; shifts: number }>;
-function recordShift(totals: Totals, period: PeriodRange, paid: number) {
+function recordShift(
+  totals: Totals,
+  period: PeriodRange,
+  paid: number,
+  shifts = 1,
+) {
   const total = totals.get(period.start) ?? { minutes: 0, shifts: 0 };
   total.minutes += paid;
-  total.shifts++;
+  total.shifts += shifts;
   totals.set(period.start, total);
+}
+
+/** Earlier dates use up the threshold but earn their own overtime. */
+export function weeklyExcess(
+  minutes: number,
+  policy: SchedulingPolicy,
+  paidBefore = 0,
+) {
+  const remaining = Math.max(
+    0,
+    policy.weeklyOvertimeThresholdMinutes - paidBefore,
+  );
+  return Math.max(0, minutes - remaining);
 }
 
 function weeklyOvertime(totals: Totals | undefined, policy: SchedulingPolicy) {
   let overtime = 0;
   for (const { minutes } of totals?.values() ?? [])
-    overtime += Math.max(0, minutes - policy.weeklyOvertimeThresholdMinutes);
+    overtime += weeklyExcess(minutes, policy);
   return overtime;
 }
 
-// Draft comparison only needs open slots and weekly overtime. Avoid building
+// Required coverage includes the break, even when it is unpaid.
+const elapsed = (a: Assignment) =>
+  a.shift_paid_minutes_snapshot + a.shift_lunch_minutes_snapshot;
+
+function requiredMinutes(assignments: readonly Assignment[]) {
+  let minutes = 0;
+  for (const row of assignments) {
+    const duration = elapsed(row);
+    if (!Number.isInteger(duration) || duration <= 0 || duration >= 1440)
+      return null;
+    minutes += duration;
+  }
+  return minutes;
+}
+
+// Compute paid hours, open slots and weekly overtime together. Avoid building
 // a complete period calendar and sortable fairness rows for both drafts.
 export function draftWorkload(
   assignments: readonly Assignment[],
-  policy: SchedulingPolicy,
+  policy: SchedulingPolicy = DEFAULT_POLICY,
+  blocked?: ReadonlyMap<string, { severity: "error" }>,
 ) {
   const weeks = new Map<string, PeriodRange | null>();
-  const staff = new Map<string, Totals>();
-  const paid = paidOnce(assignments);
-  let openSlots = 0;
-  for (const a of assignments) {
-    const id = a.assigned_employee_id;
-    if (a.open_shift || !id) {
-      openSlots++;
-      continue;
-    }
-    let week = weeks.get(a.schedule_date);
-    if (week === undefined) {
-      week = workweekRange(a.schedule_date, policy.workweekStart);
-      weeks.set(a.schedule_date, week);
-    }
-    if (!week) continue;
-    let totals = staff.get(id);
-    if (!totals) {
-      totals = new Map();
-      staff.set(id, totals);
-    }
-    recordShift(totals, week, paid(a));
-  }
+  const { byPerson, minutes } = paidShifts(assignments);
+  let uncoveredMinutes = blocked ? requiredMinutes(assignments) : null;
+  let openSlots = assignments.length;
+  let totalScheduledMinutes = 0;
   let totalOvertimeMinutes = 0;
-  for (const totals of staff.values())
+  for (const shifts of byPerson.values()) {
+    openSlots -= shifts.length;
+    const totals: Totals = new Map();
+    let coveredUntil = -Infinity;
+    for (const { a, start } of shifts) {
+      // Subtract only newly covered time. Blocked shifts still count for pay.
+      if (uncoveredMinutes !== null && !blocked?.has(a.id)) {
+        if (start === null) uncoveredMinutes = null;
+        else {
+          const end = start + elapsed(a);
+          uncoveredMinutes -= Math.max(0, end - Math.max(start, coveredUntil));
+          coveredUntil = Math.max(coveredUntil, end);
+        }
+      }
+      const paid = minutes(a);
+      totalScheduledMinutes += paid;
+      let week = weeks.get(a.schedule_date);
+      if (week === undefined) {
+        week = workweekRange(a.schedule_date, policy.workweekStart);
+        weeks.set(a.schedule_date, week);
+      }
+      if (week) recordShift(totals, week, paid);
+    }
     totalOvertimeMinutes += weeklyOvertime(totals, policy);
-  return { openSlots, totalOvertimeMinutes };
+  }
+  return {
+    openSlots,
+    totalOvertimeMinutes,
+    totalScheduledMinutes,
+    uncoveredMinutes,
+  };
 }
 
-function minimumProgress(
+function minimumStatus(
   employee: Employee | undefined,
   calendar: ReturnType<typeof periodCalendar>,
-  weekTotals?: Totals,
-  twoWeekTotals?: Totals,
+  totals?: Totals,
 ) {
   if (!employee || !isActive(employee) || employee.minimum_period === "none")
     return null;
   const weekly = employee.minimum_period === "week";
   const periods = weekly ? calendar.completeWeeks : calendar.completeTwoWeeks;
-  const totals = weekly ? weekTotals : twoWeekTotals;
   const required =
     employee.minimum_paid_minutes ?? employee.minimum_assignment_count;
-  if (!periods.length || required === null) return null;
+  if (required === null) return null;
   // Extra hours in a different period cannot make up this period's deficit.
   const hours = employee.minimum_paid_minutes !== null;
-  let met = 0;
-  let paidMinutes = 0;
-  for (const { start } of periods) {
-    const total = totals?.get(start);
-    paidMinutes += total?.minutes ?? 0;
-    if ((hours ? (total?.minutes ?? 0) : (total?.shifts ?? 0)) >= required)
-      met++;
+  let shortfall = 0;
+  let firstShort: PeriodRange | null = null;
+  let missed = 0;
+  for (const range of periods) {
+    const total = totals?.get(range.start);
+    const amount = hours ? (total?.minutes ?? 0) : (total?.shifts ?? 0);
+    if (amount < required) {
+      firstShort ??= range;
+      shortfall += required - amount;
+      missed++;
+    }
   }
   return {
-    met,
-    paidMinutes,
-    count: periods.length,
     weekly,
     hours,
     required,
-    under: met < periods.length,
+    periods: periods.length,
+    // A partial period prevents a like-for-like target for the whole view.
+    target:
+      periods.length && periods.length * (weekly ? 7 : 14) === calendar.days
+        ? required * periods.length
+        : null,
+    shortfall,
+    firstShort,
+    missed,
   };
+}
+
+export type StaffMinimum = NonNullable<ReturnType<typeof minimumStatus>> & {
+  missingAnchor: boolean;
+};
+
+/** Staff uses the board's complete-period checks with the dashboard's daily totals. */
+export function staffMinimums(
+  employees: readonly Employee[],
+  schedule: Schedule,
+  policy: SchedulingPolicy,
+  days: NonNullable<DashboardData["employee_days"]>,
+): ReadonlyMap<string, StaffMinimum> {
+  const { start_date: start, end_date: end } = schedule;
+  const dates = scheduleDays(start, end);
+  const calendar = periodCalendar(dates, policy);
+  const result = new Map<string, StaffMinimum>();
+  for (const person of employees) {
+    if (!isActive(person) || person.minimum_period === "none") continue;
+    const totals: Totals = new Map();
+    for (const [date, [paid, count]] of Object.entries(days[person.id] ?? {})) {
+      const { week, twoWeek } = calendar.lookup(date);
+      const period = person.minimum_period === "week" ? week : twoWeek;
+      if (period) recordShift(totals, period, paid, count);
+    }
+    const minimum = minimumStatus(person, calendar, totals);
+    if (!minimum) continue;
+    result.set(person.id, {
+      ...minimum,
+      missingAnchor: !minimum.weekly && !policy.twoWeekAnchorDate,
+    });
+  }
+  return result;
 }
 
 export function computeStaffWindowMetrics(
@@ -643,56 +775,29 @@ export function computeStaffWindowMetrics(
   visibleDates: readonly string[],
   employeesById: ReadonlyMap<string, Employee>,
   policy: SchedulingPolicy,
-  scheduleStart: string,
-  scheduleEnd: string,
 ): ReadonlyMap<string, StaffWindowMetrics> {
-  const visible = new Set(visibleDates);
-  const calendar = periodCalendar(
-    visibleDates,
-    policy,
-    scheduleStart,
-    scheduleEnd,
-  );
-  // Compare only like-for-like hours. A partial page or a pay period
-  // straddling three workweeks has no whole-window weekly minimum.
+  const calendar = periodCalendar(visibleDates, policy);
   const first = visibleDates[0];
   const last = visibleDates.at(-1);
-  function targetPeriods(periods: readonly PeriodRange[], length: number) {
-    return first &&
-      last &&
-      periods.length * length === visible.size &&
-      periods[0]?.start === first &&
-      periods.at(-1)?.endInclusive === last
-      ? periods.length
-      : 0;
-  }
-  const weekCount = targetPeriods(calendar.completeWeeks, 7);
-  const twoWeekCount = targetPeriods(calendar.completeTwoWeeks, 14);
-  // Off-page shifts only matter in intersecting workweeks or complete
-  // two-week minimum periods. Avoid resolving dates across the entire roster.
-  let earliest = first ?? "";
-  let latest = last ?? "";
-  for (const period of [
-    ...calendar.weeks.values(),
-    ...calendar.completeTwoWeeks,
-  ]) {
-    if (period.start < earliest) earliest = period.start;
-    if (period.endInclusive > latest) latest = period.endInclusive;
-  }
+  if (!first || !last) return new Map();
+  const earliest = calendar.lookup(first).week?.start ?? first;
+  const lastWeek = calendar.lookup(last).week;
+  const latest = lastWeek?.endInclusive ?? last;
   const totals = new Map<
     string,
     {
       minutes: number;
-      shifts: number;
+      before: number;
+      after: number;
       weekly: Totals;
       twoWeekly: Totals;
-      windowShifts: Assignment[];
     }
   >();
-  // A shift from the day before can run into the first day, as in a double.
+  // Either neighbor can take shared minutes. A last-day shift starting
+  // after midnight can be the later half of a double on the next date.
   const shifts = assignmentsInPeriod(
     moveDate(earliest, -1) || earliest,
-    latest,
+    moveDate(latest, 1) || latest,
   );
   const paidMinutes = paidOnce(shifts);
   for (const a of shifts) {
@@ -702,18 +807,15 @@ export function computeStaffWindowMetrics(
     const paid = paidMinutes(a);
     const staff = totals.get(id) ?? {
       minutes: 0,
-      shifts: 0,
+      before: 0,
+      after: 0,
       weekly: new Map() as Totals,
       twoWeekly: new Map() as Totals,
-      windowShifts: [] as Assignment[],
     };
     totals.set(id, staff);
-    if (visible.has(a.schedule_date)) {
-      staff.windowShifts.push(a);
-      staff.minutes += paid;
-      staff.shifts++;
-    }
-    // Include shifts outside the view for overtime and complete-period minimums.
+    if (a.schedule_date < first) staff.before += paid;
+    else if (a.schedule_date > last) staff.after += paid;
+    else staff.minutes += paid;
     const { week, twoWeek } = calendar.lookup(a.schedule_date);
     if (week && calendar.weeks.has(week.start))
       recordShift(staff.weekly, week, paid);
@@ -725,23 +827,35 @@ export function computeStaffWindowMetrics(
   for (const id of new Set([...employeesById.keys(), ...totals.keys()])) {
     const emp = employeesById.get(id);
     const staff = totals.get(id);
-    const overtimeMinutes = weeklyOvertime(staff?.weekly, policy);
-    const target = emp?.minimum_paid_minutes;
-    const count = emp?.minimum_period === "two_week" ? twoWeekCount : weekCount;
-    const strain = computeCircadianStrain(staff?.windowShifts ?? [], policy);
+    let overtimeMinutes = 0;
+    let workweekOvertimeMinutes = 0;
+    if (staff) {
+      for (const [start, { minutes }] of staff.weekly) {
+        const before = start === earliest ? staff.before : 0;
+        const after = start === lastWeek?.start ? staff.after : 0;
+        overtimeMinutes += weeklyExcess(
+          minutes - before - after,
+          policy,
+          before,
+        );
+        workweekOvertimeMinutes += weeklyExcess(minutes, policy);
+      }
+    }
+    const twoWeek = emp?.minimum_period === "two_week";
+    const minimum =
+      emp?.minimum_paid_minutes != null
+        ? minimumStatus(
+            emp,
+            calendar,
+            twoWeek ? staff?.twoWeekly : staff?.weekly,
+          )
+        : null;
     result.set(id, {
       visiblePaidMinutes: staff?.minutes ?? 0,
-      visibleShiftCount: staff?.shifts ?? 0,
-      targetMinutes: target == null || !count ? null : target * count,
+      targetMinutes: minimum?.target ?? null,
       overtimeMinutes,
-      underMinimum:
-        minimumProgress(emp, calendar, staff?.weekly, staff?.twoWeekly)
-          ?.under ?? false,
-      maxConsecutiveDays: strain.maxConsecutiveDays,
-      maxNightStreak: strain.maxNightStreak,
-      quickTurnaroundCount: strain.quickTurnaroundCount,
-      shortestQuickTurnaroundMinutes: strain.shortestQuickTurnaroundMinutes,
-      employmentType: emp?.employment_type ?? null,
+      workweekOvertimeMinutes,
+      shortfallMinutes: minimum?.shortfall ?? 0,
     });
   }
   return result;
@@ -753,10 +867,13 @@ export interface PersonHours {
   readonly displayName: string;
   /** Null for former staff. */
   readonly employmentType: Employee["employment_type"] | null;
-  readonly paidMinutes: number;
-  readonly targetPaidMinutes: number | null;
-  // Paid minutes in the complete periods the target covers.
-  readonly targetPeriodPaidMinutes: number | null;
+  /** Hours in this schedule (plus neighboring schedules in the same workweek)
+   * before eligibility checks. `remaining` is null when a two-week cap has no
+   * pay-period start configured yet. */
+  readonly roomOn: (
+    date: string,
+  ) => { scheduled: number; remaining: number | null } | null;
+  readonly overtimeShift: Assignment | undefined;
   readonly overtimeMinutes: number;
 }
 
@@ -764,50 +881,179 @@ export interface PersonHours {
 export function scheduleHours(
   roster: AssignmentIndex,
   policy: SchedulingPolicy,
-  scheduleStart: string,
-  scheduleEnd: string,
-): readonly PersonHours[] {
-  const dates: string[] = [];
-  const startParsed = parseLocalDate(scheduleStart);
-  const endParsed = parseLocalDate(scheduleEnd);
-  if (startParsed.ok && endParsed.ok) {
-    const span =
-      localDateOrdinal(endParsed.value) - localDateOrdinal(startParsed.value);
-    for (let offset = 0; offset <= Math.min(span, 369); offset++) {
-      const cur = addLocalDays(startParsed.value, offset);
-      if (cur.ok) dates.push(formatLocalDate(cur.value));
-    }
-  }
-  const calendar = periodCalendar(dates, policy, scheduleStart, scheduleEnd);
+) {
+  const lookup = periodLookup(policy);
+  let totalOtMinutes = 0;
+  const people = [...roster.employeeNames].map(
+    ([employeeId, displayName]): PersonHours => {
+      const emp = roster.employeesById.get(employeeId);
+      const ownShifts = roster.byPerson.get(employeeId) ?? [];
+      const neighborShifts = roster.beside.get(employeeId) ?? [];
+      const allShifts = neighborShifts.length
+        ? [...ownShifts, ...neighborShifts]
+        : ownShifts;
+      const byWeek: Totals = new Map();
+      const byTwoWeek: Totals = new Map();
+      const ownByWeek: Totals = new Map();
+      const beforeByWeek: Totals = new Map();
+      const first = ownShifts[0];
+      const paidOf = paidOnce(allShifts);
+      for (const a of allShifts) {
+        const paid = paidOf(a);
+        const { week, twoWeek } = lookup(a.schedule_date);
+        if (week) {
+          recordShift(byWeek, week, paid);
+          if (first && a.schedule_id === first.schedule_id)
+            recordShift(ownByWeek, week, paid);
+          else if (first && a.schedule_date < first.schedule_date)
+            recordShift(beforeByWeek, week, paid);
+        }
+        if (twoWeek && emp?.maximum_period === "two_week")
+          recordShift(byTwoWeek, twoWeek, paid);
+      }
+      // Earlier work consumes the threshold. Later work affects remaining
+      // capacity but cannot make an earlier shift earn overtime.
+      const overtimeWeeks = new Set<string>();
+      let overtimeMinutes = 0;
+      for (const [start, { minutes }] of ownByWeek) {
+        const excess = weeklyExcess(
+          minutes,
+          policy,
+          beforeByWeek.get(start)?.minutes,
+        );
+        if (excess > 0) overtimeWeeks.add(start);
+        overtimeMinutes += excess;
+      }
+      totalOtMinutes += overtimeMinutes;
+      // Prefer the latest unlocked, paid shift in an overtime week. Keep a
+      // locked shift available for inspection if there is nothing to move.
+      let overtimeShift: Assignment | undefined;
+      if (overtimeMinutes > 0) {
+        for (let i = ownShifts.length - 1; i >= 0; i--) {
+          const shift = ownShifts[i]!;
+          const { week } = lookup(shift.schedule_date);
+          if (!week || !paidOf(shift) || !overtimeWeeks.has(week.start))
+            continue;
+          overtimeShift ??= shift;
+          if (!shift.locked) {
+            overtimeShift = shift;
+            break;
+          }
+        }
+      }
+      return {
+        employeeId,
+        displayName,
+        employmentType: emp?.employment_type ?? null,
+        roomOn(date) {
+          const { week, twoWeek } = lookup(date);
+          if (!emp || !week) return null;
+          const scheduled = byWeek.get(week.start)?.minutes ?? 0;
+          let remaining: number | null =
+            policy.weeklyOvertimeThresholdMinutes - scheduled;
+          const maximum = emp.maximum_paid_minutes;
+          if (maximum !== null) {
+            if (emp.maximum_period === "two_week") {
+              if (!twoWeek) return { scheduled, remaining: null };
+              remaining = Math.min(
+                remaining,
+                maximum - (byTwoWeek.get(twoWeek.start)?.minutes ?? 0),
+              );
+            } else {
+              remaining = Math.min(remaining, maximum - scheduled);
+            }
+          }
+          return {
+            scheduled,
+            remaining: remaining === null ? null : Math.max(0, remaining),
+          };
+        },
+        overtimeMinutes,
+        overtimeShift,
+      };
+    },
+  );
+  return {
+    people,
+    totalOtMinutes,
+    workweekOf: (date: string) => workweekRange(date, policy.workweekStart),
+  };
+}
 
-  return [...roster.employeeNames].map(([employeeId, displayName]) => {
-    const emp = roster.employeesById.get(employeeId);
-    const shifts = roster.byPerson.get(employeeId) ?? [];
-    const byWeek: Totals = new Map();
-    const byTwoWeek: Totals = new Map();
-    const paidOf = paidOnce(shifts);
-    let paidMinutes = 0;
-    for (const a of shifts) {
-      const paid = paidOf(a);
-      paidMinutes += paid;
-      const { week, twoWeek } = calendar.lookup(a.schedule_date);
-      if (week) recordShift(byWeek, week, paid);
-      if (twoWeek) recordShift(byTwoWeek, twoWeek, paid);
-    }
-    const minimum = minimumProgress(emp, calendar, byWeek, byTwoWeek);
-    const targetPaidMinutes =
-      minimum && minimum.hours ? minimum.required * minimum.count : null;
-    return {
-      employeeId,
-      displayName,
-      employmentType: emp?.employment_type ?? null,
-      paidMinutes,
-      targetPaidMinutes,
-      targetPeriodPaidMinutes:
-        targetPaidMinutes === null ? null : (minimum?.paidMinutes ?? 0),
-      overtimeMinutes: weeklyOvertime(byWeek, policy),
-    };
+/** Openings add a shift. Trades also remove one, so keep the two latest
+ * ends in case the shift being traded ends last. */
+function indexRest(shifts: readonly Assignment[], policy: SchedulingPolicy) {
+  const ordered = [...shifts].sort((a, b) =>
+    a.actual_start_datetime.localeCompare(b.actual_start_datetime),
+  );
+  let latest: Assignment | undefined;
+  let second: Assignment | undefined;
+  const { all: days } = shiftsByDay(shifts);
+  const day = (shift: Assignment) => {
+    const parsed = parseLocalDate(shift.schedule_date);
+    return parsed.ok ? localDateOrdinal(parsed.value) : NaN;
+  };
+  const prior = ordered.map((shift) => {
+    if (stretchEnd(latest, shift, policy) === shift) {
+      second = latest;
+      latest = shift;
+    } else second = stretchEnd(second, shift, policy);
+    return { latest, second };
   });
+  const runs = new Map<number, number[]>();
+  for (const run of consecutiveRuns(days.keys()))
+    for (const date of run) runs.set(date, run);
+
+  return (gets: Assignment, gives?: Assignment) => {
+    const at = dateBoundary(
+      ordered,
+      (s) => s.actual_start_datetime,
+      gets.actual_start_datetime,
+      true,
+    );
+    const ends = prior[at - 1];
+    const prev =
+      gives && ends?.latest?.id === gives.id ? ends.second : ends?.latest;
+    const next =
+      gives && ordered[at]?.id === gives.id ? ordered[at + 1] : ordered[at];
+
+    // An operational day disappears only when its last shift leaves.
+    const date = day(gets);
+    const lost = gives ? day(gives) : null;
+    const sameDay = days.get(date)?.find((s) => s.id !== gives?.id);
+    let first = runs.get(date - 1)?.[0] ?? date;
+    let last = runs.get(date + 1)?.at(-1) ?? date;
+    if (lost !== null && days.get(lost)?.length === 1) {
+      if (lost < date) first = Math.max(first, lost + 1);
+      if (lost > date) last = Math.min(last, lost - 1);
+    }
+    return { prev, next, sameDay, run: last - first + 1 };
+  };
+}
+
+/** Compare openings or trades against the same roster, indexing each person on demand. */
+export function createRestLookup(
+  roster: AssignmentIndex,
+  policy: SchedulingPolicy,
+) {
+  const people = new Map<string, ReturnType<typeof indexRest>>();
+  return (
+    id: string,
+    gets: ReturnType<typeof prepareRestCalculation>,
+    gives?: Assignment,
+  ) => {
+    let index = people.get(id);
+    if (!index) {
+      index = indexRest(shiftsForRest(roster, id), policy);
+      people.set(id, index);
+    }
+    const { prev, next, run, sameDay } = index(gets.targetShift, gives);
+    return {
+      run,
+      sameDay,
+      ...restBetween(prev ?? null, next ?? null, gets),
+    };
+  };
 }
 
 // The target's local timestamps and week are shared by the entire candidate list.
@@ -824,20 +1070,21 @@ export function prepareRestCalculation(
   };
 }
 
+/** Break ties just as the indexed lookup does, in start-time order. */
+function tiedEnd(a: Assignment, b: Assignment, policy: SchedulingPolicy) {
+  return a.actual_start_datetime <= b.actual_start_datetime
+    ? stretchEnd(a, b, policy)
+    : stretchEnd(b, a, policy);
+}
+
 export function computeCandidateRestContext(
   employeeId: string,
   allAssignments: readonly Assignment[],
-  {
-    targetShift,
-    policy,
-    week,
-    start,
-    end,
-  }: ReturnType<typeof prepareRestCalculation>,
+  target: ReturnType<typeof prepareRestCalculation>,
 ) {
+  const { targetShift, policy, week } = target;
   let workweekNightCount = Number(targetShift.shift_night_snapshot);
   let previousShift: Assignment | null = null;
-  let recoveryBefore = false;
   let nextShift: Assignment | null = null;
   for (const a of allAssignments) {
     if (
@@ -858,14 +1105,29 @@ export function computeCandidateRestContext(
     const from = a.actual_start_datetime;
     const to = a.actual_end_datetime;
     if (from <= targetShift.actual_start_datetime) {
-      if (previousShift === null || to > previousShift.actual_end_datetime) {
+      if (!previousShift || to > previousShift.actual_end_datetime)
         previousShift = a;
-        recoveryBefore = a.shift_recovery_snapshot;
-      } else if (to === previousShift.actual_end_datetime)
-        recoveryBefore ||= a.shift_recovery_snapshot;
+      else if (to === previousShift.actual_end_datetime)
+        previousShift = tiedEnd(previousShift, a, policy);
     } else if (nextShift === null || from < nextShift.actual_start_datetime)
       nextShift = a;
   }
+  return {
+    ...restBetween(previousShift, nextShift, target),
+    workweekNightCount,
+  };
+}
+
+function restBetween(
+  previousShift: Assignment | null,
+  nextShift: Assignment | null,
+  {
+    targetShift,
+    policy,
+    start,
+    end,
+  }: ReturnType<typeof prepareRestCalculation>,
+) {
   const prior = previousShift
     ? wallClockMinutes(previousShift.actual_end_datetime)
     : null;
@@ -882,7 +1144,10 @@ export function computeCandidateRestContext(
     gap >= 0 &&
     gap < policy.minimumRestMinutes &&
     (policy.quickTurnaroundRuleEnabled || recovery);
-  const shortBefore = isShort(before, recoveryBefore);
+  const shortBefore = isShort(
+    before,
+    previousShift?.shift_recovery_snapshot ?? false,
+  );
   const shortAfter = isShort(after, targetShift.shift_recovery_snapshot);
   return {
     /** The shift that ends last of those starting by the time this one does. */
@@ -891,7 +1156,6 @@ export function computeCandidateRestContext(
     nextShift,
     restBeforeMinutes: before,
     restAfterMinutes: after,
-    workweekNightCount,
     overlap,
     shortBefore,
     shortAfter,

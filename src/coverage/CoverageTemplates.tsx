@@ -1,5 +1,5 @@
 import { type RecordFilter, isActive, matchesFilter } from "../lib/records";
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import {
   Confirmation,
@@ -10,9 +10,11 @@ import {
 import { ModalDialog } from "../components/ModalDialog";
 import { RecordStatusTag } from "../components/RecordStatusTag";
 import { useRecordMutation } from "../hooks/useRecordMutation";
+import { useWriteGuard } from "../hooks/useWindowDraft";
 import type { ShiftTemplate } from "../lib/shiftTemplates";
 import {
   archiveCoverageTemplate,
+  coveragePlanLabels,
   coverageTemplateData,
   createCoverageTemplate,
   dayLabels,
@@ -34,8 +36,10 @@ type Sources = {
   saving: boolean;
   onSavingChange: (saving: boolean) => void;
   onItemsSaved: () => void;
+  onPlanSaved: () => void;
   positions: readonly Position[];
   templates: readonly CoverageTemplate[];
+  planLabels: ReadonlyMap<string, string>;
   shifts: readonly ShiftTemplate[];
   sourceRefresh: number;
   refreshSources: () => void;
@@ -98,16 +102,22 @@ function DayCoverage({
   saving: busy,
   onSavingChange,
   onItemsSaved,
+  onPlanSaved,
   day,
   setDay,
   positions,
   templates,
+  planLabels: sourceLabels,
   shifts,
   sourceRefresh,
   refreshSources,
 }: Sources & { day: DayType; setDay: (day: DayType) => void }) {
   const [filter, setFilter] = useState<RecordFilter>("current");
   const [selectedId, setSelectedId] = useState("");
+  const [population, setPopulation] = useState<{
+    planId: string;
+    populated: boolean;
+  } | null>(null);
   const [justSaved, setJustSaved] = useState<CoverageTemplate | null>(null);
   const [draft, setDraft] = useState<{
     row: CoverageTemplate | null;
@@ -115,7 +125,13 @@ function DayCoverage({
   } | null>(null);
   // A fresh form for every opened draft; also resets the coverage items.
   const [epoch, setEpoch] = useState(0);
-  const { feedback, setFeedback, run } = useRecordMutation(onSavingChange);
+  const {
+    busy: savingPlan,
+    feedback,
+    setFeedback,
+    run,
+  } = useRecordMutation(onSavingChange);
+  useWriteGuard(savingPlan, "this coverage plan", feedback?.failed);
   const [confirmation, setConfirmation] = useState<
     | { kind: "archive"; row: CoverageTemplate }
     | { kind: "inactive"; row: CoverageTemplate; data: CoverageTemplateData }
@@ -152,20 +168,22 @@ function DayCoverage({
   ) {
     setJustSaved(null);
   }
-  const available = justSaved
-    ? [
-        ...templates
-          .filter((t) => t.id !== justSaved.id)
-          .map((t) =>
-            justSaved.is_default &&
-            t.is_default &&
-            t.day_type === justSaved.day_type
-              ? { ...t, is_default: false }
-              : t,
-          ),
-        justSaved,
-      ]
-    : templates;
+  const { available, planLabels } = useMemo(() => {
+    if (!justSaved) return { available: templates, planLabels: sourceLabels };
+    const available = [
+      ...templates
+        .filter((t) => t.id !== justSaved.id)
+        .map((t) =>
+          justSaved.is_default &&
+          t.is_default &&
+          t.day_type === justSaved.day_type
+            ? { ...t, is_default: false }
+            : t,
+        ),
+      justSaved,
+    ];
+    return { available, planLabels: coveragePlanLabels(available) };
+  }, [justSaved, templates, sourceLabels]);
   const visible = available.filter(
     (t) => t.day_type === day && matchesFilter(t, filter),
   );
@@ -179,6 +197,15 @@ function DayCoverage({
     visible.find((t) => t.is_default) ??
     visible[0];
   const weekday = day !== "holiday_custom";
+  const populated =
+    population && population.planId === selected?.id
+      ? population.populated
+      : null;
+  const archiveBlock = selected?.is_default
+    ? "Choose another default plan first."
+    : populated
+      ? "Move, deactivate or archive the active items first."
+      : "";
   function openDraft(row: CoverageTemplate | null, data: CoverageTemplateData) {
     edits.change(() => {
       setDraft({ row, data });
@@ -197,14 +224,16 @@ function DayCoverage({
     });
   }
   function saved(row: CoverageTemplate) {
+    setDraft(null);
+    if (draft?.row?.id === row.id && draft.row.revision === row.revision)
+      return;
     setJustSaved(row);
     setSeenDay(row.day_type);
     setDay(row.day_type);
     if (!row.archived_at && !matchesFilter(row, filter)) setFilter("current");
     setSelectedId(row.id);
-    setDraft(null);
     setEpoch((v) => v + 1);
-    refreshSources();
+    onPlanSaved();
   }
   async function save(data: CoverageTemplateData) {
     const row = draft?.row ?? null;
@@ -267,7 +296,8 @@ function DayCoverage({
           "Holidays with custom coverage use one of these plans."
         ) : current ? (
           <>
-            Default for {dayLabels[day]}: <strong>{current.name}</strong>
+            Default for {dayLabels[day]}:{" "}
+            <strong>{planLabels.get(current.id)}</strong>
           </>
         ) : (
           `${dayLabels[day]} has no active default template.`
@@ -320,6 +350,7 @@ function DayCoverage({
                 type="button"
                 className={`pc-template-pill${isSelected ? " is-active" : ""}`}
                 aria-pressed={isSelected}
+                title={planLabels.get(t.id)}
                 disabled={busy}
                 onClick={() => {
                   if (t.id === selected?.id) return;
@@ -331,7 +362,9 @@ function DayCoverage({
                   });
                 }}
               >
-                <span className="pc-template-pill-name">{t.name}</span>
+                <span className="pc-template-pill-name">
+                  {planLabels.get(t.id)}
+                </span>
                 {weekday && t.is_default && (
                   <span className="tag tag-current">Default</span>
                 )}
@@ -348,7 +381,7 @@ function DayCoverage({
             <div className="detail-header">
               <div>
                 <h3 ref={detailHeading} tabIndex={-1} className="pc-title">
-                  {selected.name}
+                  {planLabels.get(selected.id)}
                   {weekday &&
                     (selected.is_default ? (
                       <span className="tag tag-current">Default</span>
@@ -375,12 +408,20 @@ function DayCoverage({
                       type="button"
                       className="btn btn-sm"
                       disabled={
-                        busy || edits.dirty || !isActive(selected) || !current
+                        busy ||
+                        edits.dirty ||
+                        !isActive(selected) ||
+                        !current ||
+                        !populated
                       }
                       title={
                         edits.dirty
                           ? "Save or discard open edits first"
-                          : undefined
+                          : !isActive(selected)
+                            ? "Make this plan active first."
+                            : populated === false
+                              ? "Add an active item first."
+                              : undefined
                       }
                       onClick={() => {
                         if (current)
@@ -397,11 +438,16 @@ function DayCoverage({
                   <button
                     type="button"
                     className="btn btn-sm btn-danger"
-                    disabled={busy || edits.dirty}
+                    disabled={
+                      busy ||
+                      edits.dirty ||
+                      populated === null ||
+                      !!archiveBlock
+                    }
                     title={
                       edits.dirty
                         ? "Save or discard open edits first"
-                        : undefined
+                        : archiveBlock || undefined
                     }
                     onClick={() =>
                       setConfirmation({ kind: "archive", row: selected })
@@ -430,8 +476,10 @@ function DayCoverage({
             edits={edits}
             onSavingChange={onSavingChange}
             onItemsSaved={onItemsSaved}
+            onPopulation={setPopulation}
             reloadToken={epoch}
             template={selected}
+            planLabels={planLabels}
             positions={positions}
             templates={available}
             shifts={shifts}
@@ -453,6 +501,9 @@ function DayCoverage({
             headingRef={formHeading}
             notice={notice}
             row={draft.row}
+            hasActiveItems={
+              draft.row?.id === selected?.id && populated === true
+            }
             initial={draft.data}
             busy={busy}
             onSave={(data) => {
@@ -481,6 +532,12 @@ function DayCoverage({
           busyLabel={confirmation.kind === "archive" ? "Archiving…" : "Saving…"}
           danger={confirmation.kind === "archive"}
           busy={busy}
+          confirmDisabled={
+            confirmation.row.id === selected?.id &&
+            (confirmation.kind === "default"
+              ? !populated
+              : populated === null || !!archiveBlock)
+          }
           onConfirm={() => {
             void confirm();
           }}
@@ -488,8 +545,9 @@ function DayCoverage({
         >
           {confirmation.kind === "default" ? (
             <p>
-              {confirmation.row.name} will replace {confirmation.previous.name}{" "}
-              as the default for {dayLabels[day]}. It needs active items.
+              {planLabels.get(confirmation.row.id)} will replace{" "}
+              {planLabels.get(confirmation.previous.id)} as the default for{" "}
+              {dayLabels[day]}. It needs active items.
             </p>
           ) : (
             <p>

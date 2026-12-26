@@ -20,6 +20,9 @@ export const updateSetSchedule = (
   repeat_weeks: 1 | 2,
   days: readonly (string | null)[],
 ) =>
-  desktopInvoke<SetSchedule>("update_set_schedule", {
-    request: { employee_id, expected_revision, repeat_weeks, days },
-  });
+  desktopInvoke<SetSchedule>(
+    "update_set_schedule",
+    { request: { employee_id, expected_revision, repeat_weeks, days } },
+    // Set schedules guide new drafts without changing existing assignments.
+    () => ({ findings: true }),
+  );

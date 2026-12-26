@@ -3,8 +3,10 @@ import { useEffect, useState } from "react";
 /** Guard actions that would replace an inline editor with unsaved changes. */
 export function useDraftSwitch() {
   const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [pending, setPending] = useState<(() => void) | null>(null);
   function change(action: () => void) {
+    if (saving) return;
     if (dirty) setPending(() => action);
     else action();
   }
@@ -15,6 +17,8 @@ export function useDraftSwitch() {
   return {
     dirty,
     setDirty,
+    saving,
+    setSaving,
     change,
     pending,
     discard,

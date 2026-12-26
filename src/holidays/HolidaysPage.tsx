@@ -1,7 +1,13 @@
-import { type RecordFilter, isActive, matchesFilter } from "../lib/records";
+import {
+  type RecordFilter,
+  isActive,
+  matchesFilter,
+  submitBeforeSwitch,
+} from "../lib/records";
+import { RecordStatusTag } from "../components/RecordStatusTag";
 import { useRecordSwitch } from "../hooks/useRecordSwitch";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { emitAppEvent } from "../lib/appEvents";
+import { useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router";
 import { listEmployees } from "../lib/employees";
 import { textSearchKey } from "../lib/text";
 import {
@@ -21,80 +27,39 @@ import {
   getHoliday,
   holidayData,
   listHolidayCoverageTemplates,
+  followingHolidayYears,
   listHolidays,
   previewHolidayRotation,
   readHolidayCollisions,
   updateHoliday,
+  type CollisionPreview,
   type CoverageBehavior,
   type Holiday,
   type HolidayData,
   type HolidayListEntry,
   type HolidaySet,
+  type RotationPreview as Rotation,
 } from "../lib/holidays";
 import { readCommandResult } from "../lib/ipc";
-import { shortMonths, shortWeekdays, sundayFirst } from "../lib/calendar";
+import { shortMonths, shortWeekdays } from "../lib/calendar";
 import {
   displayFriendlyDate,
   displayLocalDate,
-  formatLocalDate,
   localWeekday,
   parseLocalDate,
 } from "../lib/localDate";
 import { CollisionList } from "./CollisionList";
 import { HolidayForm } from "./HolidayForm";
 import { HolidayList } from "./HolidayList";
-import { groupLabel } from "./labels";
+import {
+  groupLabel,
+  holidayLabels,
+  holidaySets,
+  requiredGroup,
+  type HolidayLabel,
+} from "./labels";
 import { RotationPreview } from "./RotationPreview";
 import { useAnnouncement } from "../lib/announce";
-
-/** Resolve a holiday rule to an ISO date string in any target year. */
-function resolveHolidayInYear(h: HolidayListEntry, y: number): string | null {
-  if (h.date_kind === "exact_date") {
-    return h.exact_date &&
-      h.exact_date.startsWith(`${String(y).padStart(4, "0")}-`)
-      ? h.exact_date
-      : null;
-  }
-  const m = h.month;
-  if (!m || m < 1 || m > 12) return null;
-  const daysInMonth = (yr: number, mo: number) =>
-    [
-      31,
-      (yr % 4 === 0 && yr % 100 !== 0) || yr % 400 === 0 ? 29 : 28,
-      31,
-      30,
-      31,
-      30,
-      31,
-      31,
-      30,
-      31,
-      30,
-      31,
-    ][mo - 1]!;
-  const maxDay = daysInMonth(y, m);
-  if (h.date_kind === "fixed") {
-    const d = h.day_of_month;
-    if (!d || d < 1 || d > maxDay) return null;
-    return formatLocalDate({ year: y, month: m, day: d });
-  }
-  const targetDow = h.weekday ? sundayFirst.indexOf(h.weekday) : -1;
-  if (targetDow < 0) return null;
-  if (h.date_kind === "nth_weekday") {
-    const nth = h.nth;
-    if (!nth || nth < 1 || nth > 5) return null;
-    const firstDow = localWeekday({ year: y, month: m, day: 1 });
-    const day = 1 + ((targetDow - firstDow + 7) % 7) + (nth - 1) * 7;
-    if (day > maxDay) return null;
-    return formatLocalDate({ year: y, month: m, day });
-  }
-  if (h.date_kind === "last_weekday") {
-    const lastDow = localWeekday({ year: y, month: m, day: maxDay });
-    const day = maxDay - ((lastDow - targetDow + 7) % 7);
-    return formatLocalDate({ year: y, month: m, day });
-  }
-  return null;
-}
 
 const YEAR_RANGE = "Use a whole year from 1 through 9999.";
 
@@ -117,10 +82,45 @@ const coverageChoices: readonly { value: CoverageBehavior; label: string }[] = [
   { value: "custom", label: "Custom" },
 ];
 
-export function Holidays() {
-  const [yearText, setYearText] = useState(() =>
-    String(new Date().getFullYear()),
+async function readHolidayYear(year: number, following: number) {
+  const holidays = readCommandResult(await listHolidays(year, following));
+  // The full list is sorted by resolved date. Ignore inactive records and
+  // one-time holidays from other years before comparing adjacent dates.
+  const dated = holidays.filter((h) => isActive(h) && h.resolved_date !== null);
+  const tied = dated.some(
+    (h, i) => h.resolved_date === dated[i - 1]?.resolved_date,
   );
+  // Keep the scheduler's ordering, counts and omission limits for ties.
+  const yyyy = String(year).padStart(4, "0");
+  const collisions: CollisionPreview = tied
+    ? readCommandResult(await readHolidayCollisions({ kind: "year", year }))
+    : {
+        start_date: `${yyyy}-01-01`,
+        end_date: `${yyyy}-12-31`,
+        collision_count: 0,
+        collisions: [],
+        omitted_diagnostic_count: 0,
+      };
+  const collisionDates = new Set(collisions.collisions.map((c) => c.date));
+  return { holidays, dated, collisions, collisionDates };
+}
+
+export function Holidays() {
+  const today = useLocalToday();
+  const currentYear = Number(today.slice(0, 4));
+  const [params] = useSearchParams();
+  const linkedDate = params.get("date");
+  function initialYear() {
+    const parsed = linkedDate && parseLocalDate(linkedDate);
+    return String(parsed && parsed.ok ? parsed.value.year : currentYear);
+  }
+  const [yearText, setYearText] = useState(initialYear);
+  // Follow Back and Forward without replacing an open holiday draft.
+  const [seenDate, setSeenDate] = useState(linkedDate);
+  if (seenDate !== linkedDate) {
+    setSeenDate(linkedDate);
+    setYearText(initialYear());
+  }
   const year = Number(yearText);
   const validYear = Number.isInteger(year) && year >= 1 && year <= 9999;
   useAnnouncement(validYear ? "" : YEAR_RANGE);
@@ -130,10 +130,9 @@ export function Holidays() {
     CoverageBehavior | "all"
   >("all");
   const [viewMode, setViewMode] = useState<"year" | "matrix">("year");
+  const [pendingMatrix, setPendingMatrix] = useState(false);
   const [search, setSearch] = useState("");
   const searchField = useRef<HTMLInputElement>(null);
-  const today = useLocalToday();
-  const currentYear = Number(today.slice(0, 4));
   const staffGroups = useCommandQuery("holiday-staff-groups", () =>
     listEmployees("active", null, "", { omit_notes: true }),
   );
@@ -151,16 +150,19 @@ export function Holidays() {
   const yearInfo = useAsyncQuery(
     validYear ? String(year) : null,
     async () => {
-      const [holidays, collisions, rotation] = await Promise.all([
-        listHolidays(year),
-        readHolidayCollisions({ kind: "year", year }),
+      const following = followingHolidayYears(year);
+      const [calendar, rotation] = await Promise.all([
+        readHolidayYear(year, following),
         previewHolidayRotation(year),
       ]);
-      return {
-        holidays: readCommandResult(holidays),
-        collisions: readCommandResult(collisions),
-        rotation: readCommandResult(rotation),
-      };
+      const first = readCommandResult(rotation);
+      const rotations = Array.from({ length: following + 1 }, (_, offset) => ({
+        ...first,
+        year: year + offset,
+        set_a_group: offset % 2 ? first.set_b_group : first.set_a_group,
+        set_b_group: offset % 2 ? first.set_a_group : first.set_b_group,
+      }));
+      return { ...calendar, rotations };
     },
     yearText.length < 4 ? 200 : 0,
   );
@@ -187,10 +189,22 @@ export function Holidays() {
     draft !== null &&
     draft.row?.archived_at == null &&
     JSON.stringify(draft.data) !== JSON.stringify(initial);
-  useEffect(() => {
-    emitAppEvent("setup-dirty", { key: "holidays", dirty: isDirty });
-    return () => emitAppEvent("setup-dirty", { key: "holidays", dirty: false });
-  }, [isDirty]);
+  // Inactive holidays can keep a retired plan. Activation requires a
+  // populated plan from the latest successful read.
+  const planId = draft?.data.custom_coverage_template_id;
+  const selectedPlan = planId
+    ? coverage.currentData?.find((plan) => plan.id === planId)
+    : undefined;
+  const needsPlan =
+    draft?.data.coverage_behavior === "custom" &&
+    (!planId || (draft.data.active_status === "active" && !selectedPlan));
+  const planProblem = !needsPlan
+    ? ""
+    : coverage.loading
+      ? "Checking holiday plans…"
+      : coverage.error
+        ? "Retry loading the plans or choose Normal weekday coverage."
+        : "Choose an active plan with shifts or use Normal weekday coverage.";
   const {
     busy,
     feedback,
@@ -203,9 +217,12 @@ export function Holidays() {
     saveOptions,
     archiveOptions,
   } = useRecordSwitch<Holiday>({
-    current: draft?.row,
+    subject: "this holiday",
+    current: viewMode === "year" ? draft?.row : null,
     dirty: isDirty,
     open: (row) => {
+      // A successful submit resumes the view requested by that submit.
+      setViewMode(pendingMatrix ? "matrix" : "year");
       setDraft({ row, data: row ? holidayData(row) : newHoliday });
       setEpoch((v) => v + 1);
     },
@@ -244,6 +261,14 @@ export function Holidays() {
   }
 
   const { error: loadError, loading: refreshing } = yearInfo;
+  // A newly saved name is already in the editor while the list refreshes.
+  const saved = refreshing ? draft?.row : null;
+  const labelHoliday = useMemo(() => {
+    const rows = current?.holidays ?? [];
+    return holidayLabels(
+      saved ? [...rows.filter((row) => row.id !== saved.id), saved] : rows,
+    );
+  }, [current, saved]);
   useAnnouncement(
     validYear && !loadError && !current ? "Loading holidays…" : null,
   );
@@ -256,22 +281,28 @@ export function Holidays() {
           (setChoice === "all" || row.holiday_set === setChoice) &&
           (coverageChoice === "all" ||
             row.coverage_behavior === coverageChoice) &&
-          (!term || textSearchKey(row.name).includes(term)),
+          (!term || textSearchKey(labelHoliday(row)).includes(term)),
       ),
-    [current, filter, setChoice, coverageChoice, term],
+    [current, filter, setChoice, coverageChoice, term, labelHoliday],
   );
-  const visibleIds = useMemo(
-    () => new Set(visible.map((row) => row.id)),
-    [visible],
-  );
+  const totalHolidays = current?.holidays.length ?? 0;
+  function resetFilters() {
+    setFilter("current");
+    setSetChoice("all");
+    setCoverageChoice("all");
+    setSearch("");
+    searchField.current?.focus();
+  }
+  function switchView(next: "year" | "matrix") {
+    if (next === viewMode) return;
+    if (next === "matrix" && isDirty) {
+      setPendingMatrix(true);
+      return;
+    }
+    setViewMode(next);
+  }
   const yearSummary = useMemo(() => {
-    // Only holidays that fall in the chosen year count toward it; a one-time
-    // date in another year has no resolved date here.
-    const dated = (current?.holidays ?? [])
-      .filter((h) => isActive(h) && h.resolved_date !== null)
-      .sort((a, b) =>
-        (a.resolved_date ?? "").localeCompare(b.resolved_date ?? ""),
-      );
+    const dated = current?.dated ?? [];
     const setA = dated.filter((h) => h.holiday_set === "a").length;
     const setB = dated.filter((h) => h.holiday_set === "b").length;
     const noSet = dated.filter((h) => h.holiday_set === "none").length;
@@ -282,6 +313,7 @@ export function Holidays() {
     const nextUpcoming =
       dated.find((h) => (h.resolved_date ?? "") >= today) ?? null;
     return {
+      dated,
       total: dated.length,
       setA,
       setB,
@@ -290,11 +322,13 @@ export function Holidays() {
       nextUpcoming,
     };
   }, [current, today]);
-  // Auto-select the next upcoming holiday on initial load so the detail pane
-  // opens directly on a real record instead of an empty summary box.
+  // Open a holiday on the linked date, otherwise the next upcoming one.
   if (!autoPicked && current && !draft) {
     setAutoPicked(true);
     const first =
+      (linkedDate
+        ? current.dated.find((h) => h.resolved_date === linkedDate)
+        : null) ??
       yearSummary.nextUpcoming ??
       current.holidays.find((h) => isActive(h)) ??
       current.holidays[0];
@@ -316,14 +350,14 @@ export function Holidays() {
             <button
               type="button"
               aria-pressed={viewMode === "year"}
-              onClick={() => setViewMode("year")}
+              onClick={() => switchView("year")}
             >
               This year
             </button>
             <button
               type="button"
               aria-pressed={viewMode === "matrix"}
-              onClick={() => setViewMode("matrix")}
+              onClick={() => switchView("matrix")}
             >
               3-Year Matrix
             </button>
@@ -381,10 +415,7 @@ export function Holidays() {
             className="btn btn-primary"
             type="button"
             disabled={busy || !validYear || !current || !!loadError}
-            onClick={() => {
-              setViewMode("year");
-              requestSwitch({ kind: "new" });
-            }}
+            onClick={() => requestSwitch({ kind: "new" })}
           >
             Add holiday
           </button>
@@ -396,6 +427,25 @@ export function Holidays() {
           value={filter}
           onChange={setFilter}
         />
+        <label>
+          Set
+          <select
+            value={setChoice}
+            onChange={(e) =>
+              setSetChoice(
+                holidaySets.find((s) => s.value === e.target.value)?.value ??
+                  "all",
+              )
+            }
+          >
+            <option value="all">All sets</option>
+            {holidaySets.map((s) => (
+              <option key={s.value} value={s.value}>
+                {s.label}
+              </option>
+            ))}
+          </select>
+        </label>
         <label>
           Coverage
           <select
@@ -432,14 +482,7 @@ export function Holidays() {
           <button
             type="button"
             className="btn btn-sm btn-quiet"
-            onClick={() => {
-              setFilter("current");
-              setSetChoice("all");
-              setCoverageChoice("all");
-              setSearch("");
-              // This button hides itself.
-              searchField.current?.focus();
-            }}
+            onClick={resetFilters}
           >
             Reset filters
           </button>
@@ -464,66 +507,71 @@ export function Holidays() {
           className={refreshing ? "is-refreshing" : undefined}
           aria-busy={refreshing}
         >
-          <div className="hol-overview">
-            <div className="hol-status-bar">
-              <RotationPreview
-                rotation={current.rotation}
-                setACount={yearSummary.setA}
-                setBCount={yearSummary.setB}
-                noneCount={yearSummary.noSet}
-                groupCounts={staffGroups.data ? groupCounts : undefined}
-                selectedSet={setChoice}
-                onSelectSet={setSetChoice}
-              />
-              <CollisionList
-                year={year}
-                collisions={current.collisions}
-                disabled={busy || refreshing}
-                onSelectHoliday={(id) => {
-                  const match = current.holidays.find((r) => r.id === id);
-                  if (match) {
-                    setViewMode("year");
-                    requestSwitch({ kind: "row", row: match });
-                  }
-                }}
-              />
+          {totalHolidays > 0 && (
+            <div className="hol-overview">
+              <div className="hol-status-bar">
+                <RotationPreview
+                  rotation={current.rotations[0]!}
+                  setACount={yearSummary.setA}
+                  setBCount={yearSummary.setB}
+                  noneCount={yearSummary.noSet}
+                  groupCounts={staffGroups.data ? groupCounts : undefined}
+                />
+                <CollisionList
+                  year={year}
+                  collisions={current.collisions}
+                  labelHoliday={labelHoliday}
+                  disabled={busy || refreshing}
+                  onSelectHoliday={(id) => {
+                    const match = current.holidays.find((r) => r.id === id);
+                    if (match) requestSwitch({ kind: "row", row: match });
+                  }}
+                />
+              </div>
             </div>
-            <HolidayYearStrip
-              year={year}
-              holidays={current.holidays}
-              visibleIds={visibleIds}
-              collisionDates={
-                new Set(current.collisions.collisions.map((c) => c.date))
-              }
-              selectedId={draft?.row?.id ?? null}
-              disabled={busy || refreshing}
-              onSelect={(row) => {
-                setViewMode("year");
-                requestSwitch({ kind: "row", row });
-              }}
-            />
-          </div>
-          {viewMode === "matrix" ? (
+          )}
+          {totalHolidays === 0 && !draft ? (
+            <div className="empty">
+              <p>
+                No holidays added yet. Add your department&rsquo;s observed
+                holidays to configure group rotation and holiday coverage.
+              </p>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={() => requestSwitch({ kind: "new" })}
+              >
+                Add holiday
+              </button>
+            </div>
+          ) : viewMode === "matrix" ? (
             <HolidayEquityMatrix
-              year={year}
               holidays={visible}
-              rotation={current.rotation}
+              totalCount={totalHolidays}
+              labelHoliday={labelHoliday}
+              rotations={current.rotations}
+              disabled={busy || refreshing}
               groupCounts={staffGroups.data ? groupCounts : undefined}
-              onEdit={(row) => {
-                setViewMode("year");
-                requestSwitch({ kind: "row", row });
-              }}
+              onEdit={(row) => requestSwitch({ kind: "row", row })}
+              onResetFilters={resetFilters}
+              onAdd={() => requestSwitch({ kind: "new" })}
             />
           ) : (
             <div className="split">
               <HolidayList
                 year={year}
                 rows={visible}
+                totalCount={totalHolidays}
+                collisionDates={current.collisionDates}
+                labelHoliday={labelHoliday}
                 selectedId={draft?.row?.id ?? null}
                 dirty={isDirty}
                 busy={busy || refreshing}
                 headingRef={listHeading}
                 onChoose={(row) => requestSwitch({ kind: "row", row })}
+                onResetFilters={resetFilters}
+                onAdd={() => requestSwitch({ kind: "new" })}
               />
               <div className="split-detail">
                 {draft ? (
@@ -532,12 +580,15 @@ export function Holidays() {
                     key={epoch}
                     headingRef={detailHeading}
                     row={draft.row}
+                    labelHoliday={labelHoliday}
                     data={draft.data}
                     initial={initial}
                     dirty={isDirty}
                     year={year}
-                    rotation={current.rotation}
-                    templates={coverage.data}
+                    rotation={current.rotations[0]}
+                    templates={coverage.currentData}
+                    selectedPlanLabel={selectedPlan?.label}
+                    planProblem={planProblem}
                     templatesError={coverage.error}
                     busy={busy}
                     feedback={feedback}
@@ -591,7 +642,7 @@ export function Holidays() {
                                   })
                                 }
                               >
-                                {yearSummary.nextUpcoming.name}
+                                {labelHoliday(yearSummary.nextUpcoming)}
                               </button>
                               {yearSummary.nextUpcoming.resolved_date && (
                                 <span className="muted">
@@ -624,7 +675,7 @@ export function Holidays() {
       )}
       {archive && (
         <Confirmation
-          title={`Archive ${archive.name}?`}
+          title={`Archive ${labelHoliday(archive)}?`}
           confirmLabel="Archive holiday"
           busyLabel="Archiving…"
           danger
@@ -642,132 +693,67 @@ export function Holidays() {
           </p>
         </Confirmation>
       )}
+      {pendingMatrix && (
+        <DirtySwitchDialog
+          subject={draft?.row ? labelHoliday(draft.row) : "this new holiday"}
+          busy={busy}
+          error={planProblem}
+          onCancel={() => setPendingMatrix(false)}
+          onDiscard={() => {
+            setPendingMatrix(false);
+            setDraft((prev) =>
+              prev?.row ? { row: prev.row, data: holidayData(prev.row) } : null,
+            );
+            setViewMode("matrix");
+          }}
+          onSaveAndContinue={
+            needsPlan
+              ? undefined
+              : () => {
+                  submitBeforeSwitch(formRef.current);
+                  setPendingMatrix(false);
+                }
+          }
+        />
+      )}
       {switchDialog && (
         <DirtySwitchDialog
-          subject={draft?.row?.name ?? "this new holiday"}
+          subject={draft?.row ? labelHoliday(draft.row) : "this new holiday"}
           busy={busy}
           {...switchDialog}
+          error={planProblem}
+          onSaveAndContinue={
+            needsPlan ? undefined : switchDialog.onSaveAndContinue
+          }
         />
       )}
     </section>
   );
 }
 
-function HolidayYearStrip({
-  year,
-  holidays,
-  visibleIds,
-  collisionDates,
-  selectedId,
-  disabled,
-  onSelect,
-}: {
-  year: number;
-  holidays: readonly HolidayListEntry[];
-  visibleIds: ReadonlySet<string>;
-  collisionDates: ReadonlySet<string>;
-  selectedId: string | null;
-  disabled: boolean;
-  onSelect: (row: HolidayListEntry) => void;
-}) {
-  const active = holidays.filter(
-    (h) => isActive(h) && h.resolved_date !== null,
-  );
-  const byMonth: HolidayListEntry[][] = Array.from({ length: 12 }, () => []);
-  for (const h of active) {
-    const monthIndex = Number(h.resolved_date!.slice(5, 7)) - 1;
-    if (monthIndex >= 0 && monthIndex < 12) byMonth[monthIndex]!.push(h);
-  }
-  for (const bucket of byMonth) {
-    bucket.sort((a, b) =>
-      (a.resolved_date ?? "").localeCompare(b.resolved_date ?? ""),
-    );
-  }
-  return (
-    <div
-      className="hol-month-strip"
-      role="region"
-      aria-label={`${year} 12-month holiday distribution`}
-    >
-      {shortMonths.map((label, idx) => {
-        const items = byMonth[idx] ?? [];
-        const hasCollision = items.some(
-          (h) =>
-            h.resolved_date !== null && collisionDates.has(h.resolved_date),
-        );
-        const clustered = items.length >= 2;
-        return (
-          <div
-            key={label}
-            className={`hol-month-cell${hasCollision ? " is-collision" : clustered ? " is-clustered" : ""}`}
-          >
-            <span className="hol-month-name">{label}</span>
-            {items.map((h) => {
-              const setCls =
-                h.holiday_set === "a"
-                  ? " is-set-a"
-                  : h.holiday_set === "b"
-                    ? " is-set-b"
-                    : "";
-              const selCls = h.id === selectedId ? " is-selected" : "";
-              const dimCls = !visibleIds.has(h.id) ? " is-dimmed" : "";
-              const dayNum = h.resolved_date
-                ? Number(h.resolved_date.slice(8, 10))
-                : "";
-              return (
-                <button
-                  key={h.id}
-                  type="button"
-                  disabled={disabled}
-                  className={`hol-month-pill${setCls}${selCls}${dimCls}`}
-                  aria-current={h.id === selectedId ? "true" : undefined}
-                  title={`${h.name} · ${displayFriendlyDate(h.resolved_date!)}`}
-                  onClick={() => onSelect(h)}
-                >
-                  {dayNum ? `${dayNum} ` : ""}
-                  {h.name}
-                </button>
-              );
-            })}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
 function HolidayEquityMatrix({
-  year,
   holidays,
-  rotation,
+  totalCount,
+  labelHoliday,
+  rotations,
+  disabled,
   groupCounts,
   onEdit,
+  onResetFilters,
+  onAdd,
 }: {
-  year: number;
   holidays: readonly HolidayListEntry[];
-  rotation: {
-    set_a_group: "a" | "b" | "none";
-    set_b_group: "a" | "b" | "none";
-  };
+  totalCount: number;
+  labelHoliday: HolidayLabel;
+  rotations: readonly Rotation[];
+  disabled: boolean;
   groupCounts?: { a: number; b: number; none: number } | undefined;
   onEdit: (row: HolidayListEntry) => void;
+  onResetFilters: () => void;
+  onAdd: () => void;
 }) {
-  const years = [year, year + 1, year + 2];
-  const swap = (g: "a" | "b" | "none"): "a" | "b" | "none" =>
-    g === "a" ? "b" : g === "b" ? "a" : "none";
-  const groupFor = (set: HolidaySet, offset: number) => {
-    if (set === "none") return "none" as const;
-    const base = set === "a" ? rotation.set_a_group : rotation.set_b_group;
-    return offset % 2 === 1 ? swap(base) : base;
-  };
-  const sorted = [...holidays].sort((a, b) =>
-    (a.resolved_date ?? "9999").localeCompare(b.resolved_date ?? "9999"),
-  );
   return (
-    <section
-      className="hol-equity-wrap"
-      aria-label={`Three-year holiday equity matrix ${year} to ${year + 2}`}
-    >
+    <section className="hol-equity-wrap" aria-label="Holiday equity matrix">
       <div className="table-wrap">
         <table className="data-table hol-equity-table">
           <thead>
@@ -775,9 +761,9 @@ function HolidayEquityMatrix({
               <th scope="col">Holiday</th>
               <th scope="col">Set</th>
               <th scope="col">Coverage</th>
-              {years.map((y) => (
-                <th key={y} scope="col" className="display">
-                  {y}
+              {rotations.map(({ year }) => (
+                <th key={year} scope="col" className="display">
+                  {year}
                 </th>
               ))}
               <th scope="col" className="actions">
@@ -786,17 +772,42 @@ function HolidayEquityMatrix({
             </tr>
           </thead>
           <tbody>
-            {sorted.length === 0 ? (
+            {holidays.length === 0 ? (
               <tr>
-                <td colSpan={7} className="muted">
-                  No holidays match the current filters.
+                <td colSpan={4 + rotations.length} className="muted">
+                  <div className="cluster">
+                    <span>
+                      {totalCount === 0
+                        ? "No holidays added yet."
+                        : "No holidays match the current filters."}
+                    </span>
+                    {totalCount === 0 ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={disabled}
+                        onClick={onAdd}
+                      >
+                        Add holiday
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={onResetFilters}
+                      >
+                        Reset filters
+                      </button>
+                    )}
+                  </div>
                 </td>
               </tr>
             ) : (
-              sorted.map((h) => (
+              holidays.map((h) => (
                 <tr key={h.id}>
                   <th scope="row">
-                    <strong>{h.name}</strong>
+                    <strong>{labelHoliday(h)}</strong>{" "}
+                    <RecordStatusTag record={h} />
                     {h.resolved_date && (
                       <div className="fine-print">
                         {displayFriendlyDate(h.resolved_date)}
@@ -825,36 +836,35 @@ function HolidayEquityMatrix({
                       <span className="muted">Normal</span>
                     )}
                   </td>
-                  {years.map((y, offset) => {
-                    const g = groupFor(h.holiday_set, offset);
-                    const bench =
-                      g === "a"
-                        ? groupCounts?.a
-                        : g === "b"
-                          ? groupCounts?.b
-                          : undefined;
+                  {rotations.map((rotation, offset) => {
+                    const { year } = rotation;
                     const iso =
                       offset === 0
                         ? h.resolved_date
-                        : resolveHolidayInYear(h, y);
+                        : h.following_dates[offset - 1];
                     const parsed = iso ? parseLocalDate(iso) : null;
-                    const dow =
-                      parsed && parsed.ok ? localWeekday(parsed.value) : null;
+                    if (!parsed?.ok)
+                      return (
+                        <td key={year} className="muted">
+                          No date
+                        </td>
+                      );
+                    const g = requiredGroup(h, rotation);
+                    const bench =
+                      g && g !== "none" ? groupCounts?.[g] : undefined;
+                    const dow = localWeekday(parsed.value);
                     const isWeekend = dow === 0 || dow === 6;
-                    const dateLabel =
-                      parsed && parsed.ok && dow !== null
-                        ? `${shortMonths[parsed.value.month - 1]} ${parsed.value.day} (${shortWeekdays[dow]})`
-                        : "—";
+                    const dateLabel = `${shortMonths[parsed.value.month - 1]} ${parsed.value.day} (${shortWeekdays[dow]})`;
                     return (
-                      <td key={y}>
+                      <td key={year}>
                         <div className="hol-equity-cell">
                           <span
                             className={`hol-equity-date display${isWeekend ? " is-weekend" : ""}`}
                           >
                             {dateLabel}
                           </span>
-                          {g === "none" ? (
-                            <span className="muted">Any staff</span>
+                          {g === null ? null : g === "none" ? (
+                            <span className="muted">No group required</span>
                           ) : (
                             <span
                               className={`tag ${g === "a" ? "tag-set-a" : "tag-set-b"}`}
@@ -871,6 +881,8 @@ function HolidayEquityMatrix({
                     <button
                       type="button"
                       className="btn btn-sm btn-quiet"
+                      aria-label={`Edit ${labelHoliday(h)}`}
+                      disabled={disabled}
                       onClick={() => onEdit(h)}
                     >
                       Edit

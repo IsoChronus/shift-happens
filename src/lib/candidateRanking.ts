@@ -1,17 +1,19 @@
 import {
+  boardShiftClock,
   positionLabel,
-  shiftClock,
   shiftsForRest,
   type AssignmentIndex,
 } from "./board";
 import { formatHours, hoursText } from "./duration";
-import { editorFindingLabel } from "./editorText";
+import { editorFindingLabel, isOutgoingWarning } from "./editorText";
 import type { Employee, TimeOfDay } from "./employees";
 import { moveDate } from "./localDate";
+import { displayShiftInterval } from "./localDateTime";
 import type { Candidate, Finding, Projection } from "./scheduleEditor";
 import type { Assignment } from "./schedules";
 import {
   computeCandidateRestContext,
+  type createRestLookup,
   daysInARowWith,
   prepareRestCalculation,
   type SchedulingPolicy,
@@ -19,6 +21,16 @@ import {
 
 /** The `kind` of working a weekend that the rotation has off. */
 export const WEEKEND_OFF = "a weekend off";
+
+/** A candidate's summary cannot acknowledge a change to somebody else's
+ * hours or an overlapping shift's minimum in another period. */
+export function shownWarningIds(candidate: Candidate) {
+  return candidate.warnings.flatMap(({ code, warning_id }) =>
+    isOutgoingWarning(code) || code === "employee_minimum_shortfall_worsened"
+      ? []
+      : warning_id,
+  );
+}
 
 /** Why someone is not a clean choice for a shift. */
 export interface CandidateReason {
@@ -62,13 +74,24 @@ export function hoursChange({
   return `${hoursText(hoursBefore)} → ${formatHours(hoursAfter)}`;
 }
 
+/** With no ready or caution candidates, distinguish overlap from a hard rule. */
+export function noFreeCandidates(ranked: readonly RankedCandidate[]): string {
+  return ranked.some((person) => person.assignable)
+    ? "Everyone eligible already has an overlapping shift."
+    : "No one can work this shift.";
+}
+
 /** Why someone is out, after their name: "has M", "is on approved time off". */
 export function whyNot({
+  assignable,
   clash,
   reasons,
   summary,
-}: Pick<RankedCandidate, "clash" | "reasons" | "summary">): string {
-  if (clash) return `has ${positionLabel(clash)}`;
+}: Pick<
+  RankedCandidate,
+  "assignable" | "clash" | "reasons" | "summary"
+>): string {
+  if (assignable && clash) return `has ${positionLabel(clash)}`;
   const text = reasons[0]?.text ?? summary;
   if (/^(on|not) /u.test(text)) return `is ${text}`;
   return text.startsWith("no ") ? `has ${text}` : text;
@@ -113,13 +136,24 @@ function blockerReason({ code }: Finding, target: Assignment): CandidateReason {
     case "night_capability_missing":
       return always(`does not work ${plural.night}`);
     case "ortho_or_capability_missing":
-      return always("does not work ORTHO & OR");
+      return always(`is not trained for ${positionLabel(target)}`);
     case "weekend_capability_missing":
       return always("does not work weekends");
     case "holiday_capability_missing":
       return always("does not work holidays");
-    default:
-      return always(editorFindingLabel(code).toLowerCase());
+    case "maximum_paid_minutes_exceeded":
+      return always("would exceed maximum paid hours");
+    case "employee_ineligible":
+      return always("is inactive or archived");
+    case "assignment_locked":
+      return always("cannot be assigned while this shift is locked");
+    case "candidate_eligibility_data_incomplete":
+    case "incomplete_data":
+      return always("has incomplete rule data");
+    default: {
+      const label = editorFindingLabel(code);
+      return always(label.charAt(0).toLowerCase() + label.slice(1));
+    }
   }
 }
 
@@ -129,22 +163,35 @@ function warningReason(
   { code, context }: Finding,
   { weekly_overtime_minutes, added_paid_minutes }: Candidate,
 ): CandidateReason | null {
+  if (isOutgoingWarning(code)) return null;
   switch (code) {
     // The other shift is named below.
     case "employee_assignment_overlap":
     case "multiple_shifts_same_day":
-    // About whoever has the shift now, and the same for every candidate.
-    case "source_employee_minimum_shortfall_worsened":
       return null;
-    case "projected_overtime": {
-      // Someone already over the limit gains only what this shift adds.
-      const over = Math.min(weekly_overtime_minutes, added_paid_minutes);
+    case "employee_minimum_shortfall_worsened":
       return {
-        text: `${formatHours(over)} overtime`,
-        tag: `+${formatHours(over)} over`,
+        text: "falls further below the minimum after shared hours are counted",
+        tag: "under minimum",
+        kind: "below minimum",
+        weight: 5,
+      };
+    case "projected_overtime": {
+      // A shift inside another can leave overtime unchanged. A longer
+      // overlapping shift can even reduce paid time by adding a lunch.
+      const extra = Math.min(weekly_overtime_minutes, added_paid_minutes);
+      const over = formatHours(extra > 0 ? extra : weekly_overtime_minutes);
+      return {
+        text:
+          extra <= 0
+            ? `still ${over} overtime`
+            : extra < weekly_overtime_minutes
+              ? `${over} more overtime (${formatHours(weekly_overtime_minutes)} total)`
+              : `${over} overtime`,
+        tag: `${extra > 0 ? "+" : ""}${over} over`,
         kind: "overtime",
-        // Never as big as a rest that is too short.
-        weight: 6 + Math.min(3, Math.round(over / 60) / 4),
+        // Never as big as a rest that is too short; preserve exact minute granularity.
+        weight: 6 + Math.min(3, Math.max(0, extra) / 240),
       };
     }
     case "requested_pto_overlap":
@@ -203,19 +250,20 @@ function warningReason(
     case "preferred_time_mismatch":
       return {
         text: "not their preferred time of day",
-        tag: "rather not",
+        tag: "other shift type",
         kind: "a time they do not prefer",
         weight: 2,
       };
     case "preferred_availability_not_met":
       return {
         text: "outside the times they prefer",
-        tag: "rather not",
+        tag: "outside preferred hours",
         kind: "a time they do not prefer",
         weight: 2,
       };
     default: {
-      const text = editorFindingLabel(code).toLowerCase();
+      const label = editorFindingLabel(code);
+      const text = label.charAt(0).toLowerCase() + label.slice(1);
       return { text, tag: text, kind: text, weight: 3.5 };
     }
   }
@@ -226,24 +274,41 @@ export function isTwoWeekMinimum(minimum: Projection): boolean {
   return moveDate(minimum.period_start, 7) < minimum.period_end_exclusive;
 }
 
+function minimumAmount(minimum: Projection, n: number): string {
+  return minimum.metric === "paid_minutes"
+    ? formatHours(n)
+    : `${n} ${n === 1 ? "shift" : "shifts"}`;
+}
+
+/** The outgoing employee's hours or shift count when removing this shift. */
+export function minimumAfterRemoval(minimum: Projection | null) {
+  if (
+    !minimum?.complete ||
+    minimum.required === null ||
+    minimum.shortfall_after <= minimum.shortfall_before
+  )
+    return null;
+  const after = minimumAmount(minimum, minimum.after);
+  const short = minimumAmount(minimum, minimum.shortfall_after);
+  return `Without it they have ${after}${isTwoWeekMinimum(minimum) ? " in two weeks" : ""}, ${short} under their minimum.`;
+}
+
 function standing(
   { minimum, weekly_paid_minutes }: Candidate,
   employee: Employee | undefined,
 ): string {
   if (minimum?.complete && minimum.required !== null) {
     const left = minimum.shortfall_after;
-    const amount = (n: number) =>
-      minimum.metric === "paid_minutes"
-        ? formatHours(n)
-        : `${n} ${n === 1 ? "shift" : "shifts"}`;
     const isTwoWeek = isTwoWeekMinimum(minimum);
     const name = isTwoWeek ? "two-week minimum" : "minimum";
-    if (left > 0) return `still ${amount(left)} under their ${name}`;
+    if (left > 0)
+      return `still ${minimumAmount(minimum, left)} under their ${name}`;
     return minimum.shortfall_before > 0
-      ? `brings them to ${amount(minimum.after)}${isTwoWeek ? " in two weeks" : ""}`
+      ? `brings them to ${minimumAmount(minimum, minimum.after)}${isTwoWeek ? " in two weeks" : ""}`
       : `already at their ${name}`;
   }
-  if (employee?.employment_type === "prn") return "PRN, no minimum hours";
+  if (employee?.employment_type === "prn" && employee.minimum_period === "none")
+    return "PRN, no minimum hours";
   return `${formatHours(weekly_paid_minutes)} that week`;
 }
 
@@ -282,15 +347,17 @@ export function rankCandidates(
     "byPerson" | "beside" | "employeesById" | "label"
   >,
   policy: SchedulingPolicy,
+  /** Reuse one person's shift and day indexes when reviewing many openings. */
+  lookup?: ReturnType<typeof createRestLookup>,
 ): readonly RankedCandidate[] {
   const { employeesById, label } = roster;
   const prepared = prepareRestCalculation(target, policy);
-  const minimumHours = policy.minimumRestMinutes / 60;
 
   const ranked = candidates.map((candidate): RankedCandidate => {
     const id = candidate.employee_id;
-    const shifts = shiftsForRest(roster, id);
-    const rest = computeCandidateRestContext(id, shifts, prepared);
+    const indexed = lookup?.(id, prepared);
+    const shifts = indexed ? [] : shiftsForRest(roster, id);
+    const rest = indexed ?? computeCandidateRestContext(id, shifts, prepared);
     const { previousShift, nextShift } = rest;
     const blocked = candidate.status === "blocked";
     const clash = rest.overlap
@@ -308,7 +375,7 @@ export function rankCandidates(
       );
       if (clash)
         reasons.push({
-          text: `already working ${positionLabel(clash)} ${shiftClock(clash)}`,
+          text: `already working ${positionLabel(clash)} ${clash.schedule_date === target.schedule_date ? boardShiftClock(clash) : displayShiftInterval(clash)}`,
           tag: `has ${positionLabel(clash)}`,
           kind: "a shift at the same time",
           weight: 100,
@@ -328,22 +395,29 @@ export function rankCandidates(
           kind: "short rest",
           weight: gaps.reduce(
             (total, gap) =>
-              total + Math.max(0, Math.round(minimumHours - gap.rest / 60)),
+              total + Math.max(0, (policy.minimumRestMinutes - gap.rest) / 60),
             10,
           ),
         });
       }
-      const sameDay = shifts.find(
-        (s) => s.schedule_date === target.schedule_date && s.id !== target.id,
-      );
-      if (sameDay && !clash && !rest.short)
+      const sameDay = indexed
+        ? indexed.sameDay
+        : shifts.find(
+            (s) =>
+              s.schedule_date === target.schedule_date && s.id !== target.id,
+          );
+      if (sameDay)
         reasons.push({
-          text: `also works ${positionLabel(sameDay)} that day`,
+          text:
+            clash || rest.short
+              ? "another shift that day"
+              : `also works ${positionLabel(sameDay)} that day`,
           tag: "second shift",
           kind: "a second shift that day",
-          weight: 4.5,
+          // The rest or overlap already sets the priority for this double.
+          weight: clash || rest.short ? 0 : 4.5,
         });
-      const days = daysInARowWith(target.schedule_date, shifts);
+      const days = indexed?.run ?? daysInARowWith(target.schedule_date, shifts);
       if (days > policy.maxConsecutiveWorkdays) {
         reasons = reasons.filter((r) => r.kind !== TOO_MANY_DAYS);
         reasons.push(daysInARow(days));
@@ -370,9 +444,13 @@ export function rankCandidates(
     };
   });
 
-  // Of two ready people, whoever is still short of their minimum comes first.
-  const short = ({ candidate: { minimum } }: RankedCandidate) =>
-    Number(!!minimum?.complete && minimum.shortfall_before > 0);
+  // Of two ready people, whoever is furthest short of their minimum comes first.
+  const shortfallScore = ({ candidate: { minimum } }: RankedCandidate) =>
+    minimum?.complete && minimum.shortfall_before > 0
+      ? minimum.metric === "paid_minutes"
+        ? minimum.shortfall_before
+        : minimum.shortfall_before * 480
+      : 0;
   return ranked.sort(
     (a, b) =>
       toneOrder[a.tone] - toneOrder[b.tone] ||
@@ -380,7 +458,8 @@ export function rankCandidates(
       // Nobody picks from these by merit. By name they are easy to find.
       (a.tone === "off" ? a.name.localeCompare(b.name) : 0) ||
       compareReasons(a, b) ||
-      short(b) - short(a) ||
-      a.hoursAfter - b.hoursAfter,
+      shortfallScore(b) - shortfallScore(a) ||
+      a.hoursAfter - b.hoursAfter ||
+      a.name.localeCompare(b.name),
   );
 }

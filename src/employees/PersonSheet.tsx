@@ -1,7 +1,9 @@
 import {
   useEffect,
+  useEffectEvent,
   useId,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -20,12 +22,19 @@ import type { DraftSwitch } from "../hooks/useDraftSwitch";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { useLocalToday } from "../hooks/useLocalToday";
 import { useRecordMutation } from "../hooks/useRecordMutation";
+import { panelProps, tabProps, useTablistKeys } from "../hooks/useTablistKeys";
+import { useDraftSave, useWriteGuard } from "../hooks/useWindowDraft";
 import { onAppEvent } from "../lib/appEvents";
-import { loadSchedulingEntries, upcomingEntries } from "../lib/availabilityPto";
-import { weekSpanLabel } from "../lib/board";
-import { formatHours } from "../lib/duration";
 import {
-  archiveRestriction,
+  calendarHref,
+  loadSchedulingEntries,
+  upcomingEntries,
+} from "../lib/availabilityPto";
+import { formatHours } from "../lib/duration";
+import type { SchedulingPolicy, StaffMinimum } from "../lib/schedulingPolicy";
+import { plural } from "../lib/text";
+import { timeOfDayTitle } from "../lib/timeOfDay";
+import {
   createRestriction,
   employeeData,
   getEmployee,
@@ -35,9 +44,11 @@ import {
   updateRestriction,
   type Employee,
   type EmployeeData,
+  type EmployeeRestriction,
 } from "../lib/employees";
-import type { Weekday } from "../lib/ipc";
-import { isActive } from "../lib/records";
+import type { CommandResult, Weekday } from "../lib/ipc";
+import { shiftBeforeDate } from "../lib/localDateTime";
+import { isActive, type RecordFilter, type RecordStatus } from "../lib/records";
 import {
   listEmployeeAssignments,
   scheduleHref,
@@ -60,12 +71,13 @@ import {
 } from "./facts";
 import { FactForm, FactRow } from "./FactRow";
 import { ImportNames } from "./ImportNames";
-import { employeeError, minimumForSchedule } from "./personRules";
+import { employeeError } from "./personRules";
 import { scheduleStats } from "./scheduleStats";
 import { ScheduleStrip } from "./ScheduleStrip";
 import {
   availabilitySentence,
   blockedSentences,
+  blockedTargets,
   holidaySentence,
   hoursSentence,
   nameSentence,
@@ -79,18 +91,65 @@ import {
 import { SetScheduleSection } from "./SetScheduleSection";
 import { UsualWeek } from "./UsualWeek";
 import {
+  bandHours,
   bandRule,
   hoursRule,
-  matrixCell,
+  restrictionWeek,
   sameRule,
-  SHORT_DAY,
-  WHOLE_DAY,
   type Band,
   type Rule,
 } from "./restrictionWeek";
-import { weekdayLabels } from "../lib/calendar";
+import { restrictionDescription, WHOLE_DAY } from "./format";
+import { rangeWithYear, weekdayLabels } from "../lib/calendar";
+
+type SheetTab = "overview" | "rules" | "schedule";
+const SHEET_TABS: readonly SheetTab[] = ["overview", "rules", "schedule"];
+const SHEET_TAB_LABELS: Record<SheetTab, string> = {
+  overview: "Overview",
+  rules: "Availability & rules",
+  schedule: "Schedule & time off",
+};
+
+function factTab(fact: Fact): SheetTab {
+  if (fact === "never" || fact === "set" || fact === "availability")
+    return "rules";
+  return "overview";
+}
 
 type ListQuery<T> = ReturnType<typeof useCommandQuery<readonly T[]>>;
+
+/** The sheet, keyed by employee, owns one read per category. Once requested,
+ * history also supplies the current rows to the grid, counts and editor. */
+function usePersonRestrictions<R extends RecordStatus>(
+  id: string,
+  list: (
+    id: string,
+    filter: RecordFilter,
+  ) => Promise<CommandResult<readonly R[]>>,
+  suspended = false,
+) {
+  const [scope, setScope] = useState<"current" | "all">("current");
+  const rows = useCommandQuery(suspended ? null : `${id}:${scope}`, () =>
+    list(id, scope),
+  );
+  const currentCount = useMemo(
+    () =>
+      rows.data?.reduce(
+        (n, row) => (row.archived_at === null ? n + 1 : n),
+        0,
+      ) ?? null,
+    [rows.data],
+  );
+  function onFilterChange(filter: RecordFilter) {
+    if (filter === "archived" || filter === "all") setScope("all");
+    else if (rows.error) setScope("current");
+  }
+  return {
+    ...rows,
+    currentCount: rows.error ? null : currentCount,
+    onFilterChange,
+  };
+}
 
 export interface PersonSheetHandle {
   /** Saves the open fact. False when it could not be saved. */
@@ -107,9 +166,10 @@ export function PersonSheet({
   headingRef,
   schedule,
   minutes,
+  minimum,
   templates,
   positions,
-  workweekStart = "sunday",
+  policy,
   opened,
   showShifts,
   edits,
@@ -130,10 +190,11 @@ export function PersonSheet({
   schedule: Schedule | null | undefined;
   /** Their paid minutes in the schedule. Null while they are not known. */
   minutes: number | null;
+  minimum: StaffMinimum | undefined;
   /** All of them, for the names in the facts. */
   templates: ListQuery<ShiftTemplate>;
   positions: ListQuery<Position>;
-  workweekStart?: Weekday;
+  policy: SchedulingPolicy | null;
   /** The fact a link asked for. */
   opened: Fact | null;
   showShifts: boolean;
@@ -153,24 +214,52 @@ export function PersonSheet({
 }) {
   const sheetId = useId();
   const shiftsId = useId();
+  const sheetTabsId = useId();
+  const workweekStart = policy?.workweekStart ?? "sunday";
   const archived = employee.archived_at !== null;
+  const [activeTab, setActiveTab] = useState<SheetTab>(() => {
+    if (showShifts) return "schedule";
+    if (opened && !archived) return factTab(opened);
+    return "overview";
+  });
   const [open, setOpen] = useState<Fact | null>(archived ? null : opened);
+  const [wideRule, setWideRule] = useState<EmployeeRestriction | null>(null);
   const [patch, setPatch] = useState<Partial<EmployeeData>>({});
   /** The fact the last message is about. */
   const [saved, setSaved] = useState<RecordFact | null>(null);
   const [allShifts, setAllShifts] = useState(showShifts);
+  const [savingDays, setSavingDays] = useState(false);
   const mutation = useRecordMutation();
   const weekMutation = useRecordMutation();
-  const quickMutation = useRecordMutation();
+  useWriteGuard(
+    mutation.busy,
+    `the details of ${label}`,
+    mutation.feedback?.failed,
+  );
+  useWriteGuard(
+    weekMutation.busy,
+    `the usual week for ${label}`,
+    weekMutation.feedback?.failed,
+  );
+  const { saving } = useDraftSave();
   const focusAfterRender = useFocusAfterRender();
   const editor = useRef<HTMLDivElement>(null);
   const shiftsPanel = useRef<HTMLElement>(null);
   const today = useLocalToday();
 
+  // Restrictions and set schedules show the sheet's name and save by ID.
+  // Profile edits always start from the original employee.
+  const panelEmployee = useMemo(
+    () =>
+      employee.display_name === label
+        ? employee
+        : { ...employee, display_name: label },
+    [employee, label],
+  );
   const record = useMemo(() => employeeData(employee), [employee]);
   const data = useMemo(() => ({ ...record, ...patch }), [record, patch]);
   const dirty = JSON.stringify(data) !== JSON.stringify(record);
-  useEffect(() => {
+  useLayoutEffect(() => {
     onDirtyChange(dirty);
     return () => onDirtyChange(false);
   }, [dirty, onDirtyChange]);
@@ -180,13 +269,9 @@ export function PersonSheet({
     schedule ? JSON.stringify([schedule.id, schedule.revision, id]) : null,
     () => listEmployeeAssignments(schedule!, id),
   );
-  const rules = useCommandQuery(id, () => listRestrictions(id, "current"));
-  const shiftBlocks = useCommandQuery(id, () =>
-    templateRestrictions.list(id, "current"),
-  );
-  const positionBlocks = useCommandQuery(id, () =>
-    positionRestrictions.list(id, "current"),
-  );
+  const rules = usePersonRestrictions(id, listRestrictions, savingDays);
+  const shiftBlocks = usePersonRestrictions(id, templateRestrictions.list);
+  const positionBlocks = usePersonRestrictions(id, positionRestrictions.list);
   const setSchedule = useCommandQuery(id, () => getSetSchedule(id));
   const upcoming = useCommandQuery(id + today, () =>
     upcomingEntries(id, today),
@@ -194,34 +279,69 @@ export function PersonSheet({
   const timeOff = useAsyncQuery(
     schedule ? [id, schedule.start_date, schedule.end_date].join() : null,
     () =>
-      loadSchedulingEntries({
-        employee_id: id,
-        filter: "active",
-        start_date: schedule!.start_date,
-        end_date: schedule!.end_date,
-        omit_notes: true,
-      }),
+      loadSchedulingEntries(
+        {
+          employee_id: id,
+          filter: "active",
+          start_date: schedule!.start_date,
+          end_date: schedule!.end_date,
+          omit_notes: true,
+        },
+        "blocking",
+      ),
   );
-  const reloads = [
-    assigned.reload,
-    rules.reload,
-    shiftBlocks.reload,
-    positionBlocks.reload,
-    setSchedule.reload,
-    upcoming.reload,
-    timeOff.reload,
-  ];
-  const reloadFacts = useRef(() => {});
-  useEffect(() => {
-    reloadFacts.current = () => reloads.forEach((reload) => reload());
+  function reloadFacts() {
+    assigned.reload();
+    rules.reload();
+    shiftBlocks.reload();
+    positionBlocks.reload();
+    if (open !== "set" || !edits.dirty) setSchedule.reload();
+    upcoming.reload();
+    timeOff.reload();
+  }
+  // Painting several restrictions should not refetch assignments, PTO and
+  // unrelated restrictions for every saved cell.
+  const refresh = useEffectEvent((command: string) => {
+    if (command.endsWith("_employee_restriction")) {
+      if (!savingDays) rules.reload();
+    } else if (command.endsWith("_employee_shift_template_restriction"))
+      shiftBlocks.reload();
+    else if (command.endsWith("_employee_position_restriction"))
+      positionBlocks.reload();
+    else if (command === "update_set_schedule") {
+      // The open editor accepts the revision returned by its own save.
+      if (open !== "set" || !edits.dirty) setSchedule.reload();
+    } else if (
+      command !== "update_employee" &&
+      command !== "reset_employment_defaults" &&
+      command !== "archive_employee" &&
+      command !== "create_employee" &&
+      command !== "create_employee_batch" &&
+      command !== "remove_import_name"
+    )
+      reloadFacts();
   });
-  // The panels below save restrictions and set schedules on their own.
-  useEffect(() => onAppEvent("data-changed", () => reloadFacts.current()), []);
+  useEffect(
+    () => onAppEvent("data-changed", ({ command }) => refresh(command)),
+    [],
+  );
+
+  function switchSheetTab(next: SheetTab) {
+    if (next === activeTab) return;
+    onLeave(() => {
+      setPatch({});
+      setOpen(null);
+      mutation.setFeedback(null);
+      setActiveTab(next);
+    });
+  }
+  const onSheetTabKey = useTablistKeys(SHEET_TABS, activeTab, switchSheetTab);
 
   function show(fact: Fact) {
     onLeave(() => {
       setPatch({});
       mutation.setFeedback(null);
+      setActiveTab(factTab(fact));
       setOpen(fact);
       focusAfterRender(() => {
         const box = editor.current;
@@ -271,11 +391,11 @@ export function PersonSheet({
       mutation.setFeedback(null);
     },
   }));
-  /** Someone else saved first. Takes their version and keeps this edit. */
-  function keepEdit() {
+  function reloadEmployee() {
     void mutation.run(() => getEmployee(id), {
-      success:
-        "This is the latest version, with your change still open. Save again to keep it.",
+      success: dirty
+        ? "This is the latest version, with your change still open. Save again to keep it."
+        : "Loaded the latest saved version.",
       onSuccess: onEmployee,
     });
   }
@@ -286,89 +406,137 @@ export function PersonSheet({
     [shifts],
   );
   const span = schedule
-    ? weekSpanLabel(schedule.start_date, schedule.end_date)
+    ? rangeWithYear(schedule.start_date, schedule.end_date)
     : "";
-  const minimum = schedule ? minimumForSchedule(employee, schedule) : null;
   const standing = (() => {
     if (!schedule || minutes === null) return null;
-    if (minimum === null || !isActive(employee))
+    if (!minimum)
       return { short: false, text: `${formatHours(minutes)} in this schedule` };
-    if ("shifts" in minimum) {
-      if (!stats) return null;
-      const missing = minimum.shifts - stats.shifts;
-      return missing > 0
-        ? {
-            short: true,
-            text: `${missing} ${missing === 1 ? "shift" : "shifts"} short in this schedule`,
-          }
-        : { short: false, text: "Minimum met in this schedule" };
-    }
-    const missing = minimum.minutes - minutes;
-    return missing > 0
-      ? { short: true, text: `${formatHours(missing)} short in this schedule` }
-      : { short: false, text: "Minimum met in this schedule" };
+    if (!minimum.periods)
+      return {
+        short: false,
+        text: minimum.missingAnchor
+          ? "Set a pay period start in Rules to check this minimum"
+          : `No complete ${minimum.weekly ? "week" : "pay period"} to check`,
+      };
+    const period = minimum.weekly ? "week" : "pay period";
+    if (!minimum.firstShort)
+      return { short: false, text: `Minimum met in every complete ${period}` };
+    const amount = minimum.hours
+      ? formatHours(minimum.shortfall)
+      : plural(minimum.shortfall, "shift");
+    const when =
+      minimum.missed === 1
+        ? `for ${rangeWithYear(minimum.firstShort.start, minimum.firstShort.endInclusive)}`
+        : `across ${plural(minimum.missed, period)}`;
+    return { short: true, text: `${amount} short ${when}` };
   })();
 
-  const blocked =
-    rules.data && shiftBlocks.data && positionBlocks.data
-      ? blockedSentences(
-          rules.data.filter(isActive),
-          shiftBlocks.data.filter(isActive).map((block) => ({
-            id: block.shift_template_id,
-            list: templates.data,
-          })),
-          positionBlocks.data.filter(isActive).map((block) => ({
-            id: block.shift_position_id,
-            list: positions.data,
-          })),
-        )
-      : null;
+  // Preview changes to eligibility without rebuilding the grid as the
+  // manager types a name, note or hour limit.
+  const capabilities = open === "works" ? data : record;
+  const weekData =
+    open === "availability" || open === "weekends" || open === "holidays"
+      ? data
+      : capabilities;
+  const timeBlocks = useMemo(() => rules.data?.filter(isActive), [rules.data]);
+  const week = useMemo(
+    () =>
+      timeBlocks && templates.data
+        ? restrictionWeek(
+            timeBlocks,
+            templates.data.filter(isActive),
+            capabilities,
+          )
+        : null,
+    [timeBlocks, templates.data, capabilities],
+  );
+  const paintBusy =
+    busy ||
+    mutation.busy ||
+    weekMutation.busy ||
+    !rules.currentData ||
+    !templates.currentData ||
+    (open === "never" && edits.dirty);
+
+  const employeeActive = isActive(employee);
+  const blockedShifts = useMemo(
+    () =>
+      blockedTargets(
+        shiftBlocks.data,
+        templateRestrictions.targetOf,
+        templates.data,
+        employeeActive,
+      ),
+    [shiftBlocks.data, templates.data, employeeActive],
+  );
+  const blockedPositions = useMemo(
+    () =>
+      blockedTargets(
+        positionBlocks.data,
+        positionRestrictions.targetOf,
+        positions.data,
+        employeeActive,
+      ),
+    [positionBlocks.data, positions.data, employeeActive],
+  );
+  const blocked = useMemo(
+    () =>
+      timeBlocks && blockedShifts.names && blockedPositions.names
+        ? blockedSentences(
+            timeBlocks,
+            blockedShifts.names,
+            blockedPositions.names,
+          )
+        : null,
+    [timeBlocks, blockedShifts.names, blockedPositions.names],
+  );
   // Names read before stay in use when reading them again fails.
   const templatesError = templates.data ? "" : templates.error;
   const positionsError = positions.data ? "" : positions.error;
-  function reloadNames() {
-    templates.reload();
-    positions.reload();
-  }
+  const shiftNamesError = !!blockedShifts.names?.length && templatesError;
+  const positionNamesError = !!blockedPositions.names?.length && positionsError;
   const blockedError =
     rules.error ||
     shiftBlocks.error ||
     positionBlocks.error ||
-    (shiftBlocks.data?.some(isActive) && templatesError) ||
-    (positionBlocks.data?.some(isActive) && positionsError);
+    shiftNamesError ||
+    positionNamesError;
   const setError = setSchedule.error || templatesError;
-  const setLines =
-    setSchedule.data && templates.data
-      ? setScheduleSentences(setSchedule.data, templates.data)
-      : null;
+  const setLines = useMemo(
+    () =>
+      setSchedule.data && templates.data
+        ? setScheduleSentences(setSchedule.data, templates.data, workweekStart)
+        : null,
+    [setSchedule.data, templates.data, workweekStart],
+  );
   const more = (upcoming.data?.[0]?.total ?? 0) - (upcoming.data?.length ?? 0);
-  const timeOffHref = `/availability-pto?employee=${encodeURIComponent(id)}`;
-  const nextShift =
-    shifts?.find((shift) => shift.schedule_date >= today) ?? shifts?.[0];
+  const timeOffHref = calendarHref({ employee_id: id });
+  const nextShift = useMemo(
+    () =>
+      shifts?.find((shift) => !shiftBeforeDate(shift, today)) ?? shifts?.[0],
+    [shifts, today],
+  );
 
-  function toggleWholeRule(
-    rule: Rule,
-    removedLabel: string,
-    blockedLabel: string,
-  ) {
-    if (archived || weekMutation.busy || !rules.data) return;
-    const activeRules = rules.data.filter(isActive);
-    const existing = activeRules.find((r) => sameRule(r, rule));
-    const inactive = rules.data.find(
+  function toggleRule(rule: Rule, removedLabel: string, blockedLabel: string) {
+    if (archived || paintBusy || !rules.currentData) return;
+    setWideRule(null);
+    const existing = rules.currentData.find(
+      (r) => isActive(r) && sameRule(r, rule),
+    );
+    const inactive = rules.currentData.find(
       (r) => !isActive(r) && !r.archived_at && sameRule(r, rule),
     );
     if (existing) {
+      // Pause instead of archiving so 1-click painting stays reversible.
       void weekMutation.run(
         () =>
-          existing.notes
-            ? updateRestriction(existing, {
-                ...restrictionData(existing),
-                active_status: "inactive",
-              })
-            : archiveRestriction(existing),
+          updateRestriction(existing, {
+            ...restrictionData(existing),
+            active_status: "inactive",
+          }),
         {
           success: removedLabel,
-          onSuccess: () => rules.reload(),
         },
       );
       return;
@@ -387,24 +555,39 @@ export function PersonSheet({
             }),
       {
         success: blockedLabel,
-        onSuccess: () => rules.reload(),
+      },
+    );
+  }
+
+  function pauseWideRule(rule: EmployeeRestriction) {
+    if (archived || paintBusy) return;
+    setWideRule(null);
+    void weekMutation.run(
+      () =>
+        updateRestriction(rule, {
+          ...restrictionData(rule),
+          active_status: "inactive",
+        }),
+      {
+        success: `Paused "${restrictionDescription(rule)}".`,
       },
     );
   }
 
   function toggleUsualWeekDay(weekday: Weekday) {
-    toggleWholeRule(
+    toggleRule(
       hoursRule(weekday, WHOLE_DAY),
-      `Allowed all of ${weekdayLabels[weekday]}.`,
+      `Removed the full-day block on ${weekdayLabels[weekday]}.`,
       `Blocked all of ${weekdayLabels[weekday]}.`,
     );
   }
 
   function toggleUsualWeekBand(band: Band) {
-    toggleWholeRule(
+    const category = timeOfDayTitle[band.id];
+    toggleRule(
       bandRule(band),
-      `Allowed all ${band.label} shifts.`,
-      `Blocked all ${band.label} shifts.`,
+      `Removed the block on all ${category} shifts.`,
+      `Blocked all ${category} shifts.`,
     );
   }
 
@@ -412,79 +595,43 @@ export function PersonSheet({
     ["can_work_day_shift", "Day", "day shifts"],
     ["can_work_evening_shift", "Eve", "evening shifts"],
     ["can_work_night_shift", "Night", "night shifts"],
+    ["can_work_weekdays", "Wkdy", "weekdays"],
     ["can_work_weekends", "Wknd", "weekends"],
     ["can_work_holidays", "Hol", "holidays"],
     ["can_work_ortho_or", "OR", "ORTHO & OR"],
   ] as const;
 
   function quickToggleCap(field: (typeof quickCaps)[number][0], noun: string) {
-    if (archived || busy || dirty || quickMutation.busy) return;
+    if (archived || busy || dirty || mutation.busy) return;
     const nextVal = !record[field];
     const nextData: EmployeeData = { ...record, [field]: nextVal };
     setSaved("works");
-    void quickMutation.run(() => updateEmployee(employee, nextData), {
+    void mutation.run(() => updateEmployee(employee, nextData), {
       success: `${nextVal ? "Enabled" : "Disabled"} ${noun}.`,
       onSuccess: onEmployee,
     });
   }
 
   function toggleUsualWeekCell(weekday: Weekday, band: Band) {
-    if (archived || weekMutation.busy || !rules.data) return;
-    const activeRules = rules.data.filter(isActive);
-    const cell = matrixCell(
-      activeRules,
-      templates.data?.filter(isActive) ?? [],
-      weekday,
-      band,
-    );
-    const rule = hoursRule(weekday, band);
-    const inactive = rules.data.find(
-      (r) => !isActive(r) && !r.archived_at && sameRule(r, rule),
-    );
-    const slot = `${SHORT_DAY[weekday]} ${band.name}`;
-    // Guard against silently deleting a whole-band or whole-day rule when
-    // toggling a single weekday cell.
+    if (archived || paintBusy || !week) return;
+    const cell = week.cell(weekday, band);
+    // Offer a direct 1-click pause for the covering parent rule instead of
+    // silently deleting a broader rule or forcing manual navigation.
     if (cell.own && cell.wide) {
+      const slot = `${weekdayLabels[weekday]} ${timeOfDayTitle[band.id]}`;
+      setWideRule(cell.own);
       weekMutation.setFeedback({
-        message: `${slot} is blocked by a broader rule (${cell.blockedBy || "all-day or whole-band block"}). Edit it under “Never works” below.`,
+        message: `${slot} is blocked by a broader rule (${cell.blockedBy || "all-day or whole-band block"}). Pause that rule or edit it under Never works.`,
         stale: false,
         failed: false,
       });
       return;
     }
-    if (cell.own) {
-      const target = cell.own;
-      void weekMutation.run(
-        () =>
-          target.notes
-            ? updateRestriction(target, {
-                ...restrictionData(target),
-                active_status: "inactive",
-              })
-            : archiveRestriction(target),
-        {
-          success: `Allowed ${slot}.`,
-          onSuccess: () => rules.reload(),
-        },
-      );
-      return;
-    }
-    void weekMutation.run(
-      () =>
-        inactive
-          ? updateRestriction(inactive, {
-              ...restrictionData(inactive),
-              active_status: "active",
-            })
-          : createRestriction(employee.id, {
-              ...rule,
-              active_status: "active",
-              notes: null,
-            }),
-      {
-        success: `Blocked ${slot}.`,
-        onSuccess: () => rules.reload(),
-      },
+    const slot = `${weekdayLabels[weekday]} ${bandHours(band)}`;
+    toggleRule(
+      hoursRule(weekday, band),
+      `Removed the time block on ${slot}.`,
+      `Blocked shifts overlapping ${slot}.`,
     );
   }
 
@@ -495,7 +642,7 @@ export function PersonSheet({
         type="button"
         className="btn-link"
         aria-label={`Change ${factTitles[fact].toLowerCase()}`}
-        disabled={busy}
+        disabled={busy || mutation.busy}
         onClick={() => show(fact)}
       >
         Change
@@ -521,23 +668,26 @@ export function PersonSheet({
           {sentence}
         </FactRow>
       );
+    const factBusy = mutation.busy || (fact === "name" && saving);
     return (
       <FactRow title={factTitles[fact]}>
         <div ref={editor} tabIndex={-1}>
           <FactForm
             title={`${factTitles[fact]} of ${label}`}
             dirty={dirty}
-            busy={mutation.busy}
+            busy={factBusy}
             onSave={() => void save()}
-            onCancel={() => {
-              mutation.setFeedback(null);
-              close();
-            }}
+            onCancel={() =>
+              onLeave(() => {
+                mutation.setFeedback(null);
+                close();
+              })
+            }
           >
             <RecordFeedback
-              feedback={mutation.feedback}
-              busy={mutation.busy}
-              onReload={keepEdit}
+              feedback={saved === fact ? mutation.feedback : null}
+              busy={factBusy}
+              onReload={reloadEmployee}
               reloadLabel="Load the latest version and keep my change"
             />
             <Editor
@@ -550,7 +700,10 @@ export function PersonSheet({
               }}
             />
             {fact === "name" && (
-              <fieldset className="person-import-names">
+              <fieldset
+                className="person-import-names"
+                disabled={mutation.busy}
+              >
                 <ImportNames employeeId={id} />
               </fieldset>
             )}
@@ -585,15 +738,24 @@ export function PersonSheet({
           >
             {fact === "never" ? (
               <EmployeeRestrictions
-                employee={employee}
+                employee={panelEmployee}
+                reloadEmployee={reloadEmployee}
                 edits={edits}
-                workweekStart={workweekStart}
-                hideMatrix
+                onSavingDays={setSavingDays}
+                times={rules}
+                shiftBlocks={shiftBlocks}
+                positionBlocks={positionBlocks}
+                templates={templates}
+                positions={positions}
+                week={week}
               />
             ) : (
               <SetScheduleSection
-                employee={employee}
+                employee={panelEmployee}
                 edits={edits}
+                saved={setSchedule}
+                templates={templates}
+                missingAnchor={policy?.twoWeekAnchorDate === null}
                 workweekStart={workweekStart}
               />
             )}
@@ -601,7 +763,7 @@ export function PersonSheet({
               <button
                 type="button"
                 className="btn"
-                onClick={() => edits.change(close)}
+                onClick={() => onLeave(close)}
               >
                 Close
               </button>
@@ -644,13 +806,21 @@ export function PersonSheet({
           label="⋯"
           ariaLabel={`More for ${label}`}
           title="More"
-          disabled={busy}
+          disabled={busy || saving}
           panelLabel={`More for ${label}`}
-          panelClassName="person-menu"
+          panelClassName="menu person-menu"
         >
           {menu}
         </Popover>
       </header>
+      {standing && (
+        <p className="person-summary-line">
+          <span>{hoursSentence(record)}</span>
+          <span className={standing.short ? "is-short" : "muted"}>
+            {standing.text}
+          </span>
+        </p>
+      )}
       {notice}
       {archived && (
         <p className="notice">
@@ -658,225 +828,308 @@ export function PersonSheet({
           their copy.
         </p>
       )}
-      <UsualWeek
-        data={data}
-        shifts={shifts}
-        rules={rules.data?.filter(isActive) ?? null}
-        templates={templates.data?.filter(isActive) ?? []}
-        workweekStart={workweekStart}
-        busy={busy || weekMutation.busy}
-        feedback={weekMutation.feedback}
-        onClearFeedback={() => weekMutation.setFeedback(null)}
-        onOpenNeverWorks={archived ? undefined : () => show("never")}
-        onToggleCell={archived ? undefined : toggleUsualWeekCell}
-        onToggleDay={archived ? undefined : toggleUsualWeekDay}
-        onToggleBand={archived ? undefined : toggleUsualWeekBand}
-        caption={
-          schedule
-            ? `shifts on each day, ${span}`
-            : schedule === null
-              ? "no schedule yet, so only what they can work"
-              : "what they can work"
-        }
-      />
-      <h3 className="person-section-head">Hours &amp; eligibility</h3>
-      <dl className="person-facts">
-        {recordFact(
-          "hours",
+      <div
+        className="segmented person-sheet-tabs"
+        role="tablist"
+        aria-label={`Sections for ${label}`}
+        onKeyDown={onSheetTabKey}
+      >
+        {SHEET_TABS.map((tab) => (
+          <button
+            key={tab}
+            type="button"
+            disabled={busy || saving}
+            {...tabProps(activeTab === tab, `${sheetTabsId}-${tab}`)}
+            onClick={() => switchSheetTab(tab)}
+          >
+            {SHEET_TAB_LABELS[tab]}
+          </button>
+        ))}
+      </div>
+
+      <div
+        className="person-tab-panel"
+        {...panelProps(`${sheetTabsId}-${activeTab}`)}
+      >
+        {activeTab === "overview" && (
           <>
-            {hoursSentence(record)}
-            {standing && (
-              <>
-                {". "}
-                <span className={standing.short ? "is-short" : undefined}>
-                  {standing.text}
-                </span>
-              </>
-            )}
-          </>,
+            <h3 className="person-section-head">Hours &amp; eligibility</h3>
+            <dl className="person-facts">
+              {recordFact(
+                "hours",
+                <>
+                  {hoursSentence(record)}
+                  {standing && (
+                    <>
+                      {". "}
+                      <span className={standing.short ? "is-short" : undefined}>
+                        {standing.text}
+                      </span>
+                    </>
+                  )}
+                </>,
+              )}
+              {recordFact(
+                "works",
+                <div className="person-works-inline">
+                  <span>{worksSentence(record)}</span>
+                  {!archived && (
+                    <div
+                      className="pill-row person-cap-pills"
+                      role="group"
+                      aria-label={`Quick eligibility toggles for ${label}`}
+                    >
+                      {quickCaps.map(([field, short, noun]) => (
+                        <button
+                          key={field}
+                          type="button"
+                          className="pill"
+                          aria-pressed={record[field]}
+                          disabled={busy || dirty}
+                          aria-disabled={mutation.busy || undefined}
+                          title={`Toggle ${noun}`}
+                          onClick={() => quickToggleCap(field, noun)}
+                        >
+                          {short}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {saved === "works" && (
+                    <RecordFeedback
+                      errorsOnly
+                      feedback={mutation.feedback}
+                      busy={mutation.busy}
+                      onReload={reloadEmployee}
+                      reloadLabel="Reload latest record"
+                    />
+                  )}
+                </div>,
+              )}
+              {recordFact("prefers", prefersSentence(record))}
+              {recordFact("weekends", weekendSentence(record, today))}
+              {recordFact("holidays", holidaySentence(record))}
+            </dl>
+            <h3 className="person-section-head">Profile</h3>
+            <dl className="person-facts">
+              {recordFact(
+                "notes",
+                record.notes ? (
+                  <span className="person-notes">{record.notes}</span>
+                ) : (
+                  "No notes"
+                ),
+              )}
+              {recordFact(
+                "name",
+                <div className="person-works-inline">
+                  <span>{nameSentence(record)}</span>
+                  <ImportNames employeeId={id} readOnly />
+                </div>,
+              )}
+              {recordFact(
+                "status",
+                archived
+                  ? "Archived"
+                  : isActive(employee)
+                    ? "Active, included in new schedules"
+                    : "Inactive, left out of new schedules",
+              )}
+            </dl>
+          </>
         )}
-        {recordFact(
-          "works",
-          <div className="person-works-inline">
-            <span>{worksSentence(record)}</span>
-            {!archived && (
-              <div
-                className="pill-row person-cap-pills"
-                role="group"
-                aria-label={`Quick eligibility toggles for ${label}`}
-              >
-                {quickCaps.map(([field, short, noun]) => (
-                  <button
-                    key={field}
-                    type="button"
-                    className="pill"
-                    aria-pressed={record[field]}
-                    disabled={busy || dirty || quickMutation.busy}
-                    title={`Toggle ${noun}`}
-                    onClick={() => quickToggleCap(field, noun)}
-                  >
-                    {short}
-                  </button>
-                ))}
-                {saved === "works" && (
-                  <SaveStatusPill
-                    dirty={false}
-                    feedback={quickMutation.feedback}
+
+        {activeTab === "rules" && (
+          <>
+            <UsualWeek
+              data={weekData}
+              shifts={shifts}
+              week={week}
+              blockedShifts={blockedShifts.active}
+              blockedPositions={blockedPositions.active}
+              workweekStart={workweekStart}
+              holidayRotationStartYear={policy?.holidayRotationStartYear}
+              busy={paintBusy}
+              feedback={weekMutation.feedback}
+              wideAction={
+                wideRule && !archived
+                  ? {
+                      label: `Pause “${restrictionDescription(wideRule)}”`,
+                      onRemove: () => pauseWideRule(wideRule),
+                    }
+                  : null
+              }
+              onClearFeedback={() => {
+                setWideRule(null);
+                weekMutation.setFeedback(null);
+              }}
+              onOpenNeverWorks={archived ? undefined : () => show("never")}
+              onToggleCell={archived ? undefined : toggleUsualWeekCell}
+              onToggleDay={archived ? undefined : toggleUsualWeekDay}
+              onToggleBand={archived ? undefined : toggleUsualWeekBand}
+              caption={
+                schedule
+                  ? `shifts on each day, ${span}`
+                  : schedule === null
+                    ? "no schedule yet, so only what they can work"
+                    : "what they can work"
+              }
+            />
+            <h3 className="person-section-head">Rules &amp; set schedule</h3>
+            <dl className="person-facts">
+              {panelFact(
+                "never",
+                blockedError ? (
+                  <LoadError
+                    message={blockedError}
+                    onRetry={() => {
+                      if (rules.error) rules.reload();
+                      if (shiftBlocks.error) shiftBlocks.reload();
+                      if (positionBlocks.error) positionBlocks.reload();
+                      if (shiftNamesError) templates.reload();
+                      if (positionNamesError) positions.reload();
+                    }}
+                  />
+                ) : blocked ? (
+                  <Lines lines={blocked} none="Nothing is blocked" />
+                ) : (
+                  <LoadingLine text="Loading restrictions…" />
+                ),
+              )}
+              {panelFact(
+                "set",
+                setError ? (
+                  <LoadError
+                    message={setError}
+                    onRetry={() => {
+                      if (setSchedule.error) setSchedule.reload();
+                      if (templatesError) templates.reload();
+                    }}
+                  />
+                ) : setLines ? (
+                  <Lines lines={setLines} none="No set schedule" />
+                ) : (
+                  <LoadingLine text="Loading set schedule…" />
+                ),
+              )}
+              {recordFact("availability", availabilitySentence(record))}
+            </dl>
+          </>
+        )}
+
+        {activeTab === "schedule" && (
+          <>
+            {schedule ? (
+              <>
+                <h3 className="person-section-head">Current schedule</h3>
+                {assigned.error && (
+                  <LoadError
+                    message={assigned.error}
+                    onRetry={assigned.reload}
                   />
                 )}
-              </div>
+                {timeOff.error && (
+                  <LoadError message={timeOff.error} onRetry={timeOff.reload} />
+                )}
+                <ScheduleStrip
+                  schedule={schedule}
+                  shifts={shifts}
+                  timeOff={timeOff.data}
+                  workweekStart={workweekStart}
+                />
+              </>
+            ) : (
+              <p className="muted">No active schedule yet.</p>
             )}
-          </div>,
-        )}
-        {recordFact("prefers", prefersSentence(record))}
-        {recordFact("weekends", weekendSentence(record, today))}
-        {recordFact("holidays", holidaySentence(record))}
-      </dl>
-      <h3 className="person-section-head">Rules, patterns &amp; time off</h3>
-      <dl className="person-facts">
-        {panelFact(
-          "never",
-          blockedError ? (
-            <LoadError
-              message={blockedError}
-              onRetry={() => {
-                reloadFacts.current();
-                reloadNames();
-              }}
-            />
-          ) : blocked ? (
-            <Lines lines={blocked} none="Nothing is blocked" />
-          ) : (
-            <LoadingLine text="Loading restrictions…" />
-          ),
-        )}
-        {panelFact(
-          "set",
-          setError ? (
-            <LoadError
-              message={setError}
-              onRetry={() => {
-                setSchedule.reload();
-                reloadNames();
-              }}
-            />
-          ) : setLines ? (
-            <Lines lines={setLines} none="No set schedule" />
-          ) : (
-            <LoadingLine text="Loading set schedule…" />
-          ),
-        )}
-        {recordFact("availability", availabilitySentence(record))}
-        <FactRow
-          title="Time off"
-          action={
-            <Link
-              to={timeOffHref}
-              className="btn-link"
-              aria-label={`${archived ? "See" : "Change"} time off for ${label}`}
-            >
-              {archived ? "See" : "Change"}
-            </Link>
-          }
-        >
-          {upcoming.error ? (
-            <LoadError message={upcoming.error} onRetry={upcoming.reload} />
-          ) : upcoming.data ? (
-            <>
-              <Lines
-                lines={upcoming.data.map(timeOffSentence)}
-                none="Nothing coming up"
-              />
-              {more > 0 && (
-                <Link to={timeOffHref}>{more} more on the Time off page</Link>
-              )}
-            </>
-          ) : (
-            <LoadingLine text="Loading time off…" />
-          )}
-        </FactRow>
-      </dl>
-      {schedule && (
-        <>
-          <h3 className="person-section-head">
-            Current schedule &amp; profile
-          </h3>
-          {assigned.error && (
-            <LoadError message={assigned.error} onRetry={assigned.reload} />
-          )}
-          {timeOff.error && (
-            <LoadError message={timeOff.error} onRetry={timeOff.reload} />
-          )}
-          <ScheduleStrip
-            schedule={schedule}
-            shifts={shifts}
-            timeOff={timeOff.data}
-            workweekStart={workweekStart}
-          />
-        </>
-      )}
-      {!schedule && <h3 className="person-section-head">Profile</h3>}
-      <dl className="person-facts">
-        {schedule && (
-          <FactRow
-            title="This schedule"
-            action={
-              stats && stats.shifts > 0 ? (
-                <button
-                  type="button"
-                  className="btn-link"
-                  aria-expanded={allShifts}
-                  aria-controls={shiftsId}
-                  onClick={() => {
-                    setAllShifts(!allShifts);
-                    if (!allShifts)
-                      focusAfterRender(() => {
-                        shiftsPanel.current?.scrollIntoView({
-                          block: "nearest",
-                        });
-                        return null;
-                      });
-                  }}
+            <dl className="person-facts">
+              {schedule && (
+                <FactRow
+                  title="This schedule"
+                  action={
+                    stats && stats.shifts > 0 ? (
+                      <button
+                        type="button"
+                        className="btn-link"
+                        aria-expanded={allShifts}
+                        aria-controls={shiftsId}
+                        onClick={() => {
+                          setAllShifts(!allShifts);
+                          if (!allShifts)
+                            focusAfterRender(() => {
+                              shiftsPanel.current?.scrollIntoView({
+                                block: "nearest",
+                              });
+                              return null;
+                            });
+                        }}
+                      >
+                        {allShifts ? "Hide shifts" : "List shifts"}
+                      </button>
+                    ) : null
+                  }
                 >
-                  {allShifts ? "Hide shifts" : "List shifts"}
-                </button>
-              ) : null
-            }
-          >
-            {stats ? statsSentence(stats) : assigned.error ? "Not known" : "…"}
-          </FactRow>
+                  {stats
+                    ? statsSentence(stats)
+                    : assigned.error
+                      ? "Not known"
+                      : "…"}
+                </FactRow>
+              )}
+              {allShifts && schedule && shifts && shifts.length > 0 && (
+                <div className="person-fact is-panel">
+                  <dt className="visually-hidden">Shifts</dt>
+                  <dd
+                    id={shiftsId}
+                    ref={shiftsPanel}
+                    className="employee-schedule"
+                  >
+                    <EmployeeShifts
+                      schedule={schedule}
+                      shifts={shifts}
+                      minutes={minutes}
+                      savingDays={savingDays}
+                    />
+                  </dd>
+                </div>
+              )}
+              <FactRow
+                title="Time off"
+                action={
+                  <Link
+                    to={timeOffHref}
+                    className="btn-link"
+                    aria-label={`${archived ? "See" : "Change"} time off for ${label}`}
+                  >
+                    {archived ? "See" : "Change"}
+                  </Link>
+                }
+              >
+                {upcoming.error ? (
+                  <LoadError
+                    message={upcoming.error}
+                    onRetry={upcoming.reload}
+                  />
+                ) : upcoming.data ? (
+                  <>
+                    {upcoming.data.length
+                      ? upcoming.data.map((entry) => (
+                          <div key={entry.id}>{timeOffSentence(entry)}</div>
+                        ))
+                      : "Nothing coming up"}
+                    {more > 0 && (
+                      <Link to={timeOffHref}>
+                        {more} more on the Time off page
+                      </Link>
+                    )}
+                  </>
+                ) : (
+                  <LoadingLine text="Loading time off…" />
+                )}
+              </FactRow>
+            </dl>
+          </>
         )}
-        {allShifts && schedule && shifts && shifts.length > 0 && (
-          <div className="person-fact is-panel">
-            <dt className="visually-hidden">Shifts</dt>
-            <dd id={shiftsId} ref={shiftsPanel} className="employee-schedule">
-              <EmployeeShifts
-                schedule={schedule}
-                shifts={shifts}
-                minutes={minutes ?? 0}
-                loading={false}
-              />
-            </dd>
-          </div>
-        )}
-        {recordFact(
-          "notes",
-          record.notes ? (
-            <span className="person-notes">{record.notes}</span>
-          ) : (
-            "No notes"
-          ),
-        )}
-        {recordFact("name", nameSentence(record))}
-        {recordFact(
-          "status",
-          archived
-            ? "Archived"
-            : isActive(employee)
-              ? "Active, included in new schedules"
-              : "Inactive, left out of new schedules",
-        )}
-      </dl>
+      </div>
     </article>
   );
 }

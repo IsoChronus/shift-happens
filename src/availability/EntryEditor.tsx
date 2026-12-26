@@ -2,16 +2,15 @@ import { useEffect, useRef, useState } from "react";
 import { ModalDialog } from "../components/ModalDialog";
 import { RecordStatusTag } from "../components/RecordStatusTag";
 import type { Employee } from "../lib/employees";
-import { displayFriendlyDate } from "../lib/localDate";
 import { Confirmation, RecordFeedback } from "../RecordControls";
 import { EntryForm } from "./EntryForm";
-import { entryHours } from "./intervalPreview";
+import { entryPeriod, type ApprovalOverlap } from "./intervalPreview";
 import type { useEntryEditor } from "./useEntryEditor";
 
 type EditorProps = {
   editor: ReturnType<typeof useEntryEditor>;
   employees: readonly Employee[];
-  coworkerCount?: number | undefined;
+  overlap?: ApprovalOverlap | undefined;
 };
 
 export function EntryEditor(props: EditorProps) {
@@ -46,12 +45,8 @@ export function EntryEditor(props: EditorProps) {
             <strong>
               {props.employees.find((e) => e.id === confirmation.employee_id)
                 ?.display_name ?? "this employee"}
-            </strong>
-            ,{" "}
-            {confirmation.start_date === confirmation.end_date
-              ? displayFriendlyDate(confirmation.start_date)
-              : `${displayFriendlyDate(confirmation.start_date)} – ${displayFriendlyDate(confirmation.end_date)}`}{" "}
-            ({entryHours(confirmation)}), will stop affecting schedules.
+            </strong>{" "}
+            ({entryPeriod(confirmation)}) will stop affecting schedules.
             Archiving can&rsquo;t be undone. Past schedules keep their copy.
             {draft &&
               archiveDiscardsEdits &&
@@ -66,7 +61,7 @@ export function EntryEditor(props: EditorProps) {
 function EntryDrawer({
   editor,
   employees,
-  coworkerCount,
+  overlap,
   onRequestArchive,
 }: EditorProps & { onRequestArchive: (dirty: boolean) => void }) {
   const closeRequest = useRef<(() => void) | null>(null);
@@ -123,7 +118,7 @@ function EntryDrawer({
       )}
       <div className="sheet-body">
         <EntryForm
-          coworkerCount={coworkerCount}
+          overlap={overlap}
           noun={noun}
           row={draft.row}
           initial={draft.data}

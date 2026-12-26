@@ -1,19 +1,22 @@
-import { shortWeekdays } from "../lib/calendar";
-import { useMemo, useState } from "react";
+import { appendToGroup } from "../lib/grouping";
+import { useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { previousDate } from "../availability/intervalPreview";
-import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
 import { useAnnouncement } from "../lib/announce";
 import { plural } from "../lib/text";
 import { useAsyncQuery } from "../hooks/useCommandQuery";
 import {
-  dateSpanLabel,
+  assignmentsInRange,
   employeeLabel,
   isOpen,
+  labelPositionsBeside,
+  positionTitleWithSlot,
   positionWithSlot,
+  type NeighborIndex,
 } from "../lib/board";
 import { clockAt, dayTitle } from "../lib/handoffWeeks";
-import { minutesClock } from "../lib/localTime";
+import { onDutyAt } from "../lib/handoffTimeline";
+import { localMinutes, minutesClock } from "../lib/localTime";
 import { moveDate } from "../lib/localDate";
 import { staffLabels } from "../lib/staffLabels";
 import { timeOfDayClass, timeOfDayOf } from "../lib/timeOfDay";
@@ -23,22 +26,11 @@ import {
   type Assignment,
   type Schedule,
 } from "../lib/schedules";
-import {
-  type AssignmentIssue,
-  blockingAssignments,
-  provisionalCoverage,
-  loadReviewedAssignments,
-} from "../lib/validation";
+import { type AssignmentIssue, adjacentCoverage } from "../lib/validation";
 import { LoadError } from "../RecordControls";
 import { TimeInput } from "../components/RecordFields";
 import { planLabel } from "../year/yearPlan";
-
-function localClock() {
-  const now = new Date();
-  return now.getHours() * 60 + now.getMinutes();
-}
-
-const none = { filled: 0, needed: 0 };
+import { neighborRetry } from "./useNeighborShifts";
 
 const hhmm = (time: string) => time.replace(":", "");
 
@@ -53,24 +45,15 @@ function interval(a: Assignment, date: string) {
     : `${dayTitle(from.slice(0, 10))} ${start} – ${dayTitle(to.slice(0, 10))} ${end}`;
 }
 
-async function loadPrevious(schedule: Schedule, date: string) {
-  const { rows, validation: report } = await loadReviewedAssignments(
-    schedule,
-    date,
-  );
-  return {
-    rows,
-    blocked: blockingAssignments(report),
-    provisional: provisionalCoverage(report),
-  };
-}
-
 export function OnDuty({
   scheduleId,
+  refresh,
+  onReloadNeighbors,
+  neighborWindows,
   clockMode,
   positionRank,
   date,
-  days,
+  dayStrip,
   startDate,
   endDate,
   today,
@@ -82,15 +65,17 @@ export function OnDuty({
   onDate,
   onSelect,
   selectedId,
-  focusRequest,
-  sharedMinute,
+  minute,
   onSharedMinute,
 }: {
   scheduleId: string;
+  refresh: number | null;
+  onReloadNeighbors: (() => void) | null;
+  neighborWindows: NeighborIndex["neighborWindows"];
   clockMode: boolean;
   positionRank: (id: string) => number;
   date: string;
-  days: readonly { date: string; inRange: boolean; weekday: number }[];
+  dayStrip: ReactNode;
   startDate: string;
   endDate: string;
   today: string;
@@ -102,9 +87,8 @@ export function OnDuty({
   onDate: (date: string) => void;
   onSelect: ((assignment: Assignment) => void) | undefined;
   selectedId: string;
-  focusRequest: number;
-  sharedMinute?: number | null | undefined;
-  onSharedMinute?: ((minute: number | null) => void) | undefined;
+  minute: number;
+  onSharedMinute: (minute: number) => void;
 }) {
   // The weeks beside this schedule come with only some of their shifts, so
   // nobody is counted from them.
@@ -112,15 +96,8 @@ export function OnDuty({
     () => shown.filter((a) => a.schedule_id === scheduleId),
     [shown, scheduleId],
   );
-  const [localMinute, setLocalMinute] = useState<number | null>(null);
-  const chosenMinute =
-    sharedMinute !== undefined && sharedMinute !== null
-      ? ((sharedMinute % 1440) + 1440) % 1440
-      : localMinute;
   function setMinute(next: number) {
-    const clamped = Math.max(0, Math.min(1439, next));
-    setLocalMinute(clamped);
-    onSharedMinute?.(clamped);
+    onSharedMinute(Math.max(0, Math.min(1439, next)));
   }
   const [choice, setChoice] = useState<string | null>(null);
   const first = date === startDate;
@@ -146,12 +123,26 @@ export function OnDuty({
   const prior = options.find((s) => s.id === effectiveChoice);
   // Only fetch prior-schedule carry-in when On Duty mode is actually open on day 1.
   const adjacent = useAsyncQuery(
-    clockMode && first && prior
-      ? JSON.stringify([prior.id, prior.revision, startDate])
+    clockMode && first && prior && refresh !== null
+      ? JSON.stringify([prior.id, prior.revision, startDate, refresh])
       : null,
-    () => loadPrevious(prior!, startDate),
+    () => {
+      const plan = prior!;
+      const known = neighborWindows.get(plan.id);
+      // The board may already have the whole last day for its rest checks.
+      // Match carry_in_date, including open and +1d starts but not midnight ends.
+      if (known?.revision === plan.revision && known.last === plan.end_date) {
+        const midnight = startDate + "T00:00:00";
+        const rows = assignmentsInRange(
+          known.rows,
+          plan.end_date,
+          plan.end_date,
+        ).filter((a) => a.actual_end_datetime > midnight);
+        return adjacentCoverage(plan, { schedule: plan, rows });
+      }
+      return adjacentCoverage(plan, { carryInDate: startDate });
+    },
   );
-  useOtherScreenChanges(adjacent.reload);
   useAnnouncement(
     clockMode && first && adjacent.loading ? "Checking previous shifts…" : null,
   );
@@ -161,24 +152,19 @@ export function OnDuty({
   const byDate = useMemo(() => {
     const map = new Map<string, Assignment[]>();
     if (!clockMode) return map;
-    function add(key: string, row: Assignment) {
-      const group = map.get(key);
-      if (group) group.push(row);
-      else map.set(key, [row]);
-    }
     for (const a of assignments) {
       const start = a.actual_start_datetime.slice(0, 10);
       const end = a.actual_end_datetime.slice(0, 10);
-      add(start, a);
+      appendToGroup(map, start, a);
       if (end !== start && a.actual_end_datetime.slice(11) !== "00:00:00")
-        add(end, a);
+        appendToGroup(map, end, a);
     }
     return map;
   }, [assignments, clockMode]);
   const dayRows = useMemo(() => {
     const current = byDate.get(date) ?? [];
     const combined = extra?.rows.length
-      ? [...current, ...extra.rows]
+      ? [...current, ...labelPositionsBeside(assignments, extra.rows)]
       : [...current];
     combined.sort(
       (a, b) =>
@@ -189,31 +175,7 @@ export function OnDuty({
     return extra?.rows.length
       ? staffLabels([], combined).assignments(combined)
       : combined;
-  }, [byDate, date, extra, positionRank]);
-  // A day counts its own shifts, as in the other views, not every shift that
-  // reaches into it.
-  const totals = useMemo(() => {
-    const map = new Map<
-      string,
-      { filled: number; needed: number; problems: number; error: boolean }
-    >();
-    if (!clockMode) return map;
-    for (const a of shown) {
-      const total = map.get(a.schedule_date) ?? {
-        ...none,
-        problems: 0,
-        error: false,
-      };
-      total.needed++;
-      const open = isOpen(a);
-      const issue = issues?.get(a.id);
-      if (!open) total.filled++;
-      if (open || issue) total.problems++;
-      if (issue?.severity === "error") total.error = true;
-      map.set(a.schedule_date, total);
-    }
-    return map;
-  }, [shown, clockMode, issues]);
+  }, [assignments, byDate, date, extra, positionRank]);
   const shiftPresets = useMemo(() => {
     if (!clockMode) return [] as number[];
     const mins = new Set<number>();
@@ -232,35 +194,10 @@ export function OnDuty({
       .sort((a, b) => a - b);
     return sorted.length > 0 ? sorted.slice(0, 6) : [0, 420, 900, 1140, 1380];
   }, [clockMode, dayRows, date]);
-  const [followed, setFollowed] = useState("");
-  if (!clockMode) {
-    // The date can change back to the shift's start day on reopening.
-    // Recheck the cursor even when the inspector still holds the same ID.
-    if (followed) setFollowed("");
-    return null;
-  }
-  const minute = chosenMinute ?? localClock();
-  if (localMinute === null && sharedMinute === null) setLocalMinute(minute);
+  if (!clockMode) return null;
   const time = minutesClock(minute);
   const at = date + "T" + time + ":00";
-  const active = dayRows.filter(
-    (a) => a.actual_start_datetime <= at && at < a.actual_end_datetime,
-  );
-  // Only move the clock on selection. Moving the slider or browsing another
-  // date with the inspector open must leave the user's chosen time intact.
-  const focusKey = `${focusRequest}:${selectedId}`;
-  if (focusKey !== followed) {
-    setFollowed(focusKey);
-    const shift = dayRows.find((a) => a.id === selectedId);
-    if (shift && !active.includes(shift)) {
-      const start = shift.actual_start_datetime;
-      setMinute(
-        start.slice(0, 10) < date
-          ? 0
-          : Number(start.slice(11, 13)) * 60 + Number(start.slice(14, 16)),
-      );
-    }
-  }
+  const active = dayRows.filter((a) => onDutyAt(a, at));
   const blocked = (a: Assignment) =>
     issues?.get(a.id)?.severity === "error" || extra?.blocked.has(a.id);
   const people = new Map<string, number>();
@@ -270,51 +207,9 @@ export function OnDuty({
       people.set(id, (people.get(id) ?? 0) + 1);
   }
   const missing = active.length - people.size;
+  // A previous schedule can include +1 day shifts starting even after noon.
   const provisional =
     coverageNotice || extra?.provisional || (first && !extra) || carryOut;
-  const dayStrip = (
-    <div className="handoff-day-strip" role="group" aria-label="Calendar day">
-      {days.map((d) => {
-        const {
-          filled = 0,
-          needed = 0,
-          problems = 0,
-          error = false,
-        } = totals.get(d.date) ?? {};
-        return (
-          <button
-            key={d.date}
-            type="button"
-            className="handoff-day-pill"
-            title={`${dayTitle(d.date)} · ${filled} of ${plural(needed, "shift")} filled`}
-            disabled={!d.inRange}
-            aria-pressed={date === d.date}
-            onClick={() => onDate(d.date)}
-          >
-            <strong>
-              {shortWeekdays[d.weekday]} {Number(d.date.slice(-2))}
-            </strong>
-            <span className="handoff-day-ratio">
-              {filled}/{needed}
-              {problems > 0 && (
-                <b className={error ? "is-error" : "is-warn"}>
-                  <span aria-hidden="true">
-                    {" "}
-                    {error ? "!" : "▲"}
-                    {problems}
-                  </span>
-                  <span className="visually-hidden">
-                    , {plural(problems, "issue")}
-                    {error ? ", with errors" : ""}
-                  </span>
-                </b>
-              )}
-            </span>
-          </button>
-        );
-      })}
-    </div>
-  );
   if (outside) {
     const id = shown.find((a) => a.schedule_date === date)?.schedule_id;
     const other = schedules.find((s) => s.id === id);
@@ -326,10 +221,7 @@ export function OnDuty({
             {dayTitle(date)} is not in this schedule.{" "}
             {other && (
               <>
-                Open{" "}
-                <Link to={scheduleHref(other.id)}>
-                  {dateSpanLabel(other.start_date, other.end_date)}
-                </Link>{" "}
+                Open <Link to={scheduleHref(other.id)}>{planLabel(other)}</Link>{" "}
                 to see who is on duty.
               </>
             )}
@@ -370,7 +262,7 @@ export function OnDuty({
                 }
                 onClick={() => {
                   onDate(today);
-                  setMinute(localClock());
+                  setMinute(localMinutes());
                 }}
               >
                 Now
@@ -424,13 +316,18 @@ export function OnDuty({
             {adjacent.loading ? (
               <p className="status-line">Checking previous shifts…</p>
             ) : adjacent.error ? (
-              <LoadError message={adjacent.error} onRetry={adjacent.reload} />
+              <LoadError
+                message={adjacent.error}
+                {...neighborRetry(adjacent, onReloadNeighbors)}
+              />
             ) : !extra ? (
               <p className="field-help">
-                Night shifts that began the day before are missing here.{" "}
+                Shifts listed on the previous schedule day aren’t counted here.{" "}
                 {options.length
                   ? "Choose the schedule before to count them."
-                  : "No finalized schedule ends the day before this one starts."}
+                  : coverageNotice && !schedules.length
+                    ? "The previous schedule could not be checked."
+                    : "No finalized schedule ends the day before this one starts."}
               </p>
             ) : (
               <p className="field-help">
@@ -481,7 +378,7 @@ export function OnDuty({
                 key={a.id}
                 type="button"
                 data-shift={a.id}
-                className={`onduty-card is-tod ${timeOfDayClass[timeOfDayOf(a)]}${isOpen(a) ? " is-open" : ""}${a.id === selectedId ? " is-selected" : ""}`}
+                className={`onduty-card ${timeOfDayClass[timeOfDayOf(a)]}${isOpen(a) ? " is-open" : ""}${a.id === selectedId ? " is-selected" : ""}`}
                 aria-pressed={a.id === selectedId}
                 disabled={external || !onSelect}
                 onClick={() => onSelect?.(a)}
@@ -491,7 +388,9 @@ export function OnDuty({
                   style={{ justifyContent: "space-between" }}
                 >
                   <span className="fine-print">
-                    <strong>{positionWithSlot(a)}</strong>
+                    <strong title={positionTitleWithSlot(a)}>
+                      {positionWithSlot(a)}
+                    </strong>
                   </span>
                   <span className="cluster">
                     {a.schedule_date < date && (

@@ -1,16 +1,26 @@
 import { useCommandQuery } from "./hooks/useCommandQuery";
+import { useWriteGuard } from "./hooks/useWindowDraft";
 import { useEffect, useRef, useState } from "react";
 import { App } from "./App";
 import { Backup, RestoreSection } from "./Backup";
-import { CopyButton } from "./components/CopyPath";
+import { CopyButton, CopyPath } from "./components/CopyPath";
 import { FirstLaunch } from "./FirstLaunch";
 import { useNavigate } from "react-router";
 import { useAnnouncement } from "./lib/announce";
+import { beginBackupTask, useBackupTask } from "./lib/backup";
+import { describeError } from "./lib/errors";
 import { focusNearestHeading } from "./lib/focusNearestHeading";
-import { forgetLostChanges } from "./lib/recentChanges";
+import { readCommandResult } from "./lib/ipc";
+import { clearWorkspacePreferences } from "./lib/preferences";
+import { errorText } from "./lib/recordFeedback";
+import { clearRecentChanges, forgetLostChanges } from "./lib/recentChanges";
+import type { ThemePreference } from "./lib/themes";
 import {
   classificationLabels,
+  createDatabase,
   getStartupStatus,
+  retryStartup,
+  startupWarnings,
   type StartupReport,
 } from "./lib/startup";
 
@@ -21,21 +31,39 @@ async function openWorkspace() {
   if (
     result.status === "success" &&
     result.data.ready &&
-    result.data.restore?.status === "applied"
-  )
+    (result.data.restore?.status === "applied" ||
+      result.data.classification === "uninitialized_empty_database")
+  ) {
+    clearWorkspacePreferences();
     // The list only helps to carry on, so a failure must not stop the app.
     await forgetLostChanges().catch(() => undefined);
+  }
   return result;
 }
 
 export function StartupGate() {
   const navigate = useNavigate();
-  const [created, setCreated] = useState<StartupReport | null>(null);
+  const [created, setCreated] = useState<{
+    report: StartupReport;
+    theme: ThemePreference;
+  } | null>(null);
   const { currentData, error, reload } = useCommandQuery(
     created ? null : "startup",
     openWorkspace,
   );
-  const report = created ?? currentData;
+  const report = created?.report ?? currentData;
+  // Creation can replace FirstLaunch with a blocked report, even when the
+  // command itself succeeded. Keep the guard in their shared owner.
+  const [creating, setCreating] = useState(false);
+  const creatingRef = useRef(false);
+  useWriteGuard(
+    creating,
+    "the new workspace",
+    !created?.report.ready,
+    "window",
+  );
+  const backupTask = useBackupTask(!report?.ready);
+  const [restartError, setRestartError] = useState("");
   const [showLoading, setShowLoading] = useState(false);
   const titleRef = useRef<HTMLHeadingElement>(null);
 
@@ -43,6 +71,17 @@ export function StartupGate() {
     if (report || error) return;
     const timer = window.setTimeout(() => setShowLoading(true), 120);
     return () => window.clearTimeout(timer);
+  }, [report, error]);
+
+  useEffect(() => {
+    if (report?.ready) return;
+    if (report?.needs_creation) {
+      document.title = "Set up workspace · Shift Happens";
+    } else if (report || error) {
+      document.title = "Workspace paused · Shift Happens";
+    } else {
+      document.title = "Opening · Shift Happens";
+    }
   }, [report, error]);
 
   useEffect(() => {
@@ -64,37 +103,75 @@ export function StartupGate() {
       )
     : [];
   const paused = report && !report.ready && !report.needs_creation;
+  const showRestore = paused && report.database_path !== null;
+  // A failed backup usually stops startup with that same error. A later
+  // workspace check can also fail independently, so compare the full details.
+  const errors: string[] = [];
+  for (const issue of [report?.error, report?.pre_migration_backup.error]) {
+    if (!issue) continue;
+    const message = describeError(issue);
+    if (!errors.includes(message)) errors.push(message);
+  }
+  const warnings = paused
+    ? startupWarnings(report.warnings, showRestore ? report.restore : null)
+    : [];
   useAnnouncement(
     !report && !error && showLoading
       ? "Checking your local workspace before opening."
       : null,
   );
-  useAnnouncement(error, "assertive");
+  useAnnouncement(error || restartError, "assertive");
   useAnnouncement(
-    paused
-      ? [
-          report.error?.message,
-          ...distinctReasons,
-          report.pre_migration_backup.error?.message,
-        ]
-          .filter(Boolean)
-          .join(" ")
-      : "",
+    paused ? [...errors, ...distinctReasons, ...warnings].join(" ") : "",
     "assertive",
     report,
   );
 
-  if (report?.ready) return <App startup={report} />;
+  async function create(theme: ThemePreference) {
+    if (creatingRef.current || backupTask !== null) return;
+    creatingRef.current = true;
+    setCreating(true);
+    try {
+      const next = readCommandResult(await createDatabase());
+      if (next.ready) {
+        clearWorkspacePreferences();
+        clearRecentChanges();
+        void navigate("/inbox", { replace: true });
+      }
+      setCreated({ report: next, theme });
+    } finally {
+      creatingRef.current = false;
+      setCreating(false);
+    }
+  }
+
+  async function restart() {
+    const finish = beginBackupTask("restarting");
+    if (!finish) return;
+    setRestartError("");
+    try {
+      // On success the native backup lock stays held until the process exits.
+      readCommandResult(await retryStartup());
+    } catch (err) {
+      setRestartError(errorText(err));
+      finish();
+    }
+  }
+
+  if (report?.ready)
+    return (
+      <App
+        startup={report}
+        firstTheme={
+          report.classification === "new_database"
+            ? (created?.theme ?? null)
+            : null
+        }
+      />
+    );
   if (report?.needs_creation)
     return (
-      <FirstLaunch
-        report={report}
-        onCreated={(next) => {
-          // Open on Inbox so SetupCard and the guided checklist lead next steps cleanly.
-          if (next.ready) void navigate("/inbox", { replace: true });
-          setCreated(next);
-        }}
-      />
+      <FirstLaunch report={report} creating={creating} onCreate={create} />
     );
   if (!report && !error && !showLoading) return null;
 
@@ -139,30 +216,30 @@ export function StartupGate() {
           )}
           {report && (
             <>
-              {(report.error ||
-                distinctReasons.length > 0 ||
-                report.pre_migration_backup.error) && (
+              {(errors.length > 0 || distinctReasons.length > 0) && (
                 <div className="notice notice-error">
-                  {report.error && <p>{report.error.message}</p>}
-                  {report.error?.context.recovery_path && (
-                    <p className="literal">
-                      {report.error.context.recovery_path}
+                  {errors.map((message) => (
+                    <p className="prewrap" key={message}>
+                      {message}
                     </p>
-                  )}
+                  ))}
                   {distinctReasons.map((label) => (
                     <p key={label}>{label}</p>
                   ))}
-                  {report.pre_migration_backup.error && (
-                    <p>{report.pre_migration_backup.error.message}</p>
-                  )}
                 </div>
               )}
               <dl className="facts rule-top">
                 <dt>Version</dt>
                 <dd>{report.version}</dd>
                 <dt>Workspace file</dt>
-                <dd className="literal">
-                  {report.database_path ?? "The data folder couldn't be found."}
+                <dd className="cluster">
+                  <span className="literal">
+                    {report.database_path ??
+                      "The data folder couldn't be found."}
+                  </span>
+                  {report.database_path && (
+                    <CopyPath path={report.database_path} />
+                  )}
                 </dd>
                 <dt>Status</dt>
                 <dd>{classificationLabels[report.classification]}</dd>
@@ -172,28 +249,29 @@ export function StartupGate() {
                     <dd>
                       {report.pre_migration_backup.status === "success"
                         ? "Saved and verified"
-                        : "Failed — upgrade did not run"}
+                        : "Failed; upgrade did not run"}
                     </dd>
                   </>
                 )}
                 {report.pre_migration_backup.path && (
                   <>
                     <dt>Backup file</dt>
-                    <dd className="literal">
-                      {report.pre_migration_backup.path}
+                    <dd className="cluster">
+                      <span className="literal">
+                        {report.pre_migration_backup.path}
+                      </span>
+                      <CopyPath path={report.pre_migration_backup.path} />
                     </dd>
                   </>
                 )}
               </dl>
               <p className="fine-print rule-top">
-                Shift Happens paused so your existing data would not be
-                modified. Follow the recovery steps below: save a safety copy
-                first, restore from a verified backup, or copy support details
-                for IT.
+                After fixing the problem, restart to check the workspace again.
+                If you need help, copy the support info for IT.
               </p>
-              {report.warnings.map((warning, index) => (
-                <p className="notice notice-warn" key={index}>
-                  {warning.message}
+              {warnings.map((warning, index) => (
+                <p className="notice notice-warn prewrap" key={index}>
+                  {warning}
                 </p>
               ))}
               {!report.preservation_available && (
@@ -202,29 +280,28 @@ export function StartupGate() {
                   {report.preservation_unavailable_reason}
                 </p>
               )}
+              {restartError && (
+                <p className="notice notice-error">{restartError}</p>
+              )}
               <div className="startup-actions">
                 <button
                   type="button"
                   className="btn btn-primary"
-                  onClick={(event) => {
-                    focusNearestHeading(event);
-                    setShowLoading(true);
-                    reload();
-                  }}
+                  aria-disabled={backupTask !== null}
+                  onClick={() => void restart()}
                 >
-                  Retry opening workspace
+                  {backupTask === "restarting"
+                    ? "Restarting…"
+                    : "Restart and retry opening workspace"}
                 </button>
                 <CopyButton
-                  label="Step 3 · Copy IT support bundle"
+                  label="Copy IT support info"
                   copied="Support info copied"
                   text={[
                     `Shift Happens ${report.version}`,
                     `Status: ${classificationLabels[report.classification]}`,
                     `Workspace file: ${report.database_path ?? "Unknown"}`,
-                    report.error ? `Error: ${report.error.message}` : "",
-                    report.error?.context.recovery_path
-                      ? `Recovery path: ${report.error.context.recovery_path}`
-                      : "",
+                    ...errors.map((message) => `Error: ${message}`),
                     report.pre_migration_backup.path
                       ? `Backup file: ${report.pre_migration_backup.path}`
                       : "",
@@ -250,7 +327,7 @@ export function StartupGate() {
             />
           </div>
         )}
-        {report && report.database_path !== null && (
+        {showRestore && (
           <div className="startup-step-wrap">
             <span className="startup-step-badge">
               {report.preservation_available

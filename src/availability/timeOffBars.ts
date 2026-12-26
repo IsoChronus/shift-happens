@@ -1,11 +1,12 @@
-import { rangeText } from "../inbox/words";
+import { appendToGroup } from "../lib/grouping";
+import type { Assignment } from "../lib/schedules";
 import type { Entry, EntryData, PtoEntry } from "../lib/availabilityPto";
 import {
-  approvedWindows,
+  type approvedWindows,
   entryDatesInWindow,
-  entryHours,
+  entryPeriod,
   lastTouchedDate,
-  overlappingCoworkerIds,
+  overlappingEntries,
 } from "./intervalPreview";
 
 /** How an entry is drawn: approved, waiting for an answer, denied, cannot
@@ -77,8 +78,7 @@ export function barsByPerson(
     const first = touched[0];
     if (first === undefined) continue;
     const from = column.get(first) ?? 0;
-    const bars = found.get(entry.employee_id) ?? [];
-    bars.push({
+    appendToGroup(found, entry.employee_id, {
       entry,
       kind,
       from,
@@ -86,7 +86,6 @@ export function barsByPerson(
       startsBefore: entry.start_date < first,
       endsAfter: last > touched.at(-1)!,
     });
-    found.set(entry.employee_id, bars);
   }
   const people = new Map<string, PersonBars>();
   for (const [id, bars] of found) {
@@ -96,13 +95,21 @@ export function barsByPerson(
         a.from - b.from ||
         a.entry.id.localeCompare(b.entry.id),
     );
-    const lanes: { from: number; to: number }[][] = [];
+    // Lanes only fill up. The next bar spanning the same columns can
+    // skip every lane already rejected or used for that range.
+    const nextLane = new Map<number, number>();
+    const lanes: Uint8Array[] = [];
     const placed = bars.map((bar) => {
-      let lane = lanes.findIndex((used) =>
-        used.every((other) => other.to < bar.from || other.from > bar.to),
-      );
-      if (lane < 0) lane = lanes.push([]) - 1;
-      lanes[lane]!.push(bar);
+      const key = bar.from * dates.length + bar.to;
+      let lane = nextLane.get(key) ?? 0;
+      while (lane < lanes.length) {
+        const occupied = lanes[lane]!.indexOf(1, bar.from);
+        if (occupied < 0 || occupied > bar.to) break;
+        lane++;
+      }
+      if (lane === lanes.length) lanes.push(new Uint8Array(dates.length));
+      lanes[lane]!.fill(1, bar.from, bar.to + 1);
+      nextLane.set(key, lane + 1);
       return { ...bar, lane };
     });
     people.set(id, { lanes: lanes.length, bars: placed });
@@ -120,7 +127,9 @@ export function barWord({ entry, kind }: Pick<Bar, "entry" | "kind">) {
     case "denied":
       return "Denied";
     case "away":
-      return "Away";
+      return "entry_type" in entry && entry.entry_type === "hard_block"
+        ? "Blocked"
+        : "Away";
     case "can":
       return "entry_type" in entry && entry.entry_type === "preferred"
         ? "Prefers"
@@ -157,7 +166,7 @@ function kindText(entry: Entry) {
 /** Kind, dates and hours. Never the notes: those show only in the opened
  * entry. */
 export function entryText(entry: Entry) {
-  return `${kindText(entry)}, ${rangeText(entry.start_date, entry.end_date)}, ${entryHours(entry).toLowerCase()}`;
+  return `${kindText(entry)}, ${entryPeriod(entry)}`;
 }
 
 /** Who is away on one day. Each person counts once: approved time off first,
@@ -194,53 +203,59 @@ export function peopleByDay(
   return dates.map((date) => {
     const day = kinds.get(date);
     if (!day) return NOBODY;
-    const having = (kind: DayKind) =>
-      [...day].flatMap(([id, own]) => (own === kind ? [id] : []));
-    return { off: having("off"), away: having("away"), asked: having("asked") };
+    const people: Record<DayKind, string[]> = { off: [], away: [], asked: [] };
+    for (const [id, kind] of day) people[kind].push(id);
+    return people;
   });
 }
 
-export type NightHours = Pick<EntryData, "start_time" | "end_time">;
+export type NightHours = Map<string, Map<string, Assignment>>;
 
 type Windows = ReturnType<typeof approvedWindows>;
 
-/** When night staff can't work, for `nightStaffAway`. */
-export function nightStaffWindows(
-  entries: readonly Entry[],
-  nightStaff: ReadonlySet<string>,
-): Windows {
-  return approvedWindows(
-    entries
-      .filter((entry) => {
-        const kind = barKind(entry);
-        return kind === "off" || kind === "away";
-      })
-      .sort((a, b) => a.start_date.localeCompare(b.start_date)),
-    (id) => nightStaff.has(id),
-  );
-}
-
-/** Night staff who are away each night: when anything they have overlaps its
- * hours. A whole day off counts for two nights, the one that ends that morning
- * and the one that starts that evening. `blocking` has to include the day after
- * the last date. */
+/** Count each employee once per operational night, even if several shifts
+ * overlap their time off. The last night can reach into the next morning. */
 export function nightStaffAway(
   blocking: Windows,
   dates: readonly string[],
   hours: NightHours,
 ): readonly ReadonlySet<string>[] {
-  return dates.map((date) => {
+  return dates.map((date) => nightStaffAwayOn(blocking, date, hours));
+}
+
+export function nightStaffAwayOn(
+  blocking: Windows,
+  date: string,
+  hours: NightHours,
+): ReadonlySet<string> {
+  const away = new Set<string>();
+  function include(start: string, from: string, to: string) {
     const night: EntryData = {
-      ...hours,
       employee_id: "",
-      start_date: date,
-      end_date: date,
+      start_date: start,
+      end_date: start,
+      start_time: from,
+      end_time: to,
       is_full_day: false,
       active_status: "active",
       notes: null,
     };
-    return overlappingCoworkerIds(night, blocking);
-  });
+    for (const entry of overlappingEntries(night, blocking))
+      away.add(entry.employee_id);
+  }
+  const scheduled = hours.get(date);
+  if (scheduled) {
+    for (const shift of scheduled.values())
+      include(
+        shift.actual_start_datetime.slice(0, 10),
+        shift.shift_start_snapshot,
+        shift.shift_end_snapshot,
+      );
+  } else {
+    // The calendar also covers dates without a planned night shift.
+    include(date, "2200", "0600");
+  }
+  return away;
 }
 
 /** The entries read for the dates, corrected with the answers given on this
@@ -248,14 +263,17 @@ export function nightStaffAway(
 export function withAnswers(
   pto: readonly PtoEntry[],
   answered: readonly PtoEntry[],
+  include: (entry: PtoEntry) => boolean = () => true,
 ): readonly PtoEntry[] {
+  if (!answered.length) return pto;
   const own = new Map(answered.map((entry) => [entry.id, entry]));
-  const merged = pto.map((entry) => {
+  const merged: PtoEntry[] = [];
+  for (const entry of pto) {
     const answer = own.get(entry.id);
     own.delete(entry.id);
-    return answer && answer.revision >= entry.revision ? answer : entry;
-  });
-  return [...merged, ...own.values()].sort((a, b) =>
-    a.start_date.localeCompare(b.start_date),
-  );
+    if (!answer || answer.revision < entry.revision) merged.push(entry);
+    else if (include(answer)) merged.push(answer);
+  }
+  for (const answer of own.values()) if (include(answer)) merged.push(answer);
+  return merged.sort((a, b) => a.start_date.localeCompare(b.start_date));
 }

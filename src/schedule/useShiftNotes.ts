@@ -2,24 +2,50 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useMemo,
   useRef,
   useState,
 } from "react";
-import type { AssignmentIndex } from "../lib/board";
+import { positionWithSlot, type AssignmentIndex } from "../lib/board";
+import { displayShiftInterval } from "../lib/localDateTime";
 import type { Assignment } from "../lib/schedules";
-import { notesError } from "../lib/text";
+import { normalizedNote, notesError } from "../lib/text";
+
+type DraftNote = { text: string; original: string; shift: string };
+type SavedNote = Pick<Assignment, "id" | "notes">;
+
+export function noteConflict(draft: DraftNote | undefined, row: SavedNote) {
+  if (!draft) return false;
+  const saved = normalizedNote(row.notes);
+  return draft.original !== saved && normalizedNote(draft.text) !== saved;
+}
 
 export function useShiftNotes() {
   // This workspace is keyed by schedule. Stepping away from a shift keeps its
   // draft here until useNotesAutosave has saved it.
-  const [noteDrafts, setNoteDrafts] = useState(() => new Map<string, string>());
+  const [drafts, setDrafts] = useState(() => new Map<string, DraftNote>());
+  const noteDrafts = useMemo(
+    () => new Map([...drafts].map(([id, draft]) => [id, draft.text])),
+    [drafts],
+  );
   const hasDraftNotes = noteDrafts.size > 0;
-  function updateDraft(id: string, text?: string) {
-    setNoteDrafts((previous) => {
+  function updateDraft(id: string, change?: { text: string; row: Assignment }) {
+    setDrafts((previous) => {
+      if (!change && !previous.has(id)) return previous;
       const next = new Map(previous);
       // Keep the note typed last at the end, so it is also saved last.
       next.delete(id);
-      if (text !== undefined) next.set(id, text);
+      if (change) {
+        const previousDraft = previous.get(id);
+        next.set(id, {
+          text: change.text,
+          original: previousDraft?.original ?? normalizedNote(change.row.notes),
+          // Still identify the note if a reload no longer contains its shift.
+          shift:
+            previousDraft?.shift ??
+            `${positionWithSlot(change.row)} · ${displayShiftInterval(change.row, true)}`,
+        });
+      }
       return next;
     });
   }
@@ -27,16 +53,21 @@ export function useShiftNotes() {
   // Retire only drafts that now match the saved text. Saving trims a note, so
   // spaces and new lines around it are not a difference.
   const reconcileNotes = useCallback(
-    (rows: readonly Pick<Assignment, "id" | "notes">[]) => {
-      setNoteDrafts((previous) => {
+    (rows: readonly SavedNote[], ownSave = false) => {
+      setDrafts((previous) => {
         if (!previous.size) return previous;
         let next = previous;
         for (const { id, notes } of rows) {
           const draft = previous.get(id);
-          if (draft === undefined || draft.trim() !== (notes ?? "").trim())
-            continue;
+          if (!draft) continue;
+          const saved = normalizedNote(notes);
+          const matches = normalizedNote(draft.text) === saved;
+          if (!matches && !ownSave) continue;
           if (next === previous) next = new Map(previous);
-          next.delete(id);
+          if (matches) next.delete(id);
+          // More typing during our save continues from the text we just
+          // wrote. A reload or replay must never move this baseline.
+          else next.set(id, { ...draft, original: saved });
         }
         return next;
       });
@@ -44,9 +75,10 @@ export function useShiftNotes() {
     [],
   );
   function discardNotes() {
-    setNoteDrafts(new Map());
+    setDrafts(new Map());
   }
   return {
+    drafts,
     noteDrafts,
     hasDraftNotes,
     updateDraft,
@@ -65,7 +97,7 @@ export function useNotesAutosave({
   paused,
   onSave,
 }: {
-  noteDrafts: ReadonlyMap<string, string>;
+  noteDrafts: ReadonlyMap<string, DraftNote>;
   roster: AssignmentIndex | undefined;
   /** Nothing can be saved now, for example while another save runs. */
   paused: boolean;
@@ -78,10 +110,14 @@ export function useNotesAutosave({
 
   function unsaved(id: string) {
     const row = roster?.get(id);
-    const text = noteDrafts.get(id);
-    return !row || row.locked || text === undefined || notesError(text)
+    const draft = noteDrafts.get(id);
+    return !row ||
+      row.locked ||
+      !draft ||
+      noteConflict(draft, row) ||
+      notesError(draft.text)
       ? null
-      : { row, text };
+      : { row, text: draft.text };
   }
   function save({ row, text }: { row: Assignment; text: string }) {
     sent.current.set(row.id, text);
@@ -90,6 +126,7 @@ export function useNotesAutosave({
 
   /** Saves the first note still waiting for that. False when none is. */
   function saveWaitingNote() {
+    if (paused) return false;
     for (const id of noteDrafts.keys()) {
       const note = unsaved(id);
       if (!note || sent.current.get(id) === note.text) continue;
@@ -104,11 +141,11 @@ export function useNotesAutosave({
     // button is pressed or something open still uses the current revision.
     if (
       document.querySelector(
-        "button:active, .magnet.is-dragging, .sb-card.is-dragging, .board-ctx-menu, .board-floating-dock.is-swap, dialog[open]:not(.sheet), :popover-open",
+        "button:active, .sb-card.is-dragging, .board-ctx-menu, .board-floating-dock.is-swap, dialog[open]:not(.sheet), :popover-open",
       )
     )
-      return;
-    saveWaitingNote();
+      return true;
+    return saveWaitingNote();
   });
 
   useEffect(() => {
@@ -116,7 +153,10 @@ export function useNotesAutosave({
   }, [roster]);
   useEffect(() => {
     if (paused || !noteDrafts.size) return;
-    const timer = window.setInterval(() => autosave(), 650);
+    const timer = window.setInterval(() => {
+      // A conflict or invalid draft waits for a user edit or roster change.
+      if (!autosave()) window.clearInterval(timer);
+    }, 650);
     return () => window.clearInterval(timer);
   }, [noteDrafts, roster, paused, restarts]);
 
@@ -129,7 +169,7 @@ export function useNotesAutosave({
     if (
       to instanceof Element &&
       to.closest(
-        ".ws-dock-shell, .ws-health-pill, .ws-history-group, .ws-top-status, .ws-top-history, .result-bar, dialog.sheet",
+        ".ws-dock-shell, .ws-top-status, .ws-top-history, .result-bar, dialog.sheet, .board-grid, .handoff-shell, .sb-card, .sb-wrap",
       ) &&
       !to.closest("a")
     ) {

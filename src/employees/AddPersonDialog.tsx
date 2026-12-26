@@ -1,8 +1,8 @@
-import { useId, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { ModalDialog } from "../components/ModalDialog";
 import { useCommandQuery } from "../hooks/useCommandQuery";
 import { useRecordMutation } from "../hooks/useRecordMutation";
-import { useDialogDraft } from "../hooks/useWindowDraft";
+import { useDialogDraft, useWriteGuard } from "../hooks/useWindowDraft";
 import {
   createEmployee,
   getEmploymentDefaults,
@@ -18,7 +18,7 @@ import {
   RecordFeedback,
 } from "../RecordControls";
 import { Check, Choices } from "./FactEditors";
-import { employeeError, newEmployee } from "./personRules";
+import { blankEmployee, employeeError } from "./personRules";
 import { hoursSentence, typeChoices } from "./sentences";
 
 /** The dialog opens after React has rendered, so it needs the attribute. */
@@ -27,9 +27,12 @@ const focusOnOpen = (input: HTMLInputElement | null) =>
 
 /** Only what a new person needs. Their sheet has the rest. */
 export function AddPersonDialog({
+  directory,
   onClose,
   onAdded,
 }: {
+  /** Wait for a pending read. Only a failed read needs a separate lookup. */
+  directory: readonly Employee[] | undefined | null;
   onClose: () => void;
   onAdded: (employee: Employee) => void;
 }) {
@@ -38,25 +41,40 @@ export function AddPersonDialog({
   const [last, setLast] = useState("");
   /** Null until it is typed: the first and last name together. */
   const [typedDisplay, setDisplay] = useState<string | null>(null);
-  const [type, setType] = useState<EmploymentType>("full_time");
-  const [days, setDays] = useState(true);
-  const [evenings, setEvenings] = useState(true);
-  const [nights, setNights] = useState(false);
+  const [type, setType] = useState<EmploymentType>(
+    blankEmployee.employment_type,
+  );
+  const [days, setDays] = useState(blankEmployee.can_work_day_shift);
+  const [evenings, setEvenings] = useState(
+    blankEmployee.can_work_evening_shift,
+  );
+  const [nights, setNights] = useState(blankEmployee.can_work_night_shift);
   const defaults = useCommandQuery(type, () => getEmploymentDefaults(type));
   // Inactive and archived people too: their names are on earlier schedules.
-  const people = useCommandQuery("all", () => listEmployees("all", null, ""));
+  const fallback = useCommandQuery(directory === null ? "all" : null, () =>
+    listEmployees("all", null, "", { omit_notes: true }),
+  );
+  const people = directory ?? fallback.currentData;
   const { busy, feedback, setFeedback, run } = useRecordMutation();
 
   const display = typedDisplay ?? `${first.trim()} ${last.trim()}`.trim();
-  const dirty = !!(first.trim() || last.trim() || typedDisplay?.trim());
+  const dirty =
+    !!(first.trim() || last.trim() || typedDisplay?.trim()) ||
+    type !== blankEmployee.employment_type ||
+    days !== blankEmployee.can_work_day_shift ||
+    evenings !== blankEmployee.can_work_evening_shift ||
+    nights !== blankEmployee.can_work_night_shift;
+  const subject = display || "a new person";
+  useWriteGuard(busy, subject, feedback?.failed);
   const { requestClose, confirmation } = useDialogDraft(
-    dirty,
-    display || "a new person",
+    dirty && !busy,
+    subject,
     onClose,
   );
   const usual = defaults.currentData;
   const data: EmployeeData | null = usual && {
-    ...newEmployee(usual),
+    ...blankEmployee,
+    ...usual,
     first_name: first,
     last_name: last,
     display_name: display,
@@ -66,16 +84,19 @@ export function AddPersonDialog({
     can_work_night_shift: nights,
     can_work_weekdays: type !== "prn",
   };
-  const taken =
-    display === ""
-      ? []
-      : (people.data ?? []).filter(
-          (person) =>
-            staffNameKey(person.display_name) === staffNameKey(display),
-        );
-  const takenBy = taken.some((person) => person.archived_at === null)
-    ? "Someone"
-    : "An archived person";
+  const names = useMemo(() => {
+    const current = new Map<string, boolean>();
+    for (const person of people ?? []) {
+      const key = staffNameKey(person.display_name);
+      current.set(
+        key,
+        person.archived_at === null || current.get(key) === true,
+      );
+    }
+    return current;
+  }, [people]);
+  const taken = names.get(staffNameKey(display));
+  const takenBy = taken ? "Someone" : "An archived person";
 
   function save() {
     if (busy || !data) return;
@@ -111,7 +132,11 @@ export function AddPersonDialog({
           onReload={() => setFeedback(null)}
           reloadLabel="Close"
         />
-        <div className="person-fields person-names">
+        <fieldset
+          className="person-fields person-names"
+          disabled={busy}
+          aria-label="Name"
+        >
           <label>
             First name
             <input
@@ -140,8 +165,8 @@ export function AddPersonDialog({
               onChange={(event) => setDisplay(event.target.value)}
             />
           </label>
-        </div>
-        {taken.length > 0 && (
+        </fieldset>
+        {taken !== undefined && (
           <p className="field-help" role="status">
             {takenBy} already has this name. A middle initial or a nickname
             tells them apart on printed schedules.

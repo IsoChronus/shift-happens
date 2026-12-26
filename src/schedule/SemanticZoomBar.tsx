@@ -1,8 +1,7 @@
-import { useMemo } from "react";
+import { useRef } from "react";
+import { CloseIcon } from "../components/icons";
 import { formatHours } from "../lib/duration";
 import type { PeriodWeeks } from "../lib/periods";
-import { scheduleHours, type SchedulingPolicy } from "../lib/schedulingPolicy";
-import type { AssignmentIndex } from "../lib/board";
 import type { BoardLens, BoardPreferences } from "./useBoardPreferences";
 
 const STAFF_LENSES: readonly (readonly [BoardLens, string, string])[] = [
@@ -39,61 +38,41 @@ const POSITION_LENSES: readonly (readonly [BoardLens, string, string])[] = [
 ];
 
 /**
- * Compact unified Lens & Telemetry cluster embedded inside the WeekStrip bar.
- * Replaces both the stacked 44px SemanticZoomBar and the redundant bottom Lens
- * Dock, reclaiming ~115px of staff rows while keeping one authoritative lens
- * switcher (auto-scoped on Positions view) and direct telemetry shortcuts.
+ * Compact single-row Lens & Telemetry bar embedded beside WeekStrip.
+ * Duplicate triggers for Bench, Timeline, and Command/Type live in their
+ * authoritative shell/inspector controls instead of crowding this bar.
  */
 export function BoardLensTelemetry({
-  scheduleStart,
-  scheduleEnd,
-  roster,
-  policy,
+  totalOtMinutes,
+  disabled,
   preferences,
   effectiveLens,
   weeks,
   todayInRange,
-  benchOpen,
-  historyOpen,
-  historyCount,
   onToday,
   onOpenHours,
-  onToggleBench,
-  onToggleHistory,
   onOpenTypeIt,
+  stagedCount,
 }: {
-  scheduleStart: string;
-  scheduleEnd: string;
-  roster: AssignmentIndex;
-  policy: SchedulingPolicy;
+  totalOtMinutes: number;
+  disabled: boolean;
   preferences: BoardPreferences;
   effectiveLens: BoardLens;
   weeks: PeriodWeeks;
   todayInRange: boolean;
-  benchOpen: boolean;
-  historyOpen: boolean;
-  historyCount: number;
+  benchOpen?: boolean | undefined;
+  historyOpen?: boolean | undefined;
+  historyCount?: number | undefined;
   onToday: () => void;
   onOpenHours: () => void;
   onToggleBench?: (() => void) | undefined;
   onToggleHistory?: (() => void) | undefined;
   onOpenTypeIt?: (() => void) | undefined;
+  stagedCount: number;
 }) {
-  const totalOtMinutes = useMemo(() => {
-    let ot = 0;
-    for (const row of scheduleHours(
-      roster,
-      policy,
-      scheduleStart,
-      scheduleEnd,
-    )) {
-      ot += row.overtimeMinutes;
-    }
-    return ot;
-  }, [roster, policy, scheduleStart, scheduleEnd]);
-
   const lenses =
     preferences.view === "positions" ? POSITION_LENSES : STAFF_LENSES;
+  const activeLens = useRef<HTMLButtonElement>(null);
 
   const activeChips: {
     key: string;
@@ -120,20 +99,6 @@ export function BoardLensTelemetry({
       clear: () => preferences.setHideEmpty(false),
     });
   }
-  if (preferences.showOverlay && preferences.view === "employees") {
-    activeChips.push({
-      key: "avail",
-      label: "Availability",
-      clear: () => preferences.setShowOverlay(false),
-    });
-  }
-  if (preferences.fillByTime) {
-    activeChips.push({
-      key: "bands",
-      label: "Time bands",
-      clear: () => preferences.setFillByTime(false),
-    });
-  }
 
   return (
     <div
@@ -145,6 +110,7 @@ export function BoardLensTelemetry({
         {lenses.map(([id, text, tip]) => (
           <button
             key={id}
+            ref={effectiveLens === id ? activeLens : undefined}
             type="button"
             className="sb-lens-pill"
             aria-pressed={effectiveLens === id}
@@ -172,12 +138,12 @@ export function BoardLensTelemetry({
             type="button"
             className={`btn btn-sm${preferences.focusContext ? " is-lens-on" : ""}`}
             aria-pressed={preferences.focusContext}
-            title="Expand the focused week to full 1-week detail while keeping remaining weeks as compact rhythm columns"
+            title="Expand the focused week to full 1-week detail while keeping remaining weeks compact"
             onClick={() =>
               preferences.setFocusContext(!preferences.focusContext)
             }
           >
-            Focus+Context
+            Focus
           </button>
         )}
         {activeChips.map((chip) => (
@@ -186,9 +152,13 @@ export function BoardLensTelemetry({
             type="button"
             className="sb-filter-chip"
             title={`Clear filter: ${chip.label}`}
-            onClick={chip.clear}
+            onClick={() => {
+              chip.clear();
+              activeLens.current?.focus();
+            }}
           >
-            {chip.label} <span aria-hidden="true">×</span>
+            <span>{chip.label}</span>
+            <CloseIcon />
           </button>
         ))}
         {totalOtMinutes > 0 && (
@@ -196,41 +166,21 @@ export function BoardLensTelemetry({
             type="button"
             className="sb-ot-chip"
             title="Inspect overtime drivers and straight-time headroom"
+            aria-haspopup="dialog"
+            disabled={disabled}
             onClick={onOpenHours}
           >
-            {formatHours(totalOtMinutes)} OT ▾
+            {formatHours(totalOtMinutes)} OT
           </button>
         )}
-        {onToggleHistory && historyCount > 0 && (
+        {onOpenTypeIt && stagedCount > 0 && (
           <button
             type="button"
-            className={`btn btn-sm${historyOpen ? " is-lens-on" : ""}`}
-            aria-pressed={historyOpen}
-            title="Open visual edit history scrubber and checkpoints"
-            onClick={onToggleHistory}
-          >
-            Timeline ({historyCount})
-          </button>
-        )}
-        {onToggleBench && (
-          <button
-            type="button"
-            className={`btn btn-sm${benchOpen ? " is-lens-on" : ""}`}
-            aria-pressed={benchOpen}
-            title="Show or hide free staff panel (F)"
-            onClick={onToggleBench}
-          >
-            Bench <kbd>F</kbd>
-          </button>
-        )}
-        {onOpenTypeIt && (
-          <button
-            type="button"
-            className="btn btn-sm"
-            title="Open natural-language change composer (Ctrl+K)"
+            className="btn btn-sm is-lens-on"
+            title="Review staged changes in the command bar (Ctrl+K)"
             onClick={onOpenTypeIt}
           >
-            Type <kbd>Ctrl+K</kbd>
+            {stagedCount} staged
           </button>
         )}
       </div>

@@ -1,6 +1,7 @@
-import { useState, type Dispatch, type SetStateAction } from "react";
+import { useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { rangeText } from "../inbox/words";
 import type { AssignmentIndex } from "../lib/board";
+import { shownWarningIds } from "../lib/candidateRanking";
 import {
   archiveEntry,
   getEntry,
@@ -11,15 +12,17 @@ import {
 } from "../lib/availabilityPto";
 import { readCommandResult } from "../lib/ipc";
 import { errorText, mutationFeedback } from "../lib/recordFeedback";
-import type { HistoryState } from "../lib/scheduleEditor";
+import type { EditorOutcome, Head, HistoryState } from "../lib/scheduleEditor";
 import type { Schedule } from "../lib/schedules";
 import type { SchedulingPolicy } from "../lib/schedulingPolicy";
 import type {
   EditFeedback,
   useAssignmentEdits,
 } from "../schedule/useAssignmentEdits";
+import type { SavedEdit } from "../schedule/editSentence";
+import { useStableHandler } from "../schedule/useStableHandler";
 import type { RunOperation } from "../schedule/useWorkspaceOperation";
-import { isMoved, movesOf, sameRequest } from "./outcome";
+import { isMoved, movesOf } from "./outcome";
 import type { Book } from "./parse";
 import type { Action } from "./resolve";
 import { wholeDaysOff, type ChangeCheck } from "./useChangeCheck";
@@ -35,8 +38,6 @@ export interface OpenPlan {
   readonly policy: SchedulingPolicy;
   readonly roster: AssignmentIndex;
 }
-/** What leaving does to the shift's holder is not in the field's sentence. */
-const UNSAID = "source_employee_minimum_shortfall_worsened";
 
 /** Time off is a record of its own, which the board's Undo cannot reach. */
 interface SavedTimeOff {
@@ -45,9 +46,9 @@ interface SavedTimeOff {
   readonly wasRequest: boolean;
   readonly name: string;
   readonly days: string;
-  /** How many shifts it opened, and the schedule's revision since then. */
-  readonly steps: number;
-  readonly revision: number | null;
+  readonly planned: number;
+  readonly opened: number;
+  readonly undo: Head | null;
   readonly isBack: boolean;
 }
 
@@ -62,7 +63,7 @@ export const backText = ({ name, days, wasRequest }: SavedTimeOff) =>
  * one can be corrected.
  */
 export function useSaving({
-  plan: { schedule, roster },
+  plan: { schedule, history },
   busy,
   runOperation,
   setFeedback,
@@ -75,37 +76,46 @@ export function useSaving({
   setFeedback: Dispatch<SetStateAction<EditFeedback | null>>;
   edits: Edits;
   /** Empties the field for the next change, if it still says the same. */
-  onSaved: (text: string) => void;
+  onSaved: (text: string, pause?: boolean) => void;
 }) {
-  const [sent, setSent] = useState<{
+  const sent = useRef<{
     readonly text: string;
     readonly moves: Moves;
     readonly revision: number;
-    /** These shifts open because of the time off saved just before. */
-    readonly isOff: boolean;
   } | null>(null);
   const [timeOff, setTimeOff] = useState<SavedTimeOff | null>(null);
-  /** Text whose time off was saved while more could have been typed. */
-  const [savedText, setSavedText] = useState<string | null>(null);
-  if (savedText !== null) {
-    setSavedText(null);
-    onSaved(savedText);
-  }
-  if (
-    sent &&
-    schedule.revision !== sent.revision &&
-    sent.moves.every(([id, to]) => isMoved(roster.get(id), to))
-  ) {
-    setSent(null);
-    if (sent.isOff)
-      setTimeOff((saved) => saved && { ...saved, revision: schedule.revision });
-    else {
-      setTimeOff(null);
-      onSaved(sent.text);
+  const withShifts =
+    timeOff?.undo != null &&
+    timeOff.undo.expected_schedule_revision === schedule.revision &&
+    timeOff.undo.entry_id === history.undo?.entry_id &&
+    timeOff.opened <= history.undo_count;
+  const send = (text: string, moves: Moves) => {
+    sent.current = { text, moves, revision: schedule.revision };
+  };
+  // Only retire a typed change when the editor reports all of its moves.
+  // The field may have been edited while the command was in flight.
+  function saved(edits: readonly SavedEdit[]) {
+    const pending = sent.current;
+    if (
+      !pending ||
+      edits.at(-1)?.outcome.schedule.revision === pending.revision
+    )
+      return;
+    const changed = new Map<string, EditorOutcome["assignment"]>();
+    for (const {
+      outcome: { assignment, secondary_assignment },
+    } of edits) {
+      changed.set(assignment.id, assignment);
+      if (secondary_assignment)
+        changed.set(secondary_assignment.id, secondary_assignment);
     }
+    if (!pending.moves.every(([id, to]) => isMoved(changed.get(id), to)))
+      return;
+    sent.current = null;
+    setTimeOff(null);
+    onSaved(pending.text);
   }
-  const send = (text: string, moves: Moves, isOff = false) =>
-    setSent({ text, moves, revision: schedule.revision, isOff });
+  const timeOffSaved = useStableHandler(onSaved);
 
   /** Runs one time off command. Returns the saved entry. */
   async function saveRow(work: () => ReturnType<typeof saveEntry>) {
@@ -142,9 +152,9 @@ export function useSaving({
     text: string,
   ) {
     if (!check.timeOff) return;
-    const { opens } = check.timeOff;
+    const { opens, exactRequest: request } = check.timeOff;
+    if (request === "ambiguous") return;
     const data = wholeDaysOff(action.id, action);
-    const request = sameRequest(check.timeOff, action);
     const row = await saveRow(async () => {
       if (!request) return saveEntry(null, data);
       // The list leaves the notes out, and saving without them clears them.
@@ -154,31 +164,40 @@ export function useSaving({
     if (!row) return;
     const days = rangeText(action.first, action.last);
     const name = book.person(action.id).label;
-    setTimeOff({
+    const saved = {
       row,
       wasRequest: request !== null,
       name,
       days,
-      steps: opens.length,
-      revision: null,
+      planned: opens.length,
+      opened: 0,
+      undo: null,
       isBack: false,
-    });
-    setSavedText(text);
+    };
+    setTimeOff(saved);
     if (opens.length > 0) {
-      send(text, movesOf(action, check), true);
-      // The rules refuse to put them back while the time off stands.
-      batchEdit(opens, "open", false);
-    } else
+      // A later edit can open the same shifts. Only undo our own saved steps.
+      batchEdit(opens, "open", (edits) => {
+        setTimeOff({
+          ...saved,
+          opened: edits.length,
+          undo: edits.at(-1)?.outcome.history.undo ?? null,
+        });
+        timeOffSaved(text, edits.length !== opens.length);
+      });
+    } else {
+      timeOffSaved(text);
       setFeedback({
         message: `${name} is off ${days}.`,
         stale: false,
         failed: false,
       });
+    }
   }
 
   async function takeBack() {
     if (!timeOff || busy) return;
-    const { row, wasRequest, steps, revision } = timeOff;
+    const { row, wasRequest, opened } = timeOff;
     const asked: PtoData = {
       ...wholeDaysOff(row.employee_id, {
         first: row.start_date,
@@ -193,10 +212,10 @@ export function useSaving({
     if (!gone) return;
     setTimeOff({ ...timeOff, isBack: true });
     // Only while the opened shifts are still the last thing that changed.
-    if (steps > 0 && revision === schedule.revision) undoSteps(steps);
+    if (withShifts) undoSteps(opened);
     else
       setFeedback({
-        message: `${backText(timeOff)}${steps > 0 ? " The shifts stay as they are now." : ""}`,
+        message: `${backText(timeOff)}${opened > 0 ? " The shifts stay as they are now." : ""}`,
         stale: false,
         failed: false,
       });
@@ -210,9 +229,7 @@ export function useSaving({
           action.row,
           { kind: "assign", employee_id: action.id },
           false,
-          check.person?.candidate.warnings.flatMap(({ code, warning_id }) =>
-            code === UNSAID ? [] : warning_id,
-          ) ?? [],
+          check.person ? shownWarningIds(check.person.candidate) : [],
         );
         return;
       case "open": {
@@ -227,9 +244,15 @@ export function useSaving({
         performSwap(
           action.first,
           action.second,
-          check.swap?.flatMap(({ candidate }) =>
-            candidate.warnings.map(({ code }) => code),
-          ) ?? [],
+          check.swap?.flatMap(({ candidate, reasons }) => {
+            const codes = new Set(candidate.warnings.map(({ code }) => code));
+            if (reasons.some((r) => r.kind === "too many days in a row"))
+              codes.add("max_consecutive_workdays");
+            return [...codes].map((code) => ({
+              employee_id: candidate.employee_id,
+              code,
+            }));
+          }) ?? [],
         );
         return;
       case "off":
@@ -241,15 +264,15 @@ export function useSaving({
 
   return {
     save,
-    /** The typed text changed, so it is no longer the one being saved, nor
-     * the one that failed. Shifts that open after time off still count. */
+    saved,
+    /** The field no longer holds the change that was sent. */
     forget: () => {
-      setSent((saving) => (saving?.isOff ? saving : null));
+      sent.current = null;
       setFeedback((shown) => (shown?.failed && !shown.stale ? null : shown));
     },
     timeOff,
     /** Taking it back puts the opened shifts back too. */
-    withShifts: timeOff !== null && timeOff.revision === schedule.revision,
+    withShifts,
     takeBack: () => void takeBack(),
   };
 }

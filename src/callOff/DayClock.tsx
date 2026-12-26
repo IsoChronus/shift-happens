@@ -9,19 +9,15 @@ import {
   boardShiftClock,
   employeeLabel,
   isOpen,
-  positionWithSlot,
+  positionDescriptionWithSlot,
+  positionTitle,
 } from "../lib/board";
+import { dayTitle } from "../lib/calendar";
+import { clockWithDay as clock } from "../lib/localTime";
 import type { Assignment } from "../lib/schedules";
-import { capitalize } from "../lib/text";
+import { capitalize, peopleCount } from "../lib/text";
 import { timeOfDayClass, timeOfDayOf } from "../lib/timeOfDay";
-import {
-  clock,
-  gapTicks,
-  peopleCount,
-  type DayGap,
-  type GapBar,
-  type GapStep,
-} from "./dayGap";
+import { gapTicks, type DayGap, type GapBar, type GapStep } from "./dayGap";
 
 const fewPeople = (count: number) =>
   count === 0
@@ -51,7 +47,7 @@ export function DayClock({
   nameOf: (shift: Assignment) => string;
   onSelectShift?: ((shift: Assignment) => void) | undefined;
 }) {
-  const { axis, lanes, steps, thin, covered } = gap;
+  const { axis, lanes, steps, thin, assigned } = gap;
   const box = useRef<HTMLDivElement>(null);
   const length = axis.end - axis.start;
   const place = (start: number, end = start) =>
@@ -60,7 +56,10 @@ export function DayClock({
       ...(end > start && { width: `${((end - start) / length) * 100}%` }),
     }) satisfies CSSProperties;
   const ticks = useMemo(() => gapTicks(axis), [axis]);
-  const longest = Math.max(2, ...lanes.map((lane) => lane.label.length));
+  const longest = lanes.reduce(
+    (max, lane) => Math.max(max, lane.label.length),
+    2,
+  );
   const most = Math.max(1, ...steps.map((s) => s.working + s.missing));
 
   // A long day scrolls in its own box, under the clock and behind the chart.
@@ -89,7 +88,9 @@ export function DayClock({
     const target = shift.id === targetId;
     const visibleStart = Math.max(start, axis.start);
     const visibleEnd = Math.min(end, axis.end);
-    const time = boardShiftClock(shift);
+    const time = carried
+      ? `${dayTitle(shift.schedule_date)}, ${boardShiftClock(shift)}`
+      : boardShiftClock(shift);
     const name = !empty
       ? employeeLabel(shift)
       : target
@@ -98,16 +99,8 @@ export function DayClock({
           ? "Open"
           : `${employeeLabel(shift)} is out`;
     const was = target && empty ? `was ${absentName}` : "";
-    const text = [
-      positionWithSlot(shift),
-      name,
-      was,
-      carried
-        ? `${time}, ${start < axis.start ? "from the day before" : "the next day"}`
-        : time,
-    ]
-      .filter(Boolean)
-      .join(", ");
+    const position = positionDescriptionWithSlot(shift);
+    const text = [position, name, was, time].filter(Boolean).join(", ");
     const isNarrow = carried && (visibleEnd - visibleStart) / length <= 0.12;
     const room = ((bars[index + 1]?.start ?? axis.end) - visibleEnd) / length;
     const barClass = `clock-bar co-bar ${timeOfDayClass[timeOfDayOf(shift)]}${empty ? " is-open" : ""}${carried ? " is-carried" : ""}${target && !empty ? " is-marked" : ""}${!carried && onSelectShift ? " is-clickable" : ""}`;
@@ -173,7 +166,7 @@ export function DayClock({
         {
           "--co-label": `${Math.min(longest, 13)}ch`,
           "--co-lanes": lanes.length,
-          "--co-unit": `${Math.min(22, 88 / most)}px`,
+          "--co-unit": `${Math.min(14, 48 / most)}px`,
         } as CSSProperties
       }
     >
@@ -202,20 +195,28 @@ export function DayClock({
             ))}
         </div>
         <ul>
-          {lanes.map((lane) => (
-            <li key={lane.key} className="co-lane" data-lane={lane.key}>
-              <b aria-hidden="true" title={lane.label}>
-                {lane.label}
-              </b>
-              <div className="clock-lane">{lane.bars.map(bar)}</div>
-            </li>
-          ))}
+          {lanes.map((lane) => {
+            // A shift carried over from yesterday can precede the shift
+            // that supplied this lane's label.
+            const source = lane.bars.find(({ shift }) => shift.id === lane.key);
+            return (
+              <li key={lane.key} className="co-lane" data-lane={lane.key}>
+                <b
+                  aria-hidden="true"
+                  title={source ? positionTitle(source.shift) : lane.label}
+                >
+                  {lane.label}
+                </b>
+                <div className="clock-lane">{lane.bars.map(bar)}</div>
+              </li>
+            );
+          })}
         </ul>
       </div>
       <div className="co-people">
         <p>
           <b>People working</b>
-          {!covered && (
+          {!assigned && (
             <span>
               <i className="co-swatch" aria-hidden="true" /> Hatched: missing
               until someone takes {position}

@@ -1,13 +1,5 @@
-import {
-  lazy,
-  Suspense,
-  useMemo,
-  useRef,
-  useState,
-  type RefObject,
-} from "react";
+import { useCallback, useMemo, useRef, useState, type RefObject } from "react";
 import type { AssignmentIndex } from "../lib/board";
-import { formatHours } from "../lib/duration";
 import { employmentLabels, type EmploymentType } from "../lib/employees";
 import {
   fairnessHeading,
@@ -18,18 +10,13 @@ import {
   type FairnessDay,
   type FairnessPerson,
 } from "../lib/fairnessTable";
-import { moveDate } from "../lib/localDate";
-import type { PeriodWeeks } from "../lib/periods";
+import { scheduleDays, type PeriodWeeks } from "../lib/periods";
 import type { Assignment } from "../lib/schedules";
 import type { SchedulingPolicy } from "../lib/schedulingPolicy";
-import { plural } from "../lib/text";
+import { foldSearchText, plural } from "../lib/text";
 import { TIMES_OF_DAY, timeOfDayClass, timeOfDayTitle } from "../lib/timeOfDay";
 import { FairnessTableRow } from "./FairnessTableRow";
-import { useAvailabilityOverlay } from "./useAvailabilityOverlay";
-
-const FairnessHistory = lazy(() =>
-  import("./FairnessHistory").then((m) => ({ default: m.FairnessHistory })),
-);
+import { useApprovedTimeOff } from "./useAvailabilityOverlay";
 
 const none: readonly Assignment[] = [];
 
@@ -67,21 +54,10 @@ const columnHelp: Record<FairnessColumn, string> = {
   evenings:
     "Evening shifts on these dates. A dash means the person does not work evenings.",
   nights:
-    "Night shifts on these dates. A dash means the person does not work nights.",
+    "Shifts with “Count as a night shift” on. A dash means the person does not work nights.",
   preferred:
     "Shifts at the time of day the person prefers. A dash means there is nothing to compare.",
 };
-
-function datesBetween(first: string, last: string) {
-  const dates: string[] = [];
-  for (
-    let date = first;
-    date && date <= last && dates.length < 370;
-    date = moveDate(date, 1)
-  )
-    dates.push(date);
-  return dates;
-}
 
 export function FairnessView({
   roster,
@@ -96,6 +72,8 @@ export function FairnessView({
   onFilterChange,
   filterInputRef,
   matchingStaff,
+  exactStaffId,
+  onOpenAnalytics,
   onSelectStaff,
   onSelectShift,
 }: {
@@ -114,10 +92,11 @@ export function FairnessView({
   onFilterChange?: ((text: string) => void) | undefined;
   filterInputRef?: RefObject<HTMLInputElement | null> | undefined;
   matchingStaff: ReadonlySet<string> | null;
+  exactStaffId: string | null;
+  onOpenAnalytics: () => void;
   onSelectStaff: (person: FairnessPerson) => void;
   onSelectShift?: ((shift: Assignment) => void) | undefined;
 }) {
-  const [history, setHistory] = useState<"history" | "coverage" | null>(null);
   const [column, setColumn] = useState<FairnessColumn>("weekends");
   const [ascending, setAscending] = useState(startsAscending.weekends);
   const [group, setGroup] = useState<Group>("all");
@@ -128,19 +107,12 @@ export function FairnessView({
   // one-key shortcuts would be typed instead.
   const everyone = useRef<HTMLButtonElement>(null);
 
-  function jumpToPerson(employeeId: string) {
-    setExpandedId(employeeId);
-    requestAnimationFrame(() => {
-      tableWrapRef.current
-        ?.querySelector<HTMLElement>(
-          `tr[data-fairness-person="${CSS.escape(employeeId)}"]`,
-        )
-        ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    });
-  }
+  const toggleExpand = useCallback((id: string) => {
+    setExpandedId((cur) => (cur === id ? null : id));
+  }, []);
 
   const dates = useMemo(
-    () => datesBetween(firstDate, lastDate),
+    () => scheduleDays(firstDate, lastDate),
     [firstDate, lastDate],
   );
   const table = useMemo(
@@ -148,13 +120,7 @@ export function FairnessView({
       fairnessTable(roster, neighborShifts, policy, dates, startDate, endDate),
     [roster, neighborShifts, policy, dates, startDate, endDate],
   );
-  const overlay = useAvailabilityOverlay(true, dates);
-  const timeOff = useMemo(() => {
-    const days = new Set<string>();
-    for (const [key, ghost] of overlay.ghostMap)
-      if (ghost.kind === "pto-approved") days.add(key);
-    return days;
-  }, [overlay.ghostMap]);
+  const overlay = useApprovedTimeOff(dates);
   const strip = useMemo(() => {
     const rows: FairnessDay[][] = [];
     for (let i = 0; i < table.days.length; i += 7)
@@ -162,17 +128,19 @@ export function FairnessView({
     return rows;
   }, [table.days]);
 
-  const query = filterText.trim().toLowerCase();
+  const query = foldSearchText(filterText.trim());
   const basePeople = useMemo(
     () =>
       table.people.filter(
         (p) =>
           (group === "all" || p.employmentType === group) &&
-          (!query ||
-            matchingStaff?.has(p.employeeId) ||
-            p.displayName.toLowerCase().includes(query)),
+          (exactStaffId
+            ? p.employeeId === exactStaffId
+            : !query ||
+              matchingStaff?.has(p.employeeId) ||
+              foldSearchText(p.displayName).includes(query)),
       ),
-    [table.people, group, query, matchingStaff],
+    [table.people, group, query, matchingStaff, exactStaffId],
   );
   const spreadStats = useMemo(() => {
     const range = (vals: (number | null)[]) => {
@@ -195,91 +163,6 @@ export function FairnessView({
     return { weekends, nights, underMin, inOt, isOutlier, outlierCount };
   }, [basePeople]);
 
-  const equityPlots = useMemo(() => {
-    const build = (
-      id: "weekends" | "nights" | "hours",
-      label: string,
-      entries: {
-        person: FairnessPerson;
-        value: number;
-        text: string;
-        alert: "ot" | "low" | null;
-      }[],
-    ) => {
-      if (!entries.length) return null;
-      const vals = entries.map((e) => e.value).sort((a, b) => a - b);
-      const min = vals[0]!;
-      const max = vals[vals.length - 1]!;
-      const mid = Math.floor(vals.length / 2);
-      const median =
-        vals.length % 2 === 1 ? vals[mid]! : (vals[mid - 1]! + vals[mid]!) / 2;
-      const span = Math.max(1, max - min);
-      const pct = (v: number) =>
-        max === min ? 50 : Math.round(((v - min) / span) * 86 + 7);
-      return {
-        id,
-        label,
-        min,
-        max,
-        median,
-        medianPct: pct(median),
-        entries: entries.map((e) => ({ ...e, pct: pct(e.value) })),
-      };
-    };
-    return [
-      build(
-        "weekends",
-        "Weekends",
-        basePeople
-          .filter((p) => p.weekends !== null)
-          .map((p) => ({
-            person: p,
-            value: p.weekends!,
-            text: plural(p.weekends!, "weekend"),
-            alert:
-              spreadStats.weekends.max - spreadStats.weekends.min >= 2 &&
-              p.weekends === spreadStats.weekends.max
-                ? ("low" as const)
-                : null,
-          })),
-      ),
-      build(
-        "nights",
-        "Nights",
-        basePeople
-          .filter((p) => p.nights !== null)
-          .map((p) => ({
-            person: p,
-            value: p.nights!,
-            text: plural(p.nights!, "night"),
-            alert:
-              spreadStats.nights.max - spreadStats.nights.min >= 2 &&
-              p.nights === spreadStats.nights.max
-                ? ("low" as const)
-                : null,
-          })),
-      ),
-      build(
-        "hours",
-        "Hours",
-        basePeople.map((p) => ({
-          person: p,
-          value: p.minutes,
-          text:
-            p.overtimeMinutes > 0
-              ? `${formatHours(p.minutes)} (+${formatHours(p.overtimeMinutes)} OT)`
-              : formatHours(p.minutes),
-          alert:
-            p.overtimeMinutes > 0
-              ? ("ot" as const)
-              : isUnderMinimum(p.minimum)
-                ? ("low" as const)
-                : null,
-        })),
-      ),
-    ].filter((plot): plot is NonNullable<typeof plot> => plot !== null);
-  }, [basePeople, spreadStats]);
-
   const people = useMemo(
     () =>
       sortFairness(
@@ -292,6 +175,11 @@ export function FairnessView({
   const heading = useMemo(
     () => fairnessHeading(people, column, table.people),
     [people, column, table.people],
+  );
+  const fullWeeksCount = useMemo(
+    () =>
+      strip.filter((week) => week.filter((d) => d.counted).length === 7).length,
+    [strip],
   );
   const columnStats = useMemo(() => {
     const calc = (values: (number | null)[]) => {
@@ -313,9 +201,9 @@ export function FairnessView({
       evenings: calc(people.map((p) => p.evenings)),
       nights: calc(people.map((p) => p.nights)),
       otCapMinutes:
-        policy.weeklyOvertimeThresholdMinutes * Math.max(1, strip.length),
+        policy.weeklyOvertimeThresholdMinutes * Math.max(1, fullWeeksCount),
     };
-  }, [people, policy.weeklyOvertimeThresholdMinutes, strip.length]);
+  }, [people, policy.weeklyOvertimeThresholdMinutes, fullWeeksCount]);
 
   const groups = groupOrder
     .map((type) => ({
@@ -353,95 +241,35 @@ export function FairnessView({
   return (
     // Six weeks have the smallest cells; longer schedules use them too.
     <div className="fairness-view" data-weeks={Math.min(strip.length, 6)}>
-      {history && (
-        <Suspense fallback={<p className="status-line">Loading history…</p>}>
-          <FairnessHistory
-            mode={history}
-            initialEnd={endDate}
-            onClose={() => setHistory(null)}
-          />
-        </Suspense>
-      )}
-      <h2 className="fairness-heading" role="status">
-        {heading}
-      </h2>
-      {/* Surface 11 Normal Proposal: Fairness Spread Strip */}
-      <div
-        className="kpi-strip fairness-spread-strip"
-        role="region"
-        aria-label="Fairness spread summary"
-      >
-        <div className="kpi-tile">
-          <span className="kpi-label">Weekends spread</span>
-          <span className="kpi-value">{spreadStats.weekends.text}</span>
-        </div>
-        <div className="kpi-tile">
-          <span className="kpi-label">Nights spread</span>
-          <span className="kpi-value">{spreadStats.nights.text}</span>
-        </div>
+      <div className="fairness-summary-bar">
+        <h2 className="fairness-heading">{heading}</h2>
         <div
-          className={`kpi-tile${spreadStats.underMin > 0 ? " is-warn" : ""}`}
+          className="fairness-metrics-inline"
+          role="region"
+          aria-label="Fairness summary"
         >
-          <span className="kpi-label">Under minimum</span>
-          <span className="kpi-value">{spreadStats.underMin}</span>
-        </div>
-        <div className={`kpi-tile${spreadStats.inOt > 0 ? " is-danger" : ""}`}>
-          <span className="kpi-label">In weekly overtime</span>
-          <span className="kpi-value">{spreadStats.inOt}</span>
+          <span>
+            Weekends <b>{spreadStats.weekends.text}</b>
+          </span>
+          <span>
+            Nights <b>{spreadStats.nights.text}</b>
+          </span>
+          <span className={spreadStats.underMin > 0 ? "is-warn" : undefined}>
+            Under min <b>{spreadStats.underMin}</b>
+          </span>
+          <span className={spreadStats.inOt > 0 ? "is-danger" : undefined}>
+            In OT <b>{spreadStats.inOt}</b>
+          </span>
         </div>
       </div>
-      {equityPlots.length > 0 && basePeople.length > 1 && (
-        <div
-          className="fairness-dot-strip"
-          role="region"
-          aria-label="Team equity distribution"
-        >
-          {equityPlots.map((plot) => (
-            <div key={plot.id} className="fairness-dot-lane">
-              <span className="fairness-dot-label">
-                <strong>{plot.label}</strong>
-                <small>
-                  med{" "}
-                  {plot.id === "hours"
-                    ? formatHours(Math.round(plot.median))
-                    : Math.round(plot.median * 10) / 10}
-                </small>
-              </span>
-              <div className="fairness-dot-track">
-                <i
-                  className="fairness-dot-median"
-                  style={{ left: `${plot.medianPct}%` }}
-                  aria-hidden="true"
-                />
-                {plot.entries.map(({ person, pct, text, alert }) => (
-                  <button
-                    key={person.employeeId}
-                    type="button"
-                    className={`fairness-dot${alert === "ot" ? " is-ot" : alert === "low" ? " is-warn" : ""}${expandedId === person.employeeId ? " is-selected" : ""}`}
-                    style={{ left: `${pct}%` }}
-                    title={`${person.displayName}: ${text} (click to inspect row)`}
-                    aria-label={`${person.displayName}, ${text}`}
-                    onClick={() => jumpToPerson(person.employeeId)}
-                  />
-                ))}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
       <div className="fairness-tools">
-        <p>
-          {columnHelp[column]}
-          {table.days.some((d) => !d.counted) &&
-            " Days without a schedule are not counted."}
-        </p>
         {onFilterChange && (
           <input
             ref={filterInputRef}
             type="search"
             className="board-filter-input"
-            aria-label="Filter by name"
-            placeholder="Filter by name (/)"
+            aria-label="Find staff"
+            placeholder="Find staff (/)"
             value={filterText}
             onChange={(e) => onFilterChange(e.target.value)}
           />
@@ -472,16 +300,15 @@ export function FairnessView({
             className={`btn btn-sm${outliersOnly ? " btn-primary" : ""}`}
             aria-pressed={outliersOnly}
             title="Show only staff in weekly overtime, under minimum, or at the top of weekend/night load"
-            onClick={() => setOutliersOnly((v) => !v)}
+            onClick={() => {
+              setOutliersOnly((v) => !v);
+              if (spreadStats.outlierCount === 0) everyone.current?.focus();
+            }}
           >
             Outliers ({spreadStats.outlierCount})
           </button>
         )}
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={() => setHistory("history")}
-        >
+        <button type="button" className="btn btn-sm" onClick={onOpenAnalytics}>
           History &amp; analytics…
         </button>
       </div>
@@ -552,13 +379,11 @@ export function FairnessView({
                 key={person.employeeId}
                 person={person}
                 weeks={strip}
-                timeOff={timeOff}
+                timeOff={overlay.byPerson.get(person.employeeId)}
                 column={column}
                 columnStats={columnStats}
                 expanded={expandedId === person.employeeId}
-                onToggleExpand={(id) =>
-                  setExpandedId((cur) => (cur === id ? null : id))
-                }
+                onToggleExpand={toggleExpand}
                 onSelect={onSelectStaff}
                 onSelectShift={onSelectShift}
               />

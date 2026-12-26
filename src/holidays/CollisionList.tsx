@@ -2,16 +2,19 @@ import { Fragment } from "react";
 import type { CollisionPreview } from "../lib/holidays";
 import { displayFriendlyDate } from "../lib/localDate";
 import { useAnnouncement } from "../lib/announce";
+import type { HolidayLabel } from "./labels";
 
 /** Dates in the year that more than one active holiday falls on. */
 export function CollisionList({
   year,
   collisions,
+  labelHoliday,
   disabled = false,
   onSelectHoliday,
 }: {
   year: number;
   collisions: CollisionPreview;
+  labelHoliday: HolidayLabel;
   disabled?: boolean | undefined;
   onSelectHoliday?: ((holidayId: string) => void) | undefined;
 }) {
@@ -50,10 +53,10 @@ export function CollisionList({
                         disabled={disabled}
                         onClick={() => onSelectHoliday(h.id)}
                       >
-                        {h.name}
+                        {labelHoliday(h)}
                       </button>
                     ) : (
-                      h.name
+                      labelHoliday(h)
                     )}
                   </Fragment>
                 ))}

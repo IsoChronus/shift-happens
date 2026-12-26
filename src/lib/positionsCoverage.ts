@@ -1,5 +1,6 @@
 import {
   type ActiveStatus,
+  isActive,
   type RecordFilter,
   revisionRequest,
   type RecordMetadata,
@@ -7,7 +8,8 @@ import {
 } from "./records";
 import { mondayFirst, weekdayLabels, weekdayNames } from "./calendar";
 import { desktopInvoke, type Weekday } from "./ipc";
-import type { ShiftTemplate } from "./shiftTemplates";
+import { groupBy } from "./grouping";
+import { numberSharedLabels, type ShiftTemplate } from "./shiftTemplates";
 import {
   addLocalDays,
   moveDate,
@@ -47,6 +49,18 @@ export interface CoverageTemplateData {
 }
 export interface CoverageTemplate extends CoverageTemplateData, SeededRecord {
   readonly is_default: boolean;
+}
+interface CoverageTemplateListEntry extends CoverageTemplate {
+  /** Included on the holiday plan list used to choose coverage. */
+  readonly has_active_item?: boolean;
+}
+/** Plans are chosen within a weekday or the holiday list. Keep their names
+ * and identities separate so a numbered label never enters an edit. */
+export function coveragePlanLabels(rows: readonly CoverageTemplate[]) {
+  const labels = new Map(rows.map((row) => [row.id, row.name]));
+  for (const group of groupBy(rows, (row) => row.day_type).values())
+    numberSharedLabels(group, labels);
+  return labels;
 }
 export const coverageTemplateData = (
   row: CoverageTemplate,
@@ -111,24 +125,36 @@ export const listCoverageTemplates = (
   day_type: DayType | null = null,
   require_active_item = false,
 ) =>
-  desktopInvoke<readonly CoverageTemplate[]>("list_coverage_templates", {
-    request: { filter, day_type, require_active_item },
-  });
+  desktopInvoke<readonly CoverageTemplateListEntry[]>(
+    "list_coverage_templates",
+    {
+      request: { filter, day_type, require_active_item },
+    },
+  );
+// Plans start empty and cannot retire with active items. Only setting a
+// default changes which plans contribute to the normal week.
+const planDetailsOnly = () => ({ weeklyLines: true });
 export const createCoverageTemplate = (template: CoverageTemplateData) =>
-  desktopInvoke<CoverageTemplate>("create_coverage_template", {
-    request: { template },
-  });
+  desktopInvoke<CoverageTemplate>(
+    "create_coverage_template",
+    { request: { template } },
+    planDetailsOnly,
+  );
 export const updateCoverageTemplate = (
   row: CoverageTemplate,
   template: CoverageTemplateData,
 ) =>
-  desktopInvoke<CoverageTemplate>("update_coverage_template", {
-    request: { ...revisionRequest(row), template },
-  });
+  desktopInvoke<CoverageTemplate>(
+    "update_coverage_template",
+    { request: { ...revisionRequest(row), template } },
+    planDetailsOnly,
+  );
 export const archiveCoverageTemplate = (row: CoverageTemplate) =>
-  desktopInvoke<CoverageTemplate>("archive_coverage_template", {
-    request: revisionRequest(row),
-  });
+  desktopInvoke<CoverageTemplate>(
+    "archive_coverage_template",
+    { request: revisionRequest(row) },
+    planDetailsOnly,
+  );
 export const setDefaultCoverageTemplate = (
   row: CoverageTemplate,
   previous: CoverageTemplate,
@@ -148,21 +174,44 @@ export const listCoverageItems = (
   desktopInvoke<readonly CoverageItem[]>("list_coverage_items", {
     request: { coverage_template_id, filter },
   });
+export const listActiveCoverageItems = (
+  coverage_template_ids: readonly string[],
+) =>
+  desktopInvoke<readonly CoverageItem[]>("list_coverage_items", {
+    request: { coverage_template_ids },
+  });
 export const swapPositionOrder = (first: Position, second: Position) =>
   desktopInvoke<null>("swap_position_order", {
     request: [revisionRequest(first), revisionRequest(second)],
   });
 
 export const createCoverageItem = (item: CoverageItemData) =>
-  desktopInvoke<CoverageItem>("create_coverage_item", { request: { item } });
+  desktopInvoke<CoverageItem>(
+    "create_coverage_item",
+    { request: { item } },
+    (saved) => ({ weeklyLines: !isActive(saved) }),
+  );
 export const updateCoverageItem = (row: CoverageItem, item: CoverageItemData) =>
-  desktopInvoke<CoverageItem>("update_coverage_item", {
-    request: { ...revisionRequest(row), item },
-  });
+  desktopInvoke<CoverageItem>(
+    "update_coverage_item",
+    { request: { ...revisionRequest(row), item } },
+    (saved) => ({
+      // Every active plan counts toward shift usage. Either plan may be a
+      // weekday default when an item moves.
+      weeklyLines: isActive(row)
+        ? isActive(saved) &&
+          row.coverage_template_id === saved.coverage_template_id &&
+          row.shift_template_id === saved.shift_template_id &&
+          row.required_count === saved.required_count
+        : !isActive(saved),
+    }),
+  );
 export const archiveCoverageItem = (row: CoverageItem) =>
-  desktopInvoke<CoverageItem>("archive_coverage_item", {
-    request: revisionRequest(row),
-  });
+  desktopInvoke<CoverageItem>(
+    "archive_coverage_item",
+    { request: revisionRequest(row) },
+    () => ({ weeklyLines: !isActive(row) }),
+  );
 export const previewCoverageInterval = (
   shift_template_id: string,
   operational_date: string,

@@ -1,11 +1,14 @@
 /** One person's record in plain sentences. */
+import { entryPeriod } from "../availability/intervalPreview";
+import { appendToGroup } from "../lib/grouping";
 import type { UpcomingEntry } from "../lib/availabilityPto";
 import {
-  shortMonths,
+  dayTitle as dayText,
   shortWeekdays,
   sundayFirst,
   weekdayLabels,
 } from "../lib/calendar";
+import type { Weekday } from "../lib/ipc";
 import { formatHours } from "../lib/duration";
 import type {
   Employee,
@@ -17,15 +20,18 @@ import type {
 import {
   addLocalDays,
   formatLocalDate,
-  localWeekday,
   parseLocalDate,
 } from "../lib/localDate";
+import type { Position } from "../lib/positionsCoverage";
+import { isActive, type RecordStatus } from "../lib/records";
 import type { SetSchedule } from "../lib/setSchedules";
-import type { ShiftTemplate } from "../lib/shiftTemplates";
+import {
+  restrictionTargetLabels,
+  type ShiftTemplate,
+} from "../lib/shiftTemplates";
 import { capitalize, plural } from "../lib/text";
-import { restrictionDescription } from "./format";
+import { isWholeDayBlock, restrictionDescription } from "./format";
 import { upcomingWeekendSaturdays } from "./personRules";
-import { WHOLE_DAY } from "./restrictionWeek";
 import type { ScheduleStats } from "./scheduleStats";
 
 const nameList = new Intl.ListFormat("en-US", { type: "conjunction" });
@@ -41,13 +47,7 @@ export const typeChoices = (["full_time", "part_time", "prn"] as const).map(
   (type) => [type, typeWords[type]] as const,
 );
 
-/** "Sat Jan 9" */
-export function dayText(date: string) {
-  const parsed = parseLocalDate(date);
-  if (!parsed.ok) return date;
-  const { month, day } = parsed.value;
-  return `${shortWeekdays[localWeekday(parsed.value)]} ${shortMonths[month - 1]} ${day}`;
-}
+export { dayText };
 
 const periodWords = { week: "each week", two_week: "every two weeks" } as const;
 
@@ -97,18 +97,22 @@ export function worksSentence(data: EmployeeData): string {
     ...(data.can_work_evening_shift ? ["evenings"] : []),
     ...(data.can_work_night_shift ? ["nights"] : []),
   ];
+  if (times.length === 0) {
+    return [
+      "No shifts yet",
+      ...(data.can_work_ortho_or ? ["Trained for ORTHO & OR"] : []),
+    ].join(". ");
+  }
   const never = [
     ...(data.can_work_weekends ? [] : ["weekends"]),
     ...(data.can_work_holidays ? [] : ["holidays"]),
   ];
-  const base = times.length
-    ? capitalize(nameList.format(times))
-    : "No shifts yet";
+  const base = capitalize(nameList.format(times));
   return [
     base + (never.length ? `, not on ${orList.format(never)}` : ""),
-    ...(data.can_work_weekdays
-      ? []
-      : ["Weekdays only when entered as available"]),
+    ...(!data.can_work_weekdays && !data.requires_explicit_availability
+      ? ["Weekdays only when entered as available"]
+      : []),
     ...(data.can_work_ortho_or ? ["Trained for ORTHO & OR"] : []),
   ].join(". ");
 }
@@ -139,7 +143,13 @@ export function weekendSentence(data: EmployeeData, today: string): string {
   if (!next) return "Every other weekend";
   const saturday = parseLocalDate(next.sat);
   const sunday = saturday.ok ? addLocalDays(saturday.value, 1) : null;
-  return `Every other weekend, next ${dayText(next.sat)}${sunday?.ok ? ` and ${dayText(formatLocalDate(sunday.value))}` : ""}`;
+  const sundayIso = sunday?.ok ? formatLocalDate(sunday.value) : null;
+  const isOngoing =
+    today === next.sat || (sundayIso !== null && today === sundayIso);
+  const range = `${dayText(next.sat)}${sundayIso ? ` and ${dayText(sundayIso)}` : ""}`;
+  return isOngoing
+    ? `Every other weekend, this weekend (${range})`
+    : `Every other weekend, next ${range}`;
 }
 
 export function availabilitySentence(data: EmployeeData): string {
@@ -147,9 +157,7 @@ export function availabilitySentence(data: EmployeeData): string {
     return "Only when entered as available for the whole shift";
   if (data.can_work_weekdays)
     return "Any time, apart from what is entered under Time off";
-  return data.can_work_weekends
-    ? "Weekends any time, weekdays only when entered as available"
-    : "Weekdays only when entered as available";
+  return "For automatic scheduling on non-holiday weekdays, enter availability for the whole shift";
 }
 
 /** "11 shifts, 2 on weekends, 10 nights. Longest run 2 days" */
@@ -158,31 +166,40 @@ export function statsSentence(stats: ScheduleStats): string {
   return `${plural(stats.shifts, "shift")}, ${stats.weekends || "none"} on weekends, ${stats.nights ? plural(stats.nights, "night") : "no nights"}. Longest run ${plural(stats.longestRun, "day")}`;
 }
 
-interface Blocked {
-  readonly id: string;
-  /** Where the name is found. Null while the names are loading. */
-  readonly list:
-    readonly { readonly id: string; readonly name: string }[] | null;
-}
-const blockedNames = (blocks: readonly Blocked[]) =>
-  orList.format(
-    blocks.map(
-      ({ id, list }) =>
-        list?.find((row) => row.id === id)?.name ??
-        (list ? "a removed one" : "…"),
-    ),
+/** Keep paused targets in the summary. Validation only applies these blocks
+ * while both the person and the target are active. */
+export function blockedTargets<T extends RecordStatus>(
+  rows: readonly T[] | null,
+  targetOf: (row: T) => string,
+  targets: readonly (ShiftTemplate | Position)[] | null,
+  employeeActive: boolean,
+) {
+  const ids = rows?.filter(isActive).map(targetOf);
+  const labels =
+    ids?.length && targets ? restrictionTargetLabels(targets) : null;
+  const active = new Map<string, string>();
+  if (employeeActive && ids?.length && targets && labels) {
+    const blocked = new Set(ids);
+    for (const target of targets) {
+      if (isActive(target) && blocked.has(target.id))
+        active.set(target.id, labels.get(target.id)!);
+    }
+  }
+  const names = ids?.map(
+    (id) => labels?.get(id) ?? (targets ? "a removed one" : "…"),
   );
+  return { names, active };
+}
 
 /** One line for each kind of block, e.g. "Not on Mondays or Tuesdays". */
 export function blockedSentences(
   rules: readonly RestrictionData[],
-  shifts: readonly Blocked[],
-  positions: readonly Blocked[],
+  shifts: readonly string[],
+  positions: readonly string[],
 ): string[] {
   const isWholeDay = (rule: RestrictionData) =>
     rule.restriction_kind === "recurring_day_time_block" &&
-    rule.start_time === WHOLE_DAY.start &&
-    rule.end_time === WHOLE_DAY.end;
+    isWholeDayBlock(rule.start_time, rule.end_time);
   const wholeDays = rules
     .filter(isWholeDay)
     .flatMap((rule) => (rule.weekday ? `${weekdayLabels[rule.weekday]}s` : []));
@@ -195,8 +212,12 @@ export function blockedSentences(
           : `Not ${restrictionDescription(rule)}`,
       ),
     ...(wholeDays.length ? [`Not on ${orList.format(wholeDays)}`] : []),
-    ...(shifts.length ? [`Not the shift ${blockedNames(shifts)}`] : []),
-    ...(positions.length ? [`Not in ${blockedNames(positions)}`] : []),
+    ...(shifts.length
+      ? [
+          `Not the ${shifts.length === 1 ? "shift" : "shifts"} ${orList.format(shifts)}`,
+        ]
+      : []),
+    ...(positions.length ? [`Not in ${orList.format(positions)}`] : []),
   ];
 }
 
@@ -212,38 +233,36 @@ export function nameSentence(data: EmployeeData): string {
 export function setScheduleSentences(
   schedule: SetSchedule,
   templates: readonly ShiftTemplate[],
+  workweekStart: Weekday = "sunday",
 ): string[] {
-  const names = new Map(templates.map((t) => [t.id, t.name]));
+  if (!schedule.days.some(Boolean)) return [];
+  const names = restrictionTargetLabels(templates);
+  const startIdx = sundayFirst.indexOf(workweekStart);
+  const ordered = Array.from({ length: 7 }, (_, i) => (startIdx + i) % 7);
   return Array.from({ length: schedule.repeat_weeks }, (_, week) => {
     const byShift = new Map<string, string[]>();
-    sundayFirst.forEach((_day, weekday) => {
+    for (const weekday of ordered) {
       const id = schedule.days[week * 7 + weekday];
-      if (!id) return;
-      const name = names.get(id) ?? "A removed shift";
-      const days = byShift.get(name) ?? [];
-      days.push(shortWeekdays[weekday] ?? "");
-      byShift.set(name, days);
-    });
+      if (!id) continue;
+      appendToGroup(byShift, id, shortWeekdays[weekday] ?? "");
+    }
     if (byShift.size === 0) return "";
     const text = [...byShift]
-      .map(([name, days]) => `${nameList.format(days)}: ${name}`)
+      .map(
+        ([id, days]) =>
+          `${nameList.format(days)}: ${names.get(id) ?? "A removed shift"}`,
+      )
       .join(". ");
     return schedule.repeat_weeks === 2 ? `Week ${week + 1}: ${text}` : text;
   }).filter(Boolean);
 }
 
-/** "Wed Jan 20 – Sat Jan 23, approved" */
 export function timeOffSentence(entry: UpcomingEntry): string {
-  const dates =
-    dayText(entry.start_date) +
-    (entry.end_date === entry.start_date
-      ? ""
-      : ` – ${dayText(entry.end_date)}`);
-  const clock =
-    entry.start_time && entry.end_time
-      ? ` ${entry.start_time}–${entry.end_time}`
-      : "";
-  return `${dates}${clock}, ${entry.status === null ? availabilityWords[entry.entry_type] : ptoWords[entry.status]}`;
+  const status =
+    entry.status === null
+      ? availabilityWords[entry.entry_type]
+      : ptoWords[entry.status];
+  return `${entryPeriod(entry)}, ${status}`;
 }
 
 const ptoWords = {

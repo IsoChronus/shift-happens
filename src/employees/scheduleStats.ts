@@ -1,69 +1,33 @@
 /** One person's part of one schedule, counted from its shifts. */
 import type { TimeOfDay } from "../lib/employees";
-import {
-  addLocalDays,
-  formatLocalDate,
-  localDateOrdinal,
-  localWeekday,
-  parseLocalDate,
-} from "../lib/localDate";
-import type { Assignment, Schedule } from "../lib/schedules";
-import { isWeekendOperationalDate } from "../lib/schedulingPolicy";
-import { timeOfDayOf } from "../lib/timeOfDay";
-
-type Dates = Pick<Schedule, "start_date" | "end_date">;
-
-/** Every date of the schedule, first to last. */
-export function scheduleDays({ start_date, end_date }: Dates): string[] {
-  const start = parseLocalDate(start_date);
-  const end = parseLocalDate(end_date);
-  if (!start.ok || !end.ok) return [];
-  const count = localDateOrdinal(end.value) - localDateOrdinal(start.value) + 1;
-  return Array.from({ length: Math.max(0, count) }, (_, offset) => {
-    const day = addLocalDays(start.value, offset);
-    return day.ok ? formatLocalDate(day.value) : end_date;
-  });
-}
+import { localWeekday, parseLocalDate } from "../lib/localDate";
+import type { Assignment } from "../lib/schedules";
+import { longestRun, nightsAndWeekends } from "../lib/schedulingPolicy";
 
 /** Shifts on each weekday, Sunday first, for each time of day. */
 export function usualWeek(shifts: readonly Assignment[]) {
-  const counts: Record<TimeOfDay, number[]> = {
-    day: Array<number>(7).fill(0),
-    evening: Array<number>(7).fill(0),
-    night: Array<number>(7).fill(0),
+  const days = () => Array.from({ length: 7 }, (): Assignment[] => []);
+  const byDay: Record<TimeOfDay, Assignment[][]> = {
+    day: days(),
+    evening: days(),
+    night: days(),
   };
   for (const shift of shifts) {
     const date = parseLocalDate(shift.schedule_date);
     if (!date.ok) continue;
-    const row = counts[timeOfDayOf(shift)];
-    const weekday = localWeekday(date.value);
-    row[weekday] = (row[weekday] ?? 0) + 1;
+    // The restriction grid uses the category. The independent night flag
+    // still counts toward night totals and night capability.
+    const row = byDay[shift.shift_category_snapshot];
+    row[localWeekday(date.value)]!.push(shift);
   }
-  return counts;
-}
-
-/** The most days in a row with at least one shift. */
-function longestRun(shifts: readonly Assignment[]) {
-  const days = [...new Set(shifts.map((shift) => shift.schedule_date))]
-    .map(parseLocalDate)
-    .flatMap((date) => (date.ok ? localDateOrdinal(date.value) : []))
-    .sort((a, b) => a - b);
-  let longest = 0;
-  let run = 0;
-  days.forEach((day, index) => {
-    run = day - 1 === days[index - 1] ? run + 1 : 1;
-    longest = Math.max(longest, run);
-  });
-  return longest;
+  return byDay;
 }
 
 export function scheduleStats(shifts: readonly Assignment[]) {
   return {
     shifts: shifts.length,
-    weekends: shifts.filter((s) => isWeekendOperationalDate(s.schedule_date))
-      .length,
-    nights: shifts.filter((s) => s.shift_night_snapshot).length,
-    longestRun: longestRun(shifts),
+    ...nightsAndWeekends(shifts),
+    longestRun: longestRun(new Set(shifts.map((shift) => shift.schedule_date))),
   };
 }
 

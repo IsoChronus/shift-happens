@@ -1,5 +1,5 @@
 import { lazy, Suspense } from "react";
-import { MenuChevron, Popover } from "./Popover";
+import type { AssignmentIndex } from "./lib/board";
 import type { Weekday } from "./lib/ipc";
 import type { Schedule } from "./lib/schedules";
 
@@ -7,115 +7,51 @@ const PrintDialog = lazy(() =>
   import("./ScheduleDocuments").then((m) => ({ default: m.PrintDialog })),
 );
 
-export type OutputDialogKind = "export" | "print";
+export type OutputDialogKind = "export" | "print" | "phone";
 
-/** Export and Print for one explicit schedule. Export saves an Excel or PDF
- * file; Print opens a read-only preview that prints through the OS dialog.
- * The caller owns `open`, so a keyboard shortcut can open a dialog too. */
+/** Hosts the lazy Output Studio dialog for one explicit schedule. */
 export function ScheduleOutputActions({
   schedule,
+  roster,
   onReload,
   weekStart,
-  disabled = false,
   open,
   onOpenChange: setOpen,
-  primary,
-  compact = false,
-  dialogsOnly = false,
   unsavedNotes,
 }: {
   schedule: Schedule;
+  roster: AssignmentIndex;
   onReload: () => void;
   weekStart: Weekday;
   disabled?: boolean;
   open: OutputDialogKind | null;
   onOpenChange: (open: OutputDialogKind | null) => void;
-  /** Makes Print… the main action of its row. */
   primary?: "print" | undefined;
-  /** Combines Print and Export into one dropdown menu when not primary. */
   compact?: boolean | undefined;
-  /** Leaves the buttons to the caller, for example as items of a menu. */
   dialogsOnly?: boolean | undefined;
   unsavedNotes: number;
 }) {
+  if (open === null) return null;
   return (
-    <>
-      {dialogsOnly ? null : compact && primary !== "print" ? (
-        <Popover
-          label={
-            <>
-              Share / Print
-              <MenuChevron />
-            </>
-          }
-          ariaLabel="Print or export schedule"
-          className="btn btn-sm"
-          disabled={disabled}
-          panelLabel="Print and export options"
-          panelClassName="menu"
-        >
-          <button
-            type="button"
-            className="menu-item"
-            disabled={disabled}
-            aria-keyshortcuts="Control+P"
-            onClick={() => setOpen("print")}
-          >
-            <span className="menu-item-label">Print…</span>
-            <kbd>Ctrl+P</kbd>
-          </button>
-          <button
-            type="button"
-            className="menu-item"
-            disabled={disabled}
-            onClick={() => setOpen("export")}
-          >
-            Export to Excel / PDF…
-          </button>
-        </Popover>
-      ) : (
-        <>
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={disabled}
-            onClick={() => setOpen("export")}
-          >
-            Export…
-          </button>
-          <button
-            type="button"
-            className={
-              primary === "print" ? "btn btn-sm btn-primary" : "btn btn-sm"
-            }
-            disabled={disabled}
-            aria-keyshortcuts="Control+P"
-            title="Print (Ctrl+P)"
-            onClick={() => setOpen("print")}
-          >
-            Print…
-          </button>
-        </>
-      )}
-      <Suspense
-        fallback={
-          <span className="status-line" role="status">
-            Preparing document…
-          </span>
+    <Suspense
+      fallback={
+        <span className="status-line" role="status">
+          Preparing document…
+        </span>
+      }
+    >
+      <PrintDialog
+        onReload={onReload}
+        unsavedNotes={unsavedNotes}
+        key={JSON.stringify([schedule.id, schedule.revision, open])}
+        weekStart={weekStart}
+        schedule={schedule}
+        roster={roster}
+        initialTab={
+          open === "export" ? "export" : open === "phone" ? "phone" : "wall"
         }
-      >
-        {open !== null && (
-          <PrintDialog
-            onReload={onReload}
-            unsavedNotes={unsavedNotes}
-            key={JSON.stringify([schedule.id, schedule.revision, open])}
-            weekStart={weekStart}
-            schedule={schedule}
-            initialTab={open === "export" ? "export" : "wall"}
-            onClose={() => setOpen(null)}
-          />
-        )}
-      </Suspense>
-    </>
+        onClose={() => setOpen(null)}
+      />
+    </Suspense>
   );
 }

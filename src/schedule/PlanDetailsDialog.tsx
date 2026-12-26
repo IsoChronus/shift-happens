@@ -2,6 +2,7 @@ import { formatLocalTimestamp } from "../lib/fileDetails";
 import { DirtySwitchDialog, RecordNameField } from "../RecordControls";
 import { useDialogDraft } from "../hooks/useWindowDraft";
 import { useState, type SubmitEvent } from "react";
+import { CopyButton } from "../components/CopyPath";
 import { ModalDialog } from "../components/ModalDialog";
 import { useAnnouncement } from "../lib/announce";
 import { NotesInput } from "../components/RecordFields";
@@ -17,6 +18,7 @@ export function PlanDetailsDialog({
   busy,
   error,
   stale,
+  onReload,
   onSave,
   onClose,
 }: {
@@ -25,6 +27,7 @@ export function PlanDetailsDialog({
   busy: boolean;
   error: string;
   stale: boolean;
+  onReload?: (() => void) | undefined;
   onSave: (name: string, notes: string | null) => void;
   onClose: () => void;
 }) {
@@ -90,8 +93,8 @@ export function PlanDetailsDialog({
                 />
               </label>
               <p className="field-help">
-                Date ranges stay fixed once a schedule is created. Generate a
-                new draft if you need different dates.
+                Date ranges stay fixed once a schedule is created. Build a new
+                draft if you need different dates.
               </p>
             </div>
           </form>
@@ -117,9 +120,32 @@ export function PlanDetailsDialog({
           )}
         </dl>
         {error && (
-          <p className="notice notice-error">
-            {error} {stale && staleHint}
-          </p>
+          <div className="notice notice-error stack">
+            <p>
+              {error} {stale && staleHint}
+            </p>
+            {stale && (
+              <div className="cluster">
+                {notes.trim() && (
+                  <CopyButton
+                    text={notes}
+                    label="Copy notes"
+                    copied="Notes copied"
+                  />
+                )}
+                {onReload && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy}
+                    onClick={onReload}
+                  >
+                    Reload latest
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         )}
         <div className="dialog-actions">
           <button

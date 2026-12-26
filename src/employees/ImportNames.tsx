@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { useCommandQuery } from "../hooks/useCommandQuery";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
+import { useWriteGuard } from "../hooks/useWindowDraft";
 import { desktopInvoke, readCommandResult } from "../lib/ipc";
 import { errorText } from "../lib/recordFeedback";
 import { announce, useAnnouncement } from "../lib/announce";
@@ -30,7 +31,13 @@ function controlBefore(row: HTMLElement | null): HTMLElement | null {
 }
 
 /** Sheet names a schedule import remembered for this employee. */
-export function ImportNames({ employeeId }: { employeeId: string }) {
+export function ImportNames({
+  employeeId,
+  readOnly = false,
+}: {
+  employeeId: string;
+  readOnly?: boolean;
+}) {
   const names = useCommandQuery(employeeId, () =>
     desktopInvoke<NameLink[]>("list_import_names", {
       request: { employee_id: employeeId },
@@ -39,8 +46,10 @@ export function ImportNames({ employeeId }: { employeeId: string }) {
   // Forgotten names leave the list here. A second read could fail and leave
   // a name on screen after it was forgotten.
   const [forgotten, setForgotten] = useState<readonly string[]>([]);
+  const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  useWriteGuard(busy, "a saved import name", !!error);
   useAnnouncement(error, "assertive");
   const chips = useRef<HTMLDivElement>(null);
   const focusAfterRender = useFocusAfterRender();
@@ -49,12 +58,17 @@ export function ImportNames({ employeeId }: { employeeId: string }) {
     setError("");
     try {
       readCommandResult(
-        await desktopInvoke<null>("remove_import_name", {
-          request: { label_key: link.label_key },
-        }),
+        await desktopInvoke<null>(
+          "remove_import_name",
+          { request: { label_key: link.label_key } },
+          () => ({ findings: true }),
+        ),
       );
       setForgotten((current) => [...current, link.label_key]);
-      announce(`Schedule imports will no longer match "${link.label}".`);
+      setConfirmKey(null);
+      announce(
+        `Removed the saved match for "${link.label}". A name that matches exactly one active employee can still connect automatically.`,
+      );
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -71,7 +85,7 @@ export function ImportNames({ employeeId }: { employeeId: string }) {
     }
   }
   if (names.error)
-    return (
+    return readOnly ? null : (
       <LoadError
         message={`Names remembered from schedule imports could not be loaded. ${names.error}`}
         onRetry={names.reload}
@@ -90,19 +104,47 @@ export function ImportNames({ employeeId }: { employeeId: string }) {
         {list.map((link, index) => (
           <span className="import-alias-chip" key={link.label_key}>
             <span>{link.label}</span>
-            <button
-              type="button"
-              className="import-alias-remove"
-              disabled={busy}
-              aria-label={`Forget ${link.label}`}
-              title={`Forget "${link.label}"`}
-              onClick={() => void forget(link, index)}
-            >
-              ×
-            </button>
+            {!readOnly &&
+              (confirmKey === link.label_key ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn-link import-alias-confirm"
+                    disabled={busy}
+                    onClick={() => void forget(link, index)}
+                  >
+                    Forget
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-link"
+                    disabled={busy}
+                    onClick={() => setConfirmKey(null)}
+                  >
+                    Keep
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="import-alias-remove"
+                  disabled={busy}
+                  aria-label={`Forget ${link.label}`}
+                  title={`Forget "${link.label}" (takes effect right away)`}
+                  onClick={() => setConfirmKey(link.label_key)}
+                >
+                  ×
+                </button>
+              ))}
           </span>
         ))}
       </div>
+      {!readOnly && confirmKey && (
+        <span className="fine-print">
+          Forgetting removes this match immediately, even if you cancel name
+          edits.
+        </span>
+      )}
       {error && <span className="import-alias-error">{error}</span>}
     </div>
   );

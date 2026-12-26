@@ -1,16 +1,21 @@
 import { weekdayLabels } from "../lib/calendar";
 import { formatHours } from "../lib/duration";
 import { dayTitle } from "../lib/handoffWeeks";
-import { inclusiveEnd, moveDate } from "../lib/localDate";
+import { displayFriendlyDate, inclusiveEnd, moveDate } from "../lib/localDate";
 import type { Schedule } from "../lib/schedules";
 import {
   ruledRests,
   workRuns,
   type SchedulingPolicy,
 } from "../lib/schedulingPolicy";
-import { plural } from "../lib/text";
+import { peopleCount, plural } from "../lib/text";
 import type { Finding, ValidationResult } from "../lib/validation";
-import { periodLabel, periodOf } from "../year/yearPlan";
+import {
+  periodLabelWithYear,
+  periodOf,
+  publishWords,
+  type Reminder,
+} from "../year/yearPlan";
 import { hoursWords } from "./ruleDrafts";
 import type { Person, Roster, WorkedShift } from "./useCurrentRoster";
 
@@ -21,15 +26,11 @@ export interface Rest {
   readonly minutes: number;
 }
 
-/** Every rest the rule applies to in the current schedule or at its edges,
- * shortest first. */
-export function allRests(
-  people: readonly Person[],
-  everyShift: boolean,
-): Rest[] {
-  return people
+/** Both rest rules in the current schedule and at its edges, shortest first. */
+export function allRests(people: readonly Person[]) {
+  const every: Rest[] = people
     .flatMap((person) =>
-      ruledRests(person.shifts, everyShift).map((rest) => ({
+      ruledRests(person.shifts).map((rest) => ({
         person,
         ...rest,
       })),
@@ -45,6 +46,10 @@ export function allRests(
         ) ||
         a.person.name.localeCompare(b.person.name),
     );
+  // Manual shifts are already excluded. A marked shift wins equal end
+  // times under either rule, so the same gaps apply in the same order.
+  const marked = every.filter(({ prior }) => prior.shift_recovery_snapshot);
+  return { every, marked };
 }
 
 function place(shift: WorkedShift) {
@@ -98,11 +103,19 @@ export interface PeriodProblem {
   readonly text: string;
 }
 
-export interface PeriodCheck {
+interface PeriodSummary {
   readonly problems: readonly PeriodProblem[];
+  /** People in the headline, in the same order as the details. */
+  readonly people: ReadonlySet<string>;
+}
+
+export interface PeriodCheck {
+  readonly week: PeriodSummary;
+  readonly two_week: PeriodSummary;
+  readonly weeklyLimitCount: number;
   /** Someone has two-week hours, but no pay period start is set. */
   readonly startMissing: boolean;
-  /** False when the check could not count every person or period. */
+  /** False when the check could not count every person or configured period. */
   readonly complete: boolean;
 }
 
@@ -135,7 +148,7 @@ function problem(finding: Finding): PeriodProblem | null {
   const when =
     period === "week"
       ? `the week from ${dayTitle(period_start)}`
-      : `${dayTitle(period_start)} – ${dayTitle(inclusiveEnd(period_end_exclusive) ?? period_end_exclusive)}`;
+      : `the two weeks ${dayTitle(period_start)} – ${dayTitle(inclusiveEnd(period_end_exclusive) ?? period_end_exclusive)}`;
   const limit =
     kind === "overtime"
       ? amount(threshold, metric)
@@ -155,43 +168,78 @@ function problem(finding: Finding): PeriodProblem | null {
 
 /** What a check of the schedule says about weeks and pay periods. */
 export function periodCheck(result: ValidationResult): PeriodCheck {
-  const problems: PeriodProblem[] = [];
+  const week: PeriodProblem[] = [];
+  const twoWeek: PeriodProblem[] = [];
+  const weeklyLimits = new Set<string>();
   let startMissing = false;
   let missing = false;
   for (const finding of result.findings) {
     startMissing ||= finding.code === "two_week_anchor_missing";
-    missing ||=
-      finding.code === "hard_rule_data_incomplete" ||
-      finding.code === "incomplete_schedule_slots";
+    if (finding.code === "hard_rule_data_incomplete") {
+      // A missing two-week maximum anchor also produces a hard finding.
+      // It does not prevent the weekly check from running.
+      const facts = finding.context.missing_or_invalid_facts;
+      missing ||=
+        !Array.isArray(facts) ||
+        facts.length !== 1 ||
+        facts[0] !== "two_week_maximum_anchor";
+    }
+    missing ||= finding.code === "incomplete_schedule_slots";
     const found = problem(finding);
-    if (found) problems.push(found);
+    if (!found) continue;
+    if (found.period === "two_week") twoWeek.push(found);
+    else {
+      week.push(found);
+      if (found.kind !== "overtime") weeklyLimits.add(found.person);
+    }
   }
-  return {
-    problems: problems.sort(
+  // The summary and the preview share this check across unrelated rule edits.
+  // Weekly limits appear in the list but only overtime goes in its headline.
+  function summarize(problems: PeriodProblem[]): PeriodSummary {
+    problems.sort(
       (a, b) =>
         kindOrder[a.kind] - kindOrder[b.kind] || a.start.localeCompare(b.start),
-    ),
+    );
+    const people = new Set<string>();
+    for (const { person, period, kind } of problems)
+      if (period === "two_week" || kind === "overtime") people.add(person);
+    return { problems, people };
+  }
+  return {
+    week: summarize(week),
+    two_week: summarize(twoWeek),
+    weeklyLimitCount: weeklyLimits.size,
     startMissing,
     complete: result.complete && !result.truncated && !missing,
   };
 }
 
-/** The schedule to publish next: one already made, or the one after them all. */
-export function nextToPublish(schedules: readonly Schedule[], today: string) {
-  const made = schedules.filter((schedule) => !schedule.archived_at);
-  const next = made
-    .filter((s) => !s.published_on && s.start_date > today)
-    .sort((a, b) => a.start_date.localeCompare(b.start_date))[0];
-  if (next)
-    return { start: next.start_date, name: periodLabel(periodOf(next)) };
-  const last = made.reduce(
-    (end, s) => (s.end_date > end ? s.end_date : end),
-    "",
-  );
-  const start = last && moveDate(last, 1);
-  return start && start > today
-    ? { start, name: `the schedule from ${dayTitle(start)}` }
+/** The next unpublished schedule in start order, or the day after the last plan. */
+export function publicationPreview(
+  listed: readonly Schedule[],
+  today: string,
+  lead: number | null,
+) {
+  const reminder: Reminder =
+    lead === null ? { kind: "off" } : { kind: "on", lead };
+  const due = listed.find((s) => !s.published_on);
+  const start =
+    due?.start_date ??
+    (listed.length
+      ? moveDate(
+          listed.reduce((end, s) => (s.end_date > end ? s.end_date : end), ""),
+          1,
+        )
+      : null);
+  const next = start
+    ? {
+        name: due
+          ? periodLabelWithYear(periodOf(due))
+          : `the schedule from ${displayFriendlyDate(start)}`,
+        ...publishWords(start, reminder, today),
+      }
     : null;
+  return { listed, next, reminder };
 }
 
 // ---------- What to say about it ----------
@@ -206,94 +254,86 @@ export function nameList(names: readonly string[], most = 5) {
   return `${names.slice(0, most).join(", ")} and ${names.length - most} more`;
 }
 
-export const peopleCount = (count: number) => plural(count, "person", "people");
-
-export const unique = <T>(values: Iterable<T>) => [...new Set(values)];
-
 type Names = Pick<Roster, "shortName">;
 
 /** "3 people have", with who they are to close the sentence. */
-function who(ids: readonly string[], one: string, many: string, by: Names) {
-  const found = unique(ids);
+function who(ids: ReadonlySet<string>, one: string, many: string, by: Names) {
   return {
-    subject: `${peopleCount(found.length)} ${found.length === 1 ? one : many}`,
-    names: nameList(found.map(by.shortName)),
+    subject: `${peopleCount(ids.size)} ${ids.size === 1 ? one : many}`,
+    names: nameList(Array.from(ids, by.shortName)),
   };
 }
 
-export const tooShort = (rests: readonly Rest[], limit: number) =>
-  rests.filter(({ minutes }) => minutes < limit);
-export const tooLong = (runs: readonly Run[], limit: number) =>
-  runs.filter(({ days }) => days > limit);
+/** allRests sorts shortest first and allRuns longest first. Find the first
+ * entry that meets the rule without filtering the list for each chart bar. */
+function countLeading<T>(rows: readonly T[], fails: (row: T) => boolean) {
+  let low = 0;
+  let high = rows.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (fails(rows[mid]!)) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+export const shortRestCount = (rests: readonly Rest[], limit: number) =>
+  countLeading(rests, ({ minutes }) => minutes < limit);
+export const longRunCount = (runs: readonly Run[], limit: number) =>
+  countLeading(runs, ({ days }) => days > limit);
+
+function peopleIn(rows: readonly (Rest | Run)[], count: number) {
+  const ids = new Set<string>();
+  for (let i = 0; i < count; i++) ids.add(rows[i]!.person.id);
+  return ids;
+}
 
 /** "At 12 hours, 3 people have 5 short rests: Femi, Isaac and Ben." */
 export function restLine(rests: readonly Rest[], limit: number, by: Names) {
-  const short = tooShort(rests, limit);
+  const short = shortRestCount(rests, limit);
   const at = `At ${hoursWords(limit)}`;
-  if (!short.length) return `${at}, nobody has a short rest.`;
-  const { subject, names } = who(
-    short.map(({ person }) => person.id),
-    "has",
-    "have",
-    by,
-  );
-  return `${at}, ${subject} ${plural(short.length, "short rest")}: ${names}.`;
+  if (!short) return `${at}, nobody has a short rest.`;
+  const { subject, names } = who(peopleIn(rests, short), "has", "have", by);
+  return `${at}, ${subject} ${plural(short, "short rest")}: ${names}.`;
 }
 
 export function runLine(runs: readonly Run[], limit: number, by: Names) {
-  const long = tooLong(runs, limit);
+  const long = longRunCount(runs, limit);
   const at = `At ${plural(limit, "day")}`;
-  if (!long.length) return `${at}, nobody works longer in a row.`;
-  const { subject, names } = who(
-    long.map(({ person }) => person.id),
-    "works",
-    "work",
-    by,
-  );
+  if (!long) return `${at}, nobody works longer in a row.`;
+  const { subject, names } = who(peopleIn(runs, long), "works", "work", by);
   return `${at}, ${subject} longer in a row: ${names}.`;
 }
 
 export function weekLine(
-  { problems }: PeriodCheck,
+  { week, weeklyLimitCount, complete }: PeriodCheck,
   { workweekStart, weeklyOvertimeThresholdMinutes }: SchedulingPolicy,
   by: Names,
 ) {
-  const week = problems.filter(({ period }) => period === "week");
-  const overtime = week.filter(({ kind }) => kind === "overtime");
-  const own = unique(
-    week.filter(({ kind }) => kind !== "overtime").map(({ person }) => person),
-  );
-  const { subject, names } = who(
-    overtime.map(({ person }) => person),
-    "goes",
-    "go",
-    by,
-  );
+  if (!complete) return "The weekly hours check is incomplete.";
+  const overtime = week.people;
+  const { subject, names } = who(overtime, "goes", "go", by);
   const over = `over ${hoursWords(weeklyOvertimeThresholdMinutes)}`;
-  const line = `With weeks from ${weekdayLabels[workweekStart]}, ${overtime.length ? `${subject} ${over}: ${names}` : `nobody goes ${over}`}.`;
-  return own.length
-    ? `${line} ${peopleCount(own.length)} ${own.length === 1 ? "is" : "are"} over or under their own weekly hours.`
+  const line = `With weeks from ${weekdayLabels[workweekStart]}, ${overtime.size ? `${subject} ${over}: ${names}` : `nobody goes ${over}`}.`;
+  return weeklyLimitCount
+    ? `${line} ${peopleCount(weeklyLimitCount)} ${weeklyLimitCount === 1 ? "is" : "are"} over or under their own weekly hours.`
     : line;
 }
 
 export function payPeriodLine(
-  { problems, startMissing }: PeriodCheck,
+  { two_week, startMissing, complete }: PeriodCheck,
   { twoWeekAnchorDate }: SchedulingPolicy,
   by: Names,
 ) {
-  if (!twoWeekAnchorDate)
-    return startMissing
+  if (startMissing || !twoWeekAnchorDate)
+    return startMissing || !complete
       ? "Two-week hours are not checked until you enter a date."
       : "Nobody in this schedule has two-week hours.";
-  const from = `Counted from ${dayTitle(twoWeekAnchorDate)}`;
-  const found = problems.filter(({ period }) => period === "two_week");
-  if (!found.length)
+  if (!complete) return "The two-week hours check is incomplete.";
+  const from = `Counted from ${displayFriendlyDate(twoWeekAnchorDate)}`;
+  const found = two_week.people;
+  if (!found.size)
     return `${from}, nobody is over or under their two-week hours.`;
-  const { subject, names } = who(
-    found.map(({ person }) => person),
-    "is",
-    "are",
-    by,
-  );
+  const { subject, names } = who(found, "is", "are", by);
   return `${from}, ${subject} over or under their two-week hours: ${names}.`;
 }

@@ -1,5 +1,7 @@
-import { useState } from "react";
+import { groupBy } from "../lib/grouping";
+import { useMemo, useRef, useState } from "react";
 import { useAsyncQuery } from "../hooks/useCommandQuery";
+import { useWriteGuard } from "../hooks/useWindowDraft";
 import { sundayFirst } from "../lib/calendar";
 import {
   readCommandResult,
@@ -9,11 +11,11 @@ import {
 import {
   archiveCoverageItem,
   createCoverageItem,
+  listActiveCoverageItems,
   listCoverageItems,
   updateCoverageItem,
   type CoverageItem,
   type CoverageTemplate,
-  type Position,
 } from "../lib/positionsCoverage";
 import { isActive } from "../lib/records";
 import { errorText } from "../lib/recordFeedback";
@@ -21,8 +23,8 @@ import {
   cellKey,
   cellOf,
   fingerprint,
-  saveSteps,
   savedLines,
+  type CellEdit,
   type DayPlan,
   type Edits,
   type NeedLine,
@@ -54,6 +56,37 @@ async function readDay(template: CoverageTemplate): Promise<DayPlan> {
   }
 }
 
+async function readWeek(
+  defaults: readonly (CoverageTemplate | null)[],
+): Promise<WeekPlans> {
+  let days: (DayPlan | null)[];
+  try {
+    const ids = defaults.flatMap((plan) => (plan ? [plan.id] : []));
+    const items = readCommandResult(await listActiveCoverageItems(ids));
+    const byPlan = groupBy(items, (item) => item.coverage_template_id);
+    days = defaults.map((template) =>
+      template
+        ? {
+            template,
+            items: byPlan.get(template.id) ?? [],
+            error: "",
+          }
+        : null,
+    );
+  } catch {
+    // Isolate a broken plan so the other days remain visible and only
+    // the affected weekdays appear in the reload message.
+    days = await Promise.all(
+      defaults.map((template) =>
+        template ? readDay(template) : Promise.resolve(null),
+      ),
+    );
+  }
+  return Object.fromEntries(
+    sundayFirst.map((day, i) => [day, days[i] ?? null]),
+  ) as WeekPlans;
+}
+
 function send(step: SaveStep): Promise<CommandResult<CoverageItem>> {
   switch (step.kind) {
     case "create":
@@ -80,9 +113,11 @@ async function runStep(step: SaveStep): Promise<CoverageItem> {
  */
 export function useWeeklyNeeds({
   templates,
+  planLabels,
   version,
 }: {
   templates: readonly CoverageTemplate[] | null;
+  planLabels: ReadonlyMap<string, string>;
   /** Goes up with every refresh of the page's records. */
   version: number;
 }) {
@@ -96,16 +131,7 @@ export function useWeeklyNeeds({
     templates
       ? JSON.stringify([version, defaults.map((t) => t?.id ?? null)])
       : null,
-    async () => {
-      const days = await Promise.all(
-        defaults.map((template) =>
-          template ? readDay(template) : Promise.resolve(null),
-        ),
-      );
-      return Object.fromEntries(
-        sundayFirst.map((day, i) => [day, days[i] ?? null]),
-      ) as WeekPlans;
-    },
+    () => readWeek(defaults),
   );
   // Saved rows count at once. The read that follows a save replaces them.
   const [written, setWritten] = useState<{
@@ -116,26 +142,41 @@ export function useWeeklyNeeds({
     written && written.over === query.data ? written.week : query.data;
   const [edits, setEdits] = useState<Edits>(noEdits);
   const [saving, setSaving] = useState(false);
+  const [lastFailed, setLastFailed] = useState(false);
+  const inFlightRef = useRef(false);
+  useWriteGuard(saving, "weekly needs", lastFailed);
 
-  const saved: ReadonlyMap<string, readonly NeedLine[]> = week
-    ? savedLines(week)
-    : new Map<string, readonly NeedLine[]>();
-  const savedAt = (key: string) => saved.get(key) ?? noLines;
-  // A cell that couldn't be read keeps its change, which can't be compared.
-  const changed: Edits = new Map(
-    [...edits].filter(
-      ([key, edit]) => fingerprint(edit.lines) !== fingerprint(savedAt(key)),
-    ),
+  const saved = useMemo(
+    () => (week ? savedLines(week) : new Map<string, readonly NeedLine[]>()),
+    [week],
   );
-  /** Cells that someone else saved after they were changed here. */
-  const overtaken = [...changed]
-    .filter(([key, edit]) => {
+  function unread(key: string) {
+    const plan = week?.[cellOf(key).day];
+    return !plan || !!plan.error;
+  }
+  const savedAt = (key: string) => saved.get(key) ?? noLines;
+  const { changed, overtaken, current } = useMemo(() => {
+    const changed = new Map<string, CellEdit>();
+    const overtaken: string[] = [];
+    const current = new Map(saved);
+    for (const [key, edit] of edits) {
       const plan = week?.[cellOf(key).day];
-      return plan && !plan.error && edit.base !== fingerprint(savedAt(key));
-    })
-    .map(([key]) => key);
-  const current = new Map(saved);
-  for (const [key, edit] of changed) current.set(key, edit.lines);
+      // A failed read has no rows. It cannot confirm a pending deletion.
+      if (plan && !plan.error) {
+        const base = fingerprint(saved.get(key) ?? noLines);
+        if (fingerprint(edit.lines) === base) continue;
+        if (edit.base !== base) overtaken.push(key);
+      }
+      changed.set(key, edit);
+      current.set(key, edit.lines);
+    }
+    return { changed, overtaken, current };
+  }, [edits, saved, week]);
+
+  // A save in Coverage plans can satisfy an edit made here. Retire it
+  // once confirmed so another change to that plan can't bring it back.
+  if (!saving && query.currentData && changed.size < edits.size)
+    setEdits(changed);
 
   function edit(cells: ReadonlyMap<string, readonly NeedLine[]>) {
     if (saving) return;
@@ -143,59 +184,80 @@ export function useWeeklyNeeds({
       const next = new Map(previous);
       for (const [key, lines] of cells) {
         const base = fingerprint(savedAt(key));
-        if (fingerprint(lines) === base) next.delete(key);
+        if (!unread(key) && fingerprint(lines) === base) next.delete(key);
         else next.set(key, { lines, base });
       }
       return next;
     });
   }
 
-  /** Saves cell by cell. A cell that fails stays changed. */
-  async function save(
-    positions: ReadonlyMap<string, Position>,
-  ): Promise<SaveOutcome> {
-    if (!week || !query.data) return { saved: 0, failures: [] };
-    const steps = saveSteps(week, changed, positions);
+  const ready =
+    query.currentData !== null &&
+    sundayFirst.every((day) => !query.currentData?.[day]?.error) &&
+    ![...changed.keys()].some(unread);
+
+  /** Save the reviewed steps cell by cell. A failed cell stays changed. */
+  async function save(steps: readonly SaveStep[]): Promise<SaveOutcome> {
+    if (inFlightRef.current || !ready || saving || !week || !query.data)
+      return { saved: 0, failures: [] };
+    inFlightRef.current = true;
+    setLastFailed(false);
     setSaving(true);
     const failures = new Map<string, string>();
-    const rows = new Map<Weekday, CoverageItem[]>();
-    for (const step of steps) {
-      if (failures.has(step.key)) continue;
-      const { day } = cellOf(step.key);
-      try {
-        const row = await runStep(step);
-        const others = (rows.get(day) ?? week[day]?.items ?? []).filter(
-          (item) => item.id !== row.id,
-        );
-        rows.set(day, isActive(row) ? [...others, row] : others);
-      } catch (error) {
-        failures.set(step.key, errorText(error));
+    const rows = new Map<Weekday, Map<string, CoverageItem>>();
+    try {
+      for (const step of steps) {
+        if (failures.has(step.key)) continue;
+        const { day } = cellOf(step.key);
+        try {
+          const row = await runStep(step);
+          let items = rows.get(day);
+          if (!items) {
+            items = new Map(week[day]?.items.map((item) => [item.id, item]));
+            rows.set(day, items);
+          }
+          if (isActive(row)) items.set(row.id, row);
+          else items.delete(row.id);
+        } catch (error) {
+          failures.set(step.key, errorText(error));
+        }
       }
+      const next: Record<Weekday, DayPlan | null> = { ...week };
+      for (const [day, items] of rows) {
+        const plan = week[day];
+        if (plan) next[day] = { ...plan, items: [...items.values()] };
+      }
+      setWritten({ over: query.data, week: next });
+      if (!failures.size) setEdits(noEdits);
+      else {
+        // Part of a failed cell may be saved. That part is its new start, so
+        // the cell doesn't look like someone else changed it.
+        const now = savedLines(next);
+        setEdits(
+          (previous) =>
+            new Map(
+              [...previous].flatMap(([key, { lines }]) =>
+                failures.has(key)
+                  ? [
+                      [
+                        key,
+                        { lines, base: fingerprint(now.get(key) ?? noLines) },
+                      ],
+                    ]
+                  : [],
+              ),
+            ),
+        );
+      }
+      setLastFailed(failures.size > 0);
+      return {
+        saved: changed.size - failures.size,
+        failures: [...failures].map(([key, message]) => ({ key, message })),
+      };
+    } finally {
+      inFlightRef.current = false;
+      setSaving(false);
     }
-    const next: Record<Weekday, DayPlan | null> = { ...week };
-    for (const [day, items] of rows) {
-      const plan = week[day];
-      if (plan) next[day] = { ...plan, items };
-    }
-    setWritten({ over: query.data, week: next });
-    // Part of a failed cell may be saved. That part is its new start, so the
-    // cell doesn't look like someone else changed it.
-    const now = savedLines(next);
-    setEdits(
-      (previous) =>
-        new Map(
-          [...previous].flatMap(([key, { lines }]) =>
-            failures.has(key)
-              ? [[key, { lines, base: fingerprint(now.get(key) ?? noLines) }]]
-              : [],
-          ),
-        ),
-    );
-    setSaving(false);
-    return {
-      saved: changed.size - failures.size,
-      failures: [...failures].map(([key, message]) => ({ key, message })),
-    };
   }
 
   return {
@@ -206,16 +268,14 @@ export function useWeeklyNeeds({
     overtaken,
     saving,
     /** Every day has been read since the last refresh, so a save is safe. */
-    ready:
-      query.currentData !== null &&
-      sundayFirst.every((day) => !query.currentData?.[day]?.error),
+    ready,
     error: query.error,
     reload: query.reload,
     /** A new name arrives after the read that its save started, so it comes
      * from the list of plans and not from that read. */
     planName: (day: Weekday) => {
       const plan = week?.[day]?.template;
-      return (templates?.find((t) => t.id === plan?.id) ?? plan)?.name ?? "";
+      return plan ? (planLabels.get(plan.id) ?? plan.name) : "";
     },
     linesAt: (day: Weekday, positionId: string) =>
       current.get(cellKey({ day, positionId })) ?? noLines,

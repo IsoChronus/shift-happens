@@ -1,6 +1,6 @@
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router";
-import { CheckIcon } from "../components/icons";
+import { CheckIcon, CloseIcon } from "../components/icons";
 import { NotesInput } from "../components/RecordFields";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { LoadError } from "../RecordControls";
@@ -9,21 +9,27 @@ import {
   type AssignmentIndex,
   employeeLabel,
   positionLabel,
+  positionTitleWithSlot,
   positionWithSlot,
-  shiftClock,
+  shiftKind,
+  boardShiftClock,
 } from "../lib/board";
 import {
-  isTwoWeekMinimum,
+  minimumAfterRemoval,
   type RankedCandidate,
 } from "../lib/candidateRanking";
-import { formatHours, hoursText } from "../lib/duration";
-import { exclusionLabels, type GenerationWarning } from "../lib/generation";
+import { formatHours } from "../lib/duration";
+import { groupPayWarnings, sharedPayText } from "../lib/editorText";
+import { openReasons, type GenerationWarning } from "../lib/generation";
 import { dayAndTime, dayTitle } from "../lib/handoffWeeks";
-import type { Candidates, EditorAction } from "../lib/scheduleEditor";
+import type {
+  Candidates,
+  EditorAction,
+  SwapWarning,
+} from "../lib/scheduleEditor";
 import type { SchedulingPolicy } from "../lib/schedulingPolicy";
 import type { Assignment } from "../lib/schedules";
-import { capitalize, notesError } from "../lib/text";
-import { timeOfDayOf } from "../lib/timeOfDay";
+import { capitalize, normalizedNote, notesError } from "../lib/text";
 import { AssignNames } from "./AssignNames";
 import type { ShiftProblem } from "./causes";
 import {
@@ -32,6 +38,7 @@ import {
   DeferredAnalysis,
   Minimum,
 } from "./CandidateAnalysis";
+import { shiftPlace } from "./editSentence";
 import { SwapPicker } from "./SwapPicker";
 import type { TwoPersonMove, TwoPersonMoves } from "./useTwoPersonMoves";
 
@@ -58,49 +65,6 @@ function Part({
       {isOpen && <div className="as-part-body">{children}</div>}
     </details>
   );
-}
-
-/** What the last automatic run counted against everyone for this open shift. */
-function openReasons(
-  row: Assignment,
-  warnings: readonly GenerationWarning[] | undefined,
-) {
-  if (!row.open_shift || row.assignment_source !== "generated") return [];
-  const match = warnings?.find(
-    ({ code, context: { slot } }) =>
-      code === "open_shift_no_qualifying_candidate" &&
-      slot?.schedule_date === row.schedule_date &&
-      slot.coverage_item_id === row.coverage_item_id &&
-      slot.slot_index === row.coverage_slot_index_snapshot,
-  );
-  const counts = match?.context.facts?.exclusion_counts;
-  if (!counts || typeof counts !== "object" || Array.isArray(counts)) return [];
-  return Object.entries(counts)
-    .flatMap(([code, count]) =>
-      typeof count === "number" && count > 0
-        ? {
-            code,
-            label: exclusionLabels[code] ?? code.replaceAll("_", " "),
-            count,
-          }
-        : [],
-    )
-    .sort((a, b) => b.count - a.count);
-}
-
-/** "Without it they have 24 h, 8 h under their minimum." */
-function withoutIt(minimum: Candidates["open"]["source_minimum"]) {
-  if (
-    !minimum?.complete ||
-    minimum.required === null ||
-    minimum.shortfall_after <= minimum.shortfall_before
-  )
-    return null;
-  const amount = (n: number) =>
-    minimum.metric === "paid_minutes"
-      ? formatHours(n)
-      : `${n} ${n === 1 ? "shift" : "shifts"}`;
-  return `Without it they have ${amount(minimum.after)}${isTwoWeekMinimum(minimum) ? " in two weeks" : ""}, ${amount(minimum.shortfall_after)} under their minimum.`;
 }
 
 function Facts({ row, isAdded }: { row: Assignment; isAdded: boolean }) {
@@ -175,6 +139,7 @@ function Facts({ row, isAdded }: { row: Assignment; isAdded: boolean }) {
  */
 export function AssignmentSheet({
   row,
+  staffingRevision,
   isSwapping,
   onSwapping,
   problems,
@@ -187,6 +152,8 @@ export function AssignmentSheet({
   candidateRead,
   candidateLoading,
   candidateError,
+  candidateOutdated,
+  retryCandidates,
   ranked,
   moves,
   pick,
@@ -206,6 +173,9 @@ export function AssignmentSheet({
   onNotesBlur,
   resultBar,
   noteFailed,
+  notesOutdated,
+  reloadOffered,
+  conflict,
   onEdit,
   onRemove,
   onReload,
@@ -219,6 +189,7 @@ export function AssignmentSheet({
   stepNoun = "shift",
 }: {
   row: Assignment;
+  staffingRevision: number;
   /** Lists the shifts to trade places with, not the names. */
   isSwapping: boolean;
   onSwapping: (isSwapping: boolean) => void;
@@ -233,6 +204,8 @@ export function AssignmentSheet({
   candidateRead: Candidates | null;
   candidateLoading: boolean;
   candidateError: string;
+  candidateOutdated: boolean;
+  retryCandidates: () => void;
   /** Everyone but whoever has it, best choice first. Null until the check is
    * back. */
   ranked: readonly RankedCandidate[] | null;
@@ -249,7 +222,7 @@ export function AssignmentSheet({
   onAssign: (person: RankedCandidate, openNext: boolean) => void;
   onApplyDomino: (chain: TwoPersonMove) => void;
   /** With the codes of the warnings that were on screen. */
-  onSwap: (target: Assignment, shown: readonly string[]) => void;
+  onSwap: (target: Assignment, shown: readonly SwapWarning[]) => void;
   onPreviewSwap?: ((target: Assignment | null) => void) | undefined;
   onCallOff?: (() => void) | undefined;
   /** Opens the next open shift of the schedule, when there is one. */
@@ -267,6 +240,10 @@ export function AssignmentSheet({
   resultBar: ReactNode;
   /** The shift note could not be saved. */
   noteFailed: boolean;
+  notesOutdated: boolean;
+  reloadOffered: boolean;
+  /** A reload found a different saved note while this one was being edited. */
+  conflict: boolean;
   onEdit: (action: EditorAction) => void;
   /** Removes a shift added to the draft. Coverage slots stay. */
   onRemove: () => void;
@@ -314,22 +291,51 @@ export function AssignmentSheet({
   // While the same shift is checked again, its last list stays on screen.
   const firstCheck = candidateLoading && !candidateRead;
   useAnnouncement(showsNames && firstCheck ? CHECKING_CANDIDATES : null);
+  useAnnouncement(
+    conflict && !notesOutdated
+      ? savedNotes
+        ? "The saved note changed while you were editing."
+        : "The saved note was cleared while you were editing."
+      : null,
+    "assertive",
+  );
+  const candidateFailure = candidateError && (
+    <LoadError
+      message={candidateError}
+      disabled={disabled}
+      retryLabel={candidateOutdated ? "Reload schedule" : undefined}
+      onRetry={candidateOutdated ? onReload : retryCandidates}
+    />
+  );
 
   const notesDirty = notes !== savedNotes;
   const noteInvalid = Boolean(notesError(notes));
   const noteHint = !notesDirty
     ? undefined
-    : noteInvalid
-      ? "Shorten the shift note first"
-      : "Wait until the shift note is saved";
+    : notesOutdated
+      ? "Reload the schedule before saving this note"
+      : noteInvalid
+        ? "Correct the shift note first"
+        : conflict
+          ? "Choose which shift note to keep first"
+          : "Wait until the shift note is saved";
   // Buttons that only have to wait use aria-disabled, so a note that saves
   // by itself does not take keyboard focus from them.
   const waiting = disabled || candidateLoading;
   // Saving trims the note. Until focus leaves the box, keep the space or new
   // line that was just typed.
   const [typedNotes, setTypedNotes] = useState<string | null>(null);
+  function returnToNote(button: HTMLButtonElement) {
+    const box = button.closest(".as-notes");
+    setTypedNotes(null);
+    focusAfterRender(
+      () =>
+        box?.querySelector<HTMLTextAreaElement>("textarea:enabled") ??
+        document.getElementById("sheet-title"),
+    );
+  }
   const shownNotes =
-    typedNotes !== null && typedNotes.trim() === notes.trim()
+    typedNotes !== null && normalizedNote(typedNotes) === normalizedNote(notes)
       ? typedNotes
       : notes;
 
@@ -337,7 +343,10 @@ export function AssignmentSheet({
   const holder = holderId
     ? candidateRead?.candidates.find((c) => c.employee_id === holderId)
     : undefined;
-  const leftOpen = openReasons(row, generationWarnings);
+  const leftOpen = useMemo(
+    () => openReasons(row, generationWarnings),
+    [row, generationWarnings],
+  );
   const isAdded = row.coverage_item_id === null;
   const stepLabel =
     stepNoun === "open"
@@ -345,7 +354,9 @@ export function AssignmentSheet({
       : stepNoun === "issue"
         ? "flagged shift"
         : "shift";
-  const minimumLeft = withoutIt(candidateRead?.open.source_minimum ?? null);
+  const minimumLeft = minimumAfterRemoval(
+    candidateRead?.open.source_minimum ?? null,
+  );
 
   const actions = !isDone && (
     <div className="as-actions" role="group" aria-label="Change this shift">
@@ -404,7 +415,7 @@ export function AssignmentSheet({
       {canChange && isAdded && (
         <button
           type="button"
-          className="btn btn-sm"
+          className="btn btn-sm btn-danger"
           aria-disabled={disabled || notesDirty || undefined}
           title={noteHint}
           onClick={() => {
@@ -421,13 +432,13 @@ export function AssignmentSheet({
     <>
       <div className="as-head">
         <div>
-          <h2 id="sheet-title" tabIndex={-1}>
-            {positionWithSlot(row)} {timeOfDayOf(row)},{" "}
+          <h2 id="sheet-title" tabIndex={-1} title={positionTitleWithSlot(row)}>
+            {positionWithSlot(row)} {shiftKind(row)},{" "}
             {dayTitle(row.schedule_date)}
           </h2>
           <p>
-            {shiftClock(row)}, {hoursText(row.shift_paid_minutes_snapshot)} paid
-            hours
+            {boardShiftClock(row)},{" "}
+            {formatHours(row.shift_paid_minutes_snapshot)} paid
             {row.locked && <span className="tag">Locked</span>}
             {isAdded && <span className="tag">Added</span>}
           </p>
@@ -440,7 +451,7 @@ export function AssignmentSheet({
             title={backLabel ? undefined : "Close (Esc)"}
             onClick={onClose}
           >
-            {backLabel ?? "✕"}
+            {backLabel ?? <CloseIcon />}
           </button>
         )}
       </div>
@@ -455,12 +466,14 @@ export function AssignmentSheet({
             </b>
             <p>
               {second
-                ? `${employeeLabel(row)} has ${positionLabel(row)}${
-                    second.schedule_date === row.schedule_date
-                      ? ""
-                      : ` on ${dayTitle(row.schedule_date)}`
-                  } and ${employeeLabel(second)} has ${positionLabel(second)} on ${dayTitle(second.schedule_date)}.`
-                : `${employeeLabel(row)} works ${positionLabel(row)} on ${dayTitle(row.schedule_date)}.`}
+                ? `${employeeLabel(row)} has ${
+                    second.schedule_date === row.schedule_date &&
+                    second.coverage_start_offset_snapshot ===
+                      row.coverage_start_offset_snapshot
+                      ? positionLabel(row)
+                      : shiftPlace(row)
+                  } and ${employeeLabel(second)} has ${shiftPlace(second)}.`
+                : `${employeeLabel(row)} works ${shiftPlace(row)}.`}
             </p>
             <div className="cluster">
               {onNextOpen && (
@@ -499,6 +512,16 @@ export function AssignmentSheet({
               ? `, ${formatHours(holder.weekly_paid_minutes)} that week`
               : ""}
             .{minimumLeft && ` ${minimumLeft}`}
+            {groupPayWarnings(candidateRead?.open.warnings ?? []).map(
+              ({ finding, overtime }) => {
+                const detail = sharedPayText(
+                  finding,
+                  employeeLabel(row),
+                  overtime,
+                );
+                return detail && ` Without this shift, ${detail}.`;
+              },
+            )}
           </p>
         )}
         {problems.length > 0 && (
@@ -508,7 +531,7 @@ export function AssignmentSheet({
                 <span
                   className={`tag ${severity === "error" ? "tag-danger" : "tag-warn"}`}
                 >
-                  {severity === "error" ? "To fix" : "To check"}
+                  {severity === "error" ? "Blocker" : "Warning"}
                 </span>
                 <span>{text}</span>
               </li>
@@ -556,23 +579,26 @@ export function AssignmentSheet({
                 Back to names
               </button>
             </div>
-            <SwapPicker
-              row={row}
-              roster={roster}
-              policy={policy}
-              disabled={disabled}
-              onSwap={onSwap}
-              onPreviewSwap={onPreviewSwap}
-            />
+            {candidateFailure || (
+              <SwapPicker
+                row={row}
+                staffingRevision={staffingRevision}
+                roster={roster}
+                policy={policy}
+                candidates={candidateLoading ? null : candidateRead}
+                disabled={disabled}
+                onReload={onReload}
+                onSwap={onSwap}
+                onPreviewSwap={onPreviewSwap}
+              />
+            )}
           </section>
         )}
         {showsNames && (
           <>
             {!row.open_shift && <h3>Give it to someone else</h3>}
             {firstCheck && <p className="as-lead">{CHECKING_CANDIDATES}</p>}
-            {candidateError && (
-              <LoadError message={candidateError} onRetry={onReload} />
-            )}
+            {candidateFailure}
             {ranked &&
               (ranked.length ? (
                 <AssignNames
@@ -583,7 +609,6 @@ export function AssignmentSheet({
                   chain={chain}
                   isChosen={isChosen}
                   roster={roster}
-                  policy={policy}
                   waiting={waiting}
                   onReload={onReload}
                   onPick={onPick}
@@ -620,6 +645,7 @@ export function AssignmentSheet({
               <DeferredAnalysis
                 list={candidateRead}
                 candidate={pick.candidate}
+                disabled={disabled}
                 onReload={onReload}
               />
             )}
@@ -672,39 +698,98 @@ export function AssignmentSheet({
             <div className="as-notes-head">
               <h3>Shift notes</h3>
               <div className="cluster" style={{ gap: 6 }}>
-                {notesDirty && !noteInvalid && !row.locked && (
+                {notesDirty && notesOutdated && !reloadOffered && (
                   <button
                     type="button"
-                    className="btn btn-sm btn-primary"
-                    disabled={notesDisabled}
+                    className="btn btn-sm"
+                    disabled={disabled}
                     onClick={() => {
-                      setTypedNotes(null);
-                      onNotesBlur(null);
+                      onReload();
+                      focusAfterRender(() =>
+                        document.getElementById("sheet-title"),
+                      );
                     }}
                   >
-                    Save note
+                    Reload schedule
                   </button>
                 )}
+                {notesDirty &&
+                  !notesOutdated &&
+                  !conflict &&
+                  !noteInvalid &&
+                  !row.locked && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={notesDisabled}
+                      onClick={(event) => {
+                        returnToNote(event.currentTarget);
+                        onNotesBlur(null);
+                      }}
+                    >
+                      Save note
+                    </button>
+                  )}
                 <span
                   className={!notesDirty && savedNotes ? "is-saved" : undefined}
                   aria-live="polite"
                 >
-                  {row.locked
-                    ? notesDirty
-                      ? "Unlock to save"
-                      : "Locked"
-                    : noteInvalid
-                      ? "Too long to save"
-                      : notesDirty
-                        ? !busy && noteFailed
-                          ? "Not saved"
-                          : "Unsaved"
-                        : savedNotes
-                          ? "✓ Saved · Ctrl+Z to undo"
-                          : "Auto-saves"}
+                  {notesDirty && notesOutdated
+                    ? "Reload to save"
+                    : row.locked
+                      ? notesDirty
+                        ? "Unlock to save"
+                        : "Locked"
+                      : noteInvalid
+                        ? "Invalid note"
+                        : conflict
+                          ? "Auto-save paused"
+                          : notesDirty
+                            ? !busy && noteFailed
+                              ? "Not saved"
+                              : "Unsaved"
+                            : savedNotes
+                              ? "✓ Saved · Ctrl+Z to undo"
+                              : "Auto-saves"}
                 </span>
               </div>
             </div>
+            {conflict && !notesOutdated && (
+              <div className="notice notice-warn">
+                <p>
+                  {savedNotes
+                    ? "The saved note changed while you were editing."
+                    : "The saved note was cleared while you were editing."}
+                </p>
+                {savedNotes && <p className="literal-text">{savedNotes}</p>}
+                <div className="cluster">
+                  <button
+                    className="btn btn-sm"
+                    type="button"
+                    disabled={disabled}
+                    onClick={(event) => {
+                      returnToNote(event.currentTarget);
+                      onNotesChange(savedNotes);
+                    }}
+                  >
+                    {savedNotes ? "Use saved note" : "Discard my draft"}
+                  </button>
+                  {!row.locked && (
+                    <button
+                      className="btn btn-sm btn-primary"
+                      type="button"
+                      disabled={disabled || noteInvalid}
+                      onClick={(event) => {
+                        returnToNote(event.currentTarget);
+                        onEdit({ kind: "note", notes: notes || null });
+                      }}
+                    >
+                      {savedNotes ? "Replace saved note" : "Save my draft"}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
             <NotesInput
               label="Shift notes"
               rows={2}

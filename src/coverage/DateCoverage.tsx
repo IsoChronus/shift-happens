@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Link } from "react-router";
 import { DirtyBar } from "../components/DirtyBar";
 import { Confirmation, LoadError, RecordFeedback } from "../RecordControls";
@@ -6,9 +6,17 @@ import { useCommandQuery } from "../hooks/useCommandQuery";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { useLocalToday } from "../hooks/useLocalToday";
 import { useRecordMutation } from "../hooks/useRecordMutation";
+import { useWriteGuard } from "../hooks/useWindowDraft";
 import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
 import { desktopInvoke } from "../lib/ipc";
 import { formatHours } from "../lib/duration";
+import { positionLabel } from "../lib/board";
+import { groupBy } from "../lib/grouping";
+import { holidaysPath } from "../lib/holidays";
+import type { Position } from "../lib/positionsCoverage";
+import { numberSharedLabels, type ShiftTemplate } from "../lib/shiftTemplates";
+import { formatShiftWithClock } from "../lib/shiftTime";
+import { staffNameKey } from "../lib/staffLabels";
 import {
   displayFriendlyDate,
   moveDate,
@@ -16,9 +24,17 @@ import {
 } from "../lib/localDate";
 import { useGuardedDraft, type DraftSwitch } from "../hooks/useDraftSwitch";
 import { useAnnouncement } from "../lib/announce";
+import {
+  coveragePositions,
+  coverageShifts,
+  MAX_NEEDED,
+  type CoveragePosition,
+  type CoverageShift,
+} from "./weeklyNeeds";
 
 interface Day {
   date: string;
+  coverage_template_id: string;
   template: string;
   holiday: string | null;
   custom: boolean;
@@ -28,6 +44,11 @@ interface Day {
   changes: Record<string, number>;
   lines: {
     id: string;
+    created_at: string;
+    shift_position_id: string;
+    shift_template_id: string;
+    shift_revision: number;
+    display_label: string | null;
     position: string;
     shift: string;
     start_time: string;
@@ -39,15 +60,76 @@ interface Day {
   }[];
 }
 
-/** Typing the year 2027 passes through 0002, 0020 and 0202 on the way. */
-const isFinished = (date: string) => date >= "1000-01-01";
+/** Keep the date's own clocks, offsets and overrides. The source lists can
+ * still be refreshing, so an older name must not replace the date's label. */
+function displayDay(
+  day: Day,
+  positions: ReadonlyMap<string, CoveragePosition>,
+  shifts: ReadonlyMap<string, CoverageShift>,
+  planLabels: ReadonlyMap<string, string>,
+) {
+  const labels = new Map<string, string>();
+  const lines = day.lines.map((line) => {
+    const p = positions.get(line.shift_position_id);
+    const position = p && positionLabel(p) === line.position ? p : undefined;
+    const s = shifts.get(line.shift_template_id);
+    const shift = s?.revision === line.shift_revision ? s : undefined;
+    const label = formatShiftWithClock(
+      line.display_label ?? shift?.columnLabel ?? line.shift,
+      line.start_time,
+      line.end_time,
+    );
+    labels.set(line.id, label);
+    return {
+      ...line,
+      position: position?.columnLabel ?? line.position,
+      positionTitle: position?.optionLabel ?? line.position,
+      positionName: position?.columnTitle ?? line.position,
+      shiftTitle:
+        shift?.optionLabel ??
+        formatShiftWithClock(line.shift, line.start_time, line.end_time),
+    };
+  });
+  // Two item-specific overrides can hide otherwise distinct shift names.
+  const groups = groupBy(lines, (line) =>
+    JSON.stringify([
+      staffNameKey(line.position),
+      line.start_offset,
+      line.end_offset,
+    ]),
+  );
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const sameLabel = groupBy(group, (line) =>
+      staffNameKey(labels.get(line.id)!),
+    );
+    for (const matches of sameLabel.values()) {
+      if (matches.length < 2) continue;
+      for (const line of matches)
+        if (line.display_label && line.shiftTitle !== labels.get(line.id))
+          labels.set(line.id, `${line.display_label} · ${line.shiftTitle}`);
+    }
+    numberSharedLabels(group, labels);
+  }
+  return {
+    ...day,
+    template: planLabels.get(day.coverage_template_id) ?? day.template,
+    lines: lines.map((line) => ({ ...line, shift: labels.get(line.id)! })),
+  };
+}
 
 export function DateCoverage({
   initialDate,
+  positions,
+  shifts,
+  planLabels,
   edits,
   onSavingChange,
 }: {
   initialDate: string | null;
+  positions: readonly Position[] | null;
+  shifts: readonly ShiftTemplate[] | null;
+  planLabels: ReadonlyMap<string, string>;
   edits: DraftSwitch;
   onSavingChange: (saving: boolean) => void;
 }) {
@@ -55,6 +137,9 @@ export function DateCoverage({
   const [date, setDate] = useState(
     initialDate && parseLocalDate(initialDate).ok ? initialDate : today,
   );
+  const [saveEpoch, setSaveEpoch] = useState(0);
+  const [showAllExceptions, setShowAllExceptions] = useState(false);
+  const savingRef = useRef(false);
   // A typed date that hasn't been chosen yet. Every key makes a whole date, so
   // an unfinished year waits here, and with unsaved counts every typed date
   // does until it is entered. The question about the counts then comes once.
@@ -65,6 +150,11 @@ export function DateCoverage({
     desktopInvoke<Day>("get_date_coverage", { date }),
   );
   const mutation = useRecordMutation(onSavingChange);
+  useWriteGuard(
+    mutation.busy,
+    "the numbers for one date",
+    mutation.feedback?.failed,
+  );
   // A save or a reload after a refused save remounts the editor, so focus its
   // heading once the read ends.
   const heading = useRef<HTMLHeadingElement>(null);
@@ -78,7 +168,19 @@ export function DateCoverage({
   useOtherScreenChanges(() => {
     if (!edits.dirty) query.reload();
   });
-  const day = parsed.ok && !query.stale && !query.error ? query.data : null;
+  const positionsById = useMemo(
+    () => new Map(coveragePositions(positions ?? []).map((p) => [p.id, p])),
+    [positions],
+  );
+  const shiftsById = useMemo(
+    () => new Map(coverageShifts(shifts ?? []).map((s) => [s.id, s])),
+    [shifts],
+  );
+  const source = parsed.ok && !query.stale && !query.error ? query.data : null;
+  const day = useMemo(
+    () => source && displayDay(source, positionsById, shiftsById, planLabels),
+    [source, positionsById, shiftsById, planLabels],
+  );
   useAnnouncement(
     parsed.ok && !day && query.loading ? "Reading that day…" : null,
   );
@@ -92,31 +194,39 @@ export function DateCoverage({
   }
   function enterTyped() {
     if (typed === null) return;
-    if (isFinished(typed)) choose(typed);
+    if (parseLocalDate(typed).ok) choose(typed);
     else setTyped(null);
   }
   const previous = moveDate(date, -1),
     next = moveDate(date, 1);
-  function save(changes: Record<string, number>) {
-    if (!day) return;
+  async function save(changes: Record<string, number>) {
+    if (savingRef.current || !day || !query.currentData) return;
+    savingRef.current = true;
     setTyped(null);
-    void mutation.run(
-      () =>
-        desktopInvoke<null>("update_date_coverage", {
-          request: { date, version: day.version, changes },
-        }),
-      {
-        success: Object.keys(changes).length
-          ? "Coverage saved for " + displayFriendlyDate(date) + "."
-          : "Default restored for " + displayFriendlyDate(date) + ".",
-        onSuccess: () => {
-          refocus.current = true;
-          query.reload();
+    try {
+      await mutation.run(
+        () =>
+          desktopInvoke<null>("update_date_coverage", {
+            request: { date, version: day.version, changes },
+          }),
+        {
+          success: Object.keys(changes).length
+            ? "Coverage saved for " + displayFriendlyDate(date) + "."
+            : "Default restored for " + displayFriendlyDate(date) + ".",
+          onSuccess: () => {
+            // Reset DayEditor via saveEpoch so even a no_change save keeps
+            // useGuardedDraft and edits.dirty in sync.
+            setSaveEpoch((n) => n + 1);
+            refocus.current = true;
+            query.reload();
+          },
+          // The pressed Save button was disabled while the save ran.
+          onFailure: () => focusAfterRender(() => heading.current, true),
         },
-        // The pressed Save button was disabled while the save ran.
-        onFailure: () => focusAfterRender(() => heading.current, true),
-      },
-    );
+      );
+    } finally {
+      savingRef.current = false;
+    }
   }
   return (
     <div className="stack">
@@ -132,8 +242,8 @@ export function DateCoverage({
             onChange={(e) => {
               const { value } = e.target;
               if (
-                (value && !isFinished(value)) ||
-                (edits.dirty && typing.current)
+                typing.current &&
+                (edits.dirty || (value && value < "1000-01-01"))
               )
                 setTyped(value);
               else choose(value);
@@ -184,26 +294,6 @@ export function DateCoverage({
             ›
           </button>
         </div>
-        {!!query.data?.saved_dates.length &&
-          query.data.saved_dates.length > 8 && (
-            <label>
-              All exceptions ({query.data.saved_dates.length})
-              <select
-                value={query.data.saved_dates.includes(date) ? date : ""}
-                disabled={mutation.busy}
-                onChange={(e) => choose(e.target.value)}
-              >
-                <option disabled value="">
-                  Choose a date
-                </option>
-                {query.data.saved_dates.map((value) => (
-                  <option key={value} value={value}>
-                    {displayFriendlyDate(value)}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
       </div>
       {!!query.data?.saved_dates.length && (
         <div
@@ -212,9 +302,12 @@ export function DateCoverage({
           aria-label="Saved single-date exceptions"
         >
           <span className="fine-print" style={{ alignSelf: "center" }}>
-            Saved exceptions:
+            Saved exceptions ({query.data.saved_dates.length}):
           </span>
-          {query.data.saved_dates.slice(0, 8).map((value) => (
+          {(showAllExceptions
+            ? query.data.saved_dates
+            : query.data.saved_dates.slice(0, 8)
+          ).map((value) => (
             <button
               key={value}
               type="button"
@@ -226,6 +319,18 @@ export function DateCoverage({
               {displayFriendlyDate(value)}
             </button>
           ))}
+          {query.data.saved_dates.length > 8 && (
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              aria-expanded={showAllExceptions}
+              onClick={() => setShowAllExceptions((v) => !v)}
+            >
+              {showAllExceptions
+                ? "Show fewer"
+                : `+${query.data.saved_dates.length - 8} more`}
+            </button>
+          )}
         </div>
       )}
       <RecordFeedback
@@ -240,20 +345,20 @@ export function DateCoverage({
       {query.error && (
         <>
           <LoadError message={query.error} onRetry={query.reload} />
-          <Link to="/holidays">Review holidays</Link>
+          <Link to={holidaysPath(date)}>Review holidays</Link>
         </>
       )}
       {!parsed.ok ? (
         <p>Choose a date to see its coverage.</p>
       ) : day ? (
         <DayEditor
-          key={day.date + day.version}
+          key={`${day.date}|${day.version}|${saveEpoch}`}
           day={day}
           edits={edits}
-          busy={mutation.busy}
+          busy={mutation.busy || query.loading}
           refreshing={query.loading}
           headingRef={heading}
-          save={save}
+          save={(nextChanges) => void save(nextChanges)}
           clearFeedback={() => mutation.setFeedback(null)}
         />
       ) : (
@@ -264,6 +369,7 @@ export function DateCoverage({
 }
 
 const NO_SHIFTS = "Keep at least one required shift on this date.";
+const countDigits = /^\d{1,3}$/;
 
 function DayEditor({
   day,
@@ -274,7 +380,7 @@ function DayEditor({
   save,
   clearFeedback,
 }: {
-  day: Day;
+  day: ReturnType<typeof displayDay>;
   edits: DraftSwitch;
   busy: boolean;
   /** A same-date reload keeps this editor visible but inert. */
@@ -283,8 +389,11 @@ function DayEditor({
   save: (changes: Record<string, number>) => void;
   clearFeedback: () => void;
 }) {
-  const initial = day.lines.map((line) =>
-    String(day.changes[line.id] ?? line.base_count),
+  const dateLabel = displayFriendlyDate(day.date);
+  const { lines } = day;
+  const initial = useMemo(
+    () => lines.map((line) => String(day.changes[line.id] ?? line.base_count)),
+    [lines, day.changes],
   );
   const [values, setValues] = useGuardedDraft(initial, edits);
   const [confirm, setConfirm] = useState<"reset" | "outdated" | null>(null);
@@ -300,11 +409,18 @@ function DayEditor({
   let total = 0,
     minutes = 0;
   let valid = true;
-  const items = [];
-  for (const [i, line] of day.lines.entries()) {
+  const items: {
+    line: (typeof lines)[number];
+    label: string;
+    i: number;
+    changed: boolean;
+    invalid: boolean;
+    parsed: number | null;
+  }[] = [];
+  for (const [i, line] of lines.entries()) {
     const value = values[i] ?? "";
     const count = Number(value);
-    const invalid = !/^\d{1,3}$/.test(value) || count > 100;
+    const invalid = !countDigits.test(value) || count > MAX_NEEDED;
     if (invalid) valid = false;
     total += count;
     minutes += count * line.paid_minutes;
@@ -312,23 +428,40 @@ function DayEditor({
     const changed = invalid || count !== line.base_count;
     if (Object.hasOwn(day.stale_changes, line.id)) missing--;
     if (changed) changes[line.id] = count;
-    items.push({ line, i, changed, invalid, parsed: invalid ? null : count });
+    const label = `${line.positionName} ${line.shift}${line.start_offset ? " starting the next day" : line.end_offset ? " overnight" : ""}`;
+    items.push({
+      line,
+      label,
+      i,
+      changed,
+      invalid,
+      parsed: invalid ? null : count,
+    });
   }
   function edit(index: number, value: string) {
     clearFeedback();
     setEdited((old) => new Set(old).add(index));
-    setValues((old) => old.map((v, i) => (i === index ? value : v)));
+    // Compare counts in their saved form, but leave invalid input editable.
+    const count = countDigits.test(value) ? String(Number(value)) : value;
+    setValues((old) => old.map((v, i) => (i === index ? count : v)));
   }
+  const listed = changesOnly
+    ? items.filter(({ i, changed }) => changed || edited.has(i))
+    : items;
   function adjustAll(delta: number) {
     clearFeedback();
-    setValues((old) =>
-      old.map((v) => {
-        // Number("") is 0, so a cleared field would silently become 0 or 1.
-        // Leave blank and invalid entries for the person to fix.
-        if (!/^\d{1,3}$/.test(v)) return v;
-        return String(Math.max(0, Math.min(100, Number(v) + delta)));
-      }),
-    );
+    // Scope bulk stepping strictly to visible rows so filtered-out rows stay untouched.
+    const visibleIndexes = new Set(listed.map(({ i }) => i));
+    const touched = new Set(edited);
+    const next = items.map(({ parsed, i }) => {
+      if (!visibleIndexes.has(i) || parsed === null) return values[i] ?? "";
+      const count = Math.max(0, Math.min(MAX_NEEDED, parsed + delta));
+      if (count === parsed) return values[i]!;
+      if (changesOnly) touched.add(i);
+      return String(count);
+    });
+    if (changesOnly) setEdited(touched);
+    setValues(next);
   }
   function resetAllToBase() {
     clearFeedback();
@@ -343,9 +476,7 @@ function DayEditor({
     headingRef.current?.focus({ preventScroll: true });
   }
   const count = Object.keys(changes).length;
-  const listed = changesOnly
-    ? items.filter(({ i, changed }) => changed || edited.has(i))
-    : items;
+  const pendingEdits = values.filter((val, idx) => val !== initial[idx]).length;
   const staleNotice = stale
     ? `The shift, plan or holiday changed. The table previews coverage after clearing ${outdated} outdated ${outdated === 1 ? "count" : "counts"}.${missing > 0 ? ` ${missing} ${missing === 1 ? "shift is" : "shifts are"} no longer on this plan.` : ""} Review these changes before generating a draft.`
     : "";
@@ -363,7 +494,7 @@ function DayEditor({
         <DirtyBar
           dirty={edits.dirty}
           busy={busy}
-          saveLabel={`Save for ${displayFriendlyDate(day.date)}`}
+          saveLabel={`Save for ${dateLabel}`}
           saveDisabled={!valid || !total}
           onSave={() => save(changes)}
           onDiscard={discard}
@@ -411,18 +542,18 @@ function DayEditor({
             <button
               type="button"
               className="btn btn-sm"
-              disabled={busy}
+              disabled={busy || listed.length === 0}
               onClick={() => adjustAll(1)}
             >
-              +1 all
+              {changesOnly ? "+1 visible" : "+1 all"}
             </button>
             <button
               type="button"
               className="btn btn-sm"
-              disabled={busy}
+              disabled={busy || listed.length === 0}
               onClick={() => adjustAll(-1)}
             >
-              −1 all
+              {changesOnly ? "−1 visible" : "−1 all"}
             </button>
             <button
               type="button"
@@ -434,7 +565,7 @@ function DayEditor({
                 if (count > 0) resetAllToBase();
               }}
             >
-              Reset defaults
+              Reset draft to default
             </button>
           </div>
         )}
@@ -449,33 +580,30 @@ function DayEditor({
                 <th scope="col">Position</th>
                 <th scope="col">Shift</th>
                 <th scope="col">Default</th>
-                <th scope="col">{displayFriendlyDate(day.date)}</th>
+                <th scope="col">{dateLabel}</th>
                 <th scope="col">{stale ? "Previously saved" : "Change"}</th>
               </tr>
             </thead>
             <tbody>
-              {listed.map(({ line, i, changed, invalid, parsed }) => (
+              {listed.map(({ line, label, i, changed, invalid, parsed }) => (
                 <tr
                   key={line.id}
                   className={changed && !stale ? "date-row-changed" : undefined}
                 >
-                  <th scope="row">{line.position}</th>
+                  <th scope="row" title={line.positionTitle}>
+                    {line.position}
+                  </th>
                   <td>
-                    <div className="date-shift-cell">
-                      <strong>{line.shift}</strong>
+                    <strong title={line.shiftTitle}>{line.shift}</strong>
+                    {line.end_offset === 1 && (
                       <div className="fine-print display">
-                        {line.start_time}–{line.end_time}
-                        {line.start_offset
-                          ? " · +1d start"
-                          : line.end_offset
-                            ? " · overnight"
-                            : ""}
+                        {line.start_offset ? "+1d start" : "Overnight"}
                       </div>
-                    </div>
+                    )}
                   </td>
                   <td className="display">{line.base_count}</td>
                   <td>
-                    <div className="date-stepper">
+                    <div className="date-stepper" title={label}>
                       <button
                         type="button"
                         className="cov-step-btn"
@@ -484,7 +612,7 @@ function DayEditor({
                         aria-disabled={
                           busy || stale || (parsed !== null && parsed <= 0)
                         }
-                        aria-label={`Decrease ${line.position} ${line.shift} count on ${displayFriendlyDate(day.date)}`}
+                        aria-label={`Decrease ${label} count on ${dateLabel}`}
                         onClick={() =>
                           edit(
                             i,
@@ -501,10 +629,10 @@ function DayEditor({
                         aria-invalid={invalid}
                         type="number"
                         min={0}
-                        max={100}
+                        max={MAX_NEEDED}
                         step={1}
                         required
-                        aria-label={`${line.position} ${line.shift} required staff on ${displayFriendlyDate(day.date)}`}
+                        aria-label={`${label} required staff on ${dateLabel}`}
                         disabled={busy || stale}
                         value={values[i]}
                         onChange={(e) => edit(i, e.target.value)}
@@ -514,14 +642,19 @@ function DayEditor({
                         className="cov-step-btn"
                         disabled={busy || stale}
                         aria-disabled={
-                          busy || stale || (parsed !== null && parsed >= 100)
+                          busy ||
+                          stale ||
+                          (parsed !== null && parsed >= MAX_NEEDED)
                         }
-                        aria-label={`Increase ${line.position} ${line.shift} count on ${displayFriendlyDate(day.date)}`}
+                        aria-label={`Increase ${label} count on ${dateLabel}`}
                         onClick={() =>
                           edit(
                             i,
                             String(
-                              Math.min(100, (parsed ?? line.base_count) + 1),
+                              Math.min(
+                                MAX_NEEDED,
+                                (parsed ?? line.base_count) + 1,
+                              ),
                             ),
                           )
                         }
@@ -548,6 +681,8 @@ function DayEditor({
                           type="button"
                           className="btn btn-sm btn-quiet"
                           disabled={busy}
+                          title={label}
+                          aria-label={`Reset ${label} to ${line.base_count}`}
                           onClick={(e) => {
                             // This button goes away with the change.
                             e.currentTarget
@@ -588,11 +723,11 @@ function DayEditor({
         )}
         {!!saved && (
           <button
-            className="btn"
+            className="btn btn-danger"
             disabled={busy}
             onClick={() => setConfirm("reset")}
           >
-            Restore default…
+            Erase saved overrides…
           </button>
         )}
       </div>
@@ -603,6 +738,7 @@ function DayEditor({
               ? "Clear outdated counts?"
               : "Restore default coverage?"
           }
+          danger={confirm === "reset"}
           busy={busy}
           onCancel={() => setConfirm(null)}
           confirmLabel={
@@ -615,16 +751,19 @@ function DayEditor({
         >
           {confirm === "outdated" ? (
             <p>
-              Use the preview for {displayFriendlyDate(day.date)}? This clears{" "}
-              {outdated} outdated
+              Use the preview for {dateLabel}? This clears {outdated} outdated
               {outdated === 1 ? " count" : " counts"} and keeps {count}{" "}
               unchanged
               {count === 1 ? " exception" : " exceptions"}.
             </p>
           ) : (
             <p>
-              Clear all saved changes and pending edits for{" "}
-              {displayFriendlyDate(day.date)} and use {day.template} again?
+              Erase {saved} saved {saved === 1 ? "override" : "overrides"}
+              {pendingEdits > 0
+                ? ` and ${pendingEdits} unsaved ${pendingEdits === 1 ? "edit" : "edits"}`
+                : ""}{" "}
+              for {dateLabel} and use {day.template} again? This cannot be
+              undone.
             </p>
           )}
         </Confirmation>

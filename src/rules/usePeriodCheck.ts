@@ -1,31 +1,41 @@
 import { useAsyncQuery } from "../hooks/useCommandQuery";
-import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
-import {
-  desktopInvoke,
-  readCommandResult,
-  type SettingValue,
-} from "../lib/ipc";
+import { desktopInvoke, readCommandResult } from "../lib/ipc";
 import type { Schedule } from "../lib/schedules";
 import { validateSchedule, type ValidationResult } from "../lib/validation";
 import { periodCheck } from "./effects";
-import type { RuleKey } from "./ruleDrafts";
+import {
+  parseRule,
+  type RuleDrafts,
+  type RuleKey,
+  type RuleRows,
+} from "./ruleDrafts";
 
-export interface RuleChange {
-  readonly key: RuleKey;
-  readonly value: SettingValue | null;
-}
+export const WEEK = "workweek_start_weekday";
+export const PERIOD = "two_week_period_anchor_date";
+const periods = [WEEK, PERIOD] as const;
 
 /**
  * Who goes over or under their hours in the schedule, with the saved rules
- * and as if `changes` were saved. Hours by week and pay period have too many
+ * and as if the edits were saved. Hours by week and pay period have too many
  * exceptions to count a second time here, so the app's own check does both.
  */
 export function usePeriodCheck(
   schedule: Schedule | null,
-  /** Changes when a saved rule does. */
-  rules: string,
-  changes: readonly RuleChange[],
+  rows: RuleRows,
+  drafts: RuleDrafts,
+  open: readonly RuleKey[],
 ) {
+  const rules = periods.map((key) => rows.get(key)?.revision).join(":");
+  const hasInvalidPeriodRule = periods.some(
+    (key) => open.includes(key) && !parseRule(key, drafts.get(key)!.text).ok,
+  );
+  const changes = hasInvalidPeriodRule
+    ? []
+    : periods.flatMap((key) => {
+        if (!open.includes(key)) return [];
+        const parsed = parseRule(key, drafts.get(key)!.text);
+        return parsed.ok ? [{ key, value: parsed.value }] : [];
+      });
   const base = schedule ? `${schedule.id}:${schedule.revision}:${rules}` : null;
   const saved = useAsyncQuery(base, async () =>
     periodCheck(readCommandResult(await validateSchedule(schedule!.id))),
@@ -42,6 +52,24 @@ export function usePeriodCheck(
       ),
     250,
   );
-  useOtherScreenChanges(saved.reload);
-  return { saved, changed: changes.length ? changed : saved };
+  return {
+    saved,
+    changed: hasInvalidPeriodRule
+      ? {
+          currentData: null,
+          data: null,
+          error: "",
+          loading: false,
+          stale: false,
+          reload: changed.reload,
+        }
+      : changes.length
+        ? changed
+        : saved,
+    hasInvalidPeriodRule,
+    retryFailed() {
+      if (saved.error) saved.reload();
+      if (changed.error) changed.reload();
+    },
+  };
 }

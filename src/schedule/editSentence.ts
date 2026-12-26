@@ -1,15 +1,29 @@
 import {
   isOpen,
+  positionDescriptionWithSlot,
   positionLabel,
+  shiftClock,
+  shiftKind,
   shiftsForRest,
   type AssignmentIndex,
 } from "../lib/board";
 import { formatHours } from "../lib/duration";
-import { editorFindingLabel } from "../lib/editorText";
+import {
+  editorFindingLabel,
+  groupPayWarnings,
+  isOutgoingWarning,
+  sharedPayText,
+} from "../lib/editorText";
 import { exclusionLabels } from "../lib/generation";
 import { dayTitle } from "../lib/handoffWeeks";
 import { moveDate } from "../lib/localDate";
-import type { EditorOutcome, Finding } from "../lib/scheduleEditor";
+import {
+  savedRows,
+  type EditorOutcome,
+  type Finding,
+  type Head,
+  type SavedRow,
+} from "../lib/scheduleEditor";
 import type { Assignment } from "../lib/schedules";
 import {
   computeCandidateRestContext,
@@ -18,8 +32,7 @@ import {
   type SchedulingPolicy,
 } from "../lib/schedulingPolicy";
 import { shortNames } from "../lib/shortNames";
-import { timeOfDayOf } from "../lib/timeOfDay";
-import type { EditCommand } from "./useAssignmentEdits";
+import type { EditCommand, RowEditCommand } from "./useAssignmentEdits";
 
 /** The plan as it was before the edit. */
 export interface PlanBefore {
@@ -27,33 +40,31 @@ export interface PlanBefore {
   readonly policy: SchedulingPolicy;
 }
 
-type SavedRow = EditorOutcome["assignment"];
 interface Change {
   readonly before: Assignment;
   readonly after: Assignment;
 }
 
-const holder = (row: Assignment) =>
+type EditorShift = EditorOutcome["assignment"];
+
+const holder = (row: EditorShift) =>
   isOpen(row) ? null : row.assigned_employee_id;
 
-/** "T4 on Sat Jan 9" */
-export function shiftPlace(row: Assignment) {
-  return `${positionLabel(row)} on ${dayTitle(row.schedule_date)}`;
+function shiftDay(row: EditorShift) {
+  const date = dayTitle(row.schedule_date);
+  return row.coverage_start_offset_snapshot === 1
+    ? `${date} (starts ${dayTitle(row.actual_start_datetime.slice(0, 10))})`
+    : date;
 }
 
-/** "evening on Tue Jan 12 would be 2/3", once one shift is filled or opened. */
-export function coverageAfter(
-  rows: readonly Assignment[],
-  shift: Assignment,
-  change: 1 | -1,
-) {
-  const time = timeOfDayOf(shift);
-  const needed = rows.filter(
-    (row) =>
-      row.schedule_date === shift.schedule_date && timeOfDayOf(row) === time,
-  );
-  const filled = needed.filter((row) => !isOpen(row)).length + change;
-  return `${time} on ${dayTitle(shift.schedule_date)} would be ${filled}/${needed.length}`;
+/** "T4 on Sat Jan 9" */
+export function shiftPlace(row: EditorShift) {
+  return `${positionLabel(row)} on ${shiftDay(row)}`;
+}
+
+/** A person can have two shifts in the same part of the same day. */
+export function confirmedShift(row: EditorShift) {
+  return `${positionDescriptionWithSlot(row)} ${shiftClock(row)} on ${shiftDay(row)}`;
 }
 
 function sentences({ roster }: PlanBefore) {
@@ -64,40 +75,35 @@ function sentences({ roster }: PlanBefore) {
     })),
   );
   const person = (id: string) => names.get(id) ?? "This person";
-  const name = (row: Assignment) =>
+  const name = (row: EditorShift) =>
     names.get(row.assigned_employee_id ?? "") ??
     row.employee_display_name_snapshot ??
     "Someone";
   /** "Hana’s evening shift on Tue Jan 12", or the place of an open shift. */
   const shift = (row: Assignment) =>
     holder(row)
-      ? `${name(row)}’s ${timeOfDayOf(row)} shift on ${dayTitle(row.schedule_date)}`
+      ? `${name(row)}’s ${shiftKind(row)} shift on ${shiftDay(row)}`
       : shiftPlace(row);
   /** What is true of one shift now. Null when nothing about it changed. */
-  function state({ before, after }: Change) {
-    if (holder(before) !== holder(after))
+  function state({ before, after }: Change, exact: boolean) {
+    if (holder(before) !== holder(after)) {
+      if (exact) {
+        const slot = confirmedShift(after);
+        return holder(after)
+          ? `${name(after)} works ${slot}`
+          : `${name(before)}’s ${slot} is open`;
+      }
       return holder(after)
         ? `${name(after)} works ${shiftPlace(after)}`
         : `${shift(before)} is open`;
+    }
     if (before.locked !== after.locked)
       return `${shift(after)} is ${after.locked ? "locked" : "unlocked"}`;
     return before.notes === after.notes
       ? null
       : `the note on ${shift(after)} is ${after.notes ? "changed" : "gone"}`;
   }
-  return { person, name, shift, state };
-}
-
-function savedRows({
-  assignment,
-  secondary_assignment,
-  replay,
-}: EditorOutcome) {
-  return [
-    assignment,
-    ...(secondary_assignment ? [secondary_assignment] : []),
-    ...(replay?.rebuild?.other_assignments ?? []),
-  ];
+  return { names, person, name, shift, state, roster };
 }
 
 /** Every shift a saved edit touched, for the outline on the board. */
@@ -119,24 +125,28 @@ function whatChanged(
   text: ReturnType<typeof sentences>,
 ) {
   if (command.kind === "add") {
-    const row = { ...outcome.assignment, operational_day_label: "" };
-    const day = dayTitle(row.schedule_date);
+    const row = outcome.assignment;
+    const day = shiftDay(row);
     return holder(row)
       ? `${text.name(row)} works an added ${positionLabel(row)} shift on ${day}.`
       : `An open ${positionLabel(row)} shift was added on ${day}.`;
   }
-  const states = made.flatMap((change) => text.state(change) ?? []);
+  const [only, second] = made;
+  const samePlace =
+    !!only && !!second && shiftPlace(only.after) === shiftPlace(second.after);
+  const states = made.flatMap((change) => text.state(change, samePlace) ?? []);
   if (command.kind === "replay") {
     const undone = command.request.direction === "undo";
     const { undo, redo } = outcome.history;
     // The step just taken heads the opposite list.
     const summary = (undone ? redo : undo)?.summary;
     const what =
-      states.length > 0 && states.length <= 2 ? states.join(" and ") : summary;
+      states.length > 0 && states.length <= 2
+        ? states.join(" and ")
+        : summary && historySummary(summary, text.roster);
     const word = undone ? "Undone" : "Redone";
     return what ? `${word}: ${what}.` : `${word}.`;
   }
-  const [only] = made;
   if (
     command.kind === "edit" &&
     command.request.action.kind === "assign" &&
@@ -171,8 +181,11 @@ function findingSentence(
   finding: Finding,
   who: string,
   employeeName: (id: string) => string,
+  overtime: number | undefined,
 ) {
   const { code, context } = finding;
+  const shared = sharedPayText(finding, who, overtime);
+  if (shared) return `${shared}.`;
   const after = count(context.after_paid_minutes);
   switch (code) {
     case "source_employee_minimum_shortfall_worsened": {
@@ -215,7 +228,10 @@ const FIRST_COSTS = [
   "employee_assignment_overlap",
   "requested_pto_overlap",
   "maximum_paid_minutes_exceeded",
+  "source_employee_maximum_exceeded",
   "projected_overtime",
+  "source_employee_overtime_increased",
+  "employee_minimum_shortfall_worsened",
   TOO_MANY_DAYS,
 ];
 const LAST_COST = "source_employee_minimum_shortfall_worsened";
@@ -248,7 +264,7 @@ function isSaidByMaximum(overtime: Finding, all: readonly Finding[]) {
   );
 }
 
-/** What a step through a rebuild left open, and what breaks a rule by now. */
+/** What a step through a rebuild left open, in conflict or unchecked. */
 function rebuildCosts(
   {
     left_open_count: open,
@@ -258,6 +274,8 @@ function rebuildCosts(
   text: ReturnType<typeof sentences>,
 ) {
   const rows = new Map(made.map(({ after }) => [after.id, after]));
+  // Only an unchecked two-week maximum produces this code during replay.
+  const unchecked = "candidate_eligibility_data_incomplete";
   return [
     ...(open > 0
       ? [
@@ -272,10 +290,16 @@ function rebuildCosts(
       const why = inactive
         ? `${text.name(row)} is inactive`
         : exclusions
+            .filter((code) => code !== unchecked)
             .map((code) => exclusionLabels[code] ?? editorFindingLabel(code))
             .map((label) => label.charAt(0).toLowerCase() + label.slice(1))
             .join("; ");
-      return `${text.shift(row)} breaks a rule: ${why}.`;
+      const messages = why ? [`${text.shift(row)} breaks a rule: ${why}.`] : [];
+      if (exclusions.includes(unchecked))
+        messages.push(
+          `Set the two-week pay period start in Rules to check ${text.name(row)}’s maximum hours.`,
+        );
+      return messages;
     }),
   ];
 }
@@ -347,30 +371,34 @@ function tradeOffs(
         const sentence = daysText(who, limit, excess);
         return [{ code: TOO_MANY_DAYS, who, key: sentence, sentence }];
       });
-  const names = new Map(
-    [...roster.rows, ...incoming].flatMap((row) => {
-      const id = holder(row);
-      return id ? [[id, text.name(row)] as const] : [];
-    }),
-  );
+  // The index already covers active staff and every previous holder. A
+  // replay can also bring back a person missing from the current roster.
+  function nameOf(id: string) {
+    const known = text.names.get(id);
+    if (known) return known;
+    const row = incoming.find((shift) => holder(shift) === id);
+    return row && text.name(row);
+  }
   const [first] = incoming;
   const { warnings } = outcome.analysis;
   const toSay = warnings.filter((w) => !isSaidByMaximum(w, warnings));
-  const findings = toSay.map((finding) => {
+  const findings = groupPayWarnings(toSay).map(({ finding, overtime }) => {
     const { employee_id, metric, period_start } = finding.context;
     // A change for two people says whose finding it is. Any other has one.
     const who =
-      names.get(date(employee_id)) ?? (first ? text.name(first) : "Someone");
+      nameOf(date(employee_id)) ?? (first ? text.name(first) : "Someone");
     const sentence = findingSentence(
       finding,
       who,
-      (id) => names.get(id) ?? "Someone",
+      (id) => nameOf(id) ?? "Someone",
+      overtime,
     );
     return {
       code: finding.code,
       who,
       key:
-        finding.code === LAST_COST
+        isOutgoingWarning(finding.code) ||
+        finding.code === "employee_minimum_shortfall_worsened"
           ? [finding.code, employee_id, metric, period_start].join("|")
           : sentence,
       sentence,
@@ -399,6 +427,14 @@ export function describeEdit(
   outcome: EditorOutcome,
   plan: PlanBefore,
 ): string {
+  if (outcome.other_locks?.length) {
+    const prefix = !outcome.replay
+      ? ""
+      : outcome.replay.direction === "undo"
+        ? "Undone. "
+        : "Redone. ";
+    return `${prefix}${outcome.other_locks.length + 1} shifts are ${outcome.assignment.locked ? "locked" : "unlocked"}.`;
+  }
   const text = sentences(plan);
   const made = changes(savedRows(outcome), plan);
   const costs = [...tradeOffs(command, outcome, made, plan, text).values()];
@@ -412,7 +448,7 @@ export function describeEdit(
 }
 
 export interface SavedEdit {
-  readonly command: EditCommand;
+  readonly command: RowEditCommand;
   readonly outcome: EditorOutcome;
 }
 
@@ -440,10 +476,23 @@ export function describeBatch(
   );
   return [
     `${saved.length} shifts are ${word}.`,
-    // Opening shifts can only take people under their minimum.
     ...(costs.size > 3
-      ? [`This leaves ${costs.size} staff minimums unmet.`]
+      ? ["Check Issues for changes to minimums, overtime and hour limits."]
       : costs.values()),
+  ].join(" ");
+}
+
+export function describeUndoBlock(code: string) {
+  return code === "approved_pto_conflict"
+    ? "Undo can restore the shift only after you change the absence in Time off."
+    : `Undo can't restore the previous assignment. ${editorFindingLabel(code)}.`;
+}
+
+export function blockedMessage(asked: string, codes: readonly string[]) {
+  // Both people in a swap can have the same reason.
+  return [
+    asked,
+    ...new Set(codes.map((c) => `${editorFindingLabel(c)}.`)),
   ].join(" ");
 }
 
@@ -473,19 +522,37 @@ export function describeBlocked(
       ? `${text.person(id)} can’t work ${row ? shiftPlace(row) : "this shift"}.`
       : "Nothing was changed.";
   }
-  // Both people in a swap can have the same reason.
-  return [
-    asked(),
-    ...new Set(codes.map((c) => `${editorFindingLabel(c)}.`)),
-  ].join(" ");
+  const message = blockedMessage(asked(), codes);
+  return command.kind === "replay" && codes.includes("approved_pto_conflict")
+    ? `${message} Review the absence in Time off before trying again.`
+    : message;
 }
 
-/** An undo step's summary, with its dates written the way the board does. */
-export function historySummary(summary: string): string {
-  return summary.replace(/\d{4}-\d\d-\d\d/g, dayTitle);
+/** Render both sides of a history step with the board's own shift labels. */
+export function historySummary(
+  summary: NonNullable<Head["summary"]>,
+  roster: AssignmentIndex,
+) {
+  if (typeof summary === "string") return summary;
+  let text = "";
+  for (const part of summary) {
+    if (typeof part === "string") text += part;
+    else if ("assignment_id" in part) {
+      const row = roster.get(part.assignment_id);
+      if (!row) return null;
+      text += confirmedShift(row);
+    } else {
+      text += roster.label(
+        part.assigned_employee_id,
+        part.employee_display_name_snapshot,
+      );
+    }
+  }
+  return text;
 }
 
-/** The place of a shift with its person, for a removed shift. */
+/** Identify the exact shift before removing it or discarding its note. */
 export function describeShift(row: Assignment, plan: PlanBefore): string {
-  return sentences(plan).shift(row);
+  const who = holder(row) ? `${sentences(plan).name(row)}’s ` : "Open ";
+  return who + confirmedShift(row);
 }

@@ -1,5 +1,5 @@
 import { isOpen } from "./board";
-import { shortMonths, shortWeekdays } from "./calendar";
+import { dayTitle } from "./calendar";
 import type { TimeOfDay } from "./employees";
 import { localDateOrdinal, localWeekday, parseLocalDate } from "./localDate";
 import { wallClockMinutes } from "./localDateTime";
@@ -51,19 +51,21 @@ export interface HandoffWeeksModel {
   readonly unreadable: number;
 }
 
-/** "Sat Jan 9" */
-export function dayTitle(date: string): string {
-  const parsed = parseLocalDate(date);
-  if (!parsed.ok) return date;
-  const { month, day } = parsed.value;
-  return `${shortWeekdays[localWeekday(parsed.value)]} ${shortMonths[month - 1]} ${day}`;
-}
+export { dayTitle };
 
 /** "1500", from a date and time. */
 export const clockAt = (at: string) => at.slice(11, 16).replace(":", "");
 /** "Sat Jan 9, 1500" */
 export const dayAndTime = (at: string) =>
   `${dayTitle(at.slice(0, 10))}, ${clockAt(at)}`;
+
+/** Qualify a clock range shown beside its scheduled day, which can be
+ * earlier than the day the shift starts. */
+export function scheduleClock(date: string, start: string, end: string) {
+  const hours = `${clockAt(start)}–${clockAt(end)}`;
+  if (start.slice(0, 10) !== date) return `${hours} · starts next day`;
+  return end.slice(0, 10) !== date ? `${hours} · overnight` : hours;
+}
 
 function mostCommon(counts: ReadonlyMap<number, number>) {
   let best: number | null = null;
@@ -98,13 +100,15 @@ function handoffTimes(shifts: readonly ClockShift[]): number[] {
   const times = new Set<number>();
   for (const time of TIMES_OF_DAY) {
     let handoff = mostCommon(starts[time]);
-    if (time === "day" && nightEnd !== null)
+    if (time === "day" && nightEnd !== null && handoff !== null) {
+      // These are clock times. A 0015 start is 30 minutes from a 2345 end.
+      const distance = (minute: number) => {
+        const difference = Math.abs(minute - nightEnd);
+        return Math.min(difference, DAY - difference);
+      };
       for (const start of starts.day.keys())
-        if (
-          handoff !== null &&
-          Math.abs(start - nightEnd) < Math.abs(handoff - nightEnd)
-        )
-          handoff = start;
+        if (distance(start) < distance(handoff)) handoff = start;
+    }
     if (handoff !== null) times.add(handoff);
   }
   return [...times].sort((a, b) => a - b);
@@ -180,9 +184,11 @@ export function handoffWeeks(
   // last one for the closing label.
   const start = Math.floor((first - 15) / HOUR) * HOUR;
   const end = Math.ceil(last / HOUR) * HOUR + HOUR / 2;
-  const handoffs = handoffTimes(all).flatMap((minute) =>
-    [minute, minute + DAY].filter((at) => at > start && at <= end),
-  );
+  const handoffs = handoffTimes(all)
+    .flatMap((minute) =>
+      [minute, minute + DAY].filter((at) => at > start && at <= end),
+    )
+    .sort((a, b) => a - b);
   return { weeks, start, end, handoffs, unreadable };
 }
 

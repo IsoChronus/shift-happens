@@ -1,3 +1,4 @@
+import { describeError } from "./errors";
 import { desktopInvoke, type AppError } from "./ipc";
 import type { BackupFile } from "./backup";
 
@@ -49,6 +50,25 @@ export interface RestoreOutcome {
   readonly completed_at: string | null;
 }
 
+/** restore::abandon puts a generic failure first. The named restore notice
+ * covers that warning only when it is shown and there are no extra details. */
+export function startupWarnings(
+  warnings: readonly AppError[],
+  shownRestore: RestoreOutcome | null,
+) {
+  return warnings.flatMap((warning, index) => {
+    const message = describeError(warning);
+    if (
+      index === 0 &&
+      shownRestore?.status === "abandoned" &&
+      warning.code === "restore_failed" &&
+      message === warning.message
+    )
+      return [];
+    return [message];
+  });
+}
+
 export const classificationLabels: Record<StartupClassification, string> = {
   new_database: "New database",
   uninitialized_empty_database: "Empty database file",
@@ -65,6 +85,7 @@ export const classificationLabels: Record<StartupClassification, string> = {
 
 export const getStartupStatus = () =>
   desktopInvoke<StartupReport>("get_startup_status");
+export const retryStartup = () => desktopInvoke<null>("retry_startup");
 /** Returns the new startup report: ready, or blocked if creation failed. */
 export const createDatabase = () =>
   desktopInvoke<StartupReport>("create_database");

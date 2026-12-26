@@ -1,10 +1,9 @@
 import type { ReactNode, Ref } from "react";
 import { Link } from "react-router";
 import type { RequestRow } from "../inbox/useRequestDecisions";
-import { rangeText } from "../inbox/words";
 import type { Feedback } from "../lib/recordFeedback";
 import { LoadError, RecordFeedback } from "../RecordControls";
-import { entryHours } from "./intervalPreview";
+import { entryPeriod } from "./intervalPreview";
 
 export type Answer = "approved" | "denied";
 
@@ -26,6 +25,7 @@ export function RequestList({
   onMoveWindow,
   scheduleHrefOf,
   selectedId,
+  hideUndoForId = null,
   onSelect,
   onDecide,
   onUndo,
@@ -46,7 +46,7 @@ export function RequestList({
   onReload: () => void;
   /** What approving would do, or did. */
   effectOf: (row: RequestRow) => string;
-  /** Nearest conflict-free alternative span when approving would overlap shifts or coworkers. */
+  /** A shift-free alternative, preferring fewer coworkers away, then nearer dates. */
   suggestionOf?: (
     row: RequestRow,
   ) => { start: string; end: string; label: string } | null;
@@ -55,6 +55,8 @@ export function RequestList({
   /** Where to move the shifts of an approved request, when there are any. */
   scheduleHrefOf: (row: RequestRow) => string | null;
   selectedId: string | null;
+  /** Suppress duplicate card Undo while AnswerBar shows Undo for this request. */
+  hideUndoForId?: string | null;
   onSelect: (row: RequestRow) => void;
   onDecide: (row: RequestRow, status: Answer) => void;
   onUndo: (row: RequestRow) => void;
@@ -92,7 +94,7 @@ export function RequestList({
         <ul>
           {rows.map((row) => {
             const { entry, employeeName, status } = row;
-            const dates = rangeText(entry.start_date, entry.end_date);
+            const dates = entryPeriod(entry);
             const about = `${employeeName}, ${dates}`;
             const href = scheduleHrefOf(row);
             const suggestion =
@@ -120,10 +122,7 @@ export function RequestList({
                 >
                   {employeeName}
                 </button>
-                <p className="off-card-dates">
-                  {dates}
-                  {!entry.is_full_day && `, ${entryHours(entry)}`}
-                </p>
+                <p className="off-card-dates">{dates}</p>
                 <p className="off-card-effect">
                   {status !== "requested" && (
                     <b>
@@ -141,14 +140,20 @@ export function RequestList({
                     <button
                       type="button"
                       className="off-open-window-chip"
+                      title="Show the first alternative day in the calendar"
                       onClick={() => onJumpWindow?.(row, suggestion.start)}
                     >
-                      <strong>Nearest open window:</strong> {suggestion.label}
+                      <strong>Open window</strong> {suggestion.label}
+                      <span className="visually-hidden">
+                        {" "}
+                        for {employeeName}
+                      </span>
                     </button>
                     {onMoveWindow && (
                       <button
                         type="button"
                         className="btn btn-sm"
+                        aria-label={`Move here, from ${dates} to ${suggestion.label} for ${employeeName}`}
                         aria-disabled={busy}
                         onClick={() => {
                           if (!busy)
@@ -187,7 +192,7 @@ export function RequestList({
                         Deny
                       </button>
                     </>
-                  ) : (
+                  ) : hideUndoForId === entry.id ? null : (
                     <button
                       type="button"
                       className="btn"
@@ -224,7 +229,7 @@ export function RequestList({
           type="button"
           className="btn off-approve-clear"
           aria-disabled={busy}
-          title="Requests with no shift to move and nobody else off"
+          title="Requests with no shift to move or overlap with approved time off"
           onClick={() => {
             if (!busy) onApproveClear();
           }}

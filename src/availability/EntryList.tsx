@@ -1,17 +1,19 @@
-import { useId, useMemo, type Dispatch, type SetStateAction } from "react";
+import {
+  useId,
+  useMemo,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import { Link } from "react-router";
 import { RecordStatusTag } from "../components/RecordStatusTag";
 import { panelProps, tabProps, useTablistKeys } from "../hooks/useTablistKeys";
+import { pendingDrafts } from "../hooks/useWindowDraft";
 import { useAnnouncement } from "../lib/announce";
 import type { AvailabilityType, EntryFilters } from "../lib/availabilityPto";
 import { employmentLabels, type Employee } from "../lib/employees";
-import {
-  calendarMonthRange,
-  currentLocalCalendarMonth,
-  localToday,
-  moveDate,
-} from "../lib/localDate";
-import { RecordFilterSelect } from "../RecordControls";
+import { calendarMonthRange, moveDate } from "../lib/localDate";
+import { DirtySwitchDialog, RecordFilterSelect } from "../RecordControls";
 import { EntryPanel } from "./EntryPanel";
 
 const RANGE_ERROR = "“From” date must be on or before “To” date.";
@@ -25,6 +27,8 @@ export interface ListChoices {
 
 /** Every entry on record, past and canceled ones too, in tables. */
 export function EntryList({
+  todayDate,
+  saving,
   employees: list,
   chosen,
   employeeId,
@@ -37,6 +41,8 @@ export function EntryList({
   choices: { criteria, kind: newKind, type: newType },
   setChoices,
 }: {
+  todayDate: string;
+  saving: boolean;
   employees: readonly Employee[];
   /** Null for all staff, undefined when the employee isn't on file. */
   chosen: Employee | null | undefined;
@@ -50,6 +56,9 @@ export function EntryList({
   choices: ListChoices;
   setChoices: Dispatch<SetStateAction<ListChoices>>;
 }) {
+  const [pendingKind, setPendingKind] = useState<ListChoices["kind"] | null>(
+    null,
+  );
   const setFilters = (
     change: (criteria: ListChoices["criteria"]) => ListChoices["criteria"],
   ) =>
@@ -57,8 +66,14 @@ export function EntryList({
       ...choices,
       criteria: change(choices.criteria),
     }));
-  const setNewKind = (kind: ListChoices["kind"]) =>
+  const setNewKind = (kind: ListChoices["kind"]) => {
+    if (kind === newKind || saving) return;
+    if (pendingDrafts()) {
+      setPendingKind(kind);
+      return;
+    }
     setChoices((choices) => ({ ...choices, kind }));
+  };
   const onTabKeyDown = useTablistKeys(
     ["availability", "pto"] as const,
     newKind,
@@ -75,20 +90,30 @@ export function EntryList({
     filters.start_date > filters.end_date;
   useAnnouncement(dateRangeInvalid ? RANGE_ERROR : "");
   const allSelected = employeeId === null;
-  const todayDate = localToday();
-  const thisMonthRange = calendarMonthRange(currentLocalCalendarMonth());
-  const next30End = moveDate(todayDate, 30) || null;
+  const thisMonthRange = calendarMonthRange(todayDate.slice(0, 7));
+  // Both endpoints are included, and today is the first day.
+  const next30End = moveDate(todayDate, 29) || "9999-12-31";
   const isThisMonth =
     thisMonthRange.ok &&
     filters.start_date === thisMonthRange.value.start_date &&
     filters.end_date === thisMonthRange.value.end_date;
   const isNext30 =
-    filters.start_date === todayDate &&
-    next30End !== null &&
-    filters.end_date === next30End;
+    filters.start_date === todayDate && filters.end_date === next30End;
 
   return (
     <>
+      {pendingKind && (
+        <DirtySwitchDialog
+          subject={pendingDrafts() || "entry edits"}
+          busy={saving}
+          onCancel={() => setPendingKind(null)}
+          onDiscard={() => {
+            const next = pendingKind;
+            setPendingKind(null);
+            setChoices((choices) => ({ ...choices, kind: next }));
+          }}
+        />
+      )}
       <div
         className="toolbar avail-list-toolbar"
         role="group"
@@ -306,6 +331,7 @@ export function EntryList({
             <button
               type="button"
               className="tab"
+              disabled={saving}
               {...tabProps(
                 newKind === "availability",
                 `${tabsId}-availability`,
@@ -317,6 +343,7 @@ export function EntryList({
             <button
               type="button"
               className="tab"
+              disabled={saving}
               {...tabProps(newKind === "pto", `${tabsId}-pto`)}
               onClick={() => setNewKind("pto")}
             >
@@ -326,8 +353,9 @@ export function EntryList({
 
           <div className="tab-panel" {...panelProps(`${tabsId}-${newKind}`)}>
             <EntryPanel
-              key={newKind}
               kind={newKind}
+              todayDate={todayDate}
+              activeOnly={activeOnly}
               newType={newType}
               setNewType={(type) =>
                 setChoices((choices) => ({ ...choices, type }))

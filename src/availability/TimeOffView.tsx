@@ -1,3 +1,4 @@
+import { appendToGroup } from "../lib/grouping";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation } from "react-router";
 import { PeriodSwitch } from "../components/PeriodSwitch";
@@ -6,18 +7,18 @@ import {
   type WeekTick,
   type WeekTile,
 } from "../components/WeekTiles";
+import { useStableHandler } from "../schedule/useStableHandler";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { firstShiftHref, shiftsSentence } from "../inbox/requestText";
-import { useAsyncQuery } from "../hooks/useCommandQuery";
-import { affectedShifts, useRequestChecks } from "../inbox/useRequestChecks";
+import { useRequestChecks } from "../inbox/useRequestChecks";
 import {
   useRequestDecisions,
   type RequestRow,
 } from "../inbox/useRequestDecisions";
-import { daysBetween, rangeText } from "../inbox/words";
+import { daysBetween, dayText, longDay } from "../inbox/words";
 import { useAnnouncement } from "../lib/announce";
-import { EMPTY_ATTENTION } from "../lib/attentionSignals";
 import {
+  affectedShifts,
   archiveEntry,
   entryData,
   saveEntry,
@@ -25,28 +26,39 @@ import {
   type Entry,
   type PtoEntry,
 } from "../lib/availabilityPto";
-import { useRecordMutation } from "../hooks/useRecordMutation";
+import { dateSpanLabel } from "../lib/board";
 import type { Employee } from "../lib/employees";
 import { moveDate } from "../lib/localDate";
 import type { PeriodWeeks } from "../lib/periods";
 import { isActive } from "../lib/records";
 import { scrollIntoViewGently } from "../lib/reveal";
-import type { Assignment, Schedule } from "../lib/schedules";
+import {
+  needsScheduleReload,
+  type Assignment,
+  type Schedule,
+} from "../lib/schedules";
 import { plural } from "../lib/text";
 import { Popover } from "../Popover";
-import { LoadError, RecordFeedback } from "../RecordControls";
+import { Confirmation, LoadError, RecordFeedback } from "../RecordControls";
 import { AddChooser } from "./AddChooser";
 import { AnswerBar } from "./AnswerBar";
 import { EntryEditor } from "./EntryEditor";
 import { draftOf, entryKinds, type EntryKind } from "./entryKinds";
 import {
+  absenceOverlap,
+  approvalOverlap,
   approvedWindows,
-  lastTouchedDate,
-  overlappingCoworkers,
+  entryPeriod,
+  overlappingEntries,
+  overlappingRequestIds,
+  ownTimeOffConflict,
+  requestBounds,
+  touches,
 } from "./intervalPreview";
 import { RequestList, type Answer } from "./RequestList";
 import {
   awayWindows,
+  requestConflicts,
   requestDates,
   requestEffect,
   type Surroundings,
@@ -54,7 +66,6 @@ import {
 import {
   barsByPerson,
   nightStaffAway,
-  nightStaffWindows,
   peopleByDay,
   withAnswers,
   type NightHours,
@@ -67,48 +78,59 @@ import {
 import {
   daysFrom,
   scheduleByDate,
-  weekText,
   type Home,
   type WeekWindow,
 } from "./timeOffWeeks";
 import { useEntryEditor } from "./useEntryEditor";
 import {
-  requestSpan,
+  LAST_DAY,
   useEntriesBetween,
   useRequests,
   useShifts,
+  useStripShifts,
 } from "./useTimeOffData";
 
-/** The usual night, until a loaded schedule says otherwise. */
-const NIGHT_HOURS: NightHours = { start_time: "2200", end_time: "0600" };
-
-const touches = (entry: Entry, from: string, to: string) =>
-  entry.start_date <= to && lastTouchedDate(entry) >= from;
+function useAnsweredEntries(
+  data: ReturnType<typeof useEntriesBetween>["data"],
+  answers: readonly PtoEntry[],
+) {
+  return useMemo(
+    () => data && [...data.availability, ...withAnswers(data.pto, answers)],
+    [data, answers],
+  );
+}
 
 /** The shifts of the schedule that owns each date, by date and by person. */
 function indexShifts(
   loaded: ReadonlyMap<string, readonly Assignment[]> | null,
   owners: ReadonlyMap<string, Schedule>,
 ) {
-  const byDate = new Map<string, Assignment[]>();
+  const openByDate = new Map<string, Assignment[]>();
   const byPerson = new Map<string, Map<string, Assignment[]>>();
-  let nightHours: NightHours | null = null;
+  const nightHours: NightHours = new Map();
   for (const [plan, shifts] of loaded ?? [])
     for (const shift of shifts) {
       const { schedule_date: date, assigned_employee_id: person } = shift;
       if (owners.get(date)?.id !== plan) continue;
-      byDate.set(date, [...(byDate.get(date) ?? []), shift]);
-      if (shift.shift_night_snapshot)
-        nightHours ??= {
-          start_time: shift.shift_start_snapshot,
-          end_time: shift.shift_end_snapshot,
-        };
-      if (!person || shift.open_shift) continue;
+      if (shift.shift_night_snapshot) {
+        // Multiple slots can share an interval. Wednesday's midnight shift
+        // belongs to Wednesday but starts early on Thursday.
+        const intervals = nightHours.get(date) ?? new Map<string, Assignment>();
+        intervals.set(
+          shift.actual_start_datetime + shift.actual_end_datetime,
+          shift,
+        );
+        nightHours.set(date, intervals);
+      }
+      if (!person || shift.open_shift) {
+        appendToGroup(openByDate, date, shift);
+        continue;
+      }
       const own = byPerson.get(person) ?? new Map<string, Assignment[]>();
-      own.set(date, [...(own.get(date) ?? []), shift]);
+      appendToGroup(own, date, shift);
       byPerson.set(person, own);
     }
-  return { byDate, byPerson, nightHours: nightHours ?? NIGHT_HOURS };
+  return { openByDate, byPerson, nightHours };
 }
 
 /** The calendar with everyone's time off, and the requests beside it. */
@@ -117,11 +139,13 @@ export function TimeOffView({
   home,
   schedules,
   schedulesKnown,
+  reloadSchedules,
   view,
   staff,
   visible,
   highlightedId,
   link,
+  onClearPrefill,
   search,
   onSearch,
   onWeeks,
@@ -132,9 +156,11 @@ export function TimeOffView({
 }: {
   today: string;
   home: Home;
+  /** Saved schedules in calendar preference order. */
   schedules: readonly Schedule[];
-  /** False when they could not be read. */
+  /** False until their current revisions are known. */
   schedulesKnown: boolean;
+  reloadSchedules: () => void;
   view: WeekWindow;
   /** Everyone on file. The totals count the active ones. */
   staff: readonly Employee[];
@@ -143,6 +169,7 @@ export function TimeOffView({
   highlightedId: string | null;
   /** The day an address points at. Each one is followed once. */
   link: CalendarTarget | null;
+  onClearPrefill: () => void;
   search: string;
   onSearch: (value: string) => void;
   onWeeks: (weeks: PeriodWeeks) => void;
@@ -159,16 +186,22 @@ export function TimeOffView({
   const listTitle = useRef<HTMLHeadingElement>(null);
   const focusAfter = useFocusAfterRender();
 
-  const requests = useRequests(staff);
-  const { pending } = requests;
-  const summary = useMemo(
-    () => ({ ...EMPTY_ATTENTION, pendingPto: pending }),
-    [pending],
+  const names = useMemo(
+    () => new Map(staff.filter(isActive).map((e) => [e.id, e.display_name])),
+    [staff],
   );
-  const decisions = useRequestDecisions(pending);
-  const { rows, busy } = decisions;
-  const { checkFor } = useRequestChecks(summary, rows);
+  const requests = useRequests(names);
+  const { pending } = requests;
+  const decisions = useRequestDecisions(pending, "page");
+  const { rows } = decisions;
+  const { checkFor, beginMoveCheck, recheck, failed, retryFailed } =
+    useRequestChecks(rows);
   const answers = useMemo(() => rows.map((row) => row.entry), [rows]);
+  const unanswered = useMemo(
+    () =>
+      rows.flatMap((row) => (row.status === "requested" ? [row.entry] : [])),
+    [rows],
+  );
 
   // The tiles always include the days below them.
   const strip = useMemo(
@@ -177,59 +210,73 @@ export function TimeOffView({
   );
   const stripDates = useMemo(() => strip.map((day) => day.date), [strip]);
   const lastDate = stripDates.at(-1) ?? "";
+  const firstDate = stripDates[0] ?? "";
+  // Include the morning after the last night.
+  const through = moveDate(lastDate, 1) || lastDate;
   const saved = useEntriesBetween(
-    stripDates[0] ?? "",
-    // The last night ends the morning after.
-    moveDate(lastDate, 1) || lastDate,
+    { start_date: firstDate, end_date: through },
     true,
   );
-  const entries = useMemo<readonly Entry[] | null>(
-    () =>
-      saved.data && [
-        ...saved.data.availability,
-        ...withAnswers(saved.data.pto, answers),
-      ],
-    [saved.data, answers],
+  const entries = useAnsweredEntries(saved.data, answers);
+  // Each card keeps its own Undo. Keep those dates in the same read while
+  // other requests are pending so decisions don't reload unchanged shifts.
+  const span = useMemo(
+    () => requestBounds(unanswered.length ? answers : [], true),
+    [answers, unanswered.length],
   );
-  const span = requestSpan(answers);
-  const around = useEntriesBetween(span.from, span.to, false);
-  const nearby = useMemo<readonly Entry[] | null>(
-    () =>
-      around.data &&
-      [
-        ...around.data.availability,
-        ...withAnswers(around.data.pto, answers),
-      ].sort((a, b) => a.start_date.localeCompare(b.start_date)),
-    [around.data, answers],
-  );
+  // The calendar copy already includes all absences within these dates.
+  const inStrip =
+    !span.start_date ||
+    (span.start_date >= firstDate && span.end_date <= through);
+  const outside = useEntriesBetween(inStrip ? null : span, false);
+  const around = inStrip ? saved : outside;
+  const outsideEntries = useAnsweredEntries(outside.data, answers);
 
+  const datesByRequest = useMemo(
+    () => new Map(answers.map((entry) => [entry.id, requestDates(entry)])),
+    [answers],
+  );
+  // A decision can replace request rows without changing the dates needed.
+  // Keep the schedule map and calendar days stable for unaffected staff.
+  const wanted = useMemo(() => {
+    const dates = new Set(stripDates);
+    for (const requested of datesByRequest.values()) {
+      const prior = requested[0] && moveDate(requested[0], -1);
+      if (prior) dates.add(prior);
+      for (const date of requested) dates.add(date);
+    }
+    return [...dates].sort().join(",");
+  }, [stripDates, datesByRequest]);
   const owners = useMemo(
-    () =>
-      scheduleByDate(
-        [...new Set([...stripDates, ...answers.flatMap(requestDates)])],
-        schedules,
-        home.schedule,
-      ),
-    [stripDates, answers, schedules, home.schedule],
+    () => scheduleByDate(wanted ? wanted.split(",") : [], schedules),
+    [wanted, schedules],
   );
-  const loadedShifts = useShifts([...new Set(owners.values())]);
-  const { byDate, byPerson, nightHours } = useMemo(
-    () => indexShifts(loadedShifts.data, owners),
-    [loadedShifts.data, owners],
-  );
-  const shiftsOn = useCallback<Surroundings["shiftsOn"]>(
+  const loadedShifts = useShifts(owners);
+  const shifts = schedulesKnown ? loadedShifts.currentData : null;
+  function retryShifts() {
+    if (needsScheduleReload(loadedShifts.errorCode)) {
+      // The same expected revision would fail again. Refresh the request
+      // impacts too, since an assignment may have changed.
+      recheck();
+      reloadSchedules();
+    } else loadedShifts.reload();
+  }
+  const {
+    openByDate,
+    byPerson,
+    nightHours: indexedNights,
+  } = useMemo(() => indexShifts(shifts, owners), [shifts, owners]);
+  const nightHours =
+    schedulesKnown && (!owners.size || shifts) ? indexedNights : null;
+  const openShiftsOn = useCallback<Surroundings["openShiftsOn"]>(
     (date) => {
       const plan = owners.get(date);
       if (!plan) return schedulesKnown ? "none" : null;
-      return loadedShifts.data?.has(plan.id) ? (byDate.get(date) ?? []) : null;
+      return shifts?.has(plan.id) ? (openByDate.get(date) ?? []) : null;
     },
-    [owners, schedulesKnown, loadedShifts.data, byDate],
+    [owners, schedulesKnown, shifts, openByDate],
   );
 
-  const names = useMemo(
-    () => new Map(staff.filter(isActive).map((e) => [e.id, e.display_name])),
-    [staff],
-  );
   const nightStaff = useMemo(
     () =>
       new Set(
@@ -239,6 +286,21 @@ export function TimeOffView({
       ),
     [staff],
   );
+  // When all requests are on this strip, the calendar and request cards
+  // share the same absence intervals.
+  const stripStaff = rows.length ? names : null;
+  const stripWindows = useMemo(
+    () =>
+      entries && (stripStaff || nightStaff.size)
+        ? awayWindows(entries, stripStaff, nightStaff)
+        : null,
+    [entries, stripStaff, nightStaff],
+  );
+  const outsideWindows = useMemo(
+    () => outsideEntries && awayWindows(outsideEntries, names, nightStaff),
+    [outsideEntries, names, nightStaff],
+  );
+  const loadedWindows = inStrip ? stripWindows : outsideWindows;
 
   const first = Math.max(0, daysBetween(view.tilesStart, view.start));
   const last = first + view.weeks * 7;
@@ -249,6 +311,8 @@ export function TimeOffView({
         const before = shown[i - 1];
         return {
           ...day,
+          label: dayText(day.date),
+          longLabel: longDay(day.date),
           className: [
             day.weekday === 0 || day.weekday === 6 ? "is-weekend" : "",
             i > 0 && i % 7 === 0 ? "is-week" : "",
@@ -280,17 +344,17 @@ export function TimeOffView({
   );
   const night = useMemo(
     () =>
-      entries && nightStaff.size > 0
+      stripWindows && nightHours && nightStaff.size > 0
         ? {
             total: nightStaff.size,
             away: nightStaffAway(
-              nightStaffWindows(entries, nightStaff),
+              stripWindows.night,
               days.map((day) => day.date),
               nightHours,
             ),
           }
         : null,
-    [entries, days, nightStaff, nightHours],
+    [days, nightStaff, nightHours, stripWindows],
   );
 
   const weeksNotice = entries
@@ -301,150 +365,155 @@ export function TimeOffView({
   useAnnouncement(weeksNotice);
   const tiles = useMemo(
     () =>
-      Array.from({ length: view.tiles }, (_, week): WeekTile => {
-        const from = week * 7;
-        const start = stripDates[from] ?? "";
-        const end = stripDates[from + 6] ?? start;
-        const title = weekText(start, end);
-        const { schedule } = home;
-        const outside =
-          schedule !== null &&
-          (end < schedule.start_date || start > schedule.end_date);
-        const own = stripPeople?.slice(from, from + 7);
-        if (!own)
+      Array.from(
+        { length: Math.ceil(stripDates.length / 7) },
+        (_, week): WeekTile => {
+          const from = week * 7;
+          const start = stripDates[from] ?? "";
+          const end =
+            stripDates[Math.min(from + 6, stripDates.length - 1)] ?? start;
+          const title = dateSpanLabel(start, end);
+          const { schedule } = home;
+          const outside =
+            schedule !== null &&
+            (end < schedule.start_date || start > schedule.end_date);
+          const own = stripPeople?.slice(from, from + 7);
+          if (!own)
+            return {
+              key: start,
+              title,
+              sub: saved.error ? "Not loaded" : "Checking…",
+              outside,
+            };
+          const away = new Set(own.flatMap((day) => [...day.off, ...day.away]))
+            .size;
+          const waiting = rows.filter(
+            (row) =>
+              row.status === "requested" && touches(row.entry, start, end),
+          ).length;
+          const awayText = away
+            ? `${plural(away, "person", "people")} away`
+            : "nobody away";
+          const mark = (on: boolean, tick: WeekTick) => (on ? tick : "off");
           return {
             key: start,
             title,
-            sub: saved.error ? "Not loaded" : "Checking…",
+            sub: waiting
+              ? `${waiting} waiting`
+              : away
+                ? `${away} away`
+                : "Nobody away",
+            alert: waiting > 0,
             outside,
+            label: `${title}: ${waiting ? `${waiting} waiting for an answer, ` : ""}${awayText}`,
+            ticks: [
+              own.map((day) =>
+                mark(day.off.length + day.away.length > 0, "on"),
+              ),
+              own.map((day) => mark(day.asked.length > 0, "alert")),
+            ],
           };
-        const away = new Set(own.flatMap((day) => [...day.off, ...day.away]))
-          .size;
-        const waiting = rows.filter(
-          (row) => row.status === "requested" && touches(row.entry, start, end),
-        ).length;
-        const awayText = away
-          ? `${plural(away, "person", "people")} away`
-          : "nobody away";
-        const mark = (on: boolean, tick: WeekTick) => (on ? tick : "off");
-        return {
-          key: start,
-          title,
-          sub: waiting
-            ? `${waiting} waiting`
-            : away
-              ? `${away} away`
-              : "Nobody away",
-          alert: waiting > 0,
-          outside,
-          label: `${title}: ${waiting ? `${waiting} waiting for an answer, ` : ""}${awayText}`,
-          ticks: [
-            own.map((day) => mark(day.off.length + day.away.length > 0, "on")),
-            own.map((day) => mark(day.asked.length > 0, "alert")),
-          ],
-        };
-      }),
-    [view.tiles, stripDates, home, stripPeople, saved.error, rows],
+        },
+      ),
+    [stripDates, home, stripPeople, saved.error, rows],
   );
 
-  // Built once for all requests. Doing it again for each one is slow when there
-  // are many.
-  const windows = useMemo(
-    () => nearby && awayWindows(nearby, names, nightStaff),
-    [nearby, names, nightStaff],
-  );
+  const windows = around.currentData ? loadedWindows : null;
   const asked = useMemo(
-    () =>
-      approvedWindows(
-        rows.flatMap((row) => (row.status === "requested" ? [row.entry] : [])),
-        (id) => names.has(id),
-      ),
-    [rows, names],
+    () => approvedWindows(unanswered, (id) => names.has(id)),
+    [unanswered, names],
   );
   // A failed read counts as done: the sentence then says what is missing.
   const surroundings = useMemo<Surroundings | null>(
     () =>
       windows || around.error
-        ? { windows, asked, names, nightStaff, nightHours, shiftsOn }
+        ? { windows, asked, names, nightStaff, nightHours, openShiftsOn }
         : null,
-    [windows, asked, around.error, names, nightStaff, nightHours, shiftsOn],
+    [windows, asked, around.error, names, nightStaff, nightHours, openShiftsOn],
   );
-  const effects = useMemo(
-    () =>
-      new Map(
-        rows.map((row) => {
-          const { entry, status } = row;
-          const check = checkFor(entry);
-          if (status === "requested")
-            return [
-              entry.id,
-              {
-                text: surroundings
-                  ? requestEffect(entry, check, surroundings)
-                  : "Checking the schedule…",
-                href: null,
-              },
-            ];
-          if (status === "denied") return [entry.id, { text: "", href: null }];
-          if (!check || check === "skipped")
-            return [entry.id, { text: "Checking the schedule…", href: null }];
-          const { shifts } = check;
+  const effects = useMemo(() => {
+    // Only the existing absences are shared by requests for the same night.
+    const awayByNight = new Map<string, ReadonlySet<string>>();
+    return new Map(
+      rows.map((row) => {
+        const { entry, status } = row;
+        const check = checkFor(entry);
+        if (status === "requested")
           return [
             entry.id,
             {
-              text:
-                shifts?.length === 0 ? "" : shiftsSentence(entry, shifts, true),
-              href: firstShiftHref(shifts ?? []),
+              text: surroundings
+                ? requestEffect(
+                    entry,
+                    check,
+                    surroundings,
+                    datesByRequest.get(entry.id)!,
+                    awayByNight,
+                  )
+                : "Checking the schedule…",
+              href: null,
             },
           ];
-        }),
-      ),
-    [rows, checkFor, surroundings],
-  );
+        if (status === "denied") return [entry.id, { text: "", href: null }];
+        if (!check || check === "skipped")
+          return [entry.id, { text: "Checking the schedule…", href: null }];
+        const { shifts } = check;
+        return [
+          entry.id,
+          {
+            text:
+              shifts?.length === 0 ? "" : shiftsSentence(entry, shifts, true),
+            href: firstShiftHref(shifts ?? []),
+          },
+        ];
+      }),
+    );
+  }, [rows, checkFor, surroundings, datesByRequest]);
   const planHref = (row: RequestRow) => effects.get(row.entry.id)?.href ?? null;
   // Read actual intervals across every non-archived plan, including carry-in
-  // from the previous night. One impact read per person covers the strip.
+  // from the previous night. Share the strip's shift reads per person.
   const candidates = useMemo(() => {
     const people = new Map<string, PtoEntry>();
-    if (!windows) return people;
+    const requests: {
+      entry: PtoEntry;
+      len: number;
+      coworkerOverlap: number;
+    }[] = [];
+    // Keep the per-person shift reads alive across entry refreshes.
+    // Suggestions below still wait for fresh calendar and request data.
+    if (!loadedWindows) return { people, requests };
+    const absences = [loadedWindows.off, loadedWindows.away];
     for (const { entry, status } of rows) {
       if (status !== "requested") continue;
       const check = checkFor(entry);
       if (!check || check === "skipped" || !check.shifts) continue;
-      if (check.shifts.length || overlappingCoworkers(entry, windows.off))
-        people.set(entry.employee_id, entry);
+      // Avoid a shift read if no other start can fit in the remaining strip.
+      const len = daysBetween(entry.start_date, entry.end_date) + 1;
+      if (len < 1 || len > stripDates.length) continue;
+      const needsTomorrow =
+        (entry.end_time ?? "0000") <= (entry.start_time ?? "0000");
+      const limit =
+        stripDates.length - (needsTomorrow && lastDate === LAST_DAY ? 1 : 0);
+      const latest = stripDates[limit - len];
+      if (
+        !latest ||
+        latest < today ||
+        (latest === entry.start_date &&
+          (latest === firstDate || latest === today))
+      )
+        continue;
+      const { away: coworkerOverlap } = absenceOverlap(entry, absences);
+      if (!check.shifts.length && !coworkerOverlap) continue;
+      people.set(entry.employee_id, entry);
+      requests.push({ entry, len, coworkerOverlap });
     }
-    return people;
-  }, [rows, windows, checkFor]);
-  const firstDate = stripDates[0] ?? "";
-  const impact = useAsyncQuery(
-    firstDate && candidates.size && schedulesKnown
-      ? JSON.stringify([
-          firstDate,
-          lastDate,
-          [...candidates.keys()],
-          schedules.map((p) => [p.id, p.revision]),
-        ])
-      : null,
-    async () =>
-      new Map(
-        await Promise.all(
-          [...candidates].map(
-            async ([id, entry]) =>
-              [
-                id,
-                await affectedShifts({
-                  ...entry,
-                  start_date: firstDate,
-                  end_date: moveDate(lastDate, 1) || lastDate,
-                  is_full_day: true,
-                  start_time: null,
-                  end_time: null,
-                }),
-              ] as const,
-          ),
-        ),
-      ),
+    return { people, requests };
+  }, [rows, loadedWindows, checkFor, stripDates, firstDate, lastDate, today]);
+  const impact = useStripShifts(
+    candidates.people,
+    firstDate,
+    through,
+    schedulesKnown ? schedules : null,
   );
   const shiftsInStrip = impact.currentData;
   const openWindows = useMemo(() => {
@@ -452,34 +521,39 @@ export function TimeOffView({
       string,
       { start: string; end: string; label: string }
     >();
-    if (!stripPeople || !shiftsInStrip || !saved.currentData) return map;
-    for (const row of rows) {
-      if (row.status !== "requested") continue;
-      const { entry } = row;
-      const check = checkFor(entry);
-      const hasShiftConflict =
-        check && check !== "skipped" && (check.shifts?.length ?? 0) > 0;
-      const coworkerOverlap = windows
-        ? overlappingCoworkers(entry, windows.off)
-        : 0;
-      if (!hasShiftConflict && coworkerOverlap === 0) continue;
-      const len = daysBetween(entry.start_date, entry.end_date) + 1;
+    if (
+      !windows ||
+      !stripWindows ||
+      !shiftsInStrip ||
+      !saved.currentData ||
+      !requests.currentData
+    )
+      return map;
+    // Include the morning after the last tile. A partial-day request can
+    // extend into it, or start after a coworker's absence has already ended.
+    const unavailable = [stripWindows.off, stripWindows.away];
+    for (const { entry, len, coworkerOverlap } of candidates.requests) {
       const shifts = shiftsInStrip.get(entry.employee_id);
-      if (!shifts || len < 1 || len > stripDates.length) continue;
+      if (!shifts) continue;
       const from = entry.start_time ?? "0000";
       const to = entry.end_time ?? "0000";
       const clock = (date: string, time: string) =>
         `${date}T${time.slice(0, 2)}:${time.slice(2)}:00`;
-      const occupied = stripDates.map((d) => {
+      // Count-only impact returns shifts in start order. A shift ending
+      // exactly at the requested start leaves that interval free.
+      let next = 0;
+      const busyOnDate = stripDates.map((d) => {
         const start = clock(d, from);
-        const end = clock(to <= from ? moveDate(d, 1) : d, to);
+        const last = to <= from ? moveDate(d, 1) : d;
+        if (!last) return true;
+        while (
+          next < shifts.length &&
+          shifts[next]!.actual_end_datetime <= start
+        )
+          next++;
         return (
-          end <= start ||
-          shifts.some(
-            (shift) =>
-              shift.actual_start_datetime < end &&
-              shift.actual_end_datetime > start,
-          )
+          next < shifts.length &&
+          shifts[next]!.actual_start_datetime < clock(last, to)
         );
       });
       let best: {
@@ -488,58 +562,50 @@ export function TimeOffView({
         dist: number;
         away: number;
       } | null = null;
-      for (let i = 0; i + len <= stripDates.length; i++) {
-        const start = stripDates[i]!;
-        const end = stripDates[i + len - 1]!;
-        if (start === entry.start_date && end === entry.end_date) continue;
-        if (start < today) continue;
-        let empBusy = false;
-        let maxAway = 0;
-        for (let k = i; k < i + len; k++) {
-          if (occupied[k]) {
-            empBusy = true;
-            break;
-          }
-          const p = stripPeople[k];
-          if (p) {
-            const away =
-              p.off.filter((id) => id !== entry.employee_id).length +
-              p.away.filter((id) => id !== entry.employee_id).length;
-            if (away > maxAway) maxAway = away;
-          }
-        }
-        if (empBusy) continue;
+      let lastBusy = -1;
+      for (let i = 0; i < stripDates.length; i++) {
+        if (busyOnDate[i]) lastBusy = i;
+        const first = i + 1 - len;
+        if (first <= lastBusy) continue;
+        const start = stripDates[first]!;
+        const end = stripDates[i]!;
+        if (start === entry.start_date || start < today) continue;
+        // Compare distinct coworkers across the entire proposed absence,
+        // just as for the original request. Two days can affect different people.
+        const proposed = { ...entry, start_date: start, end_date: end };
+        const { own, away } = absenceOverlap(proposed, unavailable);
+        if (own) continue;
         const dist = Math.abs(daysBetween(entry.start_date, start));
         if (
           !best ||
-          maxAway < best.away ||
-          (maxAway === best.away && dist < best.dist)
+          away < best.away ||
+          (away === best.away && dist < best.dist)
         ) {
-          best = { start, end, dist, away: maxAway };
+          best = { start, end, dist, away };
         }
       }
       if (best && (best.away === 0 || best.away < coworkerOverlap)) {
         map.set(entry.id, {
           start: best.start,
           end: best.end,
-          label: `${rangeText(best.start, best.end)}${best.away === 0 ? " · 0 off" : ` · ${best.away} off`}`,
+          label: `${entryPeriod({ ...entry, start_date: best.start, end_date: best.end })} · ${best.away} away`,
         });
       }
     }
     return map;
   }, [
-    rows,
-    stripDates,
-    stripPeople,
-    checkFor,
+    candidates,
     windows,
+    stripDates,
+    stripWindows,
     shiftsInStrip,
     saved.currentData,
+    requests.currentData,
     today,
   ]);
   /** Nothing to move, nobody off, and not at the same time as another one. */
   const clear = useMemo(() => {
-    if (!windows) return [];
+    if (!windows || !requests.currentData) return [];
     const free = rows.filter((row) => {
       if (row.status !== "requested") return false;
       const check = checkFor(row.entry);
@@ -547,36 +613,42 @@ export function TimeOffView({
         check &&
         check !== "skipped" &&
         check.shifts?.length === 0 &&
-        overlappingCoworkers(row.entry, windows.off) === 0
+        overlappingEntries(row.entry, windows.off, row.entry.id).next().done
       );
     });
-    const together = approvedWindows(
-      free.map((row) => row.entry),
-      () => true,
-    );
-    return free.filter(
-      (row) => overlappingCoworkers(row.entry, together) === 0,
-    );
-  }, [rows, checkFor, windows]);
+    const conflicts = overlappingRequestIds(free.map((row) => row.entry));
+    return free.filter((row) => !conflicts.has(row.entry.id));
+  }, [rows, checkFor, windows, requests.currentData]);
 
   /* ---------- Showing a request in the calendar ---------- */
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [jump, setJump] = useState<CalendarTarget | null>(null);
   const [reveal, setReveal] = useState<{
     entryId: string | null;
     employeeId: string;
   } | null>(null);
   const [followed, setFollowed] = useState<CalendarTarget | null>(null);
-  if (link && link !== followed && requests.data) {
+  if (
+    link &&
+    link !== followed &&
+    (link.endDate || link.requestId || requests.data)
+  ) {
     setFollowed(link);
-    const own = rows.filter((row) => row.entry.employee_id === link.employeeId);
-    const request =
-      own.find((row) => row.entry.start_date === link.date) ??
-      own.find((row) => touches(row.entry, link.date, link.date));
-    setSelectedId(request?.entry.id ?? null);
-    setReveal({
-      entryId: request?.entry.id ?? null,
-      employeeId: link.employeeId,
-    });
+    setJump(null);
+    // A saved decision can leave the pending list. Never redirect a link
+    // for that request to another one that starts on the same day.
+    let entryId = link.requestId;
+    if (entryId === null && link.endDate === null) {
+      const own = rows.filter(
+        (row) => row.entry.employee_id === link.employeeId,
+      );
+      const request =
+        own.find((row) => row.entry.start_date === link.date) ??
+        own.find((row) => touches(row.entry, link.date, link.date));
+      entryId = request?.entry.id ?? null;
+    }
+    setSelectedId(entryId);
+    setReveal({ entryId, employeeId: link.employeeId });
   }
   const revealed = useRef<typeof reveal>(null);
   const ready = entries !== null;
@@ -602,11 +674,8 @@ export function TimeOffView({
   }, [highlightedId]);
   function show(row: RequestRow) {
     const { entry } = row;
-    const inWeeks = touches(
-      entry,
-      days[0]?.date ?? "",
-      days.at(-1)?.date ?? "",
-    );
+    const firstDay = days[0]?.date ?? "";
+    const inWeeks = touches(entry, firstDay, days.at(-1)?.date ?? "");
     // Other weeks or a search can hide a selected request. Then show it again.
     if (
       entry.id === selectedId &&
@@ -618,24 +687,61 @@ export function TimeOffView({
     }
     onShow(entry.employee_id, inWeeks ? null : entry.start_date);
     setSelectedId(entry.id);
+    setJump({
+      employeeId: entry.employee_id,
+      date:
+        inWeeks && entry.start_date < firstDay ? firstDay : entry.start_date,
+      requestId: entry.id,
+      endDate: null,
+    });
     setReveal({ entryId: entry.id, employeeId: entry.employee_id });
+  }
+
+  function showWindow(
+    employeeId: string,
+    date: string,
+    requestId: string | null,
+  ) {
+    onShow(employeeId, date);
+    setSelectedId(requestId);
+    setReveal(null);
+    setJump({
+      employeeId,
+      date,
+      requestId,
+      endDate: null,
+      preview: requestId === null,
+    });
+    focusAfter(focusCalendarCell);
   }
 
   /* ---------- Answers ---------- */
   const [answered, setAnswered] = useState<readonly string[]>([]);
-  const reloadEntries = () => {
-    requests.reload();
-    saved.reload();
-    around.reload();
+  const reloadEntries = (kind?: "availability" | "pto") => {
+    if (kind !== "availability") requests.reload();
+    saved.reload(kind);
+    if (!inStrip) outside.reload(kind);
   };
+  // Use the rows returned by this write, against the windows still open
+  // when it completes. Incomplete reads and external changes still reload.
+  const applyPto = useStableHandler((changes: readonly PtoEntry[]) => {
+    requests.applyPto(changes);
+    saved.applyPto(changes);
+    outside.applyPto(changes);
+  });
+  function applyEntry(entry?: Entry) {
+    if (entry && "status" in entry) applyPto([entry]);
+    else reloadEntries("availability");
+  }
   const inCard = (id: string, part: string) =>
     list.current?.querySelector<HTMLElement>(
       `[data-request="${CSS.escape(id)}"] ${part}`,
     );
   function decide(row: RequestRow, status: Answer) {
-    decisions.change(row, status, () => {
+    decisions.change(row, status, (saved) => {
+      clearQuickUndo(row.entry.id);
       setAnswered([row.entry.id]);
-      reloadEntries();
+      applyPto(saved.map((item) => item.entry));
       // Approve and Deny make way for Undo.
       focusAfter(
         () => inCard(row.entry.id, "[data-undo]") ?? listTitle.current,
@@ -644,41 +750,43 @@ export function TimeOffView({
     });
   }
   function undo(row: RequestRow) {
-    decisions.change(row, "requested", () => {
+    decisions.change(row, "requested", (saved) => {
       setAnswered([]);
-      reloadEntries();
+      applyPto(saved.map((item) => item.entry));
       focusAfter(
         () => inCard(row.entry.id, "[data-approve]") ?? listTitle.current,
         true,
       );
     });
   }
-  /** One after the other, so each keeps its own Undo. A failure stops it. */
-  function approveAll([row, ...rest]: readonly RequestRow[], done: string[]) {
-    if (!row) return;
-    decisions.change(row, "approved", () => {
-      const ids = [...done, row.entry.id];
-      setAnswered(ids);
-      // The button goes away as soon as fewer than two are left.
-      focusAfter(() => listTitle.current, true);
-      if (rest.length) queueMicrotask(() => approveAll(rest, ids));
-      else reloadEntries();
-    });
+  function approveAll() {
+    decisions.change(
+      clear,
+      "approved",
+      (saved) => {
+        if (
+          quickUndo &&
+          saved.some((row) => row.entry.id === quickUndo.entry.id)
+        )
+          clearQuickUndo(quickUndo.entry.id);
+        setAnswered(saved.map((row) => row.entry.id));
+        applyPto(saved.map((row) => row.entry));
+        // The button goes away as soon as fewer than two are left.
+        focusAfter(() => listTitle.current, true);
+      },
+      () => reloadEntries("pto"),
+    );
   }
   const justAnswered = rows.filter(
     (row) => row.status !== "requested" && answered.includes(row.entry.id),
   );
   const single = justAnswered.length === 1 ? justAnswered[0] : undefined;
-  const closeAnswer = useCallback(
-    (byHand: boolean) => {
-      setAnswered([]);
-      if (byHand) focusAfter(() => listTitle.current, true);
-    },
-    [focusAfter],
-  );
+  function closeAnswer(byHand: boolean) {
+    setAnswered([]);
+    if (byHand) focusAfter(() => listTitle.current, true);
+  }
 
   /* ---------- Quick-save and request window moves ---------- */
-  const quickAction = useRecordMutation();
   const [quickUndo, setQuickUndo] = useState<
     | { kind: "created"; entry: Entry; label: string; employeeName: string }
     | {
@@ -691,17 +799,90 @@ export function TimeOffView({
     | null
   >(null);
 
-  function quickSaveEntry(
+  function clearQuickUndo(id: string) {
+    setQuickUndo((last) => (last?.entry.id === id ? null : last));
+  }
+
+  // Refreshing the dates removes Move here. The name stays on the card.
+  function focusRequest(id: string, options?: FocusOptions) {
+    focusAfter(() => {
+      const name = inCard(id, "button[aria-pressed]");
+      (name ?? listTitle.current)?.focus(options);
+      return null;
+    }, true);
+  }
+
+  function calendarCell() {
+    return table.current?.querySelector<HTMLElement>("tbody [tabindex='0']");
+  }
+
+  function focusCalendarCell() {
+    const cell = calendarCell();
+    (cell ?? listTitle.current)?.focus({ preventScroll: true });
+    cell?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    return null;
+  }
+
+  function closeQuick(byHand: boolean) {
+    setQuickUndo(null);
+    if (!byHand || !quickUndo) return;
+    if (quickUndo.kind === "moved") focusRequest(quickUndo.entry.id);
+    else
+      focusAfter(
+        () =>
+          calendarCell() ??
+          table.current?.querySelector<HTMLInputElement>(
+            'input[type="search"]',
+          ),
+        true,
+      );
+  }
+
+  const [confirmApproveClear, setConfirmApproveClear] = useState(false);
+  const [railPref, setRailPref] = useState<boolean | null>(null);
+  const [hadRequests, setHadRequests] = useState(false);
+  const [checkingQuick, setCheckingQuick] = useState(false);
+  const quickCheckRef = useRef(false);
+  if (rows.length > 0 && !hadRequests) setHadRequests(true);
+
+  async function quickSaveEntry(
     kind: EntryKind,
     employeeId: string,
     from: string,
     to: string,
   ) {
+    if (quickCheckRef.current) return;
     const empName =
       staff.find((e) => e.id === employeeId)?.display_name ?? "Employee";
     const payload = draftOf(kind, employeeId, from, to);
-    void quickAction.run(() => saveEntry(null, payload), {
-      success: "",
+    const blocksShifts =
+      ("status" in payload && payload.status === "approved") ||
+      ("entry_type" in payload &&
+        (payload.entry_type === "unavailable" ||
+          payload.entry_type === "hard_block"));
+    if (blocksShifts) {
+      quickCheckRef.current = true;
+      setCheckingQuick(true);
+      try {
+        const hits = await affectedShifts(payload);
+        const ownPtoConflict =
+          "status" in payload &&
+          windows !== null &&
+          approvalOverlap(payload, windows.off).own;
+        if (hits.length > 0 || ownPtoConflict) {
+          open(null, payload);
+          return;
+        }
+      } catch {
+        open(null, payload);
+        return;
+      } finally {
+        quickCheckRef.current = false;
+        setCheckingQuick(false);
+      }
+    }
+    void editor.run(() => saveEntry(null, payload), {
+      success: null,
       onSuccess: (created) => {
         setAnswered([]);
         setQuickUndo({
@@ -710,7 +891,7 @@ export function TimeOffView({
           label: kind.label,
           employeeName: empName,
         });
-        reloadEntries();
+        applyEntry(created);
       },
     });
   }
@@ -718,13 +899,18 @@ export function TimeOffView({
   function moveRequestWindow(row: RequestRow, start: string, end: string) {
     const prevStart = row.entry.start_date;
     const prevEnd = row.entry.end_date;
-    void quickAction.run(
+    const moved = { ...row.entry, start_date: start, end_date: end };
+    const acceptClearMove = beginMoveCheck(moved);
+    void editor.run(
       async () => {
-        const moved = { ...row.entry, start_date: start, end_date: end };
-        if ((await affectedShifts(moved)).length) {
-          impact.reload();
+        const { shifts, own } = await requestConflicts(moved);
+        if (own || shifts.length) {
+          impact.invalidate();
+          if (own) reloadEntries();
           throw new Error(
-            "The schedule changed. Choose another time off window.",
+            own
+              ? ownTimeOffConflict
+              : "The schedule changed. Choose another time off window.",
           );
         }
         return updatePto(row.entry, {
@@ -733,8 +919,9 @@ export function TimeOffView({
         });
       },
       {
-        success: "",
+        success: null,
         onSuccess: (updated) => {
+          decisions.forget(updated.id);
           setAnswered([]);
           setQuickUndo({
             kind: "moved",
@@ -743,56 +930,53 @@ export function TimeOffView({
             prevEnd,
             employeeName: row.employeeName,
           });
-          onShow(row.entry.employee_id, start);
-          setSelectedId(updated.id);
-          reloadEntries();
+          showWindow(updated.employee_id, updated.start_date, updated.id);
+          acceptClearMove(updated);
+          applyEntry(updated);
         },
+        // A conflict refresh can also remove the suggestion. Keep the error in view.
+        onFailure: () => focusRequest(row.entry.id, { preventScroll: true }),
       },
     );
   }
 
-  function undoQuickAction() {
-    if (!quickUndo || quickAction.busy) return;
-    if (quickUndo.kind === "created") {
-      const target = quickUndo.entry;
-      void quickAction.run(() => archiveEntry(target), {
-        success: "",
-        onSuccess: () => {
-          setQuickUndo(null);
-          reloadEntries();
+  async function undoQuickAction() {
+    if (!quickUndo || busy) return;
+    const target = quickUndo.entry;
+    const result = await editor.run<Entry>(
+      () =>
+        quickUndo.kind === "created"
+          ? archiveEntry(target)
+          : updatePto(quickUndo.entry, {
+              ...entryData(quickUndo.entry),
+              status: quickUndo.entry.status,
+              start_date: quickUndo.prevStart,
+              end_date: quickUndo.prevEnd,
+            }),
+      {
+        success: null,
+        onSuccess: (saved) => {
+          if ("status" in target) decisions.forget(target.id);
+          closeQuick(true);
+          applyEntry(saved);
         },
-      });
-    } else {
-      const { entry, prevStart, prevEnd } = quickUndo;
-      void quickAction.run(
-        () =>
-          updatePto(entry, {
-            ...entryData(entry),
-            status: entry.status,
-            start_date: prevStart,
-            end_date: prevEnd,
-          }),
-        {
-          success: "",
-          onSuccess: () => {
-            setQuickUndo(null);
-            reloadEntries();
-          },
-        },
-      );
-    }
+      },
+    );
+    if (result?.status === "stale_revision") closeQuick(true);
   }
 
   /* ---------- Adding and editing ---------- */
-  const opened = useRef<string | null>(null);
-  const editor = useEntryEditor(() => {
-    // Forget an answer given here once its entry is saved from the editor.
-    const row = rows.find(({ entry }) => entry.id === opened.current);
-    if (row && !pending.some(({ entry }) => entry === row.entry))
-      decisions.forget(row.entry.id);
-    reloadEntries();
+  const editor = useEntryEditor((entry) => {
+    // Saving, archiving or reloading supersedes the previous Undo revision.
+    if (entry) {
+      clearQuickUndo(entry.id);
+      if ("status" in entry) decisions.forget(entry.id);
+    }
+    // Saving a recurring set of availability entries returns no single row.
+    applyEntry(entry);
   });
   const { draft, open } = editor;
+  const busy = decisions.busy || editor.busy || checkingQuick;
   const [chooser, setChooser] = useState<{
     employeeId: string;
     from: string;
@@ -812,10 +996,8 @@ export function TimeOffView({
       },
     [chooser],
   );
-  // A dialog opened over the editor, such as the Inbox, can link to this same
-  // page. The editor was for the view before the link, so it closes, unless a
-  // save still has to show its result there. The form has already asked about
-  // unsaved edits.
+  // A link to this page can replace the view under an open editor.
+  // The page guard handles unsaved edits before the address changes.
   const [lastAddress, setLastAddress] = useState(address);
   if (address !== lastAddress) {
     setLastAddress(address);
@@ -826,13 +1008,13 @@ export function TimeOffView({
   }
   /** The cell, bar or button to return to. */
   const origin = useRef<HTMLElement | null>(null);
-  const rememberOrigin = useCallback(() => {
+  function rememberOrigin() {
     origin.current =
       document.activeElement instanceof HTMLElement &&
       document.activeElement !== document.body
         ? document.activeElement
         : null;
-  }, []);
+  }
   const seenLink = useRef<CalendarTarget | null>(null);
   const linkedToDay = useRef(false);
   useEffect(() => {
@@ -855,53 +1037,63 @@ export function TimeOffView({
     // A saved entry can move to another cell or leave the page, and a link can
     // replace the focused cell or the list. The grid's tab stop is then the
     // same day, or the linked one.
-    const cell = table.current?.querySelector<HTMLElement>(
-      "tbody [tabindex='0']",
-    );
-    (cell ?? listTitle.current)?.focus({ preventScroll: true });
-    cell?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    focusCalendarCell();
   });
-  const add = useCallback(
+  const add = useStableHandler(
     (
       employeeId: string,
       from: string,
       to: string,
       at: { x: number; y: number },
     ) => {
+      if (busy) return;
+      onClearPrefill();
       rememberOrigin();
+      // Quick saves always create active entries. For an inactive employee
+      // let the manager choose the status in the full editor.
+      if (!names.has(employeeId)) {
+        open(null, draftOf(entryKinds[0]!, employeeId, from, to));
+        return;
+      }
       setChooser({ employeeId, from, to, at, place });
     },
-    [rememberOrigin, place],
   );
-  const openEntry = useCallback(
-    (entry: Entry) => {
-      // An answer that is being saved changes the entry's revision.
-      if (busy) return;
-      rememberOrigin();
-      opened.current = entry.id;
-      open(entry, entryData(entry));
-    },
-    [busy, rememberOrigin, open],
-  );
+  const openEntry = useStableHandler((entry: Entry) => {
+    // An answer that is being saved changes the entry's revision.
+    if (busy) return;
+    onClearPrefill();
+    rememberOrigin();
+    open(entry, entryData(entry));
+  });
   function openNew(
     kind: EntryKind,
     employeeId: string,
     from: string,
     to: string,
   ) {
-    opened.current = null;
+    onClearPrefill();
     open(null, draftOf(kind, employeeId, from, to));
   }
+  const prefill =
+    link?.endDate && link.employeeId === highlightedId ? link : null;
   const newDate =
-    days.find((day) => day.date === today)?.date ?? days[0]?.date ?? today;
+    prefill?.date ??
+    days.find((day) => day.date === today)?.date ??
+    days[0]?.date ??
+    today;
   const onlyPerson = visible.length === 1 ? (visible[0]?.id ?? "") : "";
 
   const waiting = rows.filter((row) => row.status === "requested").length;
-  const collapseRail =
-    rows.length === 0 &&
-    requests.data !== null &&
-    !requests.error &&
-    !decisions.feedback;
+  // Once opened for pending requests, keep the rail stable until explicitly closed.
+  const showRail =
+    railPref !== null
+      ? railPref
+      : rows.length > 0 ||
+        hadRequests ||
+        requests.data === null ||
+        Boolean(requests.error) ||
+        Boolean(decisions.feedback);
+  const collapseRail = !showRail;
   return (
     <>
       <div className="week-bar off-weeks">
@@ -910,15 +1102,14 @@ export function TimeOffView({
           className="btn off-turn"
           aria-label="Earlier weeks"
           title="Earlier weeks"
+          disabled={view.tilesStart === "0001-01-01"}
           onClick={() => onPage(-1)}
         >
           ‹
         </button>
         <WeekTiles
           tiles={tiles}
-          shown={(key) =>
-            key >= view.start && key < moveDate(view.start, view.weeks * 7)
-          }
+          shown={(key) => key >= view.start && key <= (days.at(-1)?.date ?? "")}
           onSelect={onWeek}
         />
         <button
@@ -926,6 +1117,7 @@ export function TimeOffView({
           className="btn off-turn"
           aria-label="Later weeks"
           title="Later weeks"
+          disabled={lastDate === LAST_DAY}
           onClick={() => onPage(1)}
         >
           ›
@@ -933,35 +1125,53 @@ export function TimeOffView({
         <PeriodSwitch value={view.weeks} onChange={onWeeks} />
         {staff.length > 0 && (
           <Popover
-            label="+ Add time off"
+            label="+ Add entry"
             className="btn btn-primary btn-sm off-add-top"
             align="right"
             panelLabel="What to add"
+            panelClassName="menu off-add-menu"
           >
-            {entryKinds.map((kind) => (
-              <button
-                key={kind.label}
-                type="button"
-                className="menu-item"
-                onClick={() =>
-                  openNew(kind, highlightedId ?? onlyPerson, newDate, newDate)
-                }
-              >
-                <span
-                  className={`off-swatch is-${kind.looks}`}
-                  aria-hidden="true"
-                />
-                <span className="menu-item-label">{kind.label}</span>
-              </button>
+            {(["Time off", "Availability"] as const).map((group, gi) => (
+              <div key={group} role="group" aria-label={group}>
+                {gi > 0 && <hr className="menu-sep" />}
+                <div className="menu-group-label">{group}</div>
+                {entryKinds
+                  .filter((kind) => kind.group === group)
+                  .map((kind) => (
+                    <button
+                      key={kind.label}
+                      type="button"
+                      className="menu-item"
+                      disabled={busy}
+                      onClick={() =>
+                        openNew(
+                          kind,
+                          highlightedId ?? onlyPerson,
+                          newDate,
+                          prefill?.endDate ?? newDate,
+                        )
+                      }
+                    >
+                      <span
+                        className={`off-swatch is-${kind.looks}${kind.swatchClass ? ` ${kind.swatchClass}` : ""}`}
+                        aria-hidden="true"
+                      />
+                      <span className="menu-item-label">{kind.label}</span>
+                    </button>
+                  ))}
+              </div>
             ))}
           </Popover>
         )}
-        {collapseRail && (
-          <span className="tag tag-ok" role="status">
-            0 pending requests
-          </span>
-        )}
-        {waiting > 0 && (
+        <button
+          type="button"
+          className={`btn btn-sm${showRail ? " is-on" : ""}`}
+          aria-pressed={showRail}
+          onClick={() => setRailPref(!showRail)}
+        >
+          Requests{waiting > 0 ? ` (${waiting})` : ""}
+        </button>
+        {waiting > 0 && showRail && (
           <button
             type="button"
             className="btn off-jump"
@@ -976,14 +1186,26 @@ export function TimeOffView({
       </div>
       {!draft && (
         <RecordFeedback
-          feedback={editor.feedback ?? quickAction.feedback}
-          busy={editor.busy || quickAction.busy}
-          onReload={reloadEntries}
+          feedback={editor.feedback}
+          busy={editor.busy}
+          onReload={() => {
+            editor.setFeedback(null);
+            reloadEntries();
+          }}
           reloadLabel="Reload"
         />
       )}
       {saved.error && (
         <LoadError message={saved.error} onRetry={saved.reload} />
+      )}
+      {outside.error && (
+        <LoadError message={outside.error} onRetry={outside.reload} />
+      )}
+      {failed && (
+        <LoadError
+          message="Couldn’t check the shifts affected by some time off requests."
+          onRetry={retryFailed}
+        />
       )}
       {impact.error && (
         <LoadError
@@ -991,10 +1213,10 @@ export function TimeOffView({
           onRetry={impact.reload}
         />
       )}
-      {loadedShifts.error && (
+      {schedulesKnown && loadedShifts.error && (
         <LoadError
           message="The shifts behind the calendar couldn't be loaded. Time off is still shown."
-          onRetry={loadedShifts.reload}
+          onRetry={retryShifts}
         />
       )}
       <div className={`off-columns${collapseRail ? " is-rail-collapsed" : ""}`}>
@@ -1010,7 +1232,8 @@ export function TimeOffView({
           shifts={byPerson}
           selectedId={selectedId}
           highlightedId={highlightedId}
-          target={link}
+          target={jump ?? link}
+          onClearPrefill={onClearPrefill}
           adding={adding}
           search={search}
           onSearch={onSearch}
@@ -1027,32 +1250,58 @@ export function TimeOffView({
             loaded={requests.data !== null}
             error={requests.error}
             onRetry={requests.reload}
-            busy={busy || quickAction.busy}
+            busy={busy}
             feedback={decisions.feedback}
             onReload={() => {
               decisions.forget();
+              recheck();
               reloadEntries();
               listTitle.current?.focus();
             }}
             effectOf={(row) => effects.get(row.entry.id)?.text ?? ""}
             suggestionOf={(row) => openWindows.get(row.entry.id) ?? null}
-            onJumpWindow={(row, start) => {
-              onShow(row.entry.employee_id, start);
-              setSelectedId(row.entry.id);
-            }}
+            onJumpWindow={(row, start) =>
+              showWindow(row.entry.employee_id, start, null)
+            }
             onMoveWindow={moveRequestWindow}
             scheduleHrefOf={planHref}
             selectedId={selectedId}
+            hideUndoForId={single?.entry.id ?? null}
             onSelect={show}
             onDecide={decide}
             onUndo={undo}
             onOpen={(row) => openEntry(row.entry)}
             clear={clear.length}
-            onApproveClear={() => approveAll(clear, [])}
+            onApproveClear={() => setConfirmApproveClear(true)}
             addButton={null}
           />
         )}
       </div>
+      {confirmApproveClear && clear.length > 1 && (
+        <Confirmation
+          title={`Approve ${clear.length} time off requests?`}
+          confirmLabel={`Approve ${clear.length} requests`}
+          busyLabel="Approving…"
+          busy={busy}
+          onCancel={() => setConfirmApproveClear(false)}
+          onConfirm={() => {
+            setConfirmApproveClear(false);
+            approveAll();
+          }}
+        >
+          <p>
+            None of these requests overlap a scheduled shift or approved time
+            off:
+          </p>
+          <ul className="bullets">
+            {clear.map((row) => (
+              <li key={row.entry.id}>
+                <strong>{row.employeeName}</strong> — {entryPeriod(row.entry)}
+              </li>
+            ))}
+          </ul>
+        </Confirmation>
+      )}
       {justAnswered.length > 0 && (
         <AnswerBar
           key={answered.join()}
@@ -1063,8 +1312,7 @@ export function TimeOffView({
           {single ? (
             <>
               {single.status === "approved" ? "Approved" : "Denied"}{" "}
-              {single.employeeName},{" "}
-              {rangeText(single.entry.start_date, single.entry.end_date)}.{" "}
+              {single.employeeName}, {entryPeriod(single.entry)}.{" "}
               {effects.get(single.entry.id)?.text}{" "}
               {planHref(single) && (
                 <Link to={planHref(single)!}>Open the schedule</Link>
@@ -1078,18 +1326,18 @@ export function TimeOffView({
       {quickUndo && justAnswered.length === 0 && (
         <AnswerBar
           key={quickUndo.entry.id + quickUndo.entry.revision}
-          busy={quickAction.busy}
-          onUndo={undoQuickAction}
-          onClose={() => setQuickUndo(null)}
+          busy={busy}
+          onUndo={() => void undoQuickAction()}
+          onClose={closeQuick}
         >
           {quickUndo.kind === "created" ? (
             <>
               Added {quickUndo.label.toLowerCase()} for {quickUndo.employeeName}
-              ,{" "}
-              {rangeText(quickUndo.entry.start_date, quickUndo.entry.end_date)}.{" "}
+              , {entryPeriod(quickUndo.entry)}.{" "}
               <button
                 type="button"
                 className="btn-link"
+                disabled={busy}
                 style={{ color: "inherit" }}
                 onClick={() => {
                   const e = quickUndo.entry;
@@ -1103,7 +1351,7 @@ export function TimeOffView({
           ) : (
             <>
               Moved {quickUndo.employeeName}&rsquo;s request to{" "}
-              {rangeText(quickUndo.entry.start_date, quickUndo.entry.end_date)}.
+              {entryPeriod(quickUndo.entry)}.
             </>
           )}
         </AnswerBar>
@@ -1117,12 +1365,17 @@ export function TimeOffView({
           from={chooser.from}
           to={chooser.to}
           at={chooser.at}
-          busy={quickAction.busy}
+          busy={busy}
           onClose={() => setChooser(null)}
           onQuickSave={(kind) => {
             const target = chooser;
             setChooser(null);
-            quickSaveEntry(kind, target.employeeId, target.from, target.to);
+            void quickSaveEntry(
+              kind,
+              target.employeeId,
+              target.from,
+              target.to,
+            );
           }}
           onChooseDetails={(kind) => {
             const target = chooser;
@@ -1134,11 +1387,11 @@ export function TimeOffView({
       <EntryEditor
         editor={editor}
         employees={staff}
-        coworkerCount={
+        overlap={
           !windows || !draft?.row || !("status" in draft.row)
             ? undefined
-            : answers.includes(draft.row)
-              ? overlappingCoworkers(draft.row, windows.off)
+            : unanswered.includes(draft.row)
+              ? approvalOverlap(draft.row, windows.off, draft.row.id)
               : undefined
         }
       />

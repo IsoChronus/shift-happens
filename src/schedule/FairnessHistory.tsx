@@ -1,15 +1,16 @@
 import { formatLocalTimestamp } from "../lib/fileDetails";
 import { useMemo, useRef, useState } from "react";
 import { useCommandQuery } from "../hooks/useCommandQuery";
+import { useRecordChanges } from "../hooks/useOtherScreenChanges";
+import { useReviewPages } from "../hooks/useReviewPages";
 import { useAnnouncement } from "../lib/announce";
-import { useDraftSwitch, type DraftSwitch } from "../hooks/useDraftSwitch";
+import { useDraftSwitch } from "../hooks/useDraftSwitch";
 import { useWindowDraft } from "../hooks/useWindowDraft";
-import { Confirmation, DirtySwitchDialog, HowItWorks } from "../RecordControls";
-import { CopyPath } from "../components/CopyPath";
+import { DirtySwitchDialog, HowItWorks } from "../RecordControls";
 import { desktopInvoke } from "../lib/ipc";
 import { listEmployees, employmentLabels } from "../lib/employees";
-import { formatHours } from "../lib/duration";
-import { staffLabels } from "../lib/staffLabels";
+import { durationClock, formatHours } from "../lib/duration";
+import { staffLabels, type NameSnapshot } from "../lib/staffLabels";
 import {
   listSchedules,
   planChoiceDetails,
@@ -22,14 +23,10 @@ import {
   moveDate,
   parseLocalDate,
 } from "../lib/localDate";
-import { CoverageHistory } from "./CoverageHistory";
+import { CoverageHistory, type CoverageReport } from "./CoverageHistory";
 import { ReviewDialog } from "./ReviewDialog";
-import {
-  buildSafeCsv,
-  chooseCsvDestination,
-  downloadTextFallback,
-  exportReportCsv,
-} from "../lib/calendarExport";
+import { buildSafeCsv } from "../lib/calendarExport";
+import { useHistoryCsv } from "./useHistoryCsv";
 import { toggleLighterLoad, useLighterLoadIds } from "../lib/lighterLoad";
 import { planLabel } from "../year/yearPlan";
 
@@ -96,11 +93,12 @@ function Share({
 }: {
   count: number;
   total: number;
-  dates: string[];
+  dates: readonly DateCount[];
   barTone: "night" | "weekend";
 }) {
+  const [expanded, setExpanded] = useState(false);
   if (!total) return <>—</>;
-  const pct = Math.min(100, Math.round((count / total) * 100));
+  const pct = (count * 100) / total;
   const metric = (
     <span className="hist-share-cell">
       <span className="hist-share-track" aria-hidden="true">
@@ -115,11 +113,12 @@ function Share({
     </span>
   );
   return count ? (
-    <details className="fairness-dates">
+    <details
+      className="fairness-dates"
+      onToggle={(event) => setExpanded(event.currentTarget.open)}
+    >
       <summary>{metric}</summary>
-      {dates.map((day) => (
-        <div key={day}>{day}</div>
-      ))}
+      {expanded && <div>{dateLabels(dates).join(", ")}</div>}
     </details>
   ) : (
     metric
@@ -132,33 +131,74 @@ interface DateCount {
 }
 
 /** Earliest first. Sorted before formatting: as text, Apr is before Jan. */
-function dateLabels(dates: DateCount[]) {
-  return dates
-    .sort((a, b) => (a.date < b.date ? -1 : 1))
+function dateLabels(dates: readonly DateCount[]) {
+  return [...dates]
+    .sort((a, b) => a.date.localeCompare(b.date))
     .map(({ date, count }) => {
       const formatted = displayLocalDate(date);
       return count > 1 ? `${formatted} × ${count}` : formatted;
     });
 }
 
+function MissingDates({ gaps }: { gaps: readonly string[] }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <details onToggle={(event) => setExpanded(event.currentTarget.open)}>
+      <summary>Missing dates ({gaps.length})</summary>
+      {expanded && (
+        <p className="muted">{gaps.map(displayLocalDate).join(", ")}</p>
+      )}
+    </details>
+  );
+}
+
 export function FairnessHistory({
   onClose,
   initialEnd,
+  schedules,
   mode,
 }: {
   mode: "history" | "coverage";
-  onClose: () => void;
+  onClose: (publicationChanged: boolean) => void;
   initialEnd?: string | undefined;
+  schedules?: readonly Schedule[] | undefined;
 }) {
-  const plans = useCommandQuery("finals", () => listSchedules("all_finals"));
+  // Capture the list once so a parent refresh cannot replace open date edits.
+  // Both desktop lists sort by descending end date and include archived finals.
+  const [listedFinals] = useState(() =>
+    schedules?.filter((plan) => plan.status === "final"),
+  );
+  const plans = useCommandQuery(listedFinals ? null : "finals", () =>
+    listSchedules("all_finals"),
+  );
   const dates = useDraftSwitch();
   // A date form unregisters its own edit while its history tab is hidden.
-  useWindowDraft(dates.dirty, "publication dates");
+  useWindowDraft(dates.dirty, "publication dates", "dialog");
   const [saving, setSaving] = useState(0);
   const [activeTab, setActiveTab] = useState<"history" | "coverage">(mode);
   const coverage = activeTab === "coverage";
-  const finals = plans.data ?? [];
-  const handleClose = () => dates.change(onClose);
+  const finals = listedFinals ?? plans.data ?? [];
+  const latest = finals.find((plan) => !plan.archived_at) ?? finals[0];
+  const [publicationChanged, setPublicationChanged] = useState(false);
+  // Reloading the report replaces every publication form. Saving one
+  // roster must not clear the guard for other unfinished dates.
+  const dirtyPlans = useRef(new Set<string>());
+  function markDate(id: string, dirty: boolean) {
+    if (dirty) dirtyPlans.current.add(id);
+    else dirtyPlans.current.delete(id);
+    dates.setDirty(dirtyPlans.current.size > 0);
+  }
+  function changeReport(action: () => void) {
+    dates.change(() => {
+      dirtyPlans.current.clear();
+      dates.setDirty(false);
+      action();
+    });
+  }
+  function switchTab(tab: typeof activeTab) {
+    if (tab !== activeTab) changeReport(() => setActiveTab(tab));
+  }
+  const handleClose = () => dates.change(() => onClose(publicationChanged));
   useAnnouncement(plans.loading ? "Finding final schedules…" : null);
   useAnnouncement(plans.loading ? null : plans.error, "assertive");
   return (
@@ -193,7 +233,7 @@ export function FairnessHistory({
           type="button"
           disabled={saving > 0}
           aria-pressed={activeTab === "history"}
-          onClick={() => dates.change(() => setActiveTab("history"))}
+          onClick={() => switchTab("history")}
         >
           Fairness history
         </button>
@@ -201,7 +241,7 @@ export function FairnessHistory({
           type="button"
           disabled={saving > 0}
           aria-pressed={activeTab === "coverage"}
-          onClick={() => dates.change(() => setActiveTab("coverage"))}
+          onClick={() => switchTab("coverage")}
         >
           Coverage history
         </button>
@@ -217,22 +257,18 @@ export function FairnessHistory({
         <p>Finding final schedules…</p>
       ) : plans.error ? (
         <p className="notice notice-error">{plans.error}</p>
-      ) : !finals.length ? (
+      ) : !latest ? (
         <p>Finalize a schedule to review staffing across rosters.</p>
       ) : (
         <History
-          edits={dates}
+          changeReport={changeReport}
+          markDate={markDate}
+          onPublicationSaved={() => setPublicationChanged(true)}
           saving={saving > 0}
           onBusy={(busy) => setSaving((n) => n + (busy ? 1 : -1))}
           coverage={coverage}
           plans={finals}
-          initialEnd={
-            initialEnd ||
-            (finals.some((p) => !p.archived_at)
-              ? finals.filter((p) => !p.archived_at)
-              : finals
-            ).reduce((last, p) => (p.end_date > last ? p.end_date : last), "")
-          }
+          initialEnd={initialEnd || latest.end_date}
         />
       )}
     </ReviewDialog>
@@ -243,34 +279,29 @@ function History({
   plans,
   initialEnd,
   coverage,
-  edits,
+  changeReport,
+  markDate,
+  onPublicationSaved,
   saving,
   onBusy,
 }: {
   coverage: boolean;
   plans: readonly Schedule[];
   initialEnd: string;
-  edits: DraftSwitch;
+  changeReport: (action: () => void) => void;
+  markDate: (id: string, dirty: boolean) => void;
+  onPublicationSaved: () => void;
   saving: boolean;
   onBusy: (busy: boolean) => void;
 }) {
-  // Reloading the report replaces every publication form. Saving one
-  // roster must not clear the guard for other unfinished dates.
-  const dirtyPlans = useRef(new Set<string>());
-  function markDate(id: string, dirty: boolean) {
-    if (dirty) dirtyPlans.current.add(id);
-    else dirtyPlans.current.delete(id);
-    edits.setDirty(dirtyPlans.current.size > 0);
-  }
   /**
    * Discards open publication edits and the source choice, then applies
    * `change`, which must load a different report.
    */
   function changeWindow(change: () => void) {
-    edits.change(() => {
-      dirtyPlans.current.clear();
-      edits.setDirty(false);
+    changeReport(() => {
       setChosen(null);
+      setPage(0);
       change();
     });
   }
@@ -282,57 +313,15 @@ function History({
   const [sort, setSort] = useState<Sort>("minutes");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [peer, setPeer] = useState("all");
+  const [page, setPage] = useState(0);
+  const table = useRef<HTMLDivElement>(null);
   const [chosen, setChosen] = useState<Set<string> | null>(null);
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const [datesTouched, setDatesTouched] = useState(false);
-  const [csvFeedback, setCsvFeedback] = useState<{
-    message: string;
-    path?: string | undefined;
-    failed: boolean;
-  } | null>(null);
-  const [overwritePending, setOverwritePending] = useState<{
-    path: string;
-    csv: string;
-    token: string;
-  } | null>(null);
-  const [exportingCsv, setExportingCsv] = useState(false);
   const lighterIds = useLighterLoadIds();
 
-  async function finishCsvExport(
-    path: string,
-    csv: string,
-    token: string | null,
-  ) {
-    setExportingCsv(true);
-    try {
-      const res = await exportReportCsv(path, csv, token);
-      if (res.status === "requires_overwrite") {
-        setOverwritePending({ path, csv, token: res.overwrite_token });
-        return;
-      }
-      setOverwritePending(null);
-      if (res.status === "success") {
-        setCsvFeedback({
-          message: "Saved fairness history CSV.",
-          path: res.data.destination_path,
-          failed: false,
-        });
-      } else {
-        setCsvFeedback({
-          message:
-            "error" in res ? res.error.message : "CSV export could not finish.",
-          failed: true,
-        });
-      }
-    } finally {
-      setExportingCsv(false);
-    }
-  }
-
-  async function handleExportCsv() {
-    if (!rows.length || exportingCsv) return;
-    setCsvFeedback(null);
-    const csv = buildSafeCsv(
+  function buildCsv() {
+    return buildSafeCsv(
       [
         "Employee",
         "Group",
@@ -344,28 +333,24 @@ function History({
         "Weekend Share",
         "Holidays",
         "Fewer Next Time",
+        "Paid Minutes",
+        "Paid (H:MM)",
       ],
       rows.map((r) => [
         r.name,
         r.employee ? employmentLabels[r.employee.employment_type] : "Inactive",
-        formatHours(r.minutes),
+        Number((r.minutes / 60).toFixed(2)),
         r.shifts,
         r.nights,
-        r.shifts ? shiftShare(r.nights, r.shifts) : "—",
+        shiftShare(r.nights, r.shifts),
         r.weekends,
-        r.shifts ? shiftShare(r.weekends, r.shifts) : "—",
+        shiftShare(r.weekends, r.shifts),
         r.holidays,
         lighterIds.has(r.id) ? "Yes" : "No",
+        r.minutes,
+        durationClock(r.minutes),
       ]),
     );
-    const filename = `Fairness history ${start} to ${end}.csv`;
-    if (downloadTextFallback(filename, csv, "text/csv;charset=utf-8")) {
-      setCsvFeedback({ message: `Downloaded ${filename}`, failed: false });
-      return;
-    }
-    const path = await chooseCsvDestination(filename);
-    if (!path) return;
-    await finishCsvExport(path, csv, null);
   }
   const details = useMemo(() => planChoiceDetails(plans), [plans]);
 
@@ -438,21 +423,71 @@ function History({
   }, [available, chosen, dates, dayIndex, start, end]);
 
   const ready = !rangeError && selected.length > 0 && !duplicate;
+  // Keep completed reports between tabs, but never request a new window
+  // for the hidden tab.
+  const reportKey = useMemo(
+    () => (ready ? JSON.stringify(request) : null),
+    [ready, request],
+  );
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const keepFairness =
+    !coverage || (reportKey !== null && loadedKey === reportKey);
   const work = useCommandQuery(
-    !coverage && ready ? JSON.stringify(request) : null,
+    keepFairness ? reportKey : null,
     () => desktopInvoke<DailyWork[]>("get_fairness_history", { request }),
     250,
   );
-  const staff = useCommandQuery(coverage ? null : "staff", () =>
+  const staff = useCommandQuery(keepFairness ? "staff" : null, () =>
     listEmployees("active", null, "", { omit_notes: true }),
   );
+  const completed = work.currentData && staff.currentData ? reportKey : null;
+  if (loadedKey !== completed) setLoadedKey(completed);
+  const [coverageKey, setCoverageKey] = useState<string | null>(null);
+  const report = useCommandQuery(
+    coverage || coverageKey === reportKey ? reportKey : null,
+    () => desktopInvoke<CoverageReport>("get_coverage_history", { request }),
+    250,
+  );
+  // A publication changes the dates without advancing the schedule revision.
+  // Only a new response can restore reuse. Keep any open date forms mounted.
+  const [seenReport, setSeenReport] = useState(report.currentData);
+  if (seenReport !== report.currentData) {
+    setSeenReport(report.currentData);
+    setCoverageKey(report.currentData ? reportKey : null);
+  }
+  useRecordChanges((command, fromElsewhere) => {
+    const publication = command === "update_roster_publication";
+    if (!fromElsewhere && !publication) return;
+    setCoverageKey(null);
+    if (coverage) report.reload();
+    if (publication) return;
+    if (coverage) setLoadedKey(null);
+    else {
+      work.reload();
+      staff.reload();
+    }
+  });
   const staffTotals = useMemo(() => {
-    const historyNames = (work.data ?? []).map((d) => ({
-      assigned_employee_id: d.employee_id,
-      employee_display_name_snapshot: d.name ?? "Former employee",
-    }));
-    const names = staffLabels(staff.data ?? [], historyNames);
-    const employees = new Map(names.employees().map((e) => [e.id, e]));
+    if (!work.currentData || !staff.currentData) return [];
+    const employees = new Map(staff.currentData.map((e) => [e.id, e]));
+    // Current names are already reserved. Keep each captured alias once,
+    // in first-seen order, including names of staff who have since left.
+    const former = "Former employee";
+    const historyNames: NameSnapshot[] = [];
+    const aliases = new Map<string, Set<string>>();
+    for (const { employee_id: id, name } of work.currentData) {
+      const display = name ?? former;
+      if (employees.get(id)?.display_name === display) continue;
+      const seen = aliases.get(id) ?? new Set<string>();
+      if (seen.has(display)) continue;
+      seen.add(display);
+      aliases.set(id, seen);
+      historyNames.push({
+        assigned_employee_id: id,
+        employee_display_name_snapshot: display,
+      });
+    }
+    const names = staffLabels(staff.currentData, historyNames);
     const totals = new Map<
       string,
       {
@@ -467,10 +502,12 @@ function History({
         weekendDates: DateCount[];
       }
     >();
-    function ensure(id: string, name: string) {
-      const row = totals.get(id) ?? {
+    function ensure(id: string, display: string | null) {
+      let row = totals.get(id);
+      if (row) return row;
+      row = {
         id,
-        name,
+        name: names.label(id, display ?? former),
         minutes: 0,
         weekends: 0,
         nights: 0,
@@ -484,13 +521,10 @@ function History({
     }
     for (const e of employees.values()) ensure(e.id, e.display_name);
     const weekends = new Map<string, boolean>();
-    for (const d of work.data ?? []) {
+    for (const d of work.currentData) {
       if (!weekends.has(d.date))
         weekends.set(d.date, isWeekendOperationalDate(d.date));
-      const row = ensure(
-        d.employee_id,
-        names.label(d.employee_id, d.name ?? "Former employee"),
-      );
+      const row = ensure(d.employee_id, d.name);
       row.minutes += d.minutes;
       row.shifts += d.shifts;
       row.nights += d.nights;
@@ -506,60 +540,76 @@ function History({
       employee: employees.get(r.id),
       nightShare: r.shifts ? r.nights / r.shifts : -1,
       weekendShare: r.shifts ? r.weekends / r.shifts : -1,
-      nightDates: dateLabels(r.nightDates),
-      weekendDates: dateLabels(r.weekendDates),
     }));
-  }, [staff.data, work.data]);
+  }, [staff.currentData, work.currentData]);
 
-  const rows = useMemo(
+  const peers = useMemo(
     () =>
-      staffTotals
-        .filter(
-          ({ employee }) =>
-            peer === "all" ||
-            (peer === "night"
+      peer === "all"
+        ? staffTotals
+        : staffTotals.filter(({ employee }) =>
+            peer === "night"
               ? employee?.can_work_night_shift
               : peer === "weekend"
                 ? employee?.can_work_weekends
-                : employee?.employment_type === peer),
-        )
-        .sort((a, b) => {
-          const dir = sortDir === "asc" ? 1 : -1;
-          if (sort === "name") return dir * a.name.localeCompare(b.name);
-          const diff = a[sort] - b[sort];
-          return diff !== 0 ? dir * diff : a.name.localeCompare(b.name);
-        }),
-    [staffTotals, sort, sortDir, peer],
+                : employee?.employment_type === peer,
+          ),
+    [staffTotals, peer],
   );
+  const rows = useMemo(
+    () =>
+      [...peers].sort((a, b) => {
+        const dir = sortDir === "asc" ? 1 : -1;
+        if (sort === "name") return dir * a.name.localeCompare(b.name);
+        if (sort === "nightShare" || sort === "weekendShare") {
+          // Always sort 0-shift ("—") rows last in both directions.
+          const aEmpty = a.shifts === 0;
+          const bEmpty = b.shifts === 0;
+          if (aEmpty !== bEmpty) return aEmpty ? 1 : -1;
+        }
+        const diff = a[sort] - b[sort];
+        return diff !== 0 ? dir * diff : a.name.localeCompare(b.name);
+      }),
+    [peers, sort, sortDir],
+  );
+  const csvSource = useMemo(() => ({ rows, lighterIds }), [rows, lighterIds]);
+  const csv = useHistoryCsv("Fairness", csvSource, onBusy);
+  function showPage(next: number) {
+    setPage(next);
+    // Keep the focused sort button mounted when sorting from a later page.
+    if (table.current) table.current.scrollTop = 0;
+  }
+  const pages = useReviewPages(rows, page, showPage, "staff", csv.busy);
 
   const fairnessKpis = useMemo(() => {
-    if (!rows.length) return null;
-    const totalMins = rows.reduce((n, r) => n + r.minutes, 0);
-    const sortedMins = rows.map((r) => r.minutes).sort((a, b) => a - b);
+    if (!peers.length) return null;
+    const totalMins = peers.reduce((n, r) => n + r.minutes, 0);
+    const sortedMins = peers.map((r) => r.minutes).sort((a, b) => a - b);
     const mid = Math.floor(sortedMins.length / 2);
     const medianMins =
       sortedMins.length % 2 === 1
         ? sortedMins[mid]!
         : Math.round((sortedMins[mid - 1]! + sortedMins[mid]!) / 2);
-    const nightShares = rows
-      .filter((r) => r.shifts > 0)
-      .map((r) => Math.round((r.nights / r.shifts) * 100));
-    const wkndShares = rows
-      .filter((r) => r.shifts > 0)
-      .map((r) => Math.round((r.weekends / r.shifts) * 100));
+    function shareRange(key: "nightShare" | "weekendShare") {
+      let low = Infinity;
+      let high = -Infinity;
+      for (const row of peers) {
+        if (!row.shifts) continue;
+        low = Math.min(low, row[key]);
+        high = Math.max(high, row[key]);
+      }
+      if (low > high) return "—";
+      return `${shiftShare(low, 1)} – ${shiftShare(high, 1)}`;
+    }
     return {
       totalMins,
       medianMins,
-      nightRange: nightShares.length
-        ? `${Math.min(...nightShares)}% – ${Math.max(...nightShares)}%`
-        : "—",
-      wkndRange: wkndShares.length
-        ? `${Math.min(...wkndShares)}% – ${Math.max(...wkndShares)}%`
-        : "—",
+      nightRange: shareRange("nightShare"),
+      wkndRange: shareRange("weekendShare"),
     };
-  }, [rows]);
+  }, [peers]);
 
-  const error = staff.error || work.error;
+  const error = coverage ? "" : staff.error || work.error;
   const duplicateText = duplicate
     ? `Multiple final schedules cover ${displayLocalDate(duplicate)}. Deselect overlapping rosters to avoid counting work twice.`
     : null;
@@ -593,16 +643,21 @@ function History({
     else changeWindow(apply);
   }
 
-  function shiftWindow(direction: -1 | 1) {
-    const step = presetDays ?? Math.max(1, dates.length);
-    const nextEnd = moveDate(end, direction * step);
-    if (!nextEnd) return;
+  // Never move just one endpoint or discard edits for an impossible move.
+  function adjacentWindow(direction: -1 | 1) {
+    if (!dates.length) return null;
+    const offset = direction * dates.length;
+    const first = moveDate(start, offset);
+    const last = moveDate(end, offset);
+    return first && last ? { first, last } : null;
+  }
+  const previous = adjacentWindow(-1);
+  const next = adjacentWindow(1);
+  function shiftWindow(window: ReturnType<typeof adjacentWindow>) {
+    if (!window) return;
     changeWindow(() => {
-      if (preset === "custom") {
-        const nextStart = moveDate(customStart, direction * step);
-        if (nextStart) setCustomStart(nextStart);
-      }
-      setEnd(nextEnd);
+      if (preset === "custom") setCustomStart(window.first);
+      setEnd(window.last);
     });
   }
 
@@ -617,8 +672,10 @@ function History({
       >
         <button
           type="button"
-          className={`hist-sort-btn${active ? " is-active" : ""}`}
+          className={`table-sort-btn${active ? " is-active" : ""}`}
+          disabled={csv.busy}
           onClick={() => {
+            showPage(0);
             if (active) setSortDir((d) => (d === "asc" ? "desc" : "asc"));
             else {
               setSort(col);
@@ -627,7 +684,14 @@ function History({
           }}
         >
           {label}
-          {active && <span aria-hidden="true"> {ascending ? "↑" : "↓"}</span>}
+          {active ? (
+            <span aria-hidden="true"> {ascending ? "↑" : "↓"}</span>
+          ) : (
+            <span className="sort-idle" aria-hidden="true">
+              {" "}
+              ↕
+            </span>
+          )}
         </button>
       </th>
     );
@@ -654,9 +718,9 @@ function History({
             <button
               type="button"
               className="btn btn-sm"
-              disabled={saving || !end}
+              disabled={saving || !previous}
               aria-label="Previous window"
-              onClick={() => shiftWindow(-1)}
+              onClick={() => shiftWindow(previous)}
             >
               ‹
             </button>
@@ -691,9 +755,9 @@ function History({
             <button
               type="button"
               className="btn btn-sm"
-              disabled={saving || !end}
+              disabled={saving || !next}
               aria-label="Next window"
-              onClick={() => shiftWindow(1)}
+              onClick={() => shiftWindow(next)}
             >
               ›
             </button>
@@ -725,7 +789,14 @@ function History({
             <div className="cluster" style={{ gap: 8 }}>
               <label className="hist-inline-date">
                 <span>Compare staff</span>
-                <select value={peer} onChange={(e) => setPeer(e.target.value)}>
+                <select
+                  disabled={csv.busy}
+                  value={peer}
+                  onChange={(e) => {
+                    setPeer(e.target.value);
+                    showPage(0);
+                  }}
+                >
                   <option value="all">All staff</option>
                   <option value="night">Can work nights</option>
                   <option value="weekend">Can work weekends</option>
@@ -739,45 +810,16 @@ function History({
               <button
                 type="button"
                 className="btn btn-sm"
-                disabled={!rows.length}
-                onClick={() => void handleExportCsv()}
+                disabled={!rows.length || csv.busy}
+                onClick={() => void csv.save(start, end, buildCsv)}
               >
                 Export CSV
               </button>
             </div>
           )}
         </div>
-        {csvFeedback && (
-          <div
-            className={`notice ${csvFeedback.failed ? "notice-error" : "notice-success"}`}
-            role={csvFeedback.failed ? "alert" : "status"}
-          >
-            <p>{csvFeedback.message}</p>
-            {csvFeedback.path && <CopyPath path={csvFeedback.path} />}
-          </div>
-        )}
+        {!coverage && csv.feedback}
       </div>
-      {overwritePending && (
-        <Confirmation
-          title="Replace existing CSV?"
-          confirmLabel="Replace file"
-          busy={exportingCsv}
-          onCancel={() => setOverwritePending(null)}
-          onConfirm={() =>
-            void finishCsvExport(
-              overwritePending.path,
-              overwritePending.csv,
-              overwritePending.token,
-            )
-          }
-        >
-          <p>
-            A file already exists at <code>{overwritePending.path}</code>.
-            Replace it with this fairness history export?
-          </p>
-        </Confirmation>
-      )}
-
       {rangeError && <p className="notice notice-error">{rangeError}</p>}
 
       {!rangeError && showSources && (
@@ -822,21 +864,19 @@ function History({
             <strong>Partial history:</strong> {gaps.length} of {dates.length}{" "}
             days are not covered by a selected final roster.
           </p>
-          <details>
-            <summary>Missing dates ({gaps.length})</summary>
-            <p className="muted">
-              {gaps.map((day) => displayLocalDate(day)).join(", ")}
-            </p>
-          </details>
+          <MissingDates gaps={gaps} />
         </div>
       )}
       {ready && coverage && (
         <CoverageHistory
+          report={report}
           plans={selected}
           details={details}
           start={start}
           end={end}
+          saving={saving}
           onDirty={markDate}
+          onPublicationSaved={onPublicationSaved}
           onBusy={onBusy}
         />
       )}
@@ -847,8 +887,8 @@ function History({
         (staff.loading || work.loading ? (
           <p className="status-line">Loading daily totals…</p>
         ) : (
-          !work.stale &&
-          work.data && (
+          work.currentData &&
+          staff.currentData && (
             <>
               {fairnessKpis && (
                 <div className="kpi-strip">
@@ -880,7 +920,8 @@ function History({
               )}
 
               <div className="review-results">
-                <div className="table-wrap">
+                {pages.top}
+                <div className="table-wrap" ref={table}>
                   <table className="data-table">
                     <thead>
                       <tr>
@@ -895,7 +936,7 @@ function History({
                       </tr>
                     </thead>
                     <tbody>
-                      {rows.map((r) => {
+                      {pages.visible.map((r) => {
                         const hard = hardShifts(r);
                         const protectedNext = lighterIds.has(r.id);
                         return (
@@ -938,6 +979,8 @@ function History({
                                   type="button"
                                   className={`btn btn-sm${protectedNext ? " btn-primary" : " btn-quiet"}`}
                                   aria-pressed={protectedNext}
+                                  aria-label={`Fewer nights and weekends next time for ${r.name}`}
+                                  disabled={csv.busy}
                                   title="A reminder on this PC to give fewer nights and weekends next time"
                                   onClick={() => toggleLighterLoad(r.id)}
                                 >
@@ -951,6 +994,7 @@ function History({
                     </tbody>
                   </table>
                 </div>
+                {pages.bottom}
               </div>
 
               <HowItWorks label="How history totals are calculated">
@@ -963,7 +1007,9 @@ function History({
                   dates; a weekend night counts in both columns.
                   &ldquo;Many&rdquo; means at least 60% nights, 50% weekend
                   shifts, or 45% and 35% together; &ldquo;Some&rdquo; starts at
-                  35% of either.
+                  35% of either. Marking &ldquo;Fewer next time&rdquo; saves a
+                  local reminder on this computer when building or editing the
+                  next schedule; it does not change automated scheduling rules.
                 </p>
               </HowItWorks>
             </>

@@ -1,65 +1,32 @@
 import { useMemo, useState } from "react";
-import { positionWithSlot, type AssignmentIndex } from "../lib/board";
+import { positionTitleWithSlot, positionWithSlot } from "../lib/board";
 import { formatHours } from "../lib/duration";
 import { employmentLabels } from "../lib/employees";
-import {
-  displayLocalDate,
-  localDateOrdinal,
-  parseLocalDate,
-} from "../lib/localDate";
+import { displayLocalDate } from "../lib/localDate";
 import type { Assignment } from "../lib/schedules";
-import {
-  scheduleHours,
-  paidOnce,
-  workweekRange,
-  type SchedulingPolicy,
-} from "../lib/schedulingPolicy";
+import type { scheduleHours } from "../lib/schedulingPolicy";
+import { periodLabelWithYear } from "../year/yearPlan";
 import { ReviewDialog } from "./ReviewDialog";
 
 interface HoursBalanceProps {
-  roster: AssignmentIndex;
-  policy: SchedulingPolicy;
+  hours: ReturnType<typeof scheduleHours>;
   scheduleStart: string;
-  scheduleEnd: string;
   onSelectShift: (assignment: Assignment, candidateEmployeeId?: string) => void;
 }
 
-/**
- * The latest shift in a workweek with overtime, so moving it lowers the total.
- * An unlocked shift that adds paid time comes first.
- */
-function latestOvertimeShift(
-  shifts: readonly Assignment[],
-  policy: SchedulingPolicy,
-  weekOf: (a: Assignment) => string | undefined,
-) {
-  const paid = paidOnce(shifts);
-  const minutes = new Map<string | undefined, number>();
-  for (const a of shifts)
-    minutes.set(weekOf(a), (minutes.get(weekOf(a)) ?? 0) + paid(a));
-  const latestFirst = shifts
-    .filter(
-      (a) =>
-        (minutes.get(weekOf(a)) ?? 0) > policy.weeklyOvertimeThresholdMinutes,
-    )
-    .reverse();
-  return latestFirst.find((a) => !a.locked && paid(a) > 0) ?? latestFirst[0];
-}
-
 /** Pairs the people with overtime with people who still have hours to give. */
-function useHoursBalance({
-  roster,
-  policy,
-  scheduleStart,
-  scheduleEnd,
-}: Omit<HoursBalanceProps, "onSelectShift">) {
+function useHoursBalance(
+  { hours, scheduleStart }: Omit<HoursBalanceProps, "onSelectShift">,
+  selectedDriverId: string | null,
+) {
   return useMemo(() => {
-    let totalOtMinutes = 0;
+    const { people, totalOtMinutes, workweekOf } = hours;
     let totalSlackMinutes = 0;
-    const otDrivers: {
+    const allOtDrivers: {
       employeeId: string;
       name: string;
       otMinutes: number;
+      latestShift: Assignment;
     }[] = [];
     const slackStaff: {
       employeeId: string;
@@ -70,101 +37,69 @@ function useHoursBalance({
       capMinutes: number;
     }[] = [];
 
-    const startP = parseLocalDate(scheduleStart);
-    const endP = parseLocalDate(scheduleEnd);
-    const scheduleWeeks =
-      startP.ok && endP.ok
-        ? Math.max(
-            1,
-            (localDateOrdinal(endP.value) -
-              localDateOrdinal(startP.value) +
-              1) /
-              7,
-          )
-        : 1;
-    const defaultScheduleCap = Math.round(
-      policy.weeklyOvertimeThresholdMinutes * scheduleWeeks,
-    );
-
-    for (const row of scheduleHours(
-      roster,
-      policy,
-      scheduleStart,
-      scheduleEnd,
-    )) {
-      if (row.overtimeMinutes > 0) {
-        totalOtMinutes += row.overtimeMinutes;
-        otDrivers.push({
+    for (const row of people) {
+      if (row.overtimeShift) {
+        allOtDrivers.push({
+          latestShift: row.overtimeShift,
           employeeId: row.employeeId,
           name: row.displayName,
           otMinutes: row.overtimeMinutes,
         });
-      } else if (row.employmentType !== null) {
-        // Former staff have no employment type and cannot take more shifts.
-        const cap = row.targetPaidMinutes ?? defaultScheduleCap;
-        // A target covers only complete periods; compare it with their hours.
-        const scheduled = row.targetPeriodPaidMinutes ?? row.paidMinutes;
-        const slack = Math.max(0, cap - scheduled);
-        if (slack >= 240) {
-          totalSlackMinutes += slack;
-          slackStaff.push({
-            employeeId: row.employeeId,
-            name: row.displayName,
-            employment: employmentLabels[row.employmentType],
-            slackMinutes: slack,
-            scheduledMinutes: scheduled,
-            capMinutes: cap,
-          });
-        }
       }
     }
-    otDrivers.sort((a, b) => b.otMinutes - a.otMinutes);
+    allOtDrivers.sort((a, b) => b.otMinutes - a.otMinutes);
+    const selectedDriver =
+      allOtDrivers.find((d) => d.employeeId === selectedDriverId) ??
+      allOtDrivers[0] ??
+      null;
+    const date = selectedDriver?.latestShift.schedule_date ?? scheduleStart;
+    const week = workweekOf(date);
+    const weekLabel = week
+      ? periodLabelWithYear({ start: week.start, end: week.endInclusive })
+      : displayLocalDate(date);
+    for (const row of people) {
+      if (!row.employmentType || row.employeeId === selectedDriver?.employeeId)
+        continue;
+      const room = row.roomOn(date);
+      if (!room || !room.remaining) continue;
+      totalSlackMinutes += room.remaining;
+      slackStaff.push({
+        employeeId: row.employeeId,
+        name: row.displayName,
+        employment: employmentLabels[row.employmentType],
+        slackMinutes: room.remaining,
+        scheduledMinutes: room.scheduled,
+        capMinutes: room.scheduled + room.remaining,
+      });
+    }
     slackStaff.sort((a, b) => b.slackMinutes - a.slackMinutes);
-    // This runs after every edit, so look up shifts only for the staff shown
-    // and work out each date's week once.
-    const weeks = new Map<string, string | undefined>();
-    const weekOf = ({ schedule_date: date }: Assignment) => {
-      if (!weeks.has(date))
-        weeks.set(date, workweekRange(date, policy.workweekStart)?.start);
-      return weeks.get(date);
-    };
-    const allOtDrivers = otDrivers.flatMap((driver) => {
-      const latestShift = latestOvertimeShift(
-        roster.byPerson.get(driver.employeeId) ?? [],
-        policy,
-        weekOf,
-      );
-      return latestShift ? [{ ...driver, latestShift }] : [];
-    });
     return {
       totalOtMinutes,
       totalSlackMinutes,
-      otDriverCount: otDrivers.length,
+      date,
+      weekLabel,
+      selectedDriver,
+      otDriverCount: allOtDrivers.length,
       allOtDrivers,
       slackStaff,
     };
-  }, [roster, policy, scheduleStart, scheduleEnd]);
+  }, [hours, scheduleStart, selectedDriverId]);
 }
 
 function HoursBalance({
-  analysis,
-  titled = false,
+  hours,
+  scheduleStart,
+  readOnly,
   onSelectShift,
-}: {
-  analysis: ReturnType<typeof useHoursBalance>;
-  /** The popover has no heading of its own. */
-  titled?: boolean;
-  onSelectShift: (assignment: Assignment, candidateEmployeeId?: string) => void;
-}) {
+}: HoursBalanceProps & { readOnly: boolean }) {
   const [showAllOt, setShowAllOt] = useState(false);
   const [showAllSlack, setShowAllSlack] = useState(false);
-  const [selectedDriverId, setSelectedDriverId] = useState<string | null>(
-    () => analysis.allOtDrivers[0]?.employeeId ?? null,
-  );
-  const selectedDriver =
-    analysis.allOtDrivers.find((d) => d.employeeId === selectedDriverId) ??
-    analysis.allOtDrivers[0] ??
-    null;
+  const [selectedDriverId, setSelectedDriverId] = useState<string | null>(null);
+  const analysis = useHoursBalance({ hours, scheduleStart }, selectedDriverId);
+  const { selectedDriver } = analysis;
+  const lockedDriver = !readOnly && Boolean(selectedDriver?.latestShift.locked);
+  const handoff =
+    readOnly || selectedDriver?.latestShift.locked ? null : selectedDriver;
   const visibleOt = showAllOt
     ? analysis.allOtDrivers
     : analysis.allOtDrivers.slice(0, 6);
@@ -173,11 +108,17 @@ function HoursBalance({
     : analysis.slackStaff.slice(0, 6);
   return (
     <>
-      <div className="cluster" style={{ justifyContent: "space-between" }}>
-        {titled && <strong>Overtime and hours balance</strong>}
-        <span className="tag tag-warn">
-          {formatHours(analysis.totalOtMinutes)} OT ·{" "}
-          {formatHours(analysis.totalSlackMinutes)} straight-time headroom
+      <div className="cluster">
+        <span
+          className={`tag ${analysis.totalOtMinutes > 0 ? "tag-warn" : "tag-ok"}`}
+        >
+          {analysis.totalOtMinutes > 0
+            ? `${formatHours(analysis.totalOtMinutes)} OT across schedule`
+            : "0h OT across schedule"}
+        </span>
+        <span className="tag tag-info">
+          {formatHours(analysis.totalSlackMinutes)} straight time left (
+          {analysis.weekLabel})
         </span>
       </div>
       <div className="ws-hours-cols">
@@ -201,6 +142,7 @@ function HoursBalance({
                     <button
                       type="button"
                       className="ws-hours-pick"
+                      title={positionTitleWithSlot(d.latestShift)}
                       aria-pressed={isSelected}
                       onClick={() => setSelectedDriverId(d.employeeId)}
                     >
@@ -209,6 +151,7 @@ function HoursBalance({
                         +{formatHours(d.otMinutes)} OT ·{" "}
                         {positionWithSlot(d.latestShift)} (
                         {displayLocalDate(d.latestShift.schedule_date)})
+                        {d.latestShift.locked ? " · Locked" : ""}
                       </div>
                     </button>
                     <button
@@ -216,37 +159,51 @@ function HoursBalance({
                       className="btn btn-sm btn-primary"
                       onClick={() => onSelectShift(d.latestShift)}
                     >
-                      Rebalance →
+                      {readOnly
+                        ? "View shift"
+                        : d.latestShift.locked
+                          ? "View locked shift"
+                          : "Rebalance →"}
                     </button>
                   </div>
                 );
               })
             )}
-            {analysis.allOtDrivers.length > 6 && (
-              <button
-                type="button"
-                className="btn btn-sm btn-quiet"
-                onClick={() => setShowAllOt((v) => !v)}
-              >
-                {showAllOt
-                  ? "Show fewer"
-                  : `Show all ${analysis.allOtDrivers.length}`}
-              </button>
-            )}
           </div>
+          {analysis.allOtDrivers.length > 6 && (
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              style={{ marginTop: 6 }}
+              onClick={() => setShowAllOt((v) => !v)}
+            >
+              {showAllOt
+                ? "Show fewer"
+                : `Show all ${analysis.allOtDrivers.length}`}
+            </button>
+          )}
         </section>
         <section>
           <p className="fine-print" style={{ marginBottom: 6 }}>
             <strong>
-              Straight-time headroom ({analysis.slackStaff.length})
+              Straight time left for {analysis.weekLabel} (
+              {analysis.slackStaff.length})
             </strong>
-            {selectedDriver && (
-              <> · click to test taking {selectedDriver.name}&rsquo;s shift</>
+            {handoff && (
+              <> · click to preview taking {handoff.name}&rsquo;s shift</>
             )}
           </p>
+          {lockedDriver && selectedDriver && (
+            <p className="notice notice-info" style={{ marginBottom: 8 }}>
+              {selectedDriver.name}&rsquo;s overtime shift is locked. Open it to
+              unlock before handing it off.
+            </p>
+          )}
           <div className="ws-hours-list">
             {analysis.slackStaff.length === 0 ? (
-              <p className="muted">All active staff are near target hours.</p>
+              <p className="muted">
+                No additional straight time found for this workweek.
+              </p>
             ) : (
               visibleSlack.map((s) => (
                 <div className="ws-hours-card" key={s.employeeId}>
@@ -262,16 +219,13 @@ function HoursBalance({
                     <span className="tag tag-ok">
                       +{formatHours(s.slackMinutes)} slack
                     </span>
-                    {selectedDriver && (
+                    {handoff && (
                       <button
                         type="button"
                         className="btn btn-sm"
-                        title={`Preview ${s.name} taking ${selectedDriver.name}'s ${positionWithSlot(selectedDriver.latestShift)} shift`}
+                        title={`Preview ${s.name} taking ${handoff.name}'s ${positionTitleWithSlot(handoff.latestShift)} shift`}
                         onClick={() =>
-                          onSelectShift(
-                            selectedDriver.latestShift,
-                            s.employeeId,
-                          )
+                          onSelectShift(handoff.latestShift, s.employeeId)
                         }
                       >
                         Try handoff →
@@ -281,39 +235,42 @@ function HoursBalance({
                 </div>
               ))
             )}
-            {analysis.slackStaff.length > 6 && (
-              <button
-                type="button"
-                className="btn btn-sm btn-quiet"
-                onClick={() => setShowAllSlack((v) => !v)}
-              >
-                {showAllSlack
-                  ? "Show fewer"
-                  : `Show all ${analysis.slackStaff.length}`}
-              </button>
-            )}
           </div>
+          {analysis.slackStaff.length > 6 && (
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              style={{ marginTop: 6 }}
+              onClick={() => setShowAllSlack((v) => !v)}
+            >
+              {showAllSlack
+                ? "Show fewer"
+                : `Show all ${analysis.slackStaff.length}`}
+            </button>
+          )}
         </section>
       </div>
-      <p className="fine-print">
-        Tracked strictly in operational hours. Pick an overtime driver on the
-        left and select Try handoff on any straight-time staff member to inspect
-        rest, rules, and live board impact before saving.
-      </p>
+      {handoff && analysis.slackStaff.length > 0 && (
+        <p className="fine-print">
+          Select Try handoff to check rest, scheduling rules, and the effect on
+          the board before saving.
+        </p>
+      )}
     </>
   );
 }
 
 export function HoursBalanceDialog({
   onClose,
+  readOnly,
   onSelectShift,
   ...props
-}: HoursBalanceProps & { onClose: () => void }) {
-  const analysis = useHoursBalance(props);
+}: HoursBalanceProps & { readOnly: boolean; onClose: () => void }) {
   return (
     <ReviewDialog title="Overtime and hours balance" onClose={onClose}>
       <HoursBalance
-        analysis={analysis}
+        readOnly={readOnly}
+        {...props}
         onSelectShift={(shift, candidateEmployeeId) => {
           onClose();
           onSelectShift(shift, candidateEmployeeId);

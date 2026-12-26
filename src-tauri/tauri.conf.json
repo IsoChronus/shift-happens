@@ -16,10 +16,12 @@
       {
         "label": "main",
         "create": false,
+        "visible": false,
+        "backgroundColor": "#0f1820",
         "dragDropEnabled": false,
         "title": "Shift Happens",
         "width": 1180,
-        "height": 800,
+        "height": 680,
         "minWidth": 720,
         "minHeight": 520,
         "center": true,

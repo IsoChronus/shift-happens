@@ -1,6 +1,8 @@
+import { appendToGroup } from "../lib/grouping";
+import { rangeWithYear } from "../lib/calendar";
 import { displayLocalDate } from "../lib/localDate";
 import { displayShiftInterval } from "../lib/localDateTime";
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import { useLocalToday } from "../hooks/useLocalToday";
 import { Publication } from "./Publication";
 import { useCommandQuery } from "../hooks/useCommandQuery";
@@ -13,29 +15,69 @@ import { DirtySwitchDialog, LoadError } from "../RecordControls";
 import { ModalDialog } from "../components/ModalDialog";
 import { useAnnouncement } from "../lib/announce";
 import { CopyButton } from "../components/CopyPath";
-import { readPreference, writePreference } from "../lib/preferences";
+import {
+  readPreference,
+  removePreference,
+  writePreference,
+} from "../lib/preferences";
 import {
   buildRawScheduleIcs,
-  buildRawShiftQrPayload,
   suggestedIcsFileName,
-  type CalendarTarget,
 } from "../lib/calendarExport";
-import { useCalendarSave } from "./useCalendarSave";
+import { useCalendarSave, useShiftQr } from "./useCalendarSave";
 import { QrCodeGraphic } from "./PhoneCalendarPanel";
 
-/** The changes each employee was marked as told about, by employee id. */
-function readNotified(key: string): Map<string, string> {
+const NOTIFIED_STORE_KEY = "shifthappens.notifiedMap";
+const MAX_NOTIFIED_ENTRIES = 25;
+
+interface NotifiedRecord {
+  readonly key: string;
+  readonly entries: [string, string][];
+}
+
+function readNotifiedStore(): NotifiedRecord[] {
   try {
-    return new Map(
-      JSON.parse(readPreference(key) ?? "[]") as [string, string][],
+    const parsed: unknown = JSON.parse(
+      readPreference(NOTIFIED_STORE_KEY) ?? "[]",
     );
+    return Array.isArray(parsed) ? (parsed as NotifiedRecord[]) : [];
   } catch {
-    return new Map();
+    return [];
   }
+}
+
+/** Reads notified state from bounded LRU storage (migrating any legacy key). */
+function readNotified(key: string): Map<string, string> {
+  const store = readNotifiedStore();
+  const found = store.find((item) => item.key === key);
+  if (found) return new Map(found.entries);
+  const legacyKey = `shifthappens.notified.${key}`;
+  const legacy = readPreference(legacyKey);
+  if (legacy) {
+    removePreference(legacyKey);
+    try {
+      const entries = JSON.parse(legacy) as [string, string][];
+      writeNotified(key, new Map(entries));
+      return new Map(entries);
+    } catch {
+      return new Map();
+    }
+  }
+  return new Map();
+}
+
+function writeNotified(key: string, map: Map<string, string>) {
+  const rest = readNotifiedStore().filter((item) => item.key !== key);
+  if (map.size > 0) rest.unshift({ key, entries: [...map] });
+  writePreference(
+    NOTIFIED_STORE_KEY,
+    JSON.stringify(rest.slice(0, MAX_NOTIFIED_ENTRIES)),
+  );
 }
 
 interface ShiftChange {
   assignment_id: string;
+  shift_position_id: string | null;
   slot_group?: [string, string];
   employee_id: string | null;
   employee_name: string | null;
@@ -44,8 +86,24 @@ interface ShiftChange {
   actual_start_datetime: string;
   actual_end_datetime: string;
   position: string;
+  position_title?: string;
+  position_before?: string;
+  position_after?: string;
   /** A shift added to, or removed from, the schedule since the baseline. */
   change?: "added" | "removed";
+}
+
+interface DisplayShift extends ShiftChange {
+  interval: string;
+}
+
+function calendarChange(shift: ShiftChange) {
+  return {
+    assignmentId: shift.assignment_id,
+    summary: shift.position,
+    start: shift.actual_start_datetime,
+    end: shift.actual_end_datetime,
+  };
 }
 
 interface RosterReport {
@@ -54,6 +112,7 @@ interface RosterReport {
   final_revision: number | null;
   changes: ShiftChange[];
   label_changes: { before: string; after: string; employee_id: string }[];
+  position_changes: [string, string][] | null;
 }
 
 /** What a group's message lists, without ids that change when a shift moves
@@ -65,18 +124,31 @@ function shiftList(rows: ShiftChange[]) {
         row.actual_start_datetime,
         row.actual_end_datetime,
         row.position,
+        ...(row.change ? [row.shift_position_id] : []),
       ]),
     )
     .sort();
 }
 
-function summarize({ changes, label_changes, final_revision }: RosterReport) {
+function summarize(
+  changes: ShiftChange[],
+  label_changes: RosterReport["label_changes"],
+  position_changes: RosterReport["position_changes"],
+  final_revision: number,
+  scheduleName: string,
+) {
   // A person (or an opening) can move between numbered slots without
   // changing the staff roster, and an extra shift that is removed and added
   // back gets a new id. Match each previous slot at most once.
-  const previousSlots = new Map<string, ShiftChange[]>();
   const retainedBefore = new Set<ShiftChange>();
   const retainedAfter = new Set<ShiftChange>();
+  const positionChanges = new Map<string, [string, string]>();
+  function recordPosition(before: string, after: string) {
+    if (before !== after)
+      positionChanges.set(JSON.stringify([before, after]), [before, after]);
+  }
+  for (const [before, after] of position_changes ?? [])
+    recordPosition(before, after);
   function labelKey({
     employee_id,
     before,
@@ -87,45 +159,70 @@ function summarize({ changes, label_changes, final_revision }: RosterReport) {
   const labels = new Map(
     label_changes.map((change) => [labelKey(change), change]),
   );
-  function slotKey(row: ShiftChange, id: string | null) {
-    return JSON.stringify([
-      row.slot_group,
-      row.actual_start_datetime,
-      row.actual_end_datetime,
-      row.position,
-      id,
-    ]);
-  }
   let readded = 0;
-  for (const row of changes) {
-    if (!row.slot_group && row.change !== "removed") continue;
-    const key = slotKey(row, row.employee_id);
-    const slots = previousSlots.get(key);
-    if (slots) slots.push(row);
-    else previousSlots.set(key, [row]);
-  }
-  for (const row of changes) {
-    if (!row.slot_group && row.change !== "added") continue;
-    const previous = previousSlots.get(slotKey(row, row.current_id))?.pop();
-    if (!previous) continue;
-    retainedBefore.add(previous);
-    retainedAfter.add(row);
-    // The removed and the added shift are two rows for one unchanged shift.
-    if (row.change === "added") readded++;
-    const before = previous.employee_name;
-    const after = row.current_name;
-    if (row.current_id && before && after && before !== after) {
-      const change = { before, after, employee_id: row.current_id };
-      labels.set(labelKey(change), change);
+  function matchSlots(matchPositionLabel: boolean) {
+    const previousSlots = new Map<string, ShiftChange[]>();
+    function slotKey(row: ShiftChange, id: string | null, printed?: string) {
+      return JSON.stringify([
+        row.slot_group,
+        row.actual_start_datetime,
+        row.actual_end_datetime,
+        row.shift_position_id,
+        id,
+        // Numbered slots on a coverage line are interchangeable even if
+        // their printed label changed when an extra was added or removed.
+        matchPositionLabel && !row.slot_group
+          ? (printed ?? row.position)
+          : null,
+      ]);
     }
+    let removed = 0;
+    for (const row of changes) {
+      if (!row.slot_group && row.change !== "removed") continue;
+      // Earlier removals retained just the label, which may be shared.
+      if (row.shift_position_id === null || retainedBefore.has(row)) continue;
+      if (row.change === "removed") removed++;
+      appendToGroup(
+        previousSlots,
+        slotKey(row, row.employee_id, row.position_before),
+        row,
+      );
+    }
+    for (const row of changes) {
+      if (!row.slot_group && row.change !== "added") continue;
+      if (retainedAfter.has(row)) continue;
+      const previous = previousSlots
+        .get(slotKey(row, row.current_id, row.position_after))
+        ?.pop();
+      if (!previous) continue;
+      retainedBefore.add(previous);
+      retainedAfter.add(row);
+      // The removed and the added shift are two rows for one unchanged shift.
+      if (row.change === "added") readded++;
+      if (position_changes)
+        recordPosition(
+          previous.position_before ?? previous.position,
+          row.position_after ?? row.position,
+        );
+      const before = previous.employee_name;
+      const after = row.current_name;
+      if (row.current_id && before && after && before !== after) {
+        const change = { before, after, employee_id: row.current_id };
+        labels.set(labelKey(change), change);
+      }
+    }
+    return removed;
   }
+  // Match identical labels first. Two otherwise identical openings can have
+  // different saved labels for the same position.
+  if (matchSlots(true) > readded) matchSlots(false);
   // Assignments retain their display names when a profile is renamed.
   // Keep every printed name on each side, grouped by the same identity.
   interface Changes {
     previous: Set<string>;
     current: Set<string>;
-    removed: ShiftChange[];
-    added: ShiftChange[];
+    removed: DisplayShift[];
+    added: DisplayShift[];
   }
   const groups = new Map<string | null, Changes>();
   function person(id: string | null): Changes {
@@ -143,9 +240,14 @@ function summarize({ changes, label_changes, final_revision }: RosterReport) {
   }
   let newlyOpen = 0,
     filled = 0;
-  for (const row of changes) {
-    // An added shift had no one before; a removed one has no one now.
-    if (!retainedBefore.has(row) && row.change !== "added") {
+  for (const change of changes) {
+    // An added shift had no one before, a removed one has no one now.
+    const lost = change.change !== "added" && !retainedBefore.has(change);
+    const gained = change.change !== "removed" && !retainedAfter.has(change);
+    if (!lost && !gained) continue;
+    // Use the same interval in the table, messages and phone preview.
+    const row = { ...change, interval: displayShiftInterval(change) };
+    if (lost) {
       if (row.employee_id) {
         const group = person(row.employee_id);
         if (row.employee_name) group.previous.add(row.employee_name);
@@ -153,7 +255,7 @@ function summarize({ changes, label_changes, final_revision }: RosterReport) {
       } else if (row.change === "removed") person(null).removed.push(row);
       else filled++;
     }
-    if (retainedAfter.has(row) || row.change === "removed") continue;
+    if (!gained) continue;
     if (row.current_id) {
       const name = row.current_name;
       const group = person(row.current_id);
@@ -195,11 +297,21 @@ function summarize({ changes, label_changes, final_revision }: RosterReport) {
       shiftList(removed),
       shiftList(added),
     ]);
-    return { id, label, previousLabel, removed, added, told };
+
+    const message = id
+      ? [
+          `Hi ${label}, schedule update for ${scheduleName}:`,
+          ...removed.map((r) => `  Removed: ${r.interval} (${r.position})`),
+          ...added.map((a) => `  Added: ${a.interval} (${a.position})`),
+          "Please reply to confirm you received this update.",
+        ].join("\n")
+      : "";
+    return { id, label, previousLabel, removed, added, told, message };
   });
   return {
     changed: changes.length - retainedBefore.size - readded,
     labelChanges: [...labels.values()],
+    positionChanges: position_changes ? [...positionChanges.values()] : null,
     reusedName,
     newlyOpen,
     filled,
@@ -208,7 +320,7 @@ function summarize({ changes, label_changes, final_revision }: RosterReport) {
     ),
   };
 }
-function shifts(rows: ShiftChange[], kind: "removed" | "added") {
+function shifts(rows: DisplayShift[], kind: "removed" | "added") {
   return rows.length
     ? rows.map((row) => (
         <div key={row.assignment_id} className={`change-pill is-${kind}`}>
@@ -216,7 +328,8 @@ function shifts(rows: ShiftChange[], kind: "removed" | "added") {
             {kind === "removed" ? "−" : "+"}
           </span>
           <span>
-            {displayShiftInterval(row)} · <strong>{row.position}</strong>
+            {row.interval} ·{" "}
+            <strong title={row.position_title}>{row.position}</strong>
             {row.change === "added"
               ? " · added shift"
               : row.change === "removed"
@@ -239,21 +352,21 @@ export function RosterChanges({
   schedule: Schedule;
   detail: string | undefined;
   onRecorded?: () => void;
-  onClose: () => void;
+  onClose: (publicationChanged: boolean) => void;
 }) {
   const today = useLocalToday();
   const [publishing, setBusy] = useState(false);
+  const [publicationChanged, setPublicationChanged] = useState(false);
   const [qrOpenId, setQrOpenId] = useState<string | null>(null);
   const [qrShiftIndex, setQrShiftIndex] = useState(0);
-  const [qrTarget, setQrTarget] = useState<CalendarTarget>("apple");
-  const { saveCalendar, saving, saveError, saveNote, confirmation } =
+  const { saveCalendar, saving, feedback, confirmation, target, selectTarget } =
     useCalendarSave();
   const busy = publishing || saving;
-  const notifiedKey = `shifthappens.notified.${source}.${schedule.id}`;
+  const notifiedKey = `${source}.${schedule.id}`;
   const [notified, setNotified] = useState(() => readNotified(notifiedKey));
   const dateEdit = useDraftSwitch();
-  useWindowDraft(dateEdit.dirty, "publication date");
-  const close = () => dateEdit.change(onClose);
+  useWindowDraft(dateEdit.dirty, "publication date", "dialog");
+  const close = () => dateEdit.change(() => onClose(publicationChanged));
   const published = source === "published";
   const result = useCommandQuery(
     JSON.stringify([source, schedule.id, schedule.revision]),
@@ -266,13 +379,44 @@ export function RosterChanges({
   const data = result.currentData;
   // Keep the date form, and its focus, mounted while it reloads after a save.
   const recorded = result.stale ? null : result.data;
+  function publicationSaved(date: string | null, previous: string | null) {
+    if (onRecorded) return onRecorded();
+    setPublicationChanged(true);
+    // Correcting an existing date leaves the captured roster alone. Recording
+    // or clearing it replaces the comparison, so read those changes back.
+    if (data && date && previous && data.current_date === previous) {
+      result.accept({
+        ...data,
+        current_date: date,
+        published_on: data.published_on ? date : null,
+      });
+    } else result.reload();
+  }
   const revision = data?.final_revision;
+  const changes = data?.changes;
+  const labels = data?.label_changes;
+  const positions = data?.position_changes ?? null;
   const report = useMemo(
-    () => (data && revision ? summarize(data) : null),
-    [data, revision],
+    () =>
+      revision && changes && labels
+        ? summarize(changes, labels, positions, revision, schedule.name)
+        : null,
+    [changes, labels, positions, revision, schedule.name],
   );
   const ready = !!report;
-  const staffGroups = report?.groups.filter((g) => g.id !== null) ?? [];
+  const staffGroups = useMemo(
+    () => report?.groups.filter((g) => g.id !== null) ?? [],
+    [report],
+  );
+  const added = qrOpenId
+    ? staffGroups.find((group) => group.id === qrOpenId)?.added
+    : undefined;
+  const shift = added?.[qrShiftIndex] ?? added?.at(-1);
+  const {
+    qr,
+    message: qrMessage,
+    timeHint,
+  } = useShiftQr(shift ? calendarChange(shift) : null, target);
   const notifiedCount = staffGroups.filter(
     (g) => g.id !== null && notified.get(g.id) === g.told,
   ).length;
@@ -284,7 +428,7 @@ export function RosterChanges({
     const next = new Map(notified);
     if (next.get(id) === told) next.delete(id);
     else next.set(id, told);
-    writePreference(notifiedKey, JSON.stringify([...next]));
+    writeNotified(notifiedKey, next);
     setNotified(next);
   }
 
@@ -295,48 +439,34 @@ export function RosterChanges({
       if (done) next.set(g.id, g.told);
       else next.delete(g.id);
     }
-    writePreference(notifiedKey, JSON.stringify([...next]));
+    writeNotified(notifiedKey, next);
     setNotified(next);
   }
 
-  function exportStaffAddedIcs(label: string, added: ShiftChange[]) {
-    const name = `${schedule.name} (Updated shifts)`;
-    return saveCalendar(suggestedIcsFileName(name, label), () =>
+  function exportStaffAddedIcs(
+    label: string,
+    added: ShiftChange[],
+    removed: ShiftChange[],
+  ) {
+    const suffix = " (Updated shifts)";
+    const filename = suggestedIcsFileName(schedule.name, label, suffix);
+    return saveCalendar(filename, () =>
       buildRawScheduleIcs({
-        scheduleName: name,
+        scheduleName: schedule.name,
+        calendarName: schedule.name,
         personName: label,
-        target: qrTarget,
-        events: added.map((a) => ({
-          assignmentId: a.assignment_id,
-          summary: a.position,
-          start: a.actual_start_datetime,
-          end: a.actual_end_datetime,
-        })),
+        target,
+        sequence: Math.max(1, schedule.revision),
+        events: added,
+        removedEvents: removed,
+        toShift: calendarChange,
       }),
     );
   }
 
-  function staffMessage(group: {
-    label: string;
-    removed: ShiftChange[];
-    added: ShiftChange[];
-  }) {
-    return [
-      `Hi ${group.label}, schedule update for ${schedule.name}:`,
-      ...group.removed.map(
-        (r) => `  Removed: ${displayShiftInterval(r)} (${r.position})`,
-      ),
-      ...group.added.map(
-        (a) => `  Added: ${displayShiftInterval(a)} (${a.position})`,
-      ),
-      "Please reply to confirm you received this update.",
-    ].join("\n");
-  }
-
   const allMessagesText = useMemo(
-    () => staffGroups.map((g) => staffMessage(g)).join("\n\n---\n\n"),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [staffGroups, schedule.name],
+    () => staffGroups.map((g) => g.message).join("\n\n---\n\n"),
+    [staffGroups],
   );
 
   const baseline = published ? "publication" : "last final";
@@ -364,8 +494,6 @@ export function RosterChanges({
         />
       )}
       <div className="print-dialog-bar">
-        {saveNote && <span role="status">{saveNote}</span>}
-        {saveError && <span role="alert">{saveError}</span>}
         <h2 id="change-title">
           {onRecorded ? "Record publication" : "Changes since " + baseline}
         </h2>
@@ -390,9 +518,14 @@ export function RosterChanges({
           )}
         </div>
       </div>
+      {feedback && <div className="wp-notices export-controls">{feedback}</div>}
       <div className="print-dialog-body">
         {canRecord && recorded && (
-          <section className="publication-controls">
+          <fieldset
+            className="publication-controls"
+            aria-label="Publication date"
+            disabled={saving || !!confirmation}
+          >
             <p>
               {recorded.current_date
                 ? "Staff received this final on the recorded date."
@@ -406,11 +539,11 @@ export function RosterChanges({
               detail={detail}
               today={today}
               initial={recorded.current_date}
-              onSaved={onRecorded ?? result.reload}
+              onSaved={publicationSaved}
               onBusy={setBusy}
               onDirty={dateEdit.setDirty}
             />
-          </section>
+          </fieldset>
         )}
         {result.loading ? (
           <p className="status-line">Comparing assignments…</p>
@@ -477,6 +610,33 @@ export function RosterChanges({
                     ? "Mark all notified"
                     : "Clear notified marks"}
                 </button>
+                {staffGroups.some(
+                  (group) => group.added.length > 0 || group.removed.length > 0,
+                ) && (
+                  <div
+                    className="segmented"
+                    role="group"
+                    aria-label="Calendar app format"
+                    title={timeHint}
+                  >
+                    <button
+                      type="button"
+                      disabled={busy}
+                      aria-pressed={target === "apple"}
+                      onClick={() => selectTarget("apple")}
+                    >
+                      Apple Calendar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      aria-pressed={target === "standard"}
+                      onClick={() => selectTarget("standard")}
+                    >
+                      Google &amp; Outlook
+                    </button>
+                  </div>
+                )}
               </div>
             )}
             <article className="schedule-print-preview">
@@ -485,24 +645,15 @@ export function RosterChanges({
                   {schedule.name} · Changes since {baseline}
                 </h2>
                 <p>
-                  {displayLocalDate(schedule.start_date)} –{" "}
-                  {displayLocalDate(schedule.end_date)} ·{" "}
+                  {rangeWithYear(schedule.start_date, schedule.end_date)}
                   {published && data?.published_on && (
-                    <>Published {displayLocalDate(data.published_on)} · </>
+                    <> · Published {displayLocalDate(data.published_on)}</>
                   )}
-                  {report.changed} changed{" "}
-                  {report.changed === 1 ? "slot" : "slots"}
                 </p>
                 {report.reusedName && (
                   <p>
                     Different people share a name across these rosters. Confirm
                     each change with the staff involved before sharing.
-                  </p>
-                )}
-                {(report.newlyOpen > 0 || report.filled > 0) && (
-                  <p>
-                    {report.newlyOpen} newly open · {report.filled} previously
-                    open {report.filled === 1 ? "shift" : "shifts"} filled
                   </p>
                 )}
               </header>
@@ -515,6 +666,24 @@ export function RosterChanges({
                     </p>
                   ))}
                 </section>
+              )}
+              {report.positionChanges === null ? (
+                <p>
+                  An earlier version saved only the label of a removed extra
+                  shift. This report keeps that removal separate and can’t
+                  verify the original position labels.
+                </p>
+              ) : (
+                !!report.positionChanges.length && (
+                  <section>
+                    <h3>Position labels on unchanged shifts</h3>
+                    {report.positionChanges.map(([before, after]) => (
+                      <p key={JSON.stringify([before, after])}>
+                        {before} → {after}
+                      </p>
+                    ))}
+                  </section>
+                )
               )}
               {report.changed === 0 ? (
                 <p>
@@ -544,39 +713,46 @@ export function RosterChanges({
                         const key = g.id ?? "open";
                         const isNotified =
                           g.id !== null && notified.get(g.id) === g.told;
+                        const qrOpen =
+                          g.id !== null &&
+                          qrOpenId === g.id &&
+                          g.added.length > 0;
+                        const idx = qrOpen
+                          ? Math.min(qrShiftIndex, g.added.length - 1)
+                          : 0;
+                        const currentShift = qrOpen ? g.added[idx]! : null;
                         return (
-                          <tr
-                            key={key}
-                            className={isNotified ? "is-notified" : undefined}
-                          >
-                            <th scope="row">
-                              {g.previousLabel &&
-                                g.previousLabel !== g.label && (
-                                  <>{g.previousLabel} → </>
-                                )}
-                              {g.label}
-                            </th>
-                            <td>{shifts(g.removed, "removed")}</td>
-                            <td>{shifts(g.added, "added")}</td>
-                            <td className="export-controls">
-                              {/* Messages and notices go to staff, not to the open shifts row. */}
-                              {g.id !== null && (
-                                <div className="change-dispatch-cell">
-                                  <div
-                                    className="cluster"
-                                    style={{ gap: 6, flexWrap: "wrap" }}
-                                  >
-                                    <CopyButton
-                                      text={staffMessage(g)}
-                                      label="Copy message"
-                                      copied="Message copied"
-                                    />
-                                    {g.added.length > 0 && (
-                                      <>
+                          <Fragment key={key}>
+                            <tr
+                              className={isNotified ? "is-notified" : undefined}
+                            >
+                              <th scope="row">
+                                {g.previousLabel &&
+                                  g.previousLabel !== g.label && (
+                                    <>{g.previousLabel} → </>
+                                  )}
+                                {g.label}
+                              </th>
+                              <td>{shifts(g.removed, "removed")}</td>
+                              <td>{shifts(g.added, "added")}</td>
+                              <td className="export-controls">
+                                {/* Messages and notices go to staff, not to the open shifts row. */}
+                                {g.id !== null && (
+                                  <div className="change-dispatch-cell">
+                                    <div
+                                      className="cluster"
+                                      style={{ gap: 6, flexWrap: "wrap" }}
+                                    >
+                                      <CopyButton
+                                        text={g.message}
+                                        label="Copy message"
+                                        copied="Message copied"
+                                      />
+                                      {g.added.length > 0 && (
                                         <button
                                           type="button"
                                           className="btn btn-sm"
-                                          aria-expanded={qrOpenId === g.id}
+                                          aria-expanded={qrOpen}
                                           onClick={() => {
                                             setQrShiftIndex(0);
                                             setQrOpenId((cur) =>
@@ -584,154 +760,128 @@ export function RosterChanges({
                                             );
                                           }}
                                         >
-                                          {qrOpenId === g.id
+                                          {qrOpen
                                             ? "Hide QR"
                                             : `Phone QR${g.added.length > 1 ? ` (${g.added.length})` : ""}`}
                                         </button>
+                                      )}
+                                      {(g.added.length > 0 ||
+                                        g.removed.length > 0) && (
                                         <button
                                           type="button"
                                           className="btn btn-sm"
                                           disabled={busy}
-                                          title={`Save ${g.label}'s added shifts as a personal .ics calendar file`}
+                                          title={`Save ${g.label}'s updated shifts as a personal .ics calendar file`}
                                           onClick={() =>
                                             void exportStaffAddedIcs(
                                               g.label,
                                               g.added,
+                                              g.removed,
                                             )
                                           }
                                         >
                                           .ics
                                         </button>
-                                      </>
-                                    )}
-                                    <label className="change-notified-check">
-                                      <input
-                                        type="checkbox"
-                                        checked={isNotified}
-                                        onChange={() =>
-                                          toggleNotified(g.id!, g.told)
-                                        }
-                                      />
-                                      Notified
-                                    </label>
+                                      )}
+                                      <label className="change-notified-check">
+                                        <input
+                                          type="checkbox"
+                                          checked={isNotified}
+                                          onChange={() =>
+                                            toggleNotified(g.id!, g.told)
+                                          }
+                                        />
+                                        Notified
+                                      </label>
+                                    </div>
                                   </div>
-                                  {qrOpenId === g.id &&
-                                    g.added.length > 0 &&
-                                    (() => {
-                                      const idx = Math.min(
-                                        qrShiftIndex,
-                                        g.added.length - 1,
-                                      );
-                                      const currentShift = g.added[idx]!;
-                                      return (
-                                        <div className="change-qr-slip">
-                                          <div className="change-qr-head">
-                                            <strong>
-                                              Add shift to phone
-                                              {g.added.length > 1
-                                                ? ` (${idx + 1} of ${g.added.length})`
-                                                : ""}
-                                            </strong>
-                                            <div
-                                              className="segmented"
-                                              role="group"
-                                              aria-label="Phone calendar type"
-                                            >
-                                              <button
-                                                type="button"
-                                                aria-pressed={
-                                                  qrTarget === "apple"
-                                                }
-                                                onClick={() =>
-                                                  setQrTarget("apple")
-                                                }
-                                              >
-                                                Apple
-                                              </button>
-                                              <button
-                                                type="button"
-                                                aria-pressed={
-                                                  qrTarget === "standard"
-                                                }
-                                                onClick={() =>
-                                                  setQrTarget("standard")
-                                                }
-                                              >
-                                                Google / Outlook
-                                              </button>
-                                            </div>
-                                          </div>
-                                          {g.added.length > 1 && (
-                                            <div
-                                              className="cluster"
-                                              style={{ gap: 6 }}
-                                            >
-                                              <button
-                                                type="button"
-                                                className="btn btn-sm"
-                                                disabled={idx === 0}
-                                                onClick={() =>
-                                                  setQrShiftIndex((i) =>
-                                                    Math.max(0, i - 1),
-                                                  )
-                                                }
-                                              >
-                                                ‹ Prev shift
-                                              </button>
-                                              <button
-                                                type="button"
-                                                className="btn btn-sm"
-                                                disabled={
-                                                  idx >= g.added.length - 1
-                                                }
-                                                onClick={() =>
-                                                  setQrShiftIndex((i) =>
-                                                    Math.min(
-                                                      g.added.length - 1,
-                                                      i + 1,
-                                                    ),
-                                                  )
-                                                }
-                                              >
-                                                Next shift ›
-                                              </button>
-                                            </div>
-                                          )}
-                                          <div className="change-qr-body">
-                                            <QrCodeGraphic
-                                              size={110}
-                                              payload={buildRawShiftQrPayload({
-                                                summary: currentShift.position,
-                                                start:
-                                                  currentShift.actual_start_datetime,
-                                                end: currentShift.actual_end_datetime,
-                                                target: qrTarget,
-                                              })}
-                                              label={`Calendar QR for ${g.label} ${currentShift.position}`}
-                                            />
-                                            <div className="change-qr-meta">
-                                              <strong>
-                                                {currentShift.position}
-                                              </strong>
-                                              <span>
-                                                {displayShiftInterval(
-                                                  currentShift,
-                                                )}
-                                              </span>
-                                              <small>
-                                                {qrTarget === "apple"
-                                                  ? "Scan with iPhone Camera to add to Apple Calendar."
-                                                  : "Scan with phone camera to add to Google or Outlook Calendar."}
-                                              </small>
-                                            </div>
-                                          </div>
+                                )}
+                              </td>
+                            </tr>
+                            {qrOpen && currentShift && (
+                              <tr className="change-qr-row export-controls">
+                                <td colSpan={4}>
+                                  <div className="change-qr-slip">
+                                    <div className="cluster">
+                                      <strong className="change-qr-head">
+                                        Phone calendar QR for {g.label}
+                                        {g.added.length > 1
+                                          ? ` (${idx + 1} of ${g.added.length})`
+                                          : ""}
+                                      </strong>
+                                      {g.added.length > 1 && (
+                                        <div
+                                          className="cluster"
+                                          style={{ gap: 6 }}
+                                        >
+                                          <button
+                                            type="button"
+                                            className="btn btn-sm"
+                                            disabled={idx === 0}
+                                            onClick={() =>
+                                              setQrShiftIndex((i) =>
+                                                Math.max(0, i - 1),
+                                              )
+                                            }
+                                          >
+                                            ‹ Prev shift
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="btn btn-sm"
+                                            disabled={idx >= g.added.length - 1}
+                                            onClick={() =>
+                                              setQrShiftIndex((i) =>
+                                                Math.min(
+                                                  g.added.length - 1,
+                                                  i + 1,
+                                                ),
+                                              )
+                                            }
+                                          >
+                                            Next shift ›
+                                          </button>
                                         </div>
-                                      );
-                                    })()}
-                                </div>
-                              )}
-                            </td>
-                          </tr>
+                                      )}
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm push"
+                                        onClick={() => setQrOpenId(null)}
+                                      >
+                                        Close QR
+                                      </button>
+                                    </div>
+                                    <div className="change-qr-body">
+                                      {qr && (
+                                        <div className="phone-cal-qr-box">
+                                          <QrCodeGraphic
+                                            size={168}
+                                            qr={qr}
+                                            label={`Calendar QR for ${g.label} ${currentShift.position_title ?? currentShift.position}`}
+                                          />
+                                        </div>
+                                      )}
+                                      <div className="change-qr-meta">
+                                        <strong
+                                          title={currentShift.position_title}
+                                        >
+                                          {currentShift.position}
+                                        </strong>
+                                        <span>{currentShift.interval}</span>
+                                        <small>
+                                          {!qr
+                                            ? qrMessage
+                                            : target === "apple"
+                                              ? "Scan with iPhone Camera to add to Apple Calendar."
+                                              : "Scan with phone camera to add to Google or Outlook Calendar."}
+                                        </small>
+                                      </div>
+                                    </div>
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                          </Fragment>
                         );
                       })}
                     </tbody>

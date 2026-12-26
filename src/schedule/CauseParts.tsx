@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useId,
   useMemo,
   useRef,
@@ -6,32 +7,34 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
+import {
+  useFocusAfterRender,
+  useFocusOnRemoval,
+} from "../hooks/useFocusAfterRender";
+import { LoadError } from "../RecordControls";
 import { useAnnouncement } from "../lib/announce";
 import type { AssignmentIndex } from "../lib/board";
-import { hoursChange, type RankedCandidate } from "../lib/candidateRanking";
+import { hoursChange } from "../lib/candidateRanking";
 import { hoursText } from "../lib/duration";
 import { hasFacts } from "../lib/findings";
 import { displayLocalDateTime } from "../lib/localDateTime";
-import { fetchReadyQuickCovers } from "./quickCovers";
+import { useQuickCovers, type IssueReview } from "./quickCovers";
 import type { Assignment, Schedule } from "../lib/schedules";
 import type { SchedulingPolicy } from "../lib/schedulingPolicy";
-import { plural } from "../lib/text";
+import { notesError, plural } from "../lib/text";
 import {
-  ACCEPT_NOTE_LIMIT,
   validationCodeLabel,
   type AcceptedFindings,
   type Finding,
 } from "../lib/validation";
 import {
   findingText,
-  monthDay,
   shortHoursTable,
   type Cause,
   type CauseNames,
 } from "./causes";
 import { FindingDetails } from "./FindingDetails";
-import { useFindingPages } from "./useFindingPages";
+import { useReviewPages } from "../hooks/useReviewPages";
 
 /** Opens a shift. `returnTo` names the control to focus on the way back. */
 export type OpenFinding = (
@@ -44,7 +47,7 @@ export type OpenFinding = (
 const FULL_WEEK = 40 * 60;
 const SHORT_LIST = 12;
 
-/** Who is short, and by how much, in each week. */
+/** Who is short, and by how much, in each period. */
 export function ShortHours({
   cause,
   names,
@@ -53,59 +56,50 @@ export function ShortHours({
   names: CauseNames;
 }) {
   const [showsAll, setShowsAll] = useState(false);
-  const { weeks, rows } = useMemo(() => shortHoursTable(cause), [cause]);
+  const { columns, rows } = useMemo(() => shortHoursTable(cause), [cause]);
   if (!rows.length) return null;
   const visible = showsAll ? rows : rows.slice(0, SHORT_LIST);
   return (
     <div className="cause-weeks">
       <div className="cause-weeks-scroll">
         <table>
-          <caption>Hours short, by week</caption>
+          <caption>Hours short, by period</caption>
           <thead>
             <tr>
               <td />
-              {weeks.map((week) => (
-                <th key={week} scope="col">
-                  {monthDay(week)}
+              {columns.map(({ key, label }) => (
+                <th key={key} scope="col">
+                  {label}
                 </th>
               ))}
             </tr>
           </thead>
           <tbody>
-            {visible.map((row) => {
-              const cells: ReactNode[] = [];
-              let next = 0;
-              row.cells.forEach((cell, index) => {
-                if (cell.week > next)
-                  cells.push(
-                    <td key={`gap-${next}`} colSpan={cell.week - next} />,
+            {visible.map((row) => (
+              <tr key={row.employeeId}>
+                <th scope="row">{names.full(row.employeeId)}</th>
+                {columns.map(({ key }) => {
+                  const short = row.cells.get(key);
+                  return (
+                    <td key={key}>
+                      {short !== undefined && (
+                        <span
+                          className="cause-short"
+                          style={
+                            {
+                              "--v": Math.min(1, short / FULL_WEEK),
+                            } as CSSProperties
+                          }
+                        >
+                          {hoursText(short)}
+                          <span className="visually-hidden"> h</span>
+                        </span>
+                      )}
+                    </td>
                   );
-                cells.push(
-                  <td key={index} colSpan={cell.span}>
-                    <span
-                      className="cause-short"
-                      style={
-                        {
-                          "--v": Math.min(1, cell.short / FULL_WEEK),
-                        } as CSSProperties
-                      }
-                    >
-                      {hoursText(cell.short)}
-                      <span className="visually-hidden"> h</span>
-                    </span>
-                  </td>,
-                );
-                next = Math.max(next, cell.week) + cell.span;
-              });
-              if (next < weeks.length)
-                cells.push(<td key="rest" colSpan={weeks.length - next} />);
-              return (
-                <tr key={row.employeeId}>
-                  <th scope="row">{names.full(row.employeeId)}</th>
-                  {cells}
-                </tr>
-              );
-            })}
+                })}
+              </tr>
+            ))}
           </tbody>
         </table>
       </div>
@@ -123,61 +117,76 @@ export function ShortHours({
   );
 }
 
+/** A stale candidate read invalidates every decision on this review. */
+export function ReviewReadError({
+  message,
+  outdated,
+  onOutdated,
+  onRetry,
+  disabled,
+}: {
+  message: string;
+  outdated: boolean;
+  onOutdated: () => void;
+  onRetry: () => void;
+  disabled: boolean;
+}) {
+  useEffect(() => {
+    if (outdated) onOutdated();
+  }, [outdated, onOutdated]);
+  return outdated ? null : (
+    <LoadError message={message} disabled={disabled} onRetry={onRetry} />
+  );
+}
+
 /** The best three people nothing speaks against, in the order used elsewhere. */
 function QuickFixOpenShift({
-  scheduleId,
+  review,
+  schedule,
   assignment,
   roster,
   policy,
   disabled,
+  onOutdated,
   onQuickAssign,
 }: {
-  scheduleId: string;
+  review: IssueReview;
+  schedule: Schedule;
   assignment: Assignment;
   roster: AssignmentIndex;
   policy: SchedulingPolicy;
   disabled: boolean;
+  onOutdated: () => void;
   onQuickAssign: (assignment: Assignment, employeeId: string) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [options, setOptions] = useState<readonly RankedCandidate[] | null>(
-    null,
+  const {
+    options,
+    loading,
+    error: err,
+    reload,
+    outdated,
+  } = useQuickCovers(
+    schedule,
+    open ? assignment : null,
+    roster,
+    policy,
+    review.refresh,
+    review.reviewed,
+    review.remember,
   );
-  const [err, setErr] = useState("");
   const panel = useRef<HTMLDivElement>(null);
-  const requestRef = useRef(0);
+  const candidateButton = useFocusOnRemoval(panel);
   const focusAfterRender = useFocusAfterRender();
-  useAnnouncement(err, "assertive");
 
-  async function load() {
+  function load() {
     setOpen(true);
-    if (options !== null) return;
-    const req = ++requestRef.current;
-    // The pressed button is replaced by the result.
     focusAfterRender(() => panel.current);
-    setLoading(true);
-    setErr("");
-    try {
-      const top3 = await fetchReadyQuickCovers(
-        scheduleId,
-        assignment,
-        roster,
-        policy,
-      );
-      if (req !== requestRef.current) return;
-      setOptions(top3);
-    } catch {
-      if (req === requestRef.current)
-        setErr("Could not check who can take it.");
-    } finally {
-      if (req === requestRef.current) setLoading(false);
-    }
   }
 
   if (!open) {
     return (
-      <button type="button" className="btn btn-sm" onClick={() => void load()}>
+      <button type="button" className="btn btn-sm" onClick={load}>
         Who can take it
       </button>
     );
@@ -193,16 +202,13 @@ function QuickFixOpenShift({
     >
       {loading && <span className="fine-print">Checking who can take it…</span>}
       {err && (
-        <>
-          <span className="fine-print">{err}</span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => void load()}
-          >
-            Try again
-          </button>
-        </>
+        <ReviewReadError
+          message={err}
+          outdated={outdated}
+          onOutdated={onOutdated}
+          onRetry={reload}
+          disabled={disabled}
+        />
       )}
       {options && options.length === 0 && (
         <span className="fine-print">
@@ -213,6 +219,7 @@ function QuickFixOpenShift({
         options.map((c) => (
           <button
             key={c.employeeId}
+            ref={candidateButton}
             type="button"
             className="btn btn-sm"
             title={c.summary}
@@ -230,6 +237,7 @@ function QuickFixOpenShift({
 
 /** The single findings behind a cause, each with its shift and its reasons. */
 export function FindingList({
+  review,
   findings,
   names,
   roster,
@@ -241,7 +249,9 @@ export function FindingList({
   onOpen,
   policy,
   onQuickAssign,
+  onOutdated,
 }: {
+  review?: IssueReview;
   findings: readonly Finding[];
   names: CauseNames;
   roster: AssignmentIndex | undefined;
@@ -254,10 +264,11 @@ export function FindingList({
   disabled: boolean;
   onOpen: OpenFinding;
   policy: SchedulingPolicy | undefined;
+  onOutdated?: () => void;
   onQuickAssign?:
     ((assignment: Assignment, employeeId: string) => void) | undefined;
 }) {
-  const pages = useFindingPages(findings, page, onPage, "findings");
+  const pages = useReviewPages(findings, page, onPage, "findings");
   const isEditable = schedule?.status === "draft" && !schedule.archived_at;
   function link(label: string, returnTo: string, id: string, isSwap = false) {
     return (
@@ -290,10 +301,10 @@ export function FindingList({
               )}
               {(f.assignment_id || f.counterpart_assignment_id) && (
                 <div className="cause-links">
-                  {f.assignment_id && link("Open shift", f.id, f.assignment_id)}
+                  {f.assignment_id && link("View shift", f.id, f.assignment_id)}
                   {f.counterpart_assignment_id &&
                     link(
-                      f.assignment_id ? "Open related shift" : "Open shift",
+                      f.assignment_id ? "View related shift" : "View shift",
                       `${f.id}:related`,
                       f.counterpart_assignment_id,
                     )}
@@ -301,20 +312,25 @@ export function FindingList({
                     isEditable &&
                     f.code === "preferred_time_mismatch" &&
                     row?.assigned_employee_id &&
+                    !row.locked &&
                     link("Find a swap", `${f.id}:swap`, f.assignment_id, true)}
                   {isEditable &&
                     f.code === "open_shift" &&
+                    review &&
                     onQuickAssign &&
+                    onOutdated &&
                     roster &&
                     policy &&
                     row?.open_shift &&
                     !row.locked && (
                       <QuickFixOpenShift
-                        scheduleId={schedule.id}
+                        review={review}
+                        schedule={schedule}
                         assignment={row}
                         roster={roster}
                         policy={policy}
                         disabled={disabled}
+                        onOutdated={onOutdated}
                         onQuickAssign={onQuickAssign}
                       />
                     )}
@@ -387,9 +403,6 @@ export function CauseActions({
   onUndo: () => void;
   children?: ReactNode;
 }) {
-  const noteId = useId();
-  const input = useRef<HTMLInputElement>(null);
-  const focusAfterRender = useFocusAfterRender();
   if (!canAccept)
     return children ? <div className="cause-actions">{children}</div> : null;
   if (isAccepted)
@@ -409,48 +422,153 @@ export function CauseActions({
       </div>
     );
   return (
+    <AcceptanceForm
+      isSaving={isSaving}
+      note={note}
+      onNote={onNote}
+      onAccept={onAccept}
+      label={label}
+    >
+      {children}
+    </AcceptanceForm>
+  );
+}
+
+/** Keep the entire draft, including line breaks and notes combined by Undo. */
+export function AcceptanceForm({
+  isSaving,
+  note,
+  onNote,
+  onAccept,
+  label,
+  review = false,
+  children,
+}: {
+  isSaving: boolean;
+  note: string | null;
+  onNote: (note: string) => void;
+  onAccept: (note: string) => void;
+  label: string;
+  review?: boolean;
+  children?: ReactNode;
+}) {
+  const labelId = useId();
+  const helpId = useId();
+  const input = useRef<HTMLTextAreaElement>(null);
+  const focusAfterRender = useFocusAfterRender();
+  const error = notesError(note);
+  useAnnouncement(error);
+  const submit = (
+    <button
+      type="submit"
+      className="btn btn-primary"
+      data-cause-action
+      aria-disabled={isSaving || !!error || undefined}
+    >
+      {label}
+    </button>
+  );
+  return (
     <form
+      className={review ? "review-decision" : undefined}
       onSubmit={(e) => {
         e.preventDefault();
-        if (!isSaving) onAccept(note ?? "");
+        if (isSaving) return;
+        if (error) input.current?.focus();
+        else onAccept(note ?? "");
       }}
     >
-      {note !== null && (
-        <p className="cause-note">
-          <label htmlFor={noteId}>Note kept with the schedule</label>
-          <input
-            ref={input}
-            id={noteId}
-            type="text"
-            value={note}
-            maxLength={ACCEPT_NOTE_LIMIT}
-            onChange={(e) => onNote(e.target.value)}
-          />
-        </p>
-      )}
-      <div className="cause-actions">
-        <button
-          type="submit"
-          className="btn btn-primary"
-          data-cause-action
-          aria-disabled={isSaving || undefined}
-        >
-          {label}
-        </button>
-        {children}
-        {note === null && (
-          <button
-            type="button"
-            className="btn btn-quiet"
-            onClick={() => {
-              onNote("");
-              focusAfterRender(() => input.current);
-            }}
-          >
-            Add a note
-          </button>
-        )}
-      </div>
+      {note !== null &&
+        (review ? (
+          <div className="review-decision-grid">
+            <label htmlFor={labelId} className="review-decision-label">
+              Note kept with the schedule
+            </label>
+            <textarea
+              id={labelId}
+              ref={input}
+              className="input"
+              rows={2}
+              aria-describedby={helpId}
+              aria-invalid={!!error || undefined}
+              data-cause-action={!!error || undefined}
+              value={note}
+              readOnly={isSaving}
+              onChange={(e) => onNote(e.target.value)}
+              onKeyDown={(e) => {
+                if (
+                  e.key !== "Enter" ||
+                  e.shiftKey ||
+                  e.defaultPrevented ||
+                  e.nativeEvent.isComposing
+                )
+                  return;
+                e.preventDefault();
+                if (!isSaving && !e.repeat)
+                  e.currentTarget.form?.requestSubmit();
+              }}
+            />
+            {submit}
+            <span
+              id={helpId}
+              className={`review-decision-help ${error ? "field-error" : "fine-print"}`}
+            >
+              {error || "Press Enter to accept. Shift+Enter adds a line."}
+            </span>
+          </div>
+        ) : (
+          <label className="cause-note">
+            <span id={labelId}>Note kept with the schedule</span>
+            <textarea
+              ref={input}
+              className="input"
+              rows={2}
+              aria-labelledby={labelId}
+              aria-describedby={helpId}
+              aria-invalid={!!error || undefined}
+              data-cause-action={!!error || undefined}
+              value={note}
+              readOnly={isSaving}
+              onChange={(e) => onNote(e.target.value)}
+              onKeyDown={(e) => {
+                if (
+                  e.key !== "Enter" ||
+                  e.shiftKey ||
+                  e.defaultPrevented ||
+                  e.nativeEvent.isComposing
+                )
+                  return;
+                e.preventDefault();
+                if (!isSaving && !e.repeat)
+                  e.currentTarget.form?.requestSubmit();
+              }}
+            />
+            <span id={helpId} className={error ? "field-error" : "fine-print"}>
+              {error || "Press Enter to accept. Shift+Enter adds a line."}
+            </span>
+          </label>
+        ))}
+      {!review ? (
+        <div className="cause-actions">
+          {submit}
+          {children}
+          {note === null && (
+            <button
+              type="button"
+              className="btn btn-quiet"
+              disabled={isSaving}
+              onClick={() => {
+                onNote("");
+                focusAfterRender(() => input.current);
+              }}
+            >
+              Add a note
+            </button>
+          )}
+        </div>
+      ) : note === null ? (
+        submit
+      ) : null}
     </form>
   );
 }

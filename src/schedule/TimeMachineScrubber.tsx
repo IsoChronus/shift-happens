@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useRef, useState, type MouseEvent } from "react";
+import { CloseIcon } from "../components/icons";
 import { formatHours } from "../lib/duration";
-import type { HistoryState } from "../lib/scheduleEditor";
-import { historySummary } from "./editSentence";
+import type { BoardHistory } from "../lib/scheduleEditor";
 
 export interface EditCheckpoint {
   readonly id: string;
@@ -11,36 +11,32 @@ export interface EditCheckpoint {
   readonly otMinutes: number;
 }
 
-/**
- * Floating non-shifting Visual Edit Time Machine (Surface 6 Bold Proposal).
- * Supports exact sequential multi-step undo & redo plus persisted named
- * session checkpoints stamped with live open-shift and overtime counts.
- */
+/** Previews and checkpoints follow retained history IDs as steps change.
+ * Single-step Undo/Redo lives in BoardTopBar; this bar owns scrubbing and checkpoints. */
 export function TimeMachineScrubber({
   history,
-  recentLog,
   checkpoints,
   openCount,
   otMinutes,
   disabled,
+  onClickCapture,
   onAddCheckpoint,
   onStep,
   onRedoSteps,
-  onUndo,
-  onRedo,
   onClose,
 }: {
-  history: HistoryState;
-  recentLog: readonly { action: string; time: string }[];
+  history: BoardHistory;
+  recentLog?: readonly { action: string; time: string }[];
   checkpoints: readonly EditCheckpoint[];
   openCount: number;
   otMinutes: number;
   disabled: boolean;
+  onClickCapture: (event: MouseEvent<HTMLElement>) => void;
   onAddCheckpoint: (checkpoint: EditCheckpoint) => void;
   onStep: (steps: number) => void;
   onRedoSteps: (steps: number) => void;
-  onUndo: () => void;
-  onRedo: () => void;
+  onUndo?: () => void;
+  onRedo?: () => void;
   onClose: () => void;
 }) {
   const undoCount = history.undo_count;
@@ -48,20 +44,19 @@ export function TimeMachineScrubber({
   const total = undoCount + redoCount;
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [checkpointName, setCheckpointName] = useState("");
+  const title = useRef<HTMLDivElement>(null);
+  const pin = useRef<HTMLButtonElement>(null);
   const currentPos = undoCount;
   const previewPos = previewId ? history.step_ids.indexOf(previewId) : -1;
   const shownPos = previewPos < 0 ? currentPos : previewPos;
   const delta = shownPos - currentPos;
 
-  const currentLabel = history.undo?.summary
-    ? historySummary(history.undo.summary)
-    : "Earliest retained state";
-  const nextRedoLabel = history.redo?.summary
-    ? historySummary(history.redo.summary)
-    : null;
+  const currentLabel = history.undo?.summary ?? "Earliest retained state";
 
   function jumpTo(targetPos: number) {
     const diff = targetPos - currentPos;
+    // The jump button disappears and the chosen checkpoint becomes disabled.
+    title.current?.focus();
     if (diff < 0) onStep(-diff);
     else if (diff > 0) onRedoSteps(diff);
     setPreviewId(null);
@@ -70,8 +65,14 @@ export function TimeMachineScrubber({
   function addCheckpoint() {
     const id = history.step_ids[currentPos];
     if (disabled || !id) return;
-    const label =
-      checkpointName.trim() || `Checkpoint ${checkpoints.length + 1}`;
+    let label =
+      checkpointName.trim() || checkpoints.find((cp) => cp.id === id)?.label;
+    if (!label) {
+      const used = new Set(checkpoints.map((cp) => cp.label));
+      let number = 1;
+      while (used.has(`Checkpoint ${number}`)) number++;
+      label = `Checkpoint ${number}`;
+    }
     onAddCheckpoint({
       id,
       label,
@@ -87,31 +88,16 @@ export function TimeMachineScrubber({
       className="tm-scrubber"
       role="region"
       aria-label="Schedule edit timeline"
+      onClickCapture={onClickCapture}
     >
       <div className="tm-head">
-        <div className="tm-title">
+        <div className="tm-title" tabIndex={-1} ref={title}>
           <strong>Edit timeline</strong>
           <span className="fine-print">
             Step {currentPos} of {total} · Latest: {currentLabel}
           </span>
         </div>
         <div className="cluster" style={{ gap: 6 }}>
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={disabled || undoCount === 0}
-            onClick={onUndo}
-          >
-            ‹ Undo
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={disabled || redoCount === 0}
-            onClick={onRedo}
-          >
-            Redo ›
-          </button>
           {delta !== 0 && (
             <button
               type="button"
@@ -133,13 +119,13 @@ export function TimeMachineScrubber({
               aria-label="Checkpoint label"
               onChange={(e) => setCheckpointName(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  addCheckpoint();
-                }
+                if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+                e.preventDefault();
+                if (!e.repeat) pin.current?.click();
               }}
             />
             <button
+              ref={pin}
               type="button"
               className="btn btn-sm"
               disabled={disabled}
@@ -156,7 +142,7 @@ export function TimeMachineScrubber({
             aria-label="Close edit timeline"
             title="Close edit timeline (Esc)"
           >
-            ✕
+            <CloseIcon />
           </button>
         </div>
       </div>
@@ -181,7 +167,7 @@ export function TimeMachineScrubber({
         </div>
       )}
 
-      {(checkpoints.length > 0 || history.undo?.summary || nextRedoLabel) && (
+      {checkpoints.length > 0 && (
         <div className="tm-pills">
           {checkpoints.map((cp) => (
             <button
@@ -198,40 +184,6 @@ export function TimeMachineScrubber({
                 {formatHours(cp.otMinutes)} OT
               </small>
             </button>
-          ))}
-          {history.undo?.summary && (
-            <button
-              type="button"
-              className="tm-pill is-current"
-              disabled={disabled}
-              onClick={onUndo}
-              title="Undo the latest change"
-            >
-              <span>Undo: {historySummary(history.undo.summary)}</span>
-              <small>Step {currentPos}</small>
-            </button>
-          )}
-          {nextRedoLabel && (
-            <button
-              type="button"
-              className="tm-pill is-redo"
-              disabled={disabled}
-              onClick={onRedo}
-            >
-              <span>Redo: {nextRedoLabel}</span>
-              <small>Step {currentPos + 1}</small>
-            </button>
-          )}
-        </div>
-      )}
-
-      {recentLog.length > 0 && (
-        <div className="tm-log-strip" aria-label="Recent session activity">
-          <span className="tm-log-label">Session log</span>
-          {recentLog.slice(0, 3).map((entry, idx) => (
-            <span key={`${entry.time}-${idx}`} className="tm-log-entry">
-              {entry.action} <small>{entry.time}</small>
-            </span>
           ))}
         </div>
       )}

@@ -2,12 +2,14 @@ import { type RecordFilter } from "./lib/records";
 import {
   useDraftSave,
   pendingDrafts,
+  usePendingConfirmation,
   usePendingDrafts,
   useWindowDraft,
 } from "./hooks/useWindowDraft";
 import { useBlocker, type BlockerFunction } from "react-router";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { ModalDialog } from "./components/ModalDialog";
+import { AlertTriangleIcon, CloseIcon } from "./components/icons";
 import type { Feedback } from "./lib/recordFeedback";
 import { scrollIntoViewGently } from "./lib/reveal";
 import { announceFeedback, useAnnouncement } from "./lib/announce";
@@ -77,9 +79,9 @@ export function DirtyPageGuard({
   subject,
   guardSearch = false,
 }: {
-  dirty: boolean;
+  dirty: boolean | "hidden";
   subject: string;
-  guardSearch?: boolean;
+  guardSearch?: boolean | ((next: URLSearchParams) => boolean);
 }) {
   useWindowDraft(dirty, subject);
   return <DraftNavigationGuard guardSearch={guardSearch} />;
@@ -160,7 +162,7 @@ function LeavePrompt({
   onLeave: () => void;
   onCancel: () => void;
 }) {
-  const subject = usePendingDrafts(onLeave);
+  const subject = usePendingDrafts(onLeave, onCancel);
   const { saving, save, error } = useDraftSave();
   return subject ? (
     <DirtySwitchDialog
@@ -274,14 +276,14 @@ function FeedbackNotice({
     scrollIntoViewGently(notice.current);
     announceFeedback(feedback);
   }, [feedback]);
-  const dismissible = !feedback.failed && !feedback.stale;
+  const dismissible = !feedback.stale;
   if (dismissible && dismissed === feedback) return null;
   return (
     <div
       ref={notice}
       className={`notice ${feedback.failed ? "notice-error" : "notice-success"}${dismissible ? " is-dismissible" : ""}`}
     >
-      <p>{feedback.message}</p>
+      <p className="prewrap">{feedback.message}</p>
       {feedback.stale && (
         <button
           className="btn btn-sm"
@@ -305,7 +307,7 @@ function FeedbackNotice({
             setDismissed(feedback);
           }}
         >
-          ×
+          <CloseIcon />
         </button>
       )}
     </div>
@@ -437,6 +439,7 @@ export function Confirmation({
 }) {
   const titleId = useId();
   const effectiveTone = tone ?? (danger ? "danger" : "default");
+  usePendingConfirmation();
   return (
     <ModalDialog aria-labelledby={titleId} busy={busy} onClose={onCancel}>
       <div className="dialog-head">
@@ -445,21 +448,7 @@ export function Confirmation({
             className={`dialog-tone-icon is-${effectiveTone}`}
             aria-hidden="true"
           >
-            <svg viewBox="0 0 20 20" width="18" height="18" fill="none">
-              <path
-                d="M9.13 3.4a1 1 0 0 1 1.74 0l6.9 12.1A1 1 0 0 1 16.9 17H3.1a1 1 0 0 1-.87-1.5l6.9-12.1Z"
-                stroke="currentColor"
-                strokeWidth="1.6"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M10 7.75v4"
-                stroke="currentColor"
-                strokeWidth="1.7"
-                strokeLinecap="round"
-              />
-              <circle cx="10" cy="14.2" r="1" fill="currentColor" />
-            </svg>
+            <AlertTriangleIcon />
           </span>
         )}
         <h2 id={titleId}>{title}</h2>
@@ -491,9 +480,13 @@ export function Confirmation({
 export function LoadError({
   message,
   onRetry,
+  retryLabel = "Try again",
+  disabled,
 }: {
   message: string;
   onRetry: () => void;
+  retryLabel?: string | undefined;
+  disabled?: boolean | undefined;
 }) {
   useAnnouncement(message, "assertive");
   return (
@@ -502,12 +495,13 @@ export function LoadError({
       <button
         type="button"
         className="btn btn-sm"
+        disabled={disabled}
         onClick={(event) => {
           focusNearestHeading(event);
           onRetry();
         }}
       >
-        Try again
+        {retryLabel}
       </button>
     </div>
   );
@@ -518,14 +512,24 @@ export function LoadError({
 export function HowItWorks({
   children,
   label = "How this works",
+  lazy = false,
 }: {
   children: ReactNode;
   label?: string;
+  lazy?: boolean;
 }) {
+  const [expanded, setExpanded] = useState(false);
   return (
-    <details className="how-it-works">
+    <details
+      className="how-it-works"
+      onToggle={
+        lazy ? (event) => setExpanded(event.currentTarget.open) : undefined
+      }
+    >
       <summary>{label}</summary>
-      <div className="how-it-works-body">{children}</div>
+      {(!lazy || expanded) && (
+        <div className="how-it-works-body">{children}</div>
+      )}
     </details>
   );
 }

@@ -1,17 +1,18 @@
-import { memo, useEffect, useMemo, useRef, type KeyboardEvent } from "react";
+import { memo } from "react";
 import { RecordStatusTag } from "../components/RecordStatusTag";
-import { formatHours, hoursText } from "../lib/duration";
+import { useRovingButtons } from "../hooks/useRovingButtons";
+import { formatHours } from "../lib/duration";
 import type { Employee } from "../lib/employees";
 import { isActive } from "../lib/records";
-import type { Schedule } from "../lib/schedules";
-import { minimumForSchedule } from "./personRules";
+import type { StaffMinimum } from "../lib/schedulingPolicy";
+import {
+  TIMES_OF_DAY,
+  timeOfDayClass,
+  timeOfDayCode,
+  timeOfDayCodeTitle,
+  worksField,
+} from "../lib/timeOfDay";
 import { typeAndMinimum } from "./sentences";
-
-const times = [
-  ["can_work_day_shift", "D", "day", "tod-day"],
-  ["can_work_evening_shift", "E", "evening", "tod-evening"],
-  ["can_work_night_shift", "N", "night", "tod-night"],
-] as const;
 
 /**
  * Everyone, one button per person. Tab reaches the list once and the arrow
@@ -21,7 +22,7 @@ export function PeopleList({
   people,
   label,
   selectedId,
-  schedule,
+  minimums,
   span,
   minutes,
   disabled,
@@ -30,7 +31,7 @@ export function PeopleList({
   people: readonly Employee[];
   label: (id: string, display: string) => string;
   selectedId: string | null;
-  schedule: Schedule | null;
+  minimums: ReadonlyMap<string, StaffMinimum> | null;
   /** The schedule's dates, for the hours column. */
   span: string;
   /** Paid minutes by person in the schedule. Null while they are not known. */
@@ -39,61 +40,39 @@ export function PeopleList({
   /** Must be stable, so moving through the list draws two rows. */
   onChoose: (person: Employee) => void;
 }) {
-  const list = useRef<HTMLUListElement>(null);
-  const start = useMemo(
-    () =>
-      people.some((person) => person.id === selectedId)
-        ? selectedId
-        : (people[0]?.id ?? null),
-    [people, selectedId],
-  );
-  // A link or a new person can be far down the list.
-  useEffect(() => {
-    list.current
-      ?.querySelector("[aria-current]")
-      ?.scrollIntoView({ block: "nearest" });
-  }, [start]);
-
-  function move(event: KeyboardEvent<HTMLUListElement>) {
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
-      return;
-    const rows = [
-      ...event.currentTarget.querySelectorAll<HTMLElement>("button"),
-    ];
-    const at = rows.findIndex((row) => row === document.activeElement);
-    if (at < 0) return;
-    const next = {
-      ArrowDown: at + 1,
-      ArrowUp: at - 1,
-      Home: 0,
-      End: rows.length - 1,
-    }[event.key];
-    if (next === undefined) return;
-    event.preventDefault();
-    rows[Math.min(rows.length - 1, Math.max(0, next))]?.focus();
-  }
+  const list = useRovingButtons<HTMLUListElement>("vertical", {
+    revealSelection: true,
+  });
 
   return (
     <div className="people-table">
       <div className="people-columns" aria-hidden="true">
         <span>Name</span>
         <span>Can work</span>
-        <span>{span}</span>
+        <span title={span ? `Scheduled hours (${span})` : undefined}>
+          Hours
+        </span>
       </div>
-      <ul ref={list} aria-label="People" onKeyDown={move}>
-        {people.map((person) => (
-          <Row
-            key={person.id}
-            person={person}
-            name={label(person.id, person.display_name)}
-            selected={person.id === selectedId}
-            tabStop={person.id === start}
-            schedule={schedule}
-            minutes={minutes ? (minutes[person.id] ?? 0) : null}
-            disabled={disabled}
-            onChoose={onChoose}
-          />
-        ))}
+      <ul {...list} aria-label="People">
+        {people.map((person) => {
+          const minimum = minimums?.get(person.id);
+          // A single edit recalculates the minimums. Only the affected rows
+          // need to render when the amounts actually change.
+          const hours = minimum?.hours && minimum.periods ? minimum : null;
+          return (
+            <Row
+              key={person.id}
+              person={person}
+              name={label(person.id, person.display_name)}
+              selected={person.id === selectedId}
+              shortfall={hours?.shortfall ?? 0}
+              target={hours?.target ?? null}
+              minutes={minutes ? (minutes[person.id] ?? 0) : null}
+              disabled={disabled}
+              onChoose={onChoose}
+            />
+          );
+        })}
       </ul>
     </div>
   );
@@ -103,8 +82,8 @@ const Row = memo(function Row({
   person,
   name,
   selected,
-  tabStop,
-  schedule,
+  shortfall,
+  target,
   minutes,
   disabled,
   onChoose,
@@ -112,13 +91,15 @@ const Row = memo(function Row({
   person: Employee;
   name: string;
   selected: boolean;
-  tabStop: boolean;
-  schedule: Schedule | null;
+  shortfall: number;
+  target: number | null;
   minutes: number | null;
   disabled: boolean;
   onChoose: (person: Employee) => void;
 }) {
-  const can = times.filter(([key]) => person[key]).map(([, , word]) => word);
+  const can = TIMES_OF_DAY.filter((time) => person[worksField[time]]).map(
+    (time) => timeOfDayCodeTitle[time].toLowerCase(),
+  );
   return (
     <li>
       <button
@@ -126,7 +107,7 @@ const Row = memo(function Row({
         className="people-row"
         data-employee={person.id}
         aria-current={selected || undefined}
-        tabIndex={tabStop ? 0 : -1}
+        tabIndex={-1}
         disabled={disabled}
         onClick={() => onChoose(person)}
       >
@@ -139,27 +120,40 @@ const Row = memo(function Row({
         </span>
         <span className="people-can">
           <span className="visually-hidden">
-            {can.length ? `Can work ${can.join(", ")}` : "No shifts yet"}
-            {person.can_work_ortho_or ? ", ORTHO & OR" : ""}
+            {can.length
+              ? `Can work ${can.join(", ")}`
+              : "No shift types enabled"}
+            {person.can_work_ortho_or ? ". Trained for ORTHO & OR" : ""}
           </span>
-          {times.map(([key, letter, , tod]) => (
-            <i
-              key={key}
-              aria-hidden="true"
-              className={person[key] ? tod : undefined}
-            >
-              {person[key] ? letter : ""}
-            </i>
-          ))}
-          {person.can_work_ortho_or && (
-            <i aria-hidden="true" className="is-or">
-              OR
-            </i>
+          {can.length === 0 && !person.can_work_ortho_or ? (
+            <span className="people-can-none" aria-hidden="true">
+              ·
+            </span>
+          ) : (
+            <>
+              {TIMES_OF_DAY.filter((time) => person[worksField[time]]).map(
+                (time) => (
+                  <i
+                    key={time}
+                    aria-hidden="true"
+                    title={timeOfDayCodeTitle[time]}
+                    className={timeOfDayClass[time]}
+                  >
+                    {timeOfDayCode[time]}
+                  </i>
+                ),
+              )}
+              {person.can_work_ortho_or && (
+                <i aria-hidden="true" className="is-or" title="ORTHO & OR">
+                  OR
+                </i>
+              )}
+            </>
           )}
         </span>
         <span className="people-hours">
-          {schedule && minutes !== null && (
-            <Hours person={person} schedule={schedule} minutes={minutes} />
+          {minutes !== null && (minutes > 0 || isActive(person)) && (
+            <Hours shortfall={shortfall} target={target} minutes={minutes} />
           )}
         </span>
       </button>
@@ -168,29 +162,28 @@ const Row = memo(function Row({
 });
 
 function Hours({
-  person,
-  schedule,
+  shortfall,
+  target,
   minutes,
 }: {
-  person: Employee;
-  schedule: Schedule;
+  shortfall: number;
+  target: number | null;
   minutes: number;
 }) {
-  const minimum = isActive(person)
-    ? minimumForSchedule(person, schedule)
-    : null;
-  if (minimum === null || "shifts" in minimum)
-    return minutes > 0 || isActive(person) ? (
-      <>
-        <b>{hoursText(minutes)}</b> h
-      </>
-    ) : null;
-  const short = minutes < minimum.minutes;
   return (
     <>
-      <b className={short ? "is-short" : undefined}>{hoursText(minutes)}</b> of{" "}
-      {formatHours(minimum.minutes)}
-      {short && <span className="visually-hidden">, below the minimum</span>}
+      <b>{formatHours(minutes)}</b>
+      {shortfall > 0 ? (
+        <>
+          <br />
+          <b className="is-short">{formatHours(shortfall)} short</b>
+        </>
+      ) : target !== null ? (
+        <>
+          <br />
+          of {formatHours(target)}
+        </>
+      ) : null}
     </>
   );
 }

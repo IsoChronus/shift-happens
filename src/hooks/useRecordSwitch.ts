@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { submitBeforeSwitch, type RecordMetadata } from "../lib/records";
 import { useFocusAfterRender } from "./useFocusAfterRender";
 import { useRecordMutation, type MutationOptions } from "./useRecordMutation";
+import { useWriteGuard } from "./useWindowDraft";
 
 type Destination<Row> =
   { kind: "row"; row: Row } | { kind: "new" } | { kind: "close" };
@@ -10,6 +11,8 @@ type Destination<Row> =
  * confirmation is needed to deactivate a record. Canceling or failing a
  * save leaves no pending navigation for the next submission. */
 export function useRecordSwitch<Row extends RecordMetadata>({
+  subject,
+  onBusyChange,
   current,
   dirty,
   open,
@@ -17,6 +20,8 @@ export function useRecordSwitch<Row extends RecordMetadata>({
   refresh,
   added,
 }: {
+  subject: string;
+  onBusyChange?: (busy: boolean) => void;
   current: Row | null | undefined;
   dirty: boolean;
   open: (row: Row | null) => void;
@@ -31,7 +36,9 @@ export function useRecordSwitch<Row extends RecordMetadata>({
   const listHeading = useRef<HTMLParagraphElement>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
   const focusAfterRender = useFocusAfterRender();
-  const mutation = useRecordMutation();
+  const mutation = useRecordMutation(onBusyChange);
+  // Archiving and reordering can write without ever opening a dirty form.
+  useWriteGuard(mutation.busy, subject, mutation.feedback?.failed);
 
   function focusDetail() {
     focusAfterRender(() => detailHeading.current);
@@ -49,6 +56,7 @@ export function useRecordSwitch<Row extends RecordMetadata>({
   }
 
   function requestSwitch(target: Destination<Row>) {
+    if (mutation.busy) return;
     if (
       target.kind === "row" &&
       current?.id === target.row.id &&

@@ -1,34 +1,50 @@
-import { useEffect, useMemo, useState } from "react";
-import { RecordFeedback } from "../RecordControls";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { useFocusOnRemoval } from "../hooks/useFocusAfterRender";
+import { LoadError, RecordFeedback } from "../RecordControls";
 import {
   assignmentsInRange,
+  boardShiftClock,
+  positionTitleWithSlot,
   positionWithSlot,
+  shiftClock,
   type AssignmentIndex,
 } from "../lib/board";
 import { hoursChange, rankCandidates } from "../lib/candidateRanking";
 import { formatHours } from "../lib/duration";
 import { dayTitle } from "../lib/handoffWeeks";
+import { scheduleDays } from "../lib/periods";
 import type { Feedback } from "../lib/recordFeedback";
 import type { Assignment, Schedule } from "../lib/schedules";
-import {
-  computeStaffWindowMetrics,
-  type SchedulingPolicy,
-} from "../lib/schedulingPolicy";
+import type { scheduleHours, SchedulingPolicy } from "../lib/schedulingPolicy";
 import { useAssignmentCandidates } from "./useAssignmentCandidates";
+
+function openShiftLabel(slot: Assignment, extraNumber: number | undefined) {
+  const position = positionWithSlot(slot);
+  const name = slot.shift_name_snapshot.replace(shiftClock(slot), "").trim();
+  return [
+    position,
+    boardShiftClock(slot),
+    extraNumber && `Extra ${extraNumber}`,
+    name === position ? null : name,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
 
 /**
  * "Free staff": everyone without a shift on a day. With an open shift picked
  * they come in the same order, with the same reasons, as in its own panel.
  */
-export function AvailableBenchDrawer({
+export const AvailableBenchDrawer = memo(function AvailableBenchDrawer({
   roster,
+  hours,
   policy,
   schedule,
   refresh,
-  dates,
   initialDate,
   readOnly,
   disabled,
+  hasGrid,
   docked = true,
   feedback,
   busy,
@@ -36,17 +52,17 @@ export function AvailableBenchDrawer({
   onAssign,
   onInspectSlot,
   onDateHighlight,
-  onClose,
 }: {
   roster: AssignmentIndex;
+  hours: ReturnType<typeof scheduleHours>;
   policy: SchedulingPolicy;
   schedule: Schedule;
   /** Null while the workspace rereads what decides who can work. */
   refresh: number | null;
-  dates: readonly string[];
   initialDate: string;
   readOnly: boolean;
   disabled: boolean;
+  hasGrid: boolean;
   docked?: boolean | undefined;
   /** Set when this is a modal drawer, which covers the workspace's message. */
   feedback: Feedback | null;
@@ -58,17 +74,21 @@ export function AvailableBenchDrawer({
   onDateHighlight?: ((date: string | null) => void) | undefined;
   onClose: () => void;
 }) {
-  const [date, setDate] = useState(
-    dates.includes(initialDate)
-      ? initialDate
-      : (dates[0] ?? schedule.start_date),
+  // Every schedule day has coverage. Building this list from the date
+  // range avoids scanning and sorting the roster after each board edit.
+  const dates = useMemo(
+    () => scheduleDays(schedule.start_date, schedule.end_date),
+    [schedule.start_date, schedule.end_date],
   );
+  const [date, setDate] = useState(initialDate);
   const [seenInitialDate, setSeenInitialDate] = useState(initialDate);
   const [filter, setFilter] = useState<"all" | "prn_pt" | "night">("all");
   const [targetSlotId, setTargetSlotId] = useState("");
+  const title = useRef<HTMLHeadingElement>(null);
+  const candidateButton = useFocusOnRemoval(title);
   if (initialDate !== seenInitialDate) {
     setSeenInitialDate(initialDate);
-    if (dates.includes(initialDate) && initialDate !== date) {
+    if (initialDate !== date) {
       setDate(initialDate);
       setTargetSlotId("");
     }
@@ -76,33 +96,35 @@ export function AvailableBenchDrawer({
 
   const openCountByDate = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const r of roster.rows) {
-      if (r.open_shift && !r.locked) {
+    for (const r of roster.openRows) {
+      if (!r.locked) {
         counts.set(r.schedule_date, (counts.get(r.schedule_date) ?? 0) + 1);
       }
     }
     return counts;
-  }, [roster.rows]);
+  }, [roster.openRows]);
 
   useEffect(() => {
     onDateHighlight?.(date);
     return () => onDateHighlight?.(null);
   }, [date, onDateHighlight]);
 
-  const openOnDay = useMemo(
-    () =>
-      roster.rows.filter(
-        (r) => r.schedule_date === date && r.open_shift && !r.locked,
-      ),
-    [roster.rows, date],
-  );
-  const lockedOpenOnDay = useMemo(
-    () =>
-      roster.rows.filter(
-        (r) => r.schedule_date === date && r.open_shift && r.locked,
-      ),
-    [roster.rows, date],
-  );
+  const { openOnDay, lockedCount, busyIds, extraNumbers } = useMemo(() => {
+    const openOnDay: Assignment[] = [];
+    const busyIds = new Set<string>();
+    const extraNumbers = new Map<string, number>();
+    let lockedCount = 0;
+    for (const row of assignmentsInRange(roster.rows, date, date)) {
+      // Include filled and locked extras so the others keep their numbers.
+      if (row.coverage_item_id === null)
+        extraNumbers.set(row.id, extraNumbers.size + 1);
+      if (row.assigned_employee_id) busyIds.add(row.assigned_employee_id);
+      if (!row.open_shift) continue;
+      if (row.locked) lockedCount++;
+      else openOnDay.push(row);
+    }
+    return { openOnDay, lockedCount, busyIds, extraNumbers };
+  }, [roster.rows, date]);
   const selectedSlot =
     openOnDay.find((s) => s.id === targetSlotId) ?? openOnDay[0] ?? null;
 
@@ -110,6 +132,8 @@ export function AvailableBenchDrawer({
     data,
     previous,
     error: readError,
+    outdated,
+    reload,
   } = useAssignmentCandidates(
     schedule,
     readOnly ? null : selectedSlot,
@@ -128,52 +152,44 @@ export function AvailableBenchDrawer({
     [read, selectedSlot, roster, policy],
   );
 
+  const metrics = useMemo(
+    () =>
+      new Map(hours.people.map((row) => [row.employeeId, row.roomOn(date)])),
+    [hours, date],
+  );
   const bench = useMemo(() => {
-    const busyIds = new Set<string>();
-    for (const row of roster.rows) {
-      if (row.schedule_date === date && row.assigned_employee_id) {
-        busyIds.add(row.assigned_employee_id);
-      }
-    }
-    const metrics = computeStaffWindowMetrics(
-      (first, last) => assignmentsInRange(roster.rows, first, last),
-      dates,
-      roster.employeesById,
-      policy,
-      schedule.start_date,
-      schedule.end_date,
-    );
-    const windowWeeks = Math.max(1, dates.length / 7);
-    const fallbackCap = Math.round(
-      policy.weeklyOvertimeThresholdMinutes * windowWeeks,
-    );
     const list = [];
     for (const emp of roster.employeesById.values()) {
       if (busyIds.has(emp.id)) continue;
       if (filter === "prn_pt" && emp.employment_type === "full_time") continue;
       if (filter === "night" && !emp.can_work_night_shift) continue;
       const m = metrics.get(emp.id);
-      const scheduled = m?.visiblePaidMinutes ?? 0;
-      const cap = m?.targetMinutes ?? fallbackCap;
-      const headroom = Math.max(0, cap - scheduled);
+      const scheduled = m?.scheduled ?? 0;
+      const headroom = m?.remaining ?? null;
       list.push({ emp, scheduled, headroom, choice: ranked?.get(emp.id) });
     }
     list.sort(
       (a, b) =>
         (a.choice?.place ?? Infinity) - (b.choice?.place ?? Infinity) ||
-        b.headroom - a.headroom ||
+        (b.headroom ?? -1) - (a.headroom ?? -1) ||
         a.scheduled - b.scheduled ||
         a.emp.display_name.localeCompare(b.emp.display_name),
     );
     return list;
-  }, [roster, dates, date, filter, schedule, policy, ranked]);
+  }, [roster, busyIds, filter, metrics, ranked]);
 
   const dateIdx = dates.indexOf(date);
   const canPrevDay = dateIdx > 0;
   const canNextDay = dateIdx >= 0 && dateIdx < dates.length - 1;
-  const readyList = bench.filter(
-    ({ choice }) => !choice || choice.tone === "ready",
+  const nextOpenDate = useMemo(
+    () =>
+      dates.find((d) => d > date && (openCountByDate.get(d) ?? 0) > 0) ??
+      dates.find((d) => (openCountByDate.get(d) ?? 0) > 0) ??
+      null,
+    [dates, date, openCountByDate],
   );
+  const readyList = bench.filter(({ choice }) => choice?.tone === "ready");
+  const uncheckedList = bench.filter(({ choice }) => !choice);
   const cautionList = bench.filter(({ choice }) => choice?.tone === "caution");
   const blockedList = bench.filter(({ choice }) => choice?.tone === "off");
   const availableCount = readyList.length + cautionList.length;
@@ -184,7 +200,17 @@ export function AvailableBenchDrawer({
     headroom,
     choice,
   }: (typeof bench)[number]) => {
-    const canDragBench = !readOnly && choice?.tone !== "off";
+    const canDragBench =
+      docked &&
+      hasGrid &&
+      !readOnly &&
+      !disabled &&
+      !busy &&
+      refresh !== null &&
+      selectedSlot !== null &&
+      data !== null &&
+      !!choice &&
+      choice.tone !== "off";
     return (
       <div
         className={`bench-card${choice?.tone === "off" ? " is-away hatch-off" : ""}${canDragBench ? " is-draggable" : ""}`}
@@ -234,17 +260,18 @@ export function AvailableBenchDrawer({
           <div className="fine-print">
             {choice
               ? `${choice.assignable ? `${hoursChange(choice)}, ` : ""}${choice.summary}`
-              : `${formatHours(scheduled)} in this schedule, ${
-                  headroom > 0
-                    ? `room for ${formatHours(headroom)} more`
-                    : "no room for more"
-                }`}
+              : metrics.get(emp.id)
+                ? headroom !== null
+                  ? `${formatHours(scheduled)} this workweek, ${formatHours(headroom)} straight time left`
+                  : `${formatHours(scheduled)} this workweek`
+                : "Work period unavailable"}
           </div>
         </div>
         {selectedSlot && !readOnly && choice?.tone !== "off" && (
           <div className="cluster" style={{ gap: 4, flexShrink: 0 }}>
             {choice?.assignable && (
               <button
+                ref={candidateButton}
                 type="button"
                 className="btn btn-sm btn-primary"
                 aria-disabled={disabled || !data || undefined}
@@ -259,6 +286,7 @@ export function AvailableBenchDrawer({
             )}
             {onInspectSlot ? (
               <button
+                ref={candidateButton}
                 type="button"
                 className="btn btn-sm btn-quiet"
                 aria-disabled={disabled || undefined}
@@ -292,29 +320,31 @@ export function AvailableBenchDrawer({
       )}
       <div className="bench-dock-head">
         <div className="cluster" style={{ justifyContent: "space-between" }}>
-          <div className="cluster" style={{ gap: 6 }}>
-            <h2
-              id="bench-title"
-              tabIndex={-1}
-              style={{ font: "inherit", fontWeight: 650 }}
-            >
-              Free staff
-            </h2>
-            <span
-              className={`tag ${availableCount > 0 ? "tag-ok" : "tag-warn"}`}
-            >
-              {ranked
-                ? `${readyList.length} ready${cautionList.length > 0 ? ` · ${cautionList.length} caution` : ""}`
-                : `${bench.length} unscheduled`}
-            </span>
-          </div>
-          {!docked && (
+          <h2
+            ref={title}
+            id="bench-title"
+            tabIndex={-1}
+            className="visually-hidden"
+          >
+            Free staff
+          </h2>
+          <span
+            className={`tag ${!ranked || availableCount > 0 ? "tag-ok" : "tag-warn"}`}
+          >
+            {ranked
+              ? `${readyList.length} ready${cautionList.length > 0 ? ` · ${cautionList.length} caution` : ""}`
+              : `${bench.length} unscheduled`}
+          </span>
+          {openOnDay.length === 0 && nextOpenDate && !readOnly && (
             <button
               type="button"
-              className="btn btn-sm btn-quiet"
-              onClick={onClose}
+              className="btn-link"
+              onClick={() => {
+                setDate(nextOpenDate);
+                setTargetSlotId("");
+              }}
             >
-              Close
+              Next open day ({dayTitle(nextOpenDate)})
             </button>
           )}
         </div>
@@ -323,7 +353,7 @@ export function AvailableBenchDrawer({
           <button
             type="button"
             className="btn btn-sm"
-            disabled={!canPrevDay}
+            aria-disabled={!canPrevDay || undefined}
             aria-label="Previous day"
             title="Previous day"
             onClick={() => {
@@ -356,7 +386,7 @@ export function AvailableBenchDrawer({
           <button
             type="button"
             className="btn btn-sm"
-            disabled={!canNextDay}
+            aria-disabled={!canNextDay || undefined}
             aria-label="Next day"
             title="Next day"
             onClick={() => {
@@ -394,29 +424,39 @@ export function AvailableBenchDrawer({
             Open shift
             <select
               value={selectedSlot?.id ?? ""}
+              title={
+                selectedSlot ? positionTitleWithSlot(selectedSlot) : undefined
+              }
               onChange={(e) => setTargetSlotId(e.target.value)}
             >
               {openOnDay.map((slot) => (
-                <option key={slot.id} value={slot.id}>
-                  {positionWithSlot(slot)} · {slot.shift_name_snapshot}
+                <option
+                  key={slot.id}
+                  value={slot.id}
+                  title={positionTitleWithSlot(slot)}
+                >
+                  {openShiftLabel(slot, extraNumbers.get(slot.id))}
                 </option>
               ))}
             </select>
           </label>
         ) : (
-          lockedOpenOnDay.length > 0 &&
+          lockedCount > 0 &&
           !readOnly && (
             <p className="fine-print">
-              {lockedOpenOnDay.length === 1
+              {lockedCount === 1
                 ? "1 open shift on this day is locked. Unlock it on the board to assign."
-                : `${lockedOpenOnDay.length} open shifts on this day are locked. Unlock one on the board to assign.`}
+                : `${lockedCount} open shifts on this day are locked. Unlock one on the board to assign.`}
             </p>
           )
         )}
         {readError && (
-          <p role="alert" className="fine-print">
-            Who can take this shift could not be checked. {readError}
-          </p>
+          <LoadError
+            message={`Who can take this shift could not be checked. ${readError}`}
+            disabled={disabled}
+            retryLabel={outdated ? "Reload schedule" : undefined}
+            onRetry={outdated ? onReload : reload}
+          />
         )}
       </div>
 
@@ -443,6 +483,14 @@ export function AvailableBenchDrawer({
                 {cautionList.map(renderBenchCard)}
               </>
             )}
+            {uncheckedList.length > 0 && (
+              <>
+                <p className="bench-group-label">
+                  Not checked ({uncheckedList.length})
+                </p>
+                {uncheckedList.map(renderBenchCard)}
+              </>
+            )}
             {blockedList.length > 0 && (
               <details className="as-fold">
                 <summary>Away, PTO, or blocked ({blockedList.length})</summary>
@@ -458,4 +506,4 @@ export function AvailableBenchDrawer({
       </div>
     </section>
   );
-}
+});

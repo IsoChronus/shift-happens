@@ -1,9 +1,12 @@
-import { lazy, Suspense, type ReactNode } from "react";
+import { lazy, Suspense, useState, type ReactNode } from "react";
 import { LoadError } from "../RecordControls";
+import { LoadingLine } from "../components/LoadingLine";
 import { useCommandQuery } from "../hooks/useCommandQuery";
 import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
 import { useAnnouncement } from "../lib/announce";
 import { listSchedules, type Schedule } from "../lib/schedules";
+import type { SavedEdit } from "./editSentence";
+import type { ComparisonSource } from "./usePlanData";
 import { ReviewDialog } from "./ReviewDialog";
 
 const CompareDrafts = lazy(() =>
@@ -21,19 +24,30 @@ export type ScheduleTool = "import" | "copy" | "compare";
 /** The tools that work on more than the open schedule, each in a dialog. */
 export function ScheduleTools({
   tool,
+  available,
   openId,
+  comparisonSource,
   onCreated,
   onChanged,
+  onReloadPlans,
+  onReviewSaved,
   onClose,
 }: {
   tool: ScheduleTool;
+  /** Copy needs all schedules. Compare only needs unarchived drafts. */
+  available?: readonly Schedule[] | undefined;
+  comparisonSource?: ComparisonSource | undefined;
   /** The schedule open behind the dialog. */
   openId?: string | undefined;
-  onChanged: (id: string) => void;
+  onChanged: (edit: SavedEdit) => void;
+  onReloadPlans: (outdatedId?: string) => void;
+  onReviewSaved?: ((draft: Schedule) => void) | undefined;
   /** A draft was added, and its page opens next. */
   onCreated?: (() => void) | undefined;
   onClose: () => void;
 }) {
+  // A week copy keeps its choice of source until it closes. Compare follows changes.
+  const [copySources] = useState(available);
   let content: ReactNode;
   switch (tool) {
     case "import":
@@ -41,7 +55,12 @@ export function ScheduleTools({
       break;
     case "copy":
       content = (
-        <WithSchedules title="Copy a week" filter="all" onClose={onClose}>
+        <WithSchedules
+          title="Copy a week"
+          filter="all"
+          available={copySources}
+          onClose={onClose}
+        >
           {(plans) => (
             <CopyWeek
               plans={plans}
@@ -55,10 +74,24 @@ export function ScheduleTools({
       break;
     case "compare":
       content = (
-        <WithSchedules title="Compare drafts" filter="draft" onClose={onClose}>
-          {(plans) => (
+        <WithSchedules
+          title="Compare drafts"
+          filter="draft"
+          available={available}
+          onClose={onClose}
+        >
+          {(plans, reload) => (
             <CompareDrafts
+              source={comparisonSource}
               onChanged={onChanged}
+              onReloadPlans={(outdatedId) => {
+                // An unavailable dashboard leaves Compare on its own list.
+                // The board may still have cached shifts for this draft.
+                if (!available) reload();
+                if (available || (openId && outdatedId))
+                  onReloadPlans(outdatedId);
+              }}
+              onReviewSaved={onReviewSaved}
               plans={plans}
               openId={openId}
               onClose={onClose}
@@ -68,29 +101,43 @@ export function ScheduleTools({
       );
       break;
   }
-  return <Suspense fallback={null}>{content}</Suspense>;
+  return (
+    <Suspense fallback={<LoadingLine text="Loading schedule tools…" />}>
+      {content}
+    </Suspense>
+  );
 }
 
 function WithSchedules({
   title,
+  available,
   filter,
   onClose,
   children,
 }: {
   title: string;
+  available: readonly Schedule[] | undefined;
   filter: "all" | "draft";
   onClose: () => void;
-  children: (plans: readonly Schedule[]) => ReactNode;
+  children: (plans: readonly Schedule[], reload: () => void) => ReactNode;
 }) {
-  const plans = useCommandQuery(filter, () => listSchedules(filter));
+  const plans = useCommandQuery(available ? null : filter, () =>
+    listSchedules(filter),
+  );
   // Copying keeps the choices made so far; its preview is checked again.
   useOtherScreenChanges(() => {
-    if (filter === "draft") plans.reload();
+    if (!available && filter === "draft") plans.reload();
   });
-  const { data, error } = plans;
+  const { error } = plans;
+  // The dashboard can stop supplying schedules if a refresh fails. Keep the
+  // pair and its error mounted while switching to the independent list.
+  const current = available ?? plans.currentData;
+  const [previous, setPrevious] = useState(current);
+  if (current && current !== previous) setPrevious(current);
+  const data = current ?? previous;
   useAnnouncement(!data && !error ? "Loading schedules…" : null);
   // A later read keeps the dialog open, with what was chosen in it.
-  if (data) return children(data);
+  if (data) return children(data, plans.reload);
   return (
     <ReviewDialog title={title} onClose={onClose}>
       {error ? (

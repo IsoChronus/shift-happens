@@ -7,12 +7,14 @@ import type { Weekday } from "../lib/ipc";
 export function CopyDayDialog({
   start,
   days,
+  disabled,
   onCopy,
   onClose,
 }: {
   start: Weekday;
   /** The days that can be read and changed. */
   days: readonly Weekday[];
+  disabled: boolean;
   onCopy: (from: Weekday, to: readonly Weekday[]) => void;
   onClose: () => void;
 }) {
@@ -20,6 +22,8 @@ export function CopyDayDialog({
   const [from, setFrom] = useState(start);
   const [chosen, setChosen] = useState<ReadonlySet<Weekday>>(new Set());
   const to = days.filter((day) => day !== from && chosen.has(day));
+  const hasSource = days.includes(from);
+  const canCopy = !disabled && hasSource && to.length > 0;
   return (
     <ModalDialog
       className="dialog"
@@ -30,7 +34,7 @@ export function CopyDayDialog({
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          if (to.length) onCopy(from, to);
+          if (canCopy) onCopy(from, to);
         }}
       >
         <header className="dialog-head">
@@ -40,11 +44,17 @@ export function CopyDayDialog({
           Copy
           <select
             value={from}
+            disabled={disabled}
             onChange={(event) => {
               const day = days.find((d) => d === event.target.value);
               if (day) setFrom(day);
             }}
           >
+            {!hasSource && (
+              <option value={from} disabled>
+                {weekdayLabels[from]} unavailable
+              </option>
+            )}
             {days.map((day) => (
               <option key={day} value={day}>
                 {weekdayLabels[day]}
@@ -52,8 +62,47 @@ export function CopyDayDialog({
             ))}
           </select>
         </label>
-        <fieldset className="wn-copy-to">
+        <fieldset className="wn-copy-to" disabled={disabled}>
           <legend>To</legend>
+          <div className="wn-copy-presets">
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              onClick={() =>
+                setChosen(
+                  new Set(
+                    days.filter(
+                      (d) => d !== from && d !== "saturday" && d !== "sunday",
+                    ),
+                  ),
+                )
+              }
+            >
+              Weekdays
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              onClick={() =>
+                setChosen(
+                  new Set(
+                    days.filter(
+                      (d) => d !== from && (d === "saturday" || d === "sunday"),
+                    ),
+                  ),
+                )
+              }
+            >
+              Weekend
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              onClick={() => setChosen(new Set(days.filter((d) => d !== from)))}
+            >
+              All other days
+            </button>
+          </div>
           {days
             .filter((day) => day !== from)
             .map((day) => (
@@ -76,8 +125,11 @@ export function CopyDayDialog({
             ))}
         </fieldset>
         <p>
-          Those days get the same numbers and shifts as {weekdayLabels[from]}.
-          Nothing is saved until you press Save.
+          {disabled
+            ? "Wait for the week to load or cancel to review unavailable shifts."
+            : !hasSource
+              ? "Choose an available day to copy."
+              : `Those days get the same numbers and shifts as ${weekdayLabels[from]}. Nothing is saved until you press Save.`}
         </p>
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={onClose}>
@@ -86,7 +138,7 @@ export function CopyDayDialog({
           <button
             type="submit"
             className="btn btn-primary"
-            aria-disabled={!to.length}
+            aria-disabled={!canCopy}
           >
             Copy
           </button>

@@ -1,7 +1,12 @@
 import { Fragment, type ReactNode } from "react";
 import { Link } from "react-router";
-import { CheckIcon, QuestionIcon } from "../components/icons";
+import {
+  AlertCircleIcon,
+  AlertTriangleIcon,
+  CheckIcon,
+} from "../components/icons";
 import { LoadingLine } from "../components/LoadingLine";
+import { calendarHref } from "../lib/availabilityPto";
 import { formatHours } from "../lib/duration";
 import type { AppError } from "../lib/ipc";
 import type { GenerationReadiness } from "../lib/generation";
@@ -9,7 +14,7 @@ import { dayAndTime, dayTitle } from "../lib/handoffWeeks";
 import { inclusiveEnd } from "../lib/localDate";
 import { plural } from "../lib/text";
 import { HowItWorks, LoadError } from "../RecordControls";
-import { periodLabel, shortDate } from "../year/yearPlan";
+import { periodLabelWithYear, periodOf } from "../year/yearPlan";
 import { FatalDetails } from "./BuildNotes";
 import {
   minimumsAgainstHours,
@@ -32,7 +37,13 @@ function Item({
 }) {
   return (
     <li className={`is-${tone}`}>
-      {tone === "ok" ? <CheckIcon /> : <QuestionIcon />}
+      {tone === "ok" ? (
+        <CheckIcon />
+      ) : tone === "needed" ? (
+        <AlertCircleIcon />
+      ) : (
+        <AlertTriangleIcon />
+      )}
       <div>
         <b>
           {tone !== "ok" && (
@@ -98,6 +109,15 @@ function StaysOpen({ ready }: { ready: GenerationReadiness }) {
 }
 
 function Shifts({ ready }: { ready: GenerationReadiness }) {
+  if (ready.planned_slot_count === 0)
+    return (
+      <Item tone="needed" title="No shifts planned for these dates">
+        <span>
+          Add weekly coverage needs before building a draft.{" "}
+          <Link to="/positions-coverage">Open Coverage</Link>
+        </span>
+      </Item>
+    );
   const changed = ready.adjusted_dates;
   const week = shiftsAWeek(ready.weeks);
   return (
@@ -183,7 +203,7 @@ function TimeOff({ ready, names }: Named) {
       >
         <span>
           {approved.entry_count > 0
-            ? `${peopleList(approved.employees, names)}. No shifts on those days`
+            ? `${peopleList(approved.employees, names)}. Shifts cannot overlap approved time off.`
             : requested.entry_count === 0
               ? (requestsElsewhere(elsewhere) ?? "No requests are waiting")
               : null}
@@ -201,7 +221,14 @@ function TimeOff({ ready, names }: Named) {
           <span>
             {peopleList(requested.employees, names)}. Avoided where possible,
             but not promised until you answer.{" "}
-            <Link to="/availability-pto">Open Time off</Link>
+            <Link
+              to={calendarHref({
+                employee_id: null,
+                start_date: requested.start_date,
+              })}
+            >
+              Open Time off
+            </Link>
           </span>
         </Item>
       )}
@@ -215,7 +242,7 @@ function Minimums({ ready }: { ready: GenerationReadiness }) {
   return (
     <>
       {words && (
-        <Item tone={words.short ? "check" : "ok"} title={words.title}>
+        <Item tone={words.belowAverage ? "check" : "ok"} title={words.title}>
           <span>{words.detail}</span>
         </Item>
       )}
@@ -230,10 +257,12 @@ function Minimums({ ready }: { ready: GenerationReadiness }) {
             <ul className="draft-days">
               {partial.map((p) => (
                 <li key={`${p.period}/${p.start_date}`}>
-                  {p.period === "week" ? "Workweek" : "Two weeks"} from{" "}
-                  {shortDate(p.start_date)} to{" "}
-                  {shortDate(inclusiveEnd(p.end_exclusive) ?? p.end_exclusive)},{" "}
-                  {plural(p.employee_count, "person", "people")}
+                  {p.period === "week" ? "Workweek" : "Two weeks"},{" "}
+                  {periodLabelWithYear({
+                    start: p.start_date,
+                    end: inclusiveEnd(p.end_exclusive) ?? p.end_exclusive,
+                  })}
+                  , {plural(p.employee_count, "person", "people")}
                 </li>
               ))}
             </ul>
@@ -252,7 +281,7 @@ function Before({ ready }: { ready: GenerationReadiness }) {
   return (
     <Item
       tone="check"
-      title={`Follows ${periodLabel({ start: before.start_date, end: before.end_date })}`}
+      title={`Follows ${periodLabelWithYear(periodOf(before))}`}
     >
       <span>
         Hours, rest and days in a row start from zero here.{" "}
@@ -309,9 +338,9 @@ export function WhatGoesIn({
       {ready && (
         <HowItWorks label="How a draft is built">
           <p>
-            Nobody gets two shifts on one day, less rest than your rules ask
-            for, or more days in a row than they allow. A shift that cannot be
-            filled within the rules stays open for you.
+            Nobody gets two shifts on one schedule day, less rest than your
+            rules ask for, or more days in a row than they allow. A shift that
+            cannot be filled within the rules stays open for you.
           </p>
           <p>
             Hours, minimums, limits and overtime count this schedule only, not
@@ -320,8 +349,9 @@ export function WhatGoesIn({
             {ready.capacity.peak} people needed at the busiest time.
           </p>
           <p>
-            Overlap, rest and days in a row use the clock times of the shifts,
-            without a correction for daylight saving time.
+            Days in a row count by schedule date, even when a shift starts the
+            next day. Overlap and rest use local clock times without adjusting
+            for daylight saving time.
           </p>
         </HowItWorks>
       )}

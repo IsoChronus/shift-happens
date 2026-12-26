@@ -2,6 +2,8 @@ import { useAsyncQuery } from "../hooks/useCommandQuery";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   Link,
+  Navigate,
+  useLocation,
   useNavigate,
   useSearchParams,
   type Location,
@@ -9,17 +11,29 @@ import {
 import { LoadError, NavigationGuard, RecordFeedback } from "../RecordControls";
 import { LoadingLine } from "../components/LoadingLine";
 import { UnkeptDrafts } from "../draft/UnkeptDrafts";
-import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
-import { pendingDrafts } from "../hooks/useWindowDraft";
+import { forgetUnkept, KEEP_DRAFT } from "../draft/unkeptDrafts";
+import { useRecordChanges } from "../hooks/useOtherScreenChanges";
+import {
+  hasDialogDraft,
+  hasPendingLeave,
+  hasPendingWrite,
+  pendingDrafts,
+} from "../hooks/useWindowDraft";
 import type { GenerationResult, RebuildResult } from "../lib/generation";
 import { readCommandResult } from "../lib/ipc";
-import { useAnnouncement } from "../lib/announce";
+import { announce, useAnnouncement } from "../lib/announce";
 import type { Feedback } from "../lib/recordFeedback";
-import { getScheduleDashboard, type Schedule } from "../lib/schedules";
+import {
+  getScheduleDashboard,
+  wasScheduleDeleted,
+  type Schedule,
+} from "../lib/schedules";
+import { dropCarried } from "../typeIt/opener";
 import { PlanWorkspace } from "./PlanWorkspace";
 import { SetupChecklist } from "./SetupChecklist";
 import { StaleCurrentNotice } from "./StaleCurrentNotice";
 import { useCurrentSelection } from "./useCurrentSelection";
+import { focusWorkspaceHeader } from "./useTitleFocus";
 
 const DraftPage = lazy(() =>
   import("../draft/DraftPage").then((module) => ({
@@ -35,18 +49,34 @@ const DraftPage = lazy(() =>
  * address says so. With no plans it shows what to set up first.
  */
 export function ScheduleWorkspace() {
+  const location = useLocation();
+  // Check when entering an address. During a deletion the screen that
+  // started it still owns its confirmation, pending navigation and feedback.
+  const deleted = useMemo(() => {
+    const id = new URLSearchParams(location.search).get("id");
+    return id && wasScheduleDeleted(id);
+  }, [location]);
+  return deleted ? <Navigate replace to="/" /> : <ScheduleScreen />;
+}
+
+function ScheduleScreen() {
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
-  const requestedId = params.get("id");
+  const location = useLocation();
+  const keepDraft = location.state === KEEP_DRAFT;
   const drafting = params.get("open") === "generate";
   const [setupRefresh, setSetupRefresh] = useState(0);
   // After deletion even a temporary fallback to the last result could
   // reopen the removed plan. Ordinary refreshes keep the current editor.
   const [lastDeleted, setLastDeleted] = useState("");
+  const requestedId =
+    params.get("id") === lastDeleted ? null : params.get("id");
   const { data, stale, loading, error, reload } = useAsyncQuery(
     lastDeleted,
     async () => {
-      const dashboard = readCommandResult(await getScheduleDashboard(true));
+      const dashboard = readCommandResult(
+        await getScheduleDashboard("workspace"),
+      );
       const schedules = [
         ...dashboard.recent.map((item) => item.schedule),
         ...dashboard.older,
@@ -69,22 +99,36 @@ export function ScheduleWorkspace() {
   if (drafting && notice) setNotice(null);
   // Where focus goes once the next plan (or the empty state) is on screen.
   const pendingFocus = useRef<"switch" | "removed" | "lost" | null>(null);
-  const live = useRef<HTMLParagraphElement>(null);
-  // Plan edits and current-schedule changes don't affect setup readiness.
-  useOtherScreenChanges(() => {
-    reload();
-    setSetupRefresh((value) => value + 1);
+  // Imports can add employees here. Other local plan edits don't affect setup.
+  useRecordChanges((command, fromElsewhere) => {
+    if (fromElsewhere) reload();
+    if (fromElsewhere || command === "create_schedule_import")
+      setSetupRefresh((value) => value + 1);
   });
   const dashboard = loaded?.dashboard;
   const current = dashboard?.current ?? null;
   const resolvedId = requestedId ?? dashboard?.shown?.schedule.id ?? null;
   // Deletion and the draft page ask by themselves before they leave.
   const confirmedExit = useRef(false);
+  const leavingDraft = useRef(false);
+  const [deferred, setDeferred] = useState<{
+    key: string;
+    path: string;
+    params: URLSearchParams;
+  } | null>(null);
+  if (deferred && deferred.key !== location.key) setDeferred(null);
   function losesEdits(next: Location) {
     if (confirmedExit.current) return false;
     if (!pendingDrafts()) return false;
     const to = new URLSearchParams(next.search);
     if (next.pathname !== "/" || drafting || to.get("open") === "generate")
+      return true;
+    // A shortcut within this plan replaces any open dialog. Still allow
+    // removing one-time parameters and pinning the current plan.
+    if (
+      (hasPendingWrite() || hasDialogDraft()) &&
+      (to.has("open") || to.has("assignment"))
+    )
       return true;
     return (to.get("id") ?? dashboard?.shown?.schedule.id) !== resolvedId;
   }
@@ -96,20 +140,34 @@ export function ScheduleWorkspace() {
       confirmedExit.current = false;
     }
   }
+  async function showDraftResult(path: string, replace = false) {
+    // Carry the unsaved name and any removal error in the same render that
+    // releases the write guard. A native close can precede the route change.
+    if (replace && (leavingDraft.current || hasPendingLeave()))
+      setDeferred({
+        key: location.key,
+        path,
+        params: new URL(path, window.location.href).searchParams,
+      });
+    // Keep the link the manager chose during the write.
+    if (!leavingDraft.current) return leaveAfterConfirmation(path, replace);
+  }
   // One-time address requests are removed once the plan they apply to (or
   // the empty state) is on screen, which has read them by then.
   const settled = requestedId !== null || loaded !== null || error !== "";
   useEffect(() => {
     if (drafting || !settled) return;
     if (!params.has("open") && !params.has("assignment")) return;
+    if (keepDraft && requestedId) forgetUnkept(requestedId);
     const next = new URLSearchParams(params);
     next.delete("open");
     next.delete("assignment");
+    next.delete("employee");
     next.delete("absent");
     next.delete("start");
     next.delete("end");
     setParams(next, { replace: true });
-  }, [drafting, settled, params, setParams]);
+  }, [drafting, settled, params, setParams, keepDraft, requestedId]);
   // Drafts are built, rebuilt and discarded on their own page.
   useEffect(() => {
     if (!drafting) return;
@@ -146,9 +204,10 @@ export function ScheduleWorkspace() {
     pendingFocus.current = null;
     // The user may have moved on while the list was read.
     if (pending === "lost" && document.activeElement !== document.body) return;
-    heading?.focus();
-    if (pending !== "removed" && live.current)
-      live.current.textContent = `Opened ${heading?.textContent ?? "schedule"}`;
+    if (heading instanceof HTMLHeadingElement) focusWorkspaceHeader(heading);
+    else heading?.focus({ preventScroll: true });
+    if (pending !== "removed")
+      announce(`Opened ${heading?.textContent ?? "schedule"}`);
   }, [drafting, resolvedId, loaded, loading, opensPanel]);
   const selection = useCurrentSelection(
     current?.setting_revision ?? null,
@@ -162,17 +221,13 @@ export function ScheduleWorkspace() {
     setLastGenerationResult(result);
     reload();
   }
-  function deleted(schedule: Schedule) {
-    setNotice({
-      message: `Deleted ${schedule.name}.`,
-      stale: false,
-      failed: false,
-    });
+  function deleted(schedule: Schedule, feedback: Feedback) {
+    setNotice(feedback);
     // The list still names the deleted plan, so the workspace waits for a
     // fresh one before choosing what to show.
     pendingFocus.current = "removed";
     setLastDeleted(schedule.id);
-    void leaveAfterConfirmation("/", true);
+    if (!hasPendingLeave()) void leaveAfterConfirmation("/", true);
   }
   // Assignment edits return a new revision without reloading the dashboard.
   // Keep duplicate plan labels current even after switching to another plan.
@@ -189,11 +244,13 @@ export function ScheduleWorkspace() {
       }) ?? [],
     [loaded, editedRevisions],
   );
-  const shown =
-    dashboard?.shown?.schedule.id === resolvedId ? dashboard.shown : null;
+  const summary =
+    dashboard?.shown?.schedule.id === resolvedId
+      ? dashboard.shown
+      : dashboard?.recent.find((r) => r.schedule.id === resolvedId);
   const initial =
     schedules.find((s) => s.id === resolvedId) ??
-    shown?.schedule ??
+    summary?.schedule ??
     (generated?.id === resolvedId ? generated : null);
   // The first one about a shift is shown. Those of the build count again for a
   // shift that the rebuild filled, once that is undone.
@@ -213,8 +270,31 @@ export function ScheduleWorkspace() {
   );
   const guard = (
     <NavigationGuard
-      losesEdits={({ nextLocation }) => losesEdits(nextLocation)}
+      losesEdits={({ nextLocation }) => {
+        const blocked = losesEdits(nextLocation);
+        leavingDraft.current = drafting && blocked;
+        return blocked;
+      }}
+      onLeave={() => {
+        leavingDraft.current = false;
+        // Back should return to the replacement draft, not its deleted
+        // predecessor. A router navigation here would drop the held link.
+        // A browser Back may already have moved to a different entry.
+        if (deferred) {
+          const { history } = window;
+          const state = history.state as { key?: string } | null;
+          if ((state?.key ?? "default") === deferred.key)
+            history.replaceState(state, "", `#${deferred.path}`);
+        }
+      }}
       onStay={() => {
+        leavingDraft.current = false;
+        // Reset the blocked navigation before replacing the old draft URL.
+        if (deferred)
+          queueMicrotask(
+            () => void leaveAfterConfirmation(deferred.path, true),
+          );
+        dropCarried();
         pendingFocus.current = null;
       }}
     />
@@ -224,12 +304,14 @@ export function ScheduleWorkspace() {
       <>
         <Suspense fallback={<LoadingLine text="Opening the draft page…" />}>
           <DraftPage
+            params={deferred?.params ?? params}
             schedules={loaded ? schedules : null}
+            schedulesLoading={loading}
             error={error}
             onReload={reload}
             onGenerated={created}
             onRebuilt={setLastRebuild}
-            go={leaveAfterConfirmation}
+            go={showDraftResult}
           />
         </Suspense>
         {guard}
@@ -255,19 +337,15 @@ export function ScheduleWorkspace() {
       />
       {error && <LoadError message={error} onRetry={reload} />}
       <UnkeptDrafts schedules={schedules} />
-      {loaded && resolvedId && (
-        <SetupChecklist variant="banner" refresh={setupRefresh} />
-      )}
       {resolvedId ? (
         <PlanWorkspace
           key={resolvedId}
           scheduleId={resolvedId}
           initial={initial}
           initialOpenShifts={
-            shown?.open_shift_count ??
-            dashboard?.recent.find((r) => r.schedule.id === resolvedId)
-              ?.open_shift_count ??
-            null
+            summary && summary.schedule.revision === initial?.revision
+              ? summary.open_shift_count
+              : null
           }
           kind={
             isCurrent
@@ -278,6 +356,9 @@ export function ScheduleWorkspace() {
           }
           current={current}
           schedules={schedules}
+          scheduleList={
+            !loaded || error ? "unavailable" : loading ? "refreshing" : "ready"
+          }
           generationWarnings={generationWarnings}
           onEdited={({ id, revision }) =>
             setEditedRevisions((prior) => new Map(prior).set(id, revision))
@@ -334,7 +415,6 @@ export function ScheduleWorkspace() {
         </>
       )}
       {guard}
-      <p ref={live} className="visually-hidden" aria-live="polite" />
     </section>
   );
 }

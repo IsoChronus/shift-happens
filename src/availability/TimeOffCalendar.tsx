@@ -2,24 +2,28 @@ import {
   memo,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
   type Dispatch,
-  type KeyboardEvent,
   type Ref,
   type SetStateAction,
 } from "react";
 import { Link } from "react-router";
-import { daysBetween, dayText, longDay, rangeText } from "../inbox/words";
+import { useRovingButtons } from "../hooks/useRovingButtons";
+import { daysBetween, rangeText } from "../inbox/words";
 import { useAnnouncement } from "../lib/announce";
 import type { Entry } from "../lib/availabilityPto";
-import { positionLabel } from "../lib/board";
+import { positionDescriptionWithSlot } from "../lib/board";
 import { shortMonths, shortWeekdays } from "../lib/calendar";
 import type { Employee } from "../lib/employees";
+import { scheduleClock } from "../lib/handoffWeeks";
 import type { Assignment } from "../lib/schedules";
+import { shiftShare } from "../lib/schedulingPolicy";
 import { plural } from "../lib/text";
 import { timeOfDayClass, timeOfDayOf, TIMES_OF_DAY } from "../lib/timeOfDay";
+import { Popover } from "../Popover";
 import { useStableHandler } from "../schedule/useStableHandler";
 import { entryHours, entryHoursOnDate } from "./intervalPreview";
 import {
@@ -33,6 +37,8 @@ import type { Day } from "./timeOffWeeks";
 import { useTimelineKeys } from "./useTimelineKeys";
 
 export interface CalendarDay extends Day {
+  readonly label: string;
+  readonly longLabel: string;
   /** Weekend, first day of a week or schedule, today. */
   readonly className: string;
 }
@@ -48,6 +54,11 @@ export interface Selection {
 export interface CalendarTarget {
   readonly employeeId: string;
   readonly date: string;
+  readonly requestId: string | null;
+  /** Inclusive end for Add time off. Links to existing entries omit it. */
+  readonly endDate: string | null;
+  /** Highlight the suggested start without selecting a range for Enter. */
+  readonly preview?: boolean;
 }
 
 type ShiftsByDate = ReadonlyMap<string, readonly Assignment[]>;
@@ -63,7 +74,41 @@ const NO_BARS: PersonBars = { lanes: 1, bars: [] };
 const SHIFT_MARKS = 3;
 
 const shiftText = (shift: Assignment) =>
-  `${positionLabel(shift)} ${shift.shift_start_snapshot}–${shift.shift_end_snapshot}`;
+  `${positionDescriptionWithSlot(shift)} ${scheduleClock(shift.schedule_date, shift.actual_start_datetime, shift.actual_end_datetime)}`;
+
+function selectedDates({ anchorDate, hoverDate }: Selection): [string, string] {
+  return anchorDate < hoverDate
+    ? [anchorDate, hoverDate]
+    : [hoverDate, anchorDate];
+}
+
+/** Only the pill moves between day changes. */
+function DragPill({ range }: { range: Selection }) {
+  const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    const move = (e: MouseEvent) => setPoint({ x: e.clientX, y: e.clientY });
+    window.addEventListener("mousemove", move);
+    return () => window.removeEventListener("mousemove", move);
+  }, []);
+  const summary = useMemo(() => {
+    const [first, last] = selectedDates(range);
+    const span = daysBetween(first, last) + 1;
+    return `${rangeText(first, last)} · ${plural(span, "day")}`;
+  }, [range]);
+  if (!point) return null;
+  return (
+    <div
+      className="off-drag-pill"
+      style={{
+        left: Math.min(window.innerWidth - 190, Math.max(12, point.x + 12)),
+        top: Math.max(12, point.y - 34),
+      }}
+      aria-hidden="true"
+    >
+      {summary}
+    </div>
+  );
+}
 
 export function TimeOffCalendar({
   tableRef,
@@ -78,6 +123,7 @@ export function TimeOffCalendar({
   selectedId,
   highlightedId,
   target,
+  onClearPrefill,
   adding,
   search,
   onSearch,
@@ -101,6 +147,7 @@ export function TimeOffCalendar({
   selectedId: string | null;
   highlightedId: string | null;
   target: CalendarTarget | null;
+  onClearPrefill: () => void;
   /** The days whose kind of entry is being asked for. */
   adding: Selection | null;
   search: string;
@@ -119,25 +166,16 @@ export function TimeOffCalendar({
 }) {
   const searchInput = useRef<HTMLInputElement>(null);
   const [dragRange, setDragRange] = useState<Selection | null>(null);
-  const [dragPos, setDragPos] = useState<{ x: number; y: number } | null>(null);
   // Releasing outside the table must not leave the next click armed.
   useEffect(() => {
-    const cancel = () => {
-      setDragRange(null);
-      setDragPos(null);
-    };
-    const move = (e: MouseEvent) => {
-      setDragPos({ x: e.clientX, y: e.clientY });
-    };
+    const cancel = () => setDragRange(null);
     window.addEventListener("mouseup", cancel);
     window.addEventListener("blur", cancel);
-    if (dragRange) window.addEventListener("mousemove", move);
     return () => {
       window.removeEventListener("mouseup", cancel);
       window.removeEventListener("blur", cancel);
-      window.removeEventListener("mousemove", move);
     };
-  }, [dragRange]);
+  }, []);
 
   const add = useCallback(
     (
@@ -167,7 +205,37 @@ export function TimeOffCalendar({
     setReached(target);
     if (target) select(target.employeeId, target.date);
   }
-  const selection = dragRange ?? adding ?? keys.range;
+  // Moving the cursor to a different day or row dismisses a linked range.
+  const selectCell = useStableHandler(
+    (employee: string, date: string | null) => {
+      if (
+        target?.endDate &&
+        (employee !== target.employeeId || date !== target.date)
+      )
+        onClearPrefill();
+      select(employee, date);
+    },
+  );
+  const preview =
+    target?.preview &&
+    activeEmployee === target.employeeId &&
+    activeDate === target.date
+      ? {
+          employeeId: activeEmployee,
+          anchorDate: activeDate,
+          hoverDate: activeDate,
+        }
+      : null;
+  const selection = dragRange ?? adding ?? keys.range ?? preview;
+  // An entry has one bar, even when it spans several days. Only its row
+  // needs the selected ID.
+  const selectedEmployeeId = useMemo(() => {
+    if (selectedId === null || !bars) return null;
+    for (const [employeeId, person] of bars)
+      if (person.bars.some((bar) => bar.entry.id === selectedId))
+        return employeeId;
+    return null;
+  }, [bars, selectedId]);
   // Stable, because it reads the cursor and every row gets it.
   const open = useStableHandler((bar: Bar) => {
     const column = days.findIndex((day) => day.date === activeDate);
@@ -181,30 +249,81 @@ export function TimeOffCalendar({
     onOpen(bar.entry);
   });
 
-  const [chosenDate, setChosenDate] = useState<string | null>(null);
+  const [summary, setSummary] = useState<{ date: string } | null>(null);
+  const chosenDate = summary?.date;
   const chosen = days.findIndex((day) => day.date === chosenDate);
-  const name = (id: string) => names.get(id) ?? "Employee";
-  const list = (ids: readonly string[]) => ids.map(name).join(", ");
-  function dayDetail(index: number) {
-    const day = people?.[index];
-    if (!day) return "";
-    const nights = night?.away[index];
-    return [
-      day.off.length ? `Off: ${list(day.off)}.` : "",
-      day.away.length ? `Cannot work: ${list(day.away)}.` : "",
-      day.asked.length ? `Asked: ${list(day.asked)}.` : "",
-      day.off.length + day.away.length + day.asked.length
-        ? ""
-        : "Nobody is away.",
-      night && nights
-        ? `Night staff here: ${night.total - nights.size} of ${night.total}${nights.size ? ` (not ${list([...nights])})` : ""}.`
-        : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
+  const away = useRovingButtons<HTMLTableRowElement>("horizontal");
+  function toggleSummary(date: string) {
+    setSummary(chosenDate === date ? null : { date });
   }
+  function closeSummary() {
+    away.ref.current
+      ?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')
+      ?.focus({ preventScroll: true });
+    setSummary(null);
+  }
+  const list = useCallback(
+    (ids: readonly string[]) =>
+      ids.map((id) => names.get(id) ?? "Employee").join(", "),
+    [names],
+  );
+  const renderPeopleLinks = (ids: readonly string[]) => (
+    <span className="off-day-links">
+      {ids.map((id, i) => (
+        <span key={id}>
+          {i > 0 && ", "}
+          <Link to={`/employees?employee=${encodeURIComponent(id)}`}>
+            {names.get(id) ?? "Employee"}
+          </Link>
+        </span>
+      ))}
+    </span>
+  );
+  const monthSpans = useMemo(() => {
+    const spansYears =
+      days.length > 0 &&
+      days[0]!.date.slice(0, 4) !== days.at(-1)!.date.slice(0, 4);
+    const groups: { key: string; label: string; span: number }[] = [];
+    for (const day of days) {
+      const ym = day.date.slice(0, 7);
+      const last = groups.at(-1);
+      if (last && last.key === ym) {
+        last.span++;
+      } else {
+        const m = Number(day.date.slice(5, 7)) - 1;
+        const yr = day.date.slice(2, 4);
+        const showYr = spansYears || m === 0 || groups.length === 0;
+        groups.push({
+          key: ym,
+          label: `${shortMonths[m] ?? ""}${showYr ? ` '${yr}` : ""}`,
+          span: 1,
+        });
+      }
+    }
+    return groups;
+  }, [days]);
+  const dayDetails = useMemo(
+    () =>
+      people?.map((day, index) => {
+        const nights = night?.away[index];
+        return [
+          day.off.length ? `Off: ${list(day.off)}.` : "",
+          day.away.length ? `Cannot work: ${list(day.away)}.` : "",
+          day.asked.length ? `Asked: ${list(day.asked)}.` : "",
+          day.off.length + day.away.length + day.asked.length
+            ? ""
+            : "Nobody is away.",
+          night && nights
+            ? `Night staff here: ${night.total - nights.size} of ${night.total}${nights.size ? ` (not ${list([...nights])})` : ""}.`
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+      }),
+    [people, night, list],
+  );
   const detail =
-    chosen < 0 ? "" : `${dayText(days[chosen]!.date)}. ${dayDetail(chosen)}`;
+    chosen < 0 ? "" : `${days[chosen]!.label}. ${dayDetails?.[chosen] ?? ""}`;
   useAnnouncement(detail);
   const range = keys.range;
   const tight = days.length > 14;
@@ -212,80 +331,45 @@ export function TimeOffCalendar({
     1,
     ...(people ?? []).map((p) => p.off.length + p.away.length + p.asked.length),
   );
-  const partial = [...(bars?.values() ?? [])].some((person) =>
-    person.bars.some((bar) => !bar.entry.is_full_day),
-  );
-  const dragSummary = dragRange
-    ? (() => {
-        const a =
-          dragRange.anchorDate < dragRange.hoverDate
-            ? dragRange.anchorDate
-            : dragRange.hoverDate;
-        const b =
-          dragRange.anchorDate < dragRange.hoverDate
-            ? dragRange.hoverDate
-            : dragRange.anchorDate;
-        const spanDays = Math.abs(daysBetween(a, b)) + 1;
-        return `${rangeText(a, b)} · ${plural(spanDays, "day")}`;
-      })()
-    : null;
-  const floorStats =
-    people && activeStaffCount > 0
-      ? days.map((day, idx) => {
-          const info = people[idx]!;
-          const sureAway = new Set([...info.off, ...info.away]).size;
-          const askedCount = info.asked.length;
-          const availPct = Math.max(
-            0,
-            Math.round(
-              ((activeStaffCount - sureAway) / activeStaffCount) * 100,
-            ),
-          );
-          const nightAway = night?.away[idx]?.size ?? 0;
-          const nightShort =
-            night !== null &&
-            night.total > 0 &&
-            (night.total - nightAway === 0 || nightAway / night.total >= 0.5);
-          const tone =
-            availPct <= 65 || (night !== null && night.total - nightAway === 0)
-              ? "danger"
-              : availPct <= 80 || nightShort
-                ? "warn"
-                : "ok";
-          return {
-            date: day.date,
-            sureAway,
-            askedCount,
-            availPct,
-            tone,
-          };
-        })
-      : null;
+  const partial = useMemo(() => {
+    if (!bars) return false;
+    for (const person of bars.values())
+      if (person.bars.some((bar) => !bar.entry.is_full_day)) return true;
+    return false;
+  }, [bars]);
+  const floorStats = useMemo(() => {
+    if (!people || !activeStaffCount) return null;
+    return days.map((day, idx) => {
+      const info = people[idx]!;
+      const sureAway = info.off.length + info.away.length;
+      const askedCount = info.asked.length;
+      const available = activeStaffCount - sureAway;
+      const availPct = Math.round((available / activeStaffCount) * 100);
+      const nightAway = night?.away[idx]?.size ?? 0;
+      const nightShort =
+        night !== null &&
+        night.total > 0 &&
+        (night.total - nightAway === 0 || nightAway / night.total >= 0.5);
+      const tone: "ok" | "warn" | "danger" =
+        availPct <= 65 || (night !== null && night.total - nightAway === 0)
+          ? "danger"
+          : availPct <= 80 || nightShort
+            ? "warn"
+            : "ok";
+      return {
+        date: day.date,
+        title: `${day.label}: ${shiftShare(available, activeStaffCount)} available (${sureAway} away${askedCount ? `, ${askedCount} requested` : ""})`,
+        availPct,
+        tone,
+      };
+    });
+  }, [people, activeStaffCount, days, night]);
 
   return (
     <div className="off-calendar">
-      {dragSummary && dragPos && (
-        <div
-          className="off-drag-pill"
-          style={{
-            left: Math.min(
-              window.innerWidth - 190,
-              Math.max(12, dragPos.x + 12),
-            ),
-            top: Math.max(12, dragPos.y - 34),
-          }}
-          aria-hidden="true"
-        >
-          {dragSummary}
-        </div>
-      )}
+      {dragRange && <DragPill range={dragRange} />}
       <div className="visually-hidden" aria-live="polite">
-        {range &&
-          `Selected ${
-            range.anchorDate < range.hoverDate
-              ? rangeText(range.anchorDate, range.hoverDate)
-              : rangeText(range.hoverDate, range.anchorDate)
-          }`}
+        {range && `Selected ${rangeText(...selectedDates(range))}`}
       </div>
       <div
         ref={tableRef}
@@ -314,7 +398,22 @@ export function TimeOffCalendar({
             ))}
           </colgroup>
           <thead>
-            <tr>
+            <tr className="off-month-row">
+              <th scope="col" className="off-corner off-month-corner">
+                {activeStaffCount > 0 ? `${activeStaffCount} active` : ""}
+              </th>
+              {monthSpans.map((m) => (
+                <th
+                  key={m.key}
+                  scope="colgroup"
+                  colSpan={m.span}
+                  className="off-month-head"
+                >
+                  {m.label}
+                </th>
+              ))}
+            </tr>
+            <tr className="off-day-row">
               <th scope="col" className="off-corner">
                 <input
                   ref={searchInput}
@@ -325,13 +424,7 @@ export function TimeOffCalendar({
                   onChange={(event) => onSearch(event.target.value)}
                 />
               </th>
-              {days.map((day, idx) => {
-                const prevMonth =
-                  idx > 0 ? days[idx - 1]!.date.slice(0, 7) : null;
-                const isMonthStart =
-                  idx === 0 || day.date.slice(0, 7) !== prevMonth;
-                const monthTag =
-                  shortMonths[Number(day.date.slice(5, 7)) - 1] ?? "";
+              {days.map((day) => {
                 const weekdayText = tight
                   ? shortWeekdays[day.weekday]!.charAt(0)
                   : shortWeekdays[day.weekday];
@@ -339,54 +432,25 @@ export function TimeOffCalendar({
                   <th
                     key={day.date}
                     scope="col"
-                    className={
-                      isMonthStart
-                        ? `${day.className} is-month-start`.trim()
-                        : day.className
-                    }
-                    aria-label={longDay(day.date)}
-                    title={dayText(day.date)}
+                    className={day.className}
+                    aria-label={day.longLabel}
+                    title={day.label}
                   >
-                    {isMonthStart && (
-                      <small className="off-month-eyebrow">{monthTag}</small>
-                    )}
                     <span>{weekdayText}</span>
                     <b>{Number(day.date.slice(8))}</b>
                   </th>
                 );
               })}
             </tr>
-            {floorStats && (
-              <tr className="off-floor-row" aria-label="Daily staffing floor">
-                <th scope="row" className="off-floor-head">
-                  <strong>Staffing</strong>
-                  <small>{activeStaffCount} active</small>
-                </th>
-                {floorStats.map((d, idx) => (
-                  <td
-                    key={d.date}
-                    className={`off-floor-cell ${days[idx]!.className}`.trim()}
-                  >
-                    <button
-                      type="button"
-                      className={`off-floor-bar is-${d.tone}${chosenDate === d.date ? " is-active" : ""}`}
-                      aria-pressed={chosenDate === d.date}
-                      title={`${dayText(d.date)}: ${d.availPct}% available (${d.sureAway} away${d.askedCount ? `, ${d.askedCount} requested` : ""})`}
-                      onClick={() =>
-                        setChosenDate(chosenDate === d.date ? null : d.date)
-                      }
-                    >
-                      <span
-                        className="off-floor-fill"
-                        style={{ height: `${Math.max(16, d.availPct)}%` }}
-                      />
-                    </button>
-                  </td>
-                ))}
-              </tr>
-            )}
           </thead>
-          <tbody onKeyDown={keys.navigate}>
+          <tbody
+            onKeyDown={(event) => {
+              keys.navigate(event);
+              // Escape clears the keyboard range. Also cancel the mouse
+              // range so releasing the button cannot reopen the chooser.
+              if (dragRange && event.key === "Escape") setDragRange(null);
+            }}
+          >
             {staff.map((person) => (
               <PersonRow
                 key={person.id}
@@ -403,10 +467,12 @@ export function TimeOffCalendar({
                 dragRange={
                   dragRange?.employeeId === person.id ? dragRange : null
                 }
-                selectedId={selectedId}
+                selectedId={
+                  selectedEmployeeId === person.id ? selectedId : null
+                }
                 highlighted={highlightedId === person.id}
                 setDragRange={setDragRange}
-                select={select}
+                select={selectCell}
                 onAdd={add}
                 onOpen={open}
               />
@@ -431,25 +497,30 @@ export function TimeOffCalendar({
             )}
           </tbody>
           <tfoot>
-            <tr className="off-away-row">
-              <th scope="row">Not available</th>
-              {days.map((day, i) => (
-                <td key={day.date} className={day.className}>
-                  {people && (
-                    <AwayButton
-                      day={day.date}
-                      people={people[i]!}
-                      most={most}
-                      detail={dayDetail(i)}
-                      pressed={i === chosen}
-                      stop={i === Math.max(0, chosen)}
-                      onPress={() =>
-                        setChosenDate(i === chosen ? null : day.date)
-                      }
-                    />
-                  )}
-                </td>
-              ))}
+            <tr {...away} className="off-away-row">
+              <th scope="row">Away or asked</th>
+              {days.map((day, i) => {
+                const floor = floorStats?.[i];
+                return (
+                  <td key={day.date} className={day.className}>
+                    {people && (
+                      <AwayButton
+                        dayLabel={day.longLabel}
+                        people={people[i]!}
+                        most={most}
+                        tone={floor?.tone ?? "ok"}
+                        detail={
+                          floor
+                            ? `${floor.title}. ${dayDetails?.[i] ?? ""}`
+                            : (dayDetails?.[i] ?? "")
+                        }
+                        pressed={i === chosen}
+                        onPress={() => toggleSummary(day.date)}
+                      />
+                    )}
+                  </td>
+                );
+              })}
             </tr>
             {night && <NightRow days={days} night={night} names={list} />}
           </tfoot>
@@ -472,7 +543,7 @@ export function TimeOffCalendar({
               >
                 <div className="off-day-card-head">
                   <div className="cluster">
-                    <strong>{longDay(day.date)}</strong>
+                    <strong>{day.longLabel}</strong>
                     <span className="tag">{totalAway} away or asked</span>
                     {night && nightAway && (
                       <span
@@ -486,7 +557,7 @@ export function TimeOffCalendar({
                   <button
                     type="button"
                     className="btn btn-sm btn-quiet"
-                    onClick={() => setChosenDate(null)}
+                    onClick={closeSummary}
                   >
                     Close
                   </button>
@@ -494,23 +565,24 @@ export function TimeOffCalendar({
                 <div className="off-day-card-body">
                   {info.off.length > 0 && (
                     <p>
-                      <b>Approved off:</b> {list(info.off)}
+                      <b>Approved off:</b> {renderPeopleLinks(info.off)}
                     </p>
                   )}
                   {info.away.length > 0 && (
                     <p>
-                      <b>Cannot work:</b> {list(info.away)}
+                      <b>Cannot work:</b> {renderPeopleLinks(info.away)}
                     </p>
                   )}
                   {info.asked.length > 0 && (
                     <p>
-                      <b>Requested:</b> {list(info.asked)}
+                      <b>Requested:</b> {renderPeopleLinks(info.asked)}
                     </p>
                   )}
                   {totalAway === 0 && <p>Nobody is away on this day.</p>}
                   {night && nightAway && nightAway.size > 0 && (
                     <p>
-                      <b>Night staff away:</b> {list([...nightAway])}
+                      <b>Night staff away:</b>{" "}
+                      {renderPeopleLinks([...nightAway])}
                     </p>
                   )}
                 </div>
@@ -545,6 +617,13 @@ export function TimeOffCalendar({
             (+)
           </li>
           <li>
+            <span
+              className="off-swatch is-can is-preferred"
+              aria-hidden="true"
+            />{" "}
+            Preferred (★)
+          </li>
+          <li>
             <span className="off-swatch is-denied" aria-hidden="true" /> Denied
             (✕)
           </li>
@@ -563,8 +642,13 @@ export function TimeOffCalendar({
             Scheduled shift
           </li>
           <li className="off-keys">
-            <details>
-              <summary>Keyboard</summary>
+            <Popover
+              label="Keyboard"
+              className="btn btn-sm btn-quiet"
+              align="right"
+              panelLabel="Calendar keyboard shortcuts"
+              panelClassName="off-keys-popover"
+            >
               <p id="off-keys">
                 Arrow keys move between days. Shift with Left or Right chooses
                 several days, and Enter adds to them. F2 goes to the entries on
@@ -572,7 +656,7 @@ export function TimeOffCalendar({
                 goes back. Left from the first day goes to the name, where Enter
                 opens the person.
               </p>
-            </details>
+            </Popover>
           </li>
         </ul>
       </div>
@@ -581,59 +665,33 @@ export function TimeOffCalendar({
 }
 
 function AwayButton({
-  day,
+  dayLabel,
   people: { off, away, asked },
   most,
+  tone,
   detail,
   pressed,
-  stop,
   onPress,
 }: {
-  day: string;
+  dayLabel: string;
   people: DayPeople;
   /** The largest number of people on one day, which fills the row. */
   most: number;
+  tone: "ok" | "warn" | "danger";
   detail: string;
   pressed: boolean;
-  /** The row's tab stop. The arrow keys reach the other days. */
-  stop: boolean;
   onPress: () => void;
 }) {
   const sure = off.length + away.length;
   const total = sure + asked.length;
-  function onKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
-    if (event.altKey || event.ctrlKey || event.metaKey) return;
-    const buttons = [
-      ...(event.currentTarget
-        .closest("tr")
-        ?.querySelectorAll<HTMLElement>("button") ?? []),
-    ];
-    const at = buttons.indexOf(event.currentTarget);
-    const to =
-      event.key === "ArrowLeft"
-        ? at - 1
-        : event.key === "ArrowRight"
-          ? at + 1
-          : event.key === "Home"
-            ? 0
-            : event.key === "End"
-              ? buttons.length - 1
-              : null;
-    if (to === null) return;
-    event.preventDefault();
-    const next = buttons[to];
-    next?.focus({ preventScroll: true });
-    next?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }
   return (
     <button
       type="button"
-      className="off-count"
-      tabIndex={stop ? 0 : -1}
+      className={`off-count${tone !== "ok" ? ` is-${tone}` : ""}`}
+      tabIndex={-1}
       aria-pressed={pressed}
-      aria-label={`${longDay(day)}: ${total ? `${plural(total, "person", "people")} not available` : "nobody away"}`}
+      aria-label={`${dayLabel}: ${sure ? `${plural(sure, "person", "people")} away` : "nobody away"}${asked.length ? `, ${asked.length} requested time off` : ""}`}
       title={detail}
-      onKeyDown={onKeyDown}
       onClick={onPress}
     >
       {total > 0 && (
@@ -657,7 +715,7 @@ function AwayButton({
   );
 }
 
-function NightRow({
+const NightRow = memo(function NightRow({
   days,
   night: { total, away },
   names,
@@ -676,7 +734,8 @@ function NightRow({
       merge &&
       last &&
       index % 7 !== 0 &&
-      away[last.index]!.size === away[index]!.size
+      away[last.index]!.size === away[index]!.size &&
+      [...away[index]!].every((id) => away[last.index]!.has(id))
     )
       last.span++;
     else runs.push({ index, span: 1 });
@@ -686,9 +745,6 @@ function NightRow({
       <th scope="row">Night staff here</th>
       {runs.map(({ index, span }) => {
         const gone = away[index]!;
-        const missing = new Set(
-          away.slice(index, index + span).flatMap((ids) => [...ids]),
-        );
         const first = days[index]!;
         return (
           <td
@@ -697,9 +753,11 @@ function NightRow({
             className={
               span === 1
                 ? first.className
-                : first.className.replace("is-weekend", "")
+                : first.className
+                    .replace(/\bis-(?:weekend|today|cut)\b/g, "")
+                    .trim()
             }
-            title={`${rangeText(first.date, days[index + span - 1]!.date)}: ${total - gone.size} of ${total} night staff here${missing.size ? `. Away: ${names([...missing])}` : ""}`}
+            title={`${rangeText(first.date, days[index + span - 1]!.date)}: ${total - gone.size} of ${total} night staff here${gone.size ? `. Away: ${names([...gone])}` : ""}`}
           >
             <span className={`fill-count${gone.size ? " is-short" : ""}`}>
               {total - gone.size}/{total}
@@ -709,7 +767,7 @@ function NightRow({
       })}
     </tr>
   );
-}
+});
 
 // Arrow keys and dragging only change the rows with the cursor or selection.
 const PersonRow = memo(function PersonRow({
@@ -747,11 +805,9 @@ const PersonRow = memo(function PersonRow({
   ) => void;
   onOpen: (bar: Bar) => void;
 }) {
-  const [first, last] = !selection
-    ? ["", ""]
-    : selection.anchorDate < selection.hoverDate
-      ? [selection.anchorDate, selection.hoverDate]
-      : [selection.hoverDate, selection.anchorDate];
+  const [first, last]: [string, string] = selection
+    ? selectedDates(selection)
+    : ["", ""];
   return (
     <tr
       data-person={person.id}
@@ -772,7 +828,11 @@ const PersonRow = memo(function PersonRow({
       {days.map((day, column) => {
         const { date } = day;
         const chosen = date >= first && date <= last;
+        const bars = own.bars.filter(
+          (bar) => bar.from <= column && column <= bar.to,
+        );
         const working = shifts?.get(date) ?? [];
+        const shiftLabels = working.map(shiftText);
         return (
           <td
             key={date}
@@ -780,16 +840,14 @@ const PersonRow = memo(function PersonRow({
             tabIndex={activeDate === date ? 0 : -1}
             aria-selected={chosen}
             aria-label={[
-              `${person.display_name}, ${dayText(date)}`,
-              ...own.bars
-                .filter((bar) => bar.from <= column && column <= bar.to)
-                .map(
-                  ({ entry, kind }) =>
-                    `${barWord({ entry, kind })}, ${entryHoursOnDate(entry, date).toLowerCase()}`,
-                ),
-              ...working.map((shift) => `Works ${shiftText(shift)}`),
+              `${person.display_name}, ${day.label}`,
+              ...bars.map(
+                (bar) =>
+                  `${barWord(bar)}, ${entryHoursOnDate(bar.entry, date).toLowerCase()}`,
+              ),
+              ...shiftLabels.map((label) => `Works ${label}`),
             ].join(". ")}
-            title={working.map(shiftText).join(", ") || undefined}
+            title={shiftLabels.join(", ") || undefined}
             onFocus={(event) => {
               if (event.target === event.currentTarget && activeDate !== date)
                 select(person.id, date);
@@ -811,7 +869,11 @@ const PersonRow = memo(function PersonRow({
             }}
             onMouseEnter={() => {
               if (dragRange)
-                setDragRange((range) => range && { ...range, hoverDate: date });
+                setDragRange((range) =>
+                  range && range.hoverDate !== date
+                    ? { ...range, hoverDate: date }
+                    : range,
+                );
             }}
             onMouseUp={(event) => {
               if (event.button !== 0 || !dragRange) return;
@@ -823,7 +885,7 @@ const PersonRow = memo(function PersonRow({
               );
             }}
           >
-            {own.bars.map((bar) =>
+            {bars.map((bar) =>
               bar.from === column ? (
                 <EntryBar
                   key={bar.entry.id}
@@ -868,6 +930,7 @@ function EntryBar({
   const { entry, kind } = bar;
   const isHardBlock =
     "entry_type" in entry && entry.entry_type === "hard_block";
+  const isPreferred = "entry_type" in entry && entry.entry_type === "preferred";
   const text = `${name}, ${entryText(entry)}`;
   return (
     <button
@@ -876,6 +939,7 @@ function EntryBar({
       className={[
         `off-bar is-${kind}`,
         isHardBlock ? "is-hard" : "",
+        isPreferred ? "is-preferred" : "",
         entry.is_full_day ? "" : "is-part",
         bar.startsBefore ? "is-from-before" : "",
         bar.endsAfter ? "is-until-after" : "",
@@ -899,7 +963,9 @@ function EntryBar({
           {entryHours(entry).replace(" overnight", "")}
         </span>
       )}
-      <span className="off-bar-mark">{isHardBlock ? "⊘" : barMark[kind]}</span>
+      <span className="off-bar-mark">
+        {isHardBlock ? "⊘" : isPreferred ? "★" : barMark[kind]}
+      </span>
     </button>
   );
 }

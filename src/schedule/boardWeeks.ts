@@ -1,7 +1,14 @@
 import { weekdayOffset } from "../lib/calendar";
 import type { Weekday } from "../lib/ipc";
-import { localWeekday, moveDate, parseLocalDate } from "../lib/localDate";
-import type { PeriodWeeks } from "../lib/periods";
+import {
+  localWeekday,
+  moveDate,
+  parseLocalDate,
+  sundayFirst,
+  windowDate,
+} from "../lib/localDate";
+import { scheduleDays, type PeriodWeeks } from "../lib/periods";
+import { compareMetadataInstants } from "../lib/records";
 import { anchoredTwoWeekRange } from "../lib/schedulingPolicy";
 import type { Schedule } from "../lib/schedules";
 import type { BoardDay } from "./useBoardNavigation";
@@ -24,6 +31,17 @@ export interface NeighborSchedules {
 }
 
 const mostWeeks = 6;
+
+/** Only the pay-period view follows the anchor's weekday. */
+export function boardWeekStart(
+  weeks: PeriodWeeks,
+  workweekStart: Weekday,
+  payPeriodStart: string | null,
+): Weekday {
+  if (weeks !== 2 || !payPeriodStart) return workweekStart;
+  const anchor = parseLocalDate(payPeriodStart);
+  return anchor.ok ? sundayFirst[localWeekday(anchor.value)] : workweekStart;
+}
 
 /** The first day of the week that turning the page leads to, if it can turn. */
 export function turnedPage(
@@ -49,6 +67,7 @@ export function turnedPage(
 export function neighboringSchedules(
   schedules: readonly Schedule[],
   current: Schedule,
+  reachDays = 7,
 ): NeighborSchedules {
   const others = schedules.filter(
     (s) => s.id !== current.id && s.archived_at === null,
@@ -56,22 +75,28 @@ export function neighboringSchedules(
   const chain = (forward: boolean) => {
     const found: Schedule[] = [];
     let edge = forward ? current.end_date : current.start_date;
-    const limit = moveDate(edge, (forward ? 7 : -7) * mostWeeks);
+    const limit = windowDate(edge, (forward ? 7 : -7) * mostWeeks);
     while (edge && limit && (forward ? edge < limit : edge > limit)) {
-      const near = moveDate(edge, forward ? 7 : -7);
+      // A wider pay-period read must not displace the board's chosen
+      // neighbor with a more distant final schedule.
+      const near = windowDate(edge, forward ? 7 : -7);
+      const far = windowDate(edge, forward ? reachDays : -reachDays);
+      const distant = (s: Schedule) =>
+        forward ? s.start_date > near : s.end_date < near;
       const [best] = others
         .filter((s) =>
           forward
-            ? s.start_date > edge && s.start_date <= near
-            : s.end_date < edge && s.end_date >= near,
+            ? s.start_date > edge && s.start_date <= far
+            : s.end_date < edge && s.end_date >= far,
         )
         .sort(
           (a, b) =>
+            Number(distant(a)) - Number(distant(b)) ||
             Number(a.status === "draft") - Number(b.status === "draft") ||
             (forward
               ? a.start_date.localeCompare(b.start_date)
               : b.end_date.localeCompare(a.end_date)) ||
-            b.created_at.localeCompare(a.created_at),
+            compareMetadataInstants(b.created_at, a.created_at),
         );
       if (!best) break;
       found.push(best);
@@ -84,14 +109,13 @@ export function neighboringSchedules(
 
 /**
  * The weeks of the strip above the board and the days it shows. A schedule
- * shorter than the chosen length is completed with the weeks after it, then
- * with the weeks before it, where a neighboring schedule covers them. Two
- * weeks at a time are the two of a pay period, once Rules knows when one starts.
+ * shorter than the chosen length uses weeks from neighboring schedules.
+ * Prefer the matching half of a pay period, otherwise look forward first.
  */
 export function boardWeeks({
   start,
   end,
-  weekStart,
+  weekStart: workweekStart,
   payPeriodStart,
   weeks,
   anchor,
@@ -108,28 +132,52 @@ export function boardWeeks({
 }) {
   const parsed = parseLocalDate(start);
   if (!parsed.ok || end < start) return null;
-  const firstWeek = moveDate(start, -weekdayOffset(parsed.value, weekStart));
-  if (!firstWeek) return null;
+  const weekStart = boardWeekStart(weeks, workweekStart, payPeriodStart);
+  const firstWeek = windowDate(start, -weekdayOffset(parsed.value, weekStart));
+  // At either end of the calendar, a week may have fewer than seven days.
+  const weekEnd = (first: string) => {
+    if (first !== "0001-01-01") return windowDate(first, 6);
+    const day = parseLocalDate(first);
+    return day.ok
+      ? windowDate(first, 6 - weekdayOffset(day.value, weekStart))
+      : "";
+  };
+  const nextWeek = (first: string) =>
+    first === "0001-01-01" ? moveDate(weekEnd(first), 1) : moveDate(first, 7);
+  const priorWeek = (first: string) =>
+    first === "0001-01-01" ? "" : windowDate(first, -7);
   const own: string[] = [];
-  for (let at = firstWeek; at && at <= end; at = moveDate(at, 7)) own.push(at);
+  for (let at = firstWeek; at && at <= end; at = nextWeek(at)) own.push(at);
 
   const covers = (list: readonly Schedule[], first: string, last: string) =>
     list.some((s) => s.start_date <= last && s.end_date >= first);
-  const reach = (list: readonly Schedule[], from: string, step: 7 | -7) => {
+  const reach = (
+    list: readonly Schedule[],
+    from: string,
+    step: (date: string) => string,
+  ) => {
     const found: string[] = [];
     for (
-      let at = moveDate(from, step);
-      at && found.length < mostWeeks && covers(list, at, moveDate(at, 6));
-      at = moveDate(at, step)
+      let at = step(from);
+      at && found.length < mostWeeks && covers(list, at, weekEnd(at));
+      at = step(at)
     )
       found.push(at);
     return found;
   };
-  const after = reach(neighbors.next, own.at(-1)!, 7);
-  const before = reach(neighbors.previous, own[0]!, -7);
-  const fill = (total: number) => {
+  const after = reach(neighbors.next, own.at(-1)!, nextWeek);
+  const before = reach(neighbors.previous, own[0]!, priorWeek);
+  // A schedule can start in the second week of a pay period.
+  const payPeriod =
+    weeks === 2 && payPeriodStart
+      ? anchoredTwoWeekRange(own[0]!, payPeriodStart, weekStart)
+      : null;
+  const lead = payPeriod && payPeriod.start < own[0]! ? 1 : 0;
+  const fill = (total: number, keepPrevious = 0) => {
+    if (total === 2 && own.length === 1 && lead && before.length)
+      return [before[0]!, ...own];
     const room = Math.max(0, total - own.length);
-    const next = Math.min(after.length, room);
+    const next = Math.min(after.length, Math.max(0, room - keepPrevious));
     const previous = Math.min(before.length, room - next);
     return [
       ...before.slice(0, previous).reverse(),
@@ -138,14 +186,16 @@ export function boardWeeks({
     ];
   };
   const weekOf = (list: readonly string[]) =>
-    list.findIndex((first) => anchor >= first && anchor <= moveDate(first, 6));
+    list.findIndex((first) => anchor >= first && anchor <= weekEnd(first));
 
   let list = fill(weeks);
   let at = weekOf(list);
   // A tile of a neighboring week was chosen, or the length got shorter while
   // one was on screen: keep the tiles that lead back.
   if (at < 0) {
-    const longest = fill(mostWeeks);
+    // The pay-period view can show a previous week even when later weeks
+    // would fill the strip. Reserve its place and the weeks back to this one.
+    const longest = fill(mostWeeks, weekOf(before) + 1);
     at = weekOf(longest);
     if (at >= 0) list = longest;
   }
@@ -153,16 +203,6 @@ export function boardWeeks({
   const ownAt = list.indexOf(own[0]!);
   if (!reached) at = ownAt;
   const size = Math.min(weeks, list.length);
-  // A schedule can start in the second week of a pay period.
-  const payPeriod =
-    weeks === 2 && payPeriodStart
-      ? anchoredTwoWeekRange(
-          moveDate(own[0]!, 3) || own[0]!,
-          payPeriodStart,
-          weekStart,
-        )
-      : null;
-  const lead = payPeriod && payPeriod.start < moveDate(own[0]!, -3) ? 1 : 0;
   // Weeks of this schedule keep their pairs whatever stands beside them.
   const inOwn = at >= ownAt && at < ownAt + own.length;
   const from =
@@ -178,10 +218,11 @@ export function boardWeeks({
       : Math.max(0, Math.min(at - (at % size), list.length - size));
 
   const strip: StripWeek[] = list.map((first, index) => {
-    const dates = Array.from({ length: 7 }, (_, i) => moveDate(first, i));
+    const last = weekEnd(first);
+    const dates = scheduleDays(first, last);
     return {
       first,
-      last: dates[6]!,
+      last,
       dates,
       side:
         index < ownAt

@@ -1,5 +1,7 @@
 import { useEffect } from "react";
 import { isOpen, type AssignmentIndex } from "../lib/board";
+import { listEmployees } from "../lib/employees";
+import { readCommandResult } from "../lib/ipc";
 import type { Absence } from "./absence";
 
 /** What someone said on the phone, apart from yes. */
@@ -94,4 +96,31 @@ export function useCallMemory(
     if (open) leftOpen.add(scheduleId);
     else leftOpen.delete(scheduleId);
   }, [scheduleId, roster, open]);
+}
+
+// The board deliberately omits notes. Keep only the contact line in memory
+// while the manager is making calls. Never copy surrounding prose for a number.
+export async function loadContacts() {
+  const employees = readCommandResult(await listEmployees("active", null, ""));
+  const contacts = new Map<string, string>();
+  for (const { id, notes } of employees) {
+    if (!notes) continue;
+    for (const raw of notes.split(/\r?\n/)) {
+      const line = raw.trim();
+      const contact =
+        /^(?:tel|phone|cell|mobile|pager|ext|contact)\s*[:#-]/i.test(line)
+          ? line
+          : line.match(
+              /(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}|\b(?:ext|x)\.?\s*\d{2,6}\b/i,
+            )?.[0];
+      if (contact) {
+        contacts.set(
+          id,
+          contact.length > 56 ? contact.slice(0, 55) + "…" : contact,
+        );
+        break;
+      }
+    }
+  }
+  return contacts;
 }

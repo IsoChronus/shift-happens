@@ -30,16 +30,16 @@ the [README](../README.md).
 
 ### Where to make changes
 
-| Surface                   | Code and behavior to keep together                                                                                                                                                                                                                                                                                                                                         |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Navigation and onboarding | Define routes and groups in `src/lib/appManifest.ts`. `App.tsx` loads the screen modules. `AppRail.tsx` shows the Inbox count from `lib/attentionSignals.ts`. The Welcome Guide and setup checklist read the same readiness summary from `lib/setup.ts`.                                                                                                                   |
-| Reads and refreshes       | Use `hooks/useCommandQuery.ts` for a desktop command or its `useAsyncQuery` helper for a composite read. Include all input filters in the key. A null key suspends the read. Use `data` to preserve a view during refresh and `currentData` for actions and previews that require a fresh result.                                                                          |
-| Writes and preferences    | `lib/records.ts` builds revision requests. `lib/operations.ts` decides which successful writes invalidate findings and refresh other screens. `lib/appEvents.ts` defines the event payloads. `lib/preferences.ts` handles optional browser storage.                                                                                                                        |
-| Record editors            | `hooks/useRecordMutation.ts` handles feedback and concurrent submissions. Positions, shift templates and holidays use `hooks/useRecordSwitch.ts` for unsaved changes and focus. The Time off list and calendar share `availability/useEntryEditor.ts` and `availability/EntryEditor.tsx`.                                                                                  |
-| Employees and setup       | `components/restrictionTargets.ts` connects employee, template, and position views to the same restriction controls. In Rust, `target_restrictions.rs` handles revisions, duplicates, and archival. Each target module checks its own foreign key and source status. Time and shift-category restrictions have separate rules.                                             |
-| Calendar and schedule     | `lib/localDate.ts` handles civil dates. `lib/calendar.ts` supplies labels and workweek offsets for the schedule, policy calculations, and print view. `lib/validation.ts` associates findings with both affected shifts.                                                                                                                                                   |
-| Board and output          | `ScheduleBoard.tsx` coordinates the grid. `schedule/Magnet.tsx` renders each shift and `schedule/useAvailabilityOverlay.ts` ranks overlapping availability and leave entries. `schedule/PrintPages.tsx` draws the pages laid out by `print_pages.rs`, and `schedule/PrintPreview.tsx` renders captured export data for the other layouts. File generation remains in Rust. |
-| Local commands            | `src-tauri/src/cli.rs` selects the operation and handles overwrite confirmation. Backup and export retry once using the exact path and token returned by the first attempt. Startup owns the instance and database locks.                                                                                                                                                  |
+| Surface                   | Code and behavior to keep together                                                                                                                                                                                                                                                                                                              |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Navigation and onboarding | Define routes and groups in `src/lib/appManifest.ts`. `App.tsx` loads the screen modules. `AppRail.tsx` shows the Inbox count from `lib/attentionSignals.ts`. The Welcome Guide and setup checklist read the same readiness summary from `lib/setup.ts`.                                                                                        |
+| Reads and refreshes       | Use `hooks/useCommandQuery.ts` for a desktop command or its `useAsyncQuery` helper for a composite read. Include all input filters in the key. A null key suspends the read. Use `data` to preserve a view during refresh and `currentData` for actions and previews that require a fresh result.                                               |
+| Writes and preferences    | `lib/records.ts` builds revision requests. `lib/operations.ts` decides which successful writes invalidate findings and refresh other screens. `lib/appEvents.ts` defines the event payloads. `lib/preferences.ts` handles optional browser storage.                                                                                             |
+| Record editors            | `hooks/useRecordMutation.ts` handles feedback and concurrent submissions. Positions, shift templates and holidays use `hooks/useRecordSwitch.ts` for unsaved changes and focus. The Time off list and calendar share `availability/useEntryEditor.ts` and `availability/EntryEditor.tsx`.                                                       |
+| Employees and setup       | `components/restrictionTargets.ts` connects employee, template, and position views to the same restriction controls. In Rust, `target_restrictions.rs` handles revisions, duplicates, and archival. Each target module checks its own foreign key and source status. Time and shift-category restrictions have separate rules.                  |
+| Calendar and schedule     | `lib/localDate.ts` handles civil dates. `lib/calendar.ts` supplies labels and workweek offsets for the schedule, policy calculations, and print view. `lib/validation.ts` associates findings with both affected shifts.                                                                                                                        |
+| Board and output          | `ScheduleBoard.tsx` coordinates the grid. `schedule/Magnet.tsx` renders each shift and `schedule/useAvailabilityOverlay.ts` ranks overlapping availability and leave entries. `schedule/PrintPages.tsx` draws pages from `print_pages.rs`. `schedule/PrintPreview.tsx` renders **Weekly grid** and **Summary & log**. Rust generates the files. |
+| Local commands            | `src-tauri/src/cli.rs` selects the operation and handles overwrite confirmation. Backup and export retry once using the exact path and token returned by the first attempt. Startup owns the instance and database locks.                                                                                                                       |
 
 ### Shared screen behavior
 
@@ -50,6 +50,14 @@ the [README](../README.md).
   dialogs that open on mount. The owner supplies the close action, including
   any unsaved-change prompt. Print and review dialogs render in the document
   body so the app shell can be hidden during printing.
+- `hooks/useWindowDraft.ts` tracks unsaved edits and writes in progress.
+  A pending navigation waits for the write to finish. If the write fails,
+  the manager stays on the screen with the error and can try again.
+- **Who can work what** and the position and shift restriction grids use
+  `hooks/useMatrixKeys.ts`. Tab enters or leaves the grid. Arrow keys move
+  one cell, Page Up and Page Down move ten rows, and Home and End go to
+  the ends of the row. Hold Ctrl with Home or End to reach the first or last
+  cell. The grid remembers the employee and column across filters.
 - `schedule/usePlanData.ts` reads assignments at the revision returned with
   undo history. It keeps the prior board visible during refresh and suspends
   candidate reads until the new assignments, employees and policy arrive.
@@ -85,9 +93,29 @@ change.
 - **Navigation rail** gives access to Find, Inbox, Schedule, People, Setup,
   Theme and Help. Shift cards use the time of day for their colors.
 - **Find (`Ctrl+K`):** With a schedule open, opens a bar over
-  the board. Type a change ("name, day, shift"), a person or a date; the change
-  is drawn on the board and saves on Enter. It also finds screens, actions and
-  all 19 color themes. On other screens, it opens the searchable
+  the board. Type a change ("name, day, shift"), a person or a date. The board
+  previews the change before you save it. A leading `?` searches Help only.
+  Give one shift start or a range such as `0700–1500`. For a swap, the choices
+  can include a different shift code and range after each name. A code
+  next to a clock must match the same shift. Picking a person or day
+  preserves the shift details already typed. Shift+Enter stages
+  a change for the open schedule and never applies the queue. Closing the bar
+  keeps staged changes. With the field empty, Enter applies them in order,
+  pausing if a preview changes, including rest warnings and time off saved
+  without moving any shifts. A paused change stays staged until it is saved
+  or removed. Shift+Enter updates that change after review. Clear the field
+  to type a separate command. Leaving the
+  schedule or closing the app asks before discarding staged changes.
+  For a date outside the open schedule, the choices show the other
+  schedules' names and full date ranges so overlapping drafts can be
+  distinguished.
+  If several time off requests for one person have the same dates,
+  open **Time off** and choose the request in **List** to approve it.
+  When a choice needs a clock to distinguish shifts with the same code,
+  it puts `+0d` or `+1d` before the clock to specify the schedule day or the
+  following day. This also keeps a position and its hours distinct from a
+  template with the same name. Find also looks up screens,
+  actions and all 19 color themes. On other screens, it opens the searchable
   list. `src/typeIt/` reads the text, checks it and draws it.
 - **Welcome Guide (`WelcomeModal`):** Automatically opens for first-time users
   (`welcome_completed = false`, as in a newly created database) with a curated
@@ -96,10 +124,16 @@ change.
   bottom of **Appearance**, or `Ctrl+K`.
 - **Inbox (`/inbox`):** The app opens here. Lists due drafts, finals awaiting publication, time off
   requests and an overdue backup from `lib/attentionSignals.ts`, which also
-  gives the rail its count.
+  gives the rail its count. **Other date** opens the publication form for
+  the selected schedule. When a revised final has a previous staff roster,
+  **Review and record** displays the changes before saving a new comparison.
   **Where you stopped** shows the shifts changed last (`lib/recentChanges.ts`)
-  on a seven-day board. They are kept outside the database, so after a restore
-  the ones the restored schedules don't hold are forgotten.
+  on a seven-day board. Switching to a decision preview and back keeps the
+  selected shift. A time-off or availability change refreshes only the cover
+  suggestions when the panel is visible. A schedule change refreshes the
+  shifts too. Inbox stores recent edits outside the database. Starting a new
+  workspace clears the list. Restoring a backup keeps only edits that the
+  restored schedules still contain.
   `Ctrl+I` switches to the Inbox and back. Up and Down,
   or `K` and `J`, move between the items. The arrows scroll the page instead
   past either end of the list and while a control outside it has the focus.
@@ -113,15 +147,40 @@ change.
     jump selector, **Today**, a filter and **Hide unscheduled**. A window longer
     than the schedule is completed with the neighboring weeks, read-only and
     behind a divider, where the schedule's dates link to it. Pairs of weeks
-    follow the two-week pay period once Rules has its start date
-    (`schedule/boardWeeks.ts`). The **Open shifts** row appears whenever a shift is open.
+    follow the two-week pay period once Rules has its start date, even when
+    it starts on a different weekday than the workweek (`schedule/boardWeeks.ts`).
+    The Staff board totals the visible dates in the selected schedule.
+    It adds up shortfalls in each complete period on screen, even if the
+    first or last period is partial. It shows a target for the whole window
+    only when all its days belong to complete periods. Extra hours in
+    another week do not cancel a weekly shortfall. Review identifies which
+    shortfalls approved leave explains.
+    Earlier hours in the first workweek count toward the overtime threshold.
+    The display counts overtime earned on the dates shown. A proposed move
+    checks the full workweeks it affects, including later days off screen.
+    The **Open shifts** row appears whenever a shift is open.
+    Scroll within a day to reach the rest of its openings. A **+1d** beside a
+    shift means it starts the day after the column date.
     **Shifts filled** along the bottom gives the filled and needed shifts of
     each day, such as 5/6. Counts stay provisional until the rule check
     completes without truncation.
-  - **Handoff** shows every shift of 1, 2, 4 or 6 weeks on one 0700 to 0700
-    clock. Select a name to see one person's shifts, or a day heading to open
-    that day. **Fairness** is one table of hours against the minimum, weekends,
-    evenings, nights and preferred time of day for the weeks shown.
+  - **Handoff** shows every shift of 1, 2, 4 or 6 weeks on a shared time
+    axis. Select a name to see one person's shifts, or a day heading to open
+    that day. **Hour by hour** uses the schedule date. **On duty** uses the
+    calendar date. For example, Sunday at 0300⁺¹ and Monday at 0300 are the
+    same instant. The clock can include a shift from each of those dates.
+  - **Fairness** compares hours against the minimum, weekends, evenings,
+    nights and preferred time of day. It includes neighboring schedules
+    shown in the window and uses the same overtime calculation as Staff.
+    The hours bar prorates the target across the days counted.
+    A person counts as below minimum if
+    they fall short in any complete period, even with overtime in another.
+    The summary separates unchecked minimums and compares exact preference
+    shares before rounding for display. Fairness and Review use the same
+    percentage format. A dash can mean no shifts, no preference or a former
+    employee whose current preference is unavailable. Only approved full
+    days without a shift count as days off. Hover over a date to see the
+    approved hours, including the portion of overnight leave on that date.
   - **Top row:** Undo/Redo (`Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z`), **Recent
     edits**, **Call-off**, a status button (**N open** or **N to check**) that
     opens the schedule check with findings grouped by cause, **Accept**, a rule
@@ -134,16 +193,32 @@ change.
     the board by who can take it (`src/gap/`). Elsewhere a click opens the assign
     panel (`AssignmentSheet.tsx`), which also says why a shift is flagged. Both,
     and **Free staff**, take their order and reasons from
-    `lib/candidateRanking.ts`. Rest, days in a row and nights count the shifts
-    of neighboring schedules within seven days (`schedule/besideShifts.ts`).
-    Weekly hours count only the open schedule. **Stamp** (`B`) picks up one open
-    shift after another (`src/stamps/useStamps.ts`).
+    `lib/candidateRanking.ts`. Rest, days in a row and nights include the
+    neighboring week plus one day on either side. If a person works every
+    day in that span, `schedule/besideShifts.ts` follows the run farther
+    through the neighboring schedules. The board reuses those dates at the
+    same schedule revision. Copy, import and compare refresh affected
+    neighbors even when unsaved edits keep the current board open.
+    **Fatigue** includes neighboring shifts in the card highlights. Its
+    14-day recovery score ends on the last visible date of the open
+    schedule. The board reads any earlier shifts needed to cover that
+    period and the rest before its first shift when the lens is on.
+    Weekly hours count only the open schedule. **Stamp** (`B`) steps through
+    unlocked openings in schedule order, filtered by time of day. The tray
+    shows up to 50 shifts per page. Keys `1` through `9` pick the first nine
+    openings on that page. Filling a shift moves to the next opening in the
+    same filter, across pages if needed (`src/stamps/useStamps.ts`). Arrow
+    keys move through the openings and Tab leaves the list.
   - **Build a draft (`/?open=generate`):** A full page (`src/draft/`) that shows
     what goes into the draft, builds it, and lets shifts be locked before
     **Rebuild** plans the others again. It has the board's 1, 2, 4 and 6-week
     views, and Undo takes back one click at a time, however many shifts it
-    locked. For a saved draft, **Lock and rebuild…**
-    in the **⋯** menu opens the same page.
+    locked. Opening the assignment panel or schedule check keeps a new draft
+    once navigation succeeds. Canceling the prompt for an unsaved name leaves
+    the draft undecided. Renaming, discarding and replacing a draft use the
+    reviewed revision. If the original changes while its replacement is being
+    built, both remain in All schedules. For a saved draft, **Lock and rebuild…** in the **⋯**
+    menu opens the same page.
 - **All schedules (`/schedules`):** One row for each schedule on an axis of
   months, with the publish date, how late it is and the periods nobody has
   started. **Table view** has status filters and a search by name or date.
@@ -153,7 +228,13 @@ change.
   redirect into `/`.
 - **People:** **Staff** (`/employees`) is a list with one sheet per person,
   where each fact has its own **Change**, including **Never works** and **Set
-  schedule**. **Who can work what** shows everyone in one table. **Time off**
+  schedule**. **Can work** uses **D** for Day, **E** for Evening and **M**
+  for Midnight, as do the board’s shift transitions and the appearance
+  preview. Saved positions keep their own codes.
+  Staff, Find, Time off and both restriction grids distinguish shared
+  names across the full directory before filtering. A person keeps the
+  same number when the view hides someone with the same name.
+  **Who can work what** shows active staff in one table. **Time off**
   (`/availability-pto`) is a keyboard-accessible calendar for 1, 2, 4 or 6
   weeks with the requests that wait for an answer beside it, and a searchable
   list of time off and availability.
@@ -551,11 +632,10 @@ Eight settings are editable by the manager (each guarded by optimistic-locking
 revision checks):
 
 1. `workweek_start_weekday` (default `sunday`)
-2. `two_week_period_anchor_date` (default `null`; required before generating
-   schedules when any active employee has a two-week minimum or maximum.
-   Rules warns, without blocking the save, when it does not fall on the
-   workweek start day, since two-week limits and weekly overtime then do not
-   line up)
+2. `two_week_period_anchor_date` defaults to `null`. Generation requires it
+   when any active employee has a two-week minimum, maximum or set schedule.
+   If the date falls on a different weekday from the workweek start, two-week
+   limits and weekly overtime do not line up. Rules warns but allows the save.
 3. `max_consecutive_workdays` (default `5`, range `1–31`)
 4. `quick_turnaround_rule_enabled` (default `true`)
 5. `minimum_rest_minutes_between_shifts` (default `600` = 10 h, range `0–2880`)
@@ -622,6 +702,16 @@ and hour rules before generating.
   work as usual. Migration 10 starts every existing employee with day and
   evening shifts and weekdays on, except PRN employees, who start with weekdays
   off so they're scheduled exactly as before.
+- **Staff** and the schedule use **D** for Day, **E** for Evening and
+  **M** for Midnight. `lib/timeOfDay.ts` supplies the letters and their
+  tooltips. The **M** tooltip reads **Midnight**. A shift's separate night
+  flag determines whether it counts in night totals.
+- **Staff** compares hours or shift counts with each complete week or
+  two-week period in the current schedule. Excess in one period cannot
+  cancel a shortfall in another. Staff marks minimums it could not check,
+  including two-week minimums without an anchor date. The usual-week grid
+  groups assignments by shift category for restrictions. A day shift with
+  the night flag still counts toward nights and requires night capability.
 - Changing an existing employee's type preserves their current hour rules; use
   **Reset to defaults…** to preview and apply the new type's minimum and
   availability defaults (blocked if a retained maximum would conflict).
@@ -630,19 +720,27 @@ and hour rules before generating.
   selected weekend.
 - **Restrictions:** Employees can have shift-type (`day`/`evening`/`night`) and
   recurring weekday/time blocks (an end time earlier than start time runs into
-  the next day), plus shift-template and position exclusions. The weekly matrix
+  the next day), plus shift-template and position exclusions. The full-day
+  weekday setting is stored as `0000–2359` and ends at midnight, including
+  the last minute. Other end times remain exclusive. The weekly matrix
   compares active weekday blocks with the active shift templates of each type,
   using the scheduler's overlap rule, and shows each day as **Open**, **Partly
-  blocked** or **Blocked**. Only open slots count toward the capacity meter. The capacity
-  warning counts every day that has at least one slot that is not blocked.
+  blocked** or **Blocked**. Capacity excludes shift types and weekends that
+  the employee cannot work. The slot count includes only open slots. The
+  warning counts days with at least one open or partly blocked slot.
   Clearing a block that has a note makes it inactive instead of archiving it.
+  The position grids exclude staff without ORTHO & OR training from that
+  position. The shift grid checks the time category and night flag. Counts
+  also exclude explicit blocks for the position or shift. Dates, hours and
+  the other scheduling rules are checked when assigning an actual shift.
 - **Archiving:** Archiving sets a record inactive permanently (no unarchive) and
   keeps historical references intact. All mutations require the expected
   revision; normalized no-change saves keep metadata unchanged.
 - **Deleting an employee (`delete_employee`):** Permanently removes an employee
   (active, inactive, or archived) who is on no schedule, together with their
-  availability, PTO, and restrictions, after a preview (`confirmed: false`)
-  that counts them. Anyone on a schedule that was ever finalized is retained
+  availability, PTO, restrictions, set schedule and saved import names.
+  The preview (`confirmed: false`) counts these records. Anyone on a schedule
+  that was ever finalized is retained
   (`finalized_schedule_retained`; archive instead), matching schedule deletion.
   This includes employees still listed in the saved final or published
   roster after reassignment, and schedules predating migration 9.
@@ -743,11 +841,19 @@ The app calls a coverage template a **coverage plan** and a shift template a
   after dragging across days and in the list. **Hard block** remains a separate
   choice for availability.
   A link with `employee=<id>&start=<YYYY-MM-DD>` opens the calendar at that day
-  for that person, even if the page is already open; the page then removes
-  `start` from the address. The names in the Inbox's time off requests use it.
+  for that person, even if the page is already open. Adding `end=<YYYY-MM-DD>`
+  fills in the date range for **+ Add time off**. Inbox links use
+  `request=<id>` to distinguish requests starting on the same day. A request
+  takes precedence over the end date. The page removes `start`, `end` and
+  `request` from the address after reading them.
 - Requests beside the calendar, rows in the list and the Inbox all offer
   **Approve** and **Deny**, and **Undo** restores the request. An answered
   request keeps its **Undo** until you leave the page or switch to the list.
+  The calendar merges saved answers into the dates on screen. For requests
+  separated by long gaps, calendar and Inbox reads can specify ordered,
+  disjoint `date_ranges`. Each range includes both dates. An overnight entry
+  ending at midnight does not extend into that day. The paged list reads
+  one continuous range at a time.
 - On the calendar, arrows move between people and days. Shift with Left or Right
   selects dates for one person. Enter adds an entry for the selected days. F2
   focuses existing entries, Up and Down switch entries and Escape returns to
@@ -769,8 +875,11 @@ The app calls a coverage template a **coverage plan** and a shift template a
   offers no replacements, so it calls `get_pto_impact` with `countOnly`, which skips the replacement
   options.
 - **Approve the N with nothing to move** takes only requests with no shift to
-  move that overlap neither a coworker's approved time off nor each other. Each
-  card keeps its own **Undo**.
+  move that overlap neither approved leave nor each other. The calendar and
+  Inbox flag requests that overlap the same person's approved time off.
+  **Move here** excludes those intervals, including overnight spillover, and
+  rechecks the person's shifts and approved leave before moving a request.
+  Each approved or denied card keeps its own **Undo**.
 - PTO review lists shifts with no eligible replacement first. Each roster is
   evaluated separately. The count includes candidates who may need manager
   confirmation and excludes employees already working an overlapping shift.
@@ -1213,6 +1322,9 @@ changes a shift or a rule input.
 
 ### Finalization (`finalize_schedule`)
 
+- **Review and finalize** previews eight shifts. Longer lists expand to show
+  50 shifts per page. Candidate checks run for the visible openings. Acceptance
+  applies to the whole group, even when only one page is visible.
 - **Schedules before and after** compares the draft with selected, immediately adjacent
   final rosters. It shows rest, overlaps, weekly totals and consecutive runs
   crossing a boundary. Each operational day counts once per employee and type.

@@ -1,10 +1,15 @@
-import { shortMonths } from "../lib/calendar";
-import { dayTitle } from "../lib/handoffWeeks";
+import { groupBy } from "../lib/grouping";
+import {
+  dayTitle,
+  monthDay,
+  rangeWithYear,
+  shortMonths,
+  weekdayOffset,
+} from "../lib/calendar";
 import type { Weekday } from "../lib/ipc";
 import { localDateOrdinal, moveDate, parseLocalDate } from "../lib/localDate";
 import { PERIOD_WEEKS, type PeriodWeeks } from "../lib/periods";
-import type { Schedule } from "../lib/schedules";
-import { workweekRange } from "../lib/schedulingPolicy";
+import type { SavedShiftCount, Schedule } from "../lib/schedules";
 import { plural } from "../lib/text";
 
 /** Days are counted from 0001-01-01, so positions are plain subtraction. */
@@ -16,9 +21,7 @@ const dateOfDay = (day: number) => moveDate("0001-01-01", day);
 
 /** "Dec 20" */
 export function shortDate(date: string) {
-  const parsed = parseLocalDate(date);
-  if (!parsed.ok) return "Invalid date";
-  return `${shortMonths[parsed.value.month - 1]} ${parsed.value.day}`;
+  return monthDay(date, "Invalid date");
 }
 
 export interface Period {
@@ -26,16 +29,18 @@ export interface Period {
   readonly end: string;
 }
 
-/** "Dec 20 – Jan 2" */
-export const periodLabel = ({ start, end }: Period) =>
+const shortPeriod = ({ start, end }: Period) =>
   start === end ? shortDate(start) : `${shortDate(start)} – ${shortDate(end)}`;
+
+/** Omit the year only when both dates belong to the same one. */
+export const periodLabel = (period: Period) =>
+  period.start.slice(0, 4) === period.end.slice(0, 4)
+    ? shortPeriod(period)
+    : periodLabelWithYear(period);
 
 /** "Dec 20, 2026 – Jan 2, 2027", or one year when both dates share it. */
 export function periodLabelWithYear({ start, end }: Period) {
-  const [first, last] = [start.slice(0, 4), end.slice(0, 4)];
-  return start === end || first === last
-    ? `${periodLabel({ start, end })}, ${last}`
-    : `${shortDate(start)}, ${first} – ${shortDate(end)}, ${last}`;
+  return rangeWithYear(start, end, shortDate);
 }
 
 type WithDates = Pick<Schedule, "start_date" | "end_date">;
@@ -49,7 +54,7 @@ export const periodOf = (schedule: WithDates): Period => ({
 export function ownName(schedule: WithDates & Pick<Schedule, "name">) {
   const { name, start_date, end_date } = schedule;
   return name === `${start_date} to ${end_date}` ||
-    name === periodLabel(periodOf(schedule)) ||
+    name === shortPeriod(periodOf(schedule)) ||
     name === periodLabelWithYear(periodOf(schedule))
     ? null
     : name;
@@ -71,7 +76,18 @@ export const planLabel = (
 
 const WINDOW_MONTHS = 7;
 /** One month stays on screen when the axis moves. */
-export const WINDOW_STEP = WINDOW_MONTHS - 1;
+const WINDOW_STEP = WINDOW_MONTHS - 1;
+const FIRST_MONTH = "0001-01";
+const LAST_WINDOW = "9999-06";
+const LAST_DAY = dayNumber("9999-12-31");
+
+export function adjacentWindow(from: string, direction: -1 | 1) {
+  if (direction < 0 && from <= FIRST_MONTH) return null;
+  if (direction > 0 && from >= LAST_WINDOW) return null;
+  const next = moveMonth(from, direction * WINDOW_STEP);
+  if (next < FIRST_MONTH) return FIRST_MONTH;
+  return next.length > 7 || next > LAST_WINDOW ? LAST_WINDOW : next;
+}
 
 export interface Axis {
   /** First month, as YYYY-MM. */
@@ -112,7 +128,10 @@ export function axisFrom(from: string): Axis | null {
     start: dayNumber(`${key}-01`),
   }));
   const start = dayNumber(`${from}-01`);
-  const end = dayNumber(`${moveMonth(from, WINDOW_MONTHS)}-01`);
+  const end =
+    from === LAST_WINDOW
+      ? LAST_DAY + 1
+      : dayNumber(`${moveMonth(from, WINDOW_MONTHS)}-01`);
   if (Number.isNaN(start) || Number.isNaN(end)) return null;
   const last = keys[keys.length - 1]!;
   const years = [Number(from.slice(0, 4)), Number(last.slice(0, 4))];
@@ -160,7 +179,8 @@ export function usualMonth(
       s.start_date;
     if (from < first) first = from;
   }
-  return (first < earliest ? earliest : first).slice(0, 7);
+  const month = (first < earliest ? earliest : first).slice(0, 7);
+  return month > LAST_WINDOW ? LAST_WINDOW : month;
 }
 
 // ---------- Periods with no schedule yet ----------
@@ -201,13 +221,13 @@ export interface OpenPeriod extends Period {
   readonly gap: boolean;
 }
 
-/** Dates from today on that no active schedule covers, in pieces of `weeks`. */
+/** The first open period, plus any that reach the requested timeline. */
 export function openPeriods(
   schedules: readonly Schedule[],
   today: string,
   weeks: PeriodWeeks,
   weekStart: Weekday,
-  until: number,
+  axis?: Pick<Axis, "start" | "end">,
 ): OpenPeriod[] {
   const now = dayNumber(today);
   const covered: { start: number; end: number }[] = [];
@@ -224,8 +244,15 @@ export function openPeriods(
   function fill(from: number, to: number) {
     // Keep the weekday the earlier schedules ended on.
     let start = from < now ? from + Math.ceil((now - from) / 7) * 7 : from;
-    while (start <= to && start < until) {
-      const end = Math.min(start + weeks * 7 - 1, to);
+    const length = weeks * 7;
+    while (start <= to && start <= LAST_DAY) {
+      if (periods.length) {
+        if (!axis || start >= axis.end || to < axis.start) return;
+        // Jump directly to the first visible period, preserving the cadence.
+        if (start < axis.start)
+          start += Math.floor((axis.start - start) / length) * length;
+      }
+      const end = Math.min(start + length - 1, to, LAST_DAY);
       periods.push({
         start: dateOfDay(start),
         end: dateOfDay(end),
@@ -235,20 +262,18 @@ export function openPeriods(
     }
   }
   if (covered.length === 0) {
-    const week = workweekRange(today, weekStart);
-    if (week)
-      fill(
-        dayNumber(week.start === today ? week.start : week.endExclusive),
-        Infinity,
-      );
+    const day = parseLocalDate(today);
+    if (day.ok)
+      fill(now + ((7 - weekdayOffset(day.value, weekStart)) % 7), Infinity);
   }
   const first = covered[0]?.start ?? now;
   // Whole weeks that end where the first schedule starts.
   fill(first - Math.max(0, Math.floor((first - now) / 7)) * 7, first - 1);
-  covered.forEach((part, i) => {
+  for (const [i, part] of covered.entries()) {
+    if (periods.length && (!axis || part.end >= axis.end)) break;
     const next = covered[i + 1];
     fill(part.end + 1, next ? next.start - 1 : Infinity);
-  });
+  }
   return periods;
 }
 
@@ -272,6 +297,12 @@ export interface PublishWords {
   readonly sub: string;
 }
 
+/** Include the year whenever a date is in a different calendar year than today. */
+const dayInContext = (date: string, today: string) =>
+  date.slice(0, 4) !== today.slice(0, 4)
+    ? `${dayTitle(date)}, ${date.slice(0, 4)}`
+    : dayTitle(date);
+
 /** When something not yet published should reach staff, or how late it is. */
 export function publishWords(
   start: string,
@@ -283,7 +314,7 @@ export function publishWords(
     const away = dayNumber(start) - dayNumber(today);
     return {
       tone: "plain",
-      head: `${away < 0 ? "Started" : "Starts"} ${dayTitle(start)}`,
+      head: `${away < 0 ? "Started" : "Starts"} ${dayInContext(start, today)}`,
       sub:
         reminder.kind === "loading"
           ? "Loading the publish date…"
@@ -301,20 +332,17 @@ export function publishWords(
     return {
       tone: "late",
       head: `${plural(-left, "day")} late`,
-      sub: `Target was ${shortDate(target)}`,
+      sub: `Target was ${target.slice(0, 4) !== today.slice(0, 4) ? `${shortDate(target)}, ${target.slice(0, 4)}` : shortDate(target)}`,
     };
   return {
     tone: "plain",
-    head: left === 0 ? "Publish today" : `Publish by ${dayTitle(target)}`,
+    head:
+      left === 0
+        ? "Publish today"
+        : `Publish by ${dayInContext(target, today)}`,
     sub: left === 0 ? "Due today" : `${plural(left, "day")} to go`,
   };
 }
-
-/** A date without a year is the nearest one, so older dates show theirs. */
-const pastDay = (date: string, today: string) =>
-  dayNumber(today) - dayNumber(date) > 180
-    ? `${dayTitle(date)}, ${date.slice(0, 4)}`
-    : dayTitle(date);
 
 export function scheduleWords(
   schedule: Schedule,
@@ -326,7 +354,7 @@ export function scheduleWords(
     const notice = dayNumber(start_date) - dayNumber(published_on);
     return {
       tone: "plain",
-      head: `Published ${pastDay(published_on, today)}`,
+      head: `Published ${dayInContext(published_on, today)}`,
       sub:
         notice === 0
           ? "On the start day"
@@ -339,7 +367,7 @@ export function scheduleWords(
   if (end_date < today)
     return {
       tone: "plain",
-      head: `Ended ${pastDay(end_date, today)}`,
+      head: `Ended ${dayInContext(end_date, today)}`,
       sub:
         schedule.status === "draft"
           ? "Still a draft"
@@ -348,11 +376,7 @@ export function scheduleWords(
   return publishWords(start_date, reminder, today);
 }
 
-export interface ShiftCount {
-  readonly open: number;
-  /** Null when only the open count is known. */
-  readonly total: number | null;
-}
+export type ShiftCount = Pick<SavedShiftCount, "open" | "total">;
 
 /** "Draft, 5 open", "Final, not published". */
 export function stateWords(schedule: Schedule, count: ShiftCount | undefined) {
@@ -369,41 +393,110 @@ export function stateWords(schedule: Schedule, count: ShiftCount | undefined) {
   return parts.join(", ");
 }
 
-type Dated = Pick<Schedule, "id" | "start_date" | "end_date">;
-const samePeriod = (a: Dated, b: Dated) =>
-  a.start_date === b.start_date && a.end_date === b.end_date;
+function byPeriod(schedules: readonly Schedule[]) {
+  return groupBy(
+    schedules,
+    (plan) => plan.start_date + "/" + plan.end_date,
+  ).values();
+}
 
-/** Other active drafts for exactly these dates. */
-export const sameDateDrafts = (
-  schedule: Schedule,
-  schedules: readonly Schedule[],
-) =>
-  schedules.filter(
-    (other) =>
-      other.id !== schedule.id &&
-      !other.archived_at &&
-      other.status === "draft" &&
-      samePeriod(other, schedule),
+/** Index comparable drafts by id. Members share their date group's array,
+ * in the same order as the picker. A lone draft has no entry. */
+export function draftGroups(schedules: readonly Schedule[]) {
+  const drafts = schedules.filter(
+    (plan) => !plan.archived_at && plan.status === "draft",
   );
+  const groups = new Map<string, readonly Schedule[]>();
+  for (const group of byPeriod(drafts))
+    if (group.length > 1) for (const plan of group) groups.set(plan.id, group);
+  return groups;
+}
 
-/** "Overlaps Jan 3 – Jan 30"; null when the dates belong to one schedule. */
-export function overlapWords(schedule: Dated, schedules: readonly Schedule[]) {
-  const others = schedules.filter(
-    (other) =>
-      other.id !== schedule.id &&
-      !other.archived_at &&
-      other.start_date <= schedule.end_date &&
-      other.end_date >= schedule.start_date,
-  );
-  const same = others.filter((other) => samePeriod(other, schedule)).length;
-  const rest = others.filter((other) => !samePeriod(other, schedule));
+function overlapLabel(same: number, count: number, other?: WithDates) {
   const parts: string[] = [];
   if (same > 0) parts.push(`Same dates as ${plural(same, "other")}`);
-  if (rest.length === 1)
-    parts.push(`Overlaps ${periodLabel(periodOf(rest[0]!))}`);
-  else if (rest.length > 1)
-    parts.push(`Overlaps ${plural(rest.length, "schedule")}`);
+  if (count === 1 && other)
+    parts.push(`Overlaps ${periodLabel(periodOf(other))}`);
+  else if (count > 1) parts.push(`Overlaps ${plural(count, "schedule")}`);
   return parts.join(". ") || null;
+}
+
+/** Describe the proposed dates. Look for overlaps and the closest previous
+ * schedule in the same pass, without sorting every time the draft changes. */
+export function startReason(
+  { start, end }: Period,
+  others: readonly Schedule[],
+  today: string,
+): string {
+  let same = 0,
+    count = 0;
+  let other: Schedule | undefined;
+  let previous: Schedule | undefined;
+  let later = false;
+  for (const schedule of others) {
+    if (schedule.archived_at) continue;
+    if (schedule.start_date > end) later = true;
+    else if (schedule.end_date < start) {
+      if (!previous || schedule.end_date > previous.end_date)
+        previous = schedule;
+    } else if (schedule.start_date === start && schedule.end_date === end)
+      same++;
+    else {
+      count++;
+      other = schedule;
+    }
+  }
+  const overlap = overlapLabel(same, count, other);
+  if (overlap) return overlap;
+  if (end < today) return "These dates have passed";
+  if (start < today) return "Starts before today";
+  if (!previous) return later ? "" : "Your first schedule";
+  const gap = dayNumber(start) - dayNumber(previous.end_date) - 1;
+  if (!gap && !later) return "Starts the day after your last schedule";
+  const label = periodLabelWithYear(periodOf(previous));
+  return gap
+    ? `Leaves ${plural(gap, "day")} open after ${label}`
+    : `Starts the day after ${label}`;
+}
+
+/** Timeline rows compare against every active schedule, even off screen.
+ * Count starts through each end, then subtract ends before each start.
+ * Group exact copies so a large set of alternatives costs one lookup. */
+export function timelineOverlaps(active: readonly Schedule[]) {
+  const starts = [...byPeriod(active)].sort((a, b) =>
+    a[0]!.start_date.localeCompare(b[0]!.start_date),
+  );
+  const ends = [...starts].sort((a, b) =>
+    a[0]!.end_date.localeCompare(b[0]!.end_date),
+  );
+  const through = new Map<string, number>();
+  let started = 0,
+    i = 0;
+  for (const group of ends) {
+    const last = group[0]!.end_date;
+    while (i < starts.length && starts[i]![0]!.start_date <= last)
+      started += starts[i++]!.length;
+    through.set(last, started);
+  }
+  const labels = new Map<string, string>();
+  let ended = 0,
+    j = 0;
+  let latest: Schedule | undefined;
+  for (const [index, group] of starts.entries()) {
+    const plan = group[0]!;
+    while (j < ends.length && ends[j]![0]!.end_date < plan.start_date)
+      ended += ends[j++]!.length;
+    const count = through.get(plan.end_date)! - ended - group.length;
+    // A sole overlap either started earlier and still runs, or starts next.
+    const other =
+      latest && latest.end_date >= plan.start_date
+        ? latest
+        : starts[index + 1]?.[0];
+    const label = overlapLabel(group.length - 1, count, other);
+    if (label) for (const s of group) labels.set(s.id, label);
+    if (!latest || latest.end_date < plan.end_date) latest = plan;
+  }
+  return labels;
 }
 
 // ---------- Holidays ----------
@@ -412,14 +505,16 @@ export function overlapWords(schedule: Dated, schedules: readonly Schedule[]) {
 export interface HolidayMark {
   readonly day: number;
   readonly label: string;
+  readonly count?: number;
 }
 
 /** Stars this close together would print on top of each other. */
-const STAR_DAYS = 4;
+const STAR_DAYS = 7;
 
-export function holidayMarks(holidays: readonly HolidayMark[]): HolidayMark[] {
+/** The timeline passes each subset in chronological order. */
+export function holidayMarks(holidays: Iterable<HolidayMark>): HolidayMark[] {
   const groups: HolidayMark[][] = [];
-  for (const holiday of [...holidays].sort((a, b) => a.day - b.day)) {
+  for (const holiday of holidays) {
     const group = groups[groups.length - 1];
     if (group && holiday.day - group[0]!.day <= STAR_DAYS) group.push(holiday);
     else groups.push([holiday]);
@@ -427,5 +522,6 @@ export function holidayMarks(holidays: readonly HolidayMark[]): HolidayMark[] {
   return groups.map((group) => ({
     day: (group[0]!.day + group[group.length - 1]!.day) / 2,
     label: group.map((holiday) => holiday.label).join(", "),
+    count: group.length,
   }));
 }

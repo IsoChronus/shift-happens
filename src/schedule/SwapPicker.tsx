@@ -1,43 +1,59 @@
-import { useDeferredValue, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { localNow } from "../callOff/absence";
+import { useCommandQuery } from "../hooks/useCommandQuery";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import {
   type AssignmentIndex,
+  assignmentsInRange,
   boardShiftClock,
   employeeLabel,
+  positionCode,
   positionLabel,
+  positionTitle,
+  positionDescriptionWithSlot,
+  positionTitleWithSlot,
   positionWithSlot,
   shiftClock,
-  shiftsForRest,
 } from "../lib/board";
+import { firstEscape } from "../lib/dialogFocus";
 import { formatHours } from "../lib/duration";
+import { editorFindingLabel } from "../lib/editorText";
 import { dayTitle } from "../lib/handoffWeeks";
 import {
-  computeCandidateRestContext,
-  daysInARowWith,
+  getSwapTargetBlockers,
+  type Candidates,
+  type SwapWarning,
+} from "../lib/scheduleEditor";
+import { windowDate } from "../lib/localDate";
+import {
+  createRestLookup,
+  totalPaidMinutes,
   prepareRestCalculation,
   workweekRange,
   type SchedulingPolicy,
 } from "../lib/schedulingPolicy";
-import type { Assignment } from "../lib/schedules";
+import { needsScheduleReload, type Assignment } from "../lib/schedules";
 import { shortNames } from "../lib/shortNames";
-import { plural } from "../lib/text";
+import { foldSearchText, plural } from "../lib/text";
+import { LoadError } from "../RecordControls";
 
 const SWAP_PAGE_SIZE = 24;
 const BLOCKED_PAGE_SIZE = 16;
 
-/** The warnings a row already shows: an overlap in its heading, days in a row
- * beside the name. The editor has no warning for a short rest. */
-function shownCodes(preview: SwapEntry["preview"]): readonly string[] {
-  if (!preview) return [];
-  return [
-    ...(preview.tier === 3
-      ? ["employee_assignment_overlap", "multiple_shifts_same_day"]
-      : []),
-    ...(preview.rowDays || preview.otherDays
-      ? ["max_consecutive_workdays"]
-      : []),
-  ];
+/** Only acknowledge warnings actually described beside a name. An overlap
+ * across midnight need not mean two shifts on one operational date. */
+function shownWarnings(preview: SwapEntry["preview"]): SwapWarning[] {
+  const shown: SwapWarning[] = [];
+  for (const leg of [preview.own, preview.theirs]) {
+    if (!leg) continue;
+    const { employee_id } = leg;
+    if (leg.tier === 3)
+      shown.push({ employee_id, code: "employee_assignment_overlap" });
+    if (leg.sameDay)
+      shown.push({ employee_id, code: "multiple_shifts_same_day" });
+    if (leg.days) shown.push({ employee_id, code: "max_consecutive_workdays" });
+  }
+  return shown;
 }
 
 function createSwapSearch() {
@@ -45,7 +61,7 @@ function createSwapSearch() {
   return (shift: Assignment) => {
     let text = cache.get(shift);
     if (text === undefined) {
-      text = [
+      const fields = [
         shift.open_shift ? "Open shift" : employeeLabel(shift),
         positionWithSlot(shift),
         shift.schedule_date,
@@ -54,116 +70,134 @@ function createSwapSearch() {
         boardShiftClock(shift),
         shift.shift_name_snapshot,
         shift.position_name_snapshot,
-      ]
-        .join(" ")
-        .normalize("NFC")
-        .toLowerCase();
+      ];
+      if (shift.roster_position_label) fields.push(positionCode(shift));
+      text = foldSearchText(fields.join(" "));
       cache.set(shift, text);
     }
     return text;
   };
 }
 
-/** The days in a row that taking `gets` for `gives` leads to, if too many. */
-function tooManyDays(
-  gets: Assignment,
+function tradeRest(
   gives: Assignment,
-  kept: readonly Assignment[],
-  policy: SchedulingPolicy,
-): number | null {
-  const date = gets.schedule_date;
-  // The same days as before.
-  if (
-    gives.schedule_date === date ||
-    kept.some((s) => s.schedule_date === date)
-  )
-    return null;
-  const days = daysInARowWith(date, kept);
-  return days > policy.maxConsecutiveWorkdays ? days : null;
+  lookup: ReturnType<typeof createRestLookup>,
+  gets: ReturnType<typeof prepareRestCalculation>,
+) {
+  const ctx = lookup(gives.assigned_employee_id!, gets, gives);
+  const {
+    restBeforeMinutes: before,
+    restAfterMinutes: after,
+    sameDay,
+    run,
+  } = ctx;
+  const days = run > gets.policy.maxConsecutiveWorkdays ? run : null;
+  return {
+    employee_id: gives.assigned_employee_id!,
+    days,
+    sameDay: !!sameDay,
+    minutes:
+      before === null
+        ? after
+        : after === null
+          ? before
+          : Math.min(before, after),
+    tier: ctx.overlap ? 3 : ctx.short || days ? 2 : 1,
+  };
 }
 
-// `rowRest` is prepared for the shift being traded, and `rowKept` is what the
-// person giving it up keeps. Both are the same whichever shift it goes for.
-function swapRestPreview(
-  rowRest: ReturnType<typeof prepareRestCalculation>,
-  rowKept: readonly Assignment[],
-  other: Assignment,
+function createSwapPreview(
+  row: Assignment,
+  policy: SchedulingPolicy,
   roster: AssignmentIndex,
 ) {
-  const { targetShift: row, policy } = rowRest;
-  let overlap = false;
-  let short = false;
-  let rowRestMin: number | null = null;
-  let otherRestMin: number | null = null;
-  let rowDays: number | null = null;
-  let otherDays: number | null = null;
-  if (other.assigned_employee_id) {
-    const otherKept = shiftsForRest(roster, other.assigned_employee_id).filter(
-      (item) => item.id !== other.id,
-    );
-    const ctx = computeCandidateRestContext(
-      other.assigned_employee_id,
-      otherKept,
-      rowRest,
-    );
-    otherDays = tooManyDays(row, other, otherKept, policy);
-    const mins = [ctx.restBeforeMinutes, ctx.restAfterMinutes].filter(
-      (v): v is number => v !== null,
-    );
-    if (mins.length) otherRestMin = Math.min(...mins);
-    if (ctx.overlap) overlap = true;
-    else if (ctx.short) short = true;
-  }
-  if (row.assigned_employee_id)
-    rowDays = tooManyDays(other, row, rowKept, policy);
-  if (!overlap && row.assigned_employee_id) {
-    const ctx = computeCandidateRestContext(
-      row.assigned_employee_id,
-      rowKept,
-      prepareRestCalculation(other, policy),
-    );
-    const mins = [ctx.restBeforeMinutes, ctx.restAfterMinutes].filter(
-      (v): v is number => v !== null,
-    );
-    if (mins.length) rowRestMin = Math.min(...mins);
-    if (ctx.overlap) overlap = true;
-    else if (ctx.short) short = true;
-  }
-  const deltaMin =
-    other.shift_paid_minutes_snapshot - row.shift_paid_minutes_snapshot;
-  const samePos = other.shift_position_id === row.shift_position_id;
-  return {
-    tier: overlap
-      ? (3 as const)
-      : short || rowDays || otherDays
-        ? (2 as const)
-        : (1 as const),
-    rowDays,
-    otherDays,
-    rowRestMin,
-    otherRestMin,
-    deltaMin,
-    samePos,
+  const rowRest = prepareRestCalculation(row, policy);
+  const trades = createRestLookup(roster, policy);
+  // Several positions and coverage slots can have the same hours. For the
+  // person giving up this row, each such trade has identical rest and days.
+  const byTime = new Map<string, ReturnType<typeof tradeRest>>();
+  return (other: Assignment) => {
+    const theirs = other.assigned_employee_id
+      ? tradeRest(other, trades, rowRest)
+      : null;
+    let own = null;
+    if (row.assigned_employee_id) {
+      const key = [
+        other.schedule_date,
+        other.actual_start_datetime,
+        other.actual_end_datetime,
+        other.shift_recovery_snapshot,
+      ].join("|");
+      own =
+        byTime.get(key) ??
+        tradeRest(row, trades, prepareRestCalculation(other, policy));
+      byTime.set(key, own);
+    }
+    return {
+      tier: Math.max(own?.tier ?? 1, theirs?.tier ?? 1),
+      own,
+      theirs,
+      samePos: other.shift_position_id === row.shift_position_id,
+    };
   };
+}
+
+/** Only the visible trades need a paid-hours preview. Giving away one half
+ * of a double can restore shared minutes to the shift the person keeps. */
+function tradeMinutes(
+  roster: AssignmentIndex,
+  gives: Assignment,
+  gets: Assignment,
+) {
+  const id = gives.assigned_employee_id!;
+  const shifts = roster.byPerson.get(id) ?? [];
+  const overlaps = (a: Assignment, b: Assignment) =>
+    a.actual_start_datetime < b.actual_end_datetime &&
+    b.actual_start_datetime < a.actual_end_datetime;
+  // Only a later overlapping shift can lose or regain minutes. Any earlier
+  // shift covering those same minutes also intersects the trade.
+  // A shift falls on its schedule date, the following day, or both.
+  const around = (shift: Assignment) =>
+    assignmentsInRange(
+      shifts,
+      windowDate(shift.schedule_date, -1),
+      windowDate(shift.schedule_date, 1),
+    );
+  const near = [...new Set([...around(gives), ...around(gets)])].filter(
+    (s) => s.id !== gives.id && (overlaps(s, gives) || overlaps(s, gets)),
+  );
+  if (!near.length)
+    return gets.shift_paid_minutes_snapshot - gives.shift_paid_minutes_snapshot;
+
+  const incoming = { ...gets, assigned_employee_id: id, open_shift: false };
+  return (
+    totalPaidMinutes([...near, incoming]) - totalPaidMinutes([...near, gives])
+  );
 }
 
 /** "Jo: 2 h more, 15.5 h rest, 6 days in a row" */
 function tradeText(
   name: string,
   delta: number,
-  rest: number | null,
-  days: number | null,
+  { minutes: rest, days, sameDay }: ReturnType<typeof tradeRest>,
 ) {
   const hours = delta
     ? `${formatHours(Math.abs(delta))} ${delta > 0 ? "more" : "less"}`
     : "same hours";
-  const gap = rest !== null && rest > 0 ? formatHours(rest) : "no";
-  return `${name}: ${hours}${rest === null ? "" : `, ${gap} rest`}${days ? `, ${days} days in a row` : ""}`;
+  const gap =
+    rest === null
+      ? ""
+      : rest < 0
+        ? ", overlaps another shift"
+        : rest === 0
+          ? ", no rest"
+          : `, ${formatHours(rest)} rest`;
+  return `${name}: ${hours}${gap}${sameDay ? ", another shift that day" : ""}${days ? `, ${days} days in a row` : ""}`;
 }
 
 type SwapEntry = {
   other: Assignment;
-  preview: ReturnType<typeof swapRestPreview> | null;
+  preview: ReturnType<ReturnType<typeof createSwapPreview>>;
   /** Its shift is over, and the one being traded is not. */
   isOver: boolean;
 };
@@ -175,8 +209,8 @@ const overLast = (a: SwapEntry, b: SwapEntry) =>
 function byFit(a: SwapEntry, b: SwapEntry) {
   return (
     overLast(a, b) ||
-    Number(b.preview?.samePos ?? false) - Number(a.preview?.samePos ?? false) ||
-    (a.preview?.deltaMin ?? 0) - (b.preview?.deltaMin ?? 0) ||
+    Number(b.preview.samePos) - Number(a.preview.samePos) ||
+    a.other.shift_paid_minutes_snapshot - b.other.shift_paid_minutes_snapshot ||
     a.other.schedule_date.localeCompare(b.other.schedule_date)
   );
 }
@@ -192,18 +226,24 @@ function groupCount(shown: number, total: number) {
  * shifts that are over come last. The panel around it names the shift. */
 export function SwapPicker({
   row,
+  staffingRevision,
   roster,
   policy,
+  candidates,
   disabled,
+  onReload,
   onSwap,
   onPreviewSwap,
 }: {
   row: Assignment;
+  staffingRevision: number;
   roster: AssignmentIndex;
-  policy?: SchedulingPolicy | undefined;
+  policy: SchedulingPolicy;
+  candidates: Candidates | null;
   disabled: boolean;
+  onReload: () => void;
   /** With the codes of the warnings that were on screen. */
-  onSwap: (target: Assignment, shown: readonly string[]) => void;
+  onSwap: (target: Assignment, shown: readonly SwapWarning[]) => void;
   /** Highlights the candidate swap target live on the board before confirming. */
   onPreviewSwap?: ((target: Assignment | null) => void) | undefined;
 }) {
@@ -217,11 +257,31 @@ export function SwapPicker({
   const [now] = useState(() => localNow());
   const picker = useRef<HTMLDivElement>(null);
   const focusAfterRender = useFocusAfterRender();
+  // The candidate list covers the incoming employee. Only a staffed shift
+  // has a holder who also needs to be eligible for the return shift.
+  // Like direct candidates, retain the check across local note saves.
+  // Each new request still uses the current revision from candidates.
+  const {
+    currentData: unavailable,
+    loading,
+    error,
+    errorCode,
+    reload,
+  } = useCommandQuery(
+    candidates && row.assigned_employee_id
+      ? JSON.stringify([candidates.schedule_id, staffingRevision, row.id])
+      : null,
+    () => getSwapTargetBlockers(candidates!),
+  );
+  const outdated = needsScheduleReload(errorCode);
+  const swapCandidates = row.locked || loading || outdated ? null : candidates;
+  // A row can disappear during a refresh without firing mouseleave or blur.
+  useEffect(() => {
+    if (!swapCandidates) return;
+    return () => onPreviewSwap?.(null);
+  }, [swapCandidates, onPreviewSwap]);
   const rowWeek = useMemo(
-    () =>
-      policy
-        ? workweekRange(row.schedule_date, policy.workweekStart)
-        : undefined,
+    () => workweekRange(row.schedule_date, policy.workweekStart),
     [policy, row.schedule_date],
   );
 
@@ -236,12 +296,12 @@ export function SwapPicker({
     const rec: SwapEntry[] = [];
     const caut: SwapEntry[] = [];
     const blk: SwapEntry[] = [];
-    if (row.locked) return { rec, caut, blk };
-    const rowRest = policy ? prepareRestCalculation(row, policy) : null;
-    const rowKept = shiftsForRest(
-      roster,
-      row.assigned_employee_id ?? "",
-    ).filter((item) => item.id !== row.id);
+    const restricted: { other: Assignment; reason: string }[] = [];
+    if (!swapCandidates) return { rec, caut, blk, restricted };
+    const incoming = new Map(
+      swapCandidates.candidates.map((c) => [c.employee_id, c]),
+    );
+    const previewFor = createSwapPreview(row, policy, roster);
     const isComing = row.actual_end_datetime > now;
     for (const other of swapTargets) {
       if (other.id === row.id || other.locked) continue;
@@ -250,26 +310,53 @@ export function SwapPicker({
         other.open_shift === row.open_shift
       )
         continue;
-      const preview = rowRest
-        ? swapRestPreview(rowRest, rowKept, other, roster)
-        : null;
+      const id = other.assigned_employee_id;
+      const person = id && incoming.get(id);
+      const blocker =
+        id &&
+        (!person
+          ? "employee_ineligible"
+          : person.status === "blocked"
+            ? person.blockers[0]?.code
+            : null);
+      const reason = blocker || unavailable?.[other.id];
+      if (reason) {
+        const holder = blocker ? other : row;
+        const name =
+          short.get(holder.assigned_employee_id!) ?? employeeLabel(holder);
+        restricted.push({
+          other,
+          reason: `${name} — ${editorFindingLabel(reason)}`,
+        });
+        continue;
+      }
+      const preview = previewFor(other);
       const isOver = isComing && other.actual_end_datetime <= now;
       const entry = { other, preview, isOver };
-      if (preview?.tier === 3) blk.push(entry);
-      else if (preview?.tier === 2) caut.push(entry);
+      if (preview.tier === 3) blk.push(entry);
+      else if (preview.tier === 2) caut.push(entry);
       else rec.push(entry);
     }
     rec.sort(byFit);
     caut.sort(byFit);
     blk.sort(overLast);
-    return { rec, caut, blk };
-  }, [swapTargets, roster, row, policy, now]);
+    return { rec, caut, blk, restricted };
+  }, [
+    swapTargets,
+    roster,
+    row,
+    policy,
+    now,
+    swapCandidates,
+    unavailable,
+    short,
+  ]);
 
   const query = useDeferredValue(swapSearch);
   const matches = useMemo(() => {
-    const q = query.trim().normalize("NFC").toLowerCase();
+    const q = foldSearchText(query.trim());
     const staffIds = q ? findRosterIds(query) : null;
-    const keep = ({ other }: SwapEntry) => {
+    const keep = ({ other }: { other: Assignment }) => {
       if (samePositionOnly && other.shift_position_id !== row.shift_position_id)
         return false;
       if (
@@ -283,10 +370,19 @@ export function SwapPicker({
       const id = other.assigned_employee_id;
       return Boolean(id && staffIds?.has(id)) || swapText(other).includes(q);
     };
+    const reasons = new Map<string, number>();
+    let excluded = 0;
+    for (const entry of rated.restricted) {
+      if (!keep(entry)) continue;
+      excluded++;
+      reasons.set(entry.reason, (reasons.get(entry.reason) ?? 0) + 1);
+    }
     return {
       rec: rated.rec.filter(keep),
       caut: rated.caut.filter(keep),
       blk: rated.blk.filter(keep),
+      reasons,
+      excluded,
     };
   }, [
     rated,
@@ -306,6 +402,16 @@ export function SwapPicker({
       </p>
     );
   }
+  if (outdated)
+    return (
+      <LoadError
+        message={error}
+        disabled={disabled}
+        retryLabel="Reload schedule"
+        onRetry={onReload}
+      />
+    );
+  if (!swapCandidates) return <p className="as-lead">Checking who can swap…</p>;
 
   const recommended = matches.rec.slice(0, swapLimit);
   const caution = matches.caut.slice(
@@ -315,16 +421,16 @@ export function SwapPicker({
   const blocked = matches.blk;
   const totalVisible = matches.rec.length + matches.caut.length;
 
-  /** The button goes with the last page, so the first shift that page adds
-   * takes the focus. */
-  function focusAdded(added: SwapEntry | undefined) {
+  /** Keyboard users continue on the first new row. Focus its description
+   * so a held Enter key cannot immediately save a swap. */
+  function focusAdded(added: SwapEntry | undefined, pointer: boolean) {
     if (added)
       focusAfterRender(
         () =>
           picker.current?.querySelector<HTMLElement>(
             `[data-shift="${CSS.escape(added.other.id)}"]`,
           ),
-        true,
+        pointer,
       );
   }
 
@@ -332,29 +438,28 @@ export function SwapPicker({
     short.get(shift.assigned_employee_id ?? "") ?? employeeLabel(shift);
   const renderRow = ({ other, preview }: SwapEntry) => {
     const who = other.open_shift ? "Open shift" : employeeLabel(other);
-    const what = `${positionWithSlot(other)}, ${dayTitle(other.schedule_date)}, ${shiftClock(other)}`;
-    const trade = preview
-      ? [
-          !other.open_shift &&
-            tradeText(
-              shortName(other),
-              -preview.deltaMin,
-              preview.otherRestMin,
-              preview.otherDays,
-            ),
-          !row.open_shift &&
-            tradeText(
-              shortName(row),
-              preview.deltaMin,
-              preview.rowRestMin,
-              preview.rowDays,
-            ),
-        ].filter(Boolean)
-      : [];
+    const position = positionTitleWithSlot(other);
+    const when = `${dayTitle(other.schedule_date)}, ${boardShiftClock(other)}`;
+    const trade = [
+      preview.theirs &&
+        tradeText(
+          shortName(other),
+          tradeMinutes(roster, other, row),
+          preview.theirs,
+        ),
+      preview.own &&
+        tradeText(
+          shortName(row),
+          tradeMinutes(roster, row, other),
+          preview.own,
+        ),
+    ].filter(Boolean);
     return (
       <li
         key={other.id}
         className="as-row as-swap-row"
+        data-shift={other.id}
+        tabIndex={-1}
         onMouseEnter={() => onPreviewSwap?.(other)}
         onMouseLeave={() => onPreviewSwap?.(null)}
         onFocus={() => onPreviewSwap?.(other)}
@@ -362,20 +467,23 @@ export function SwapPicker({
       >
         <div>
           <b>{who}</b>
-          <span>{what}</span>
-          {trade.length > 0 && <small>{trade.join(". ")}</small>}
+          <span title={position}>
+            {positionWithSlot(other)}, {when}
+          </span>
+          {trade.map((line, i) => (
+            <small key={i}>{line}</small>
+          ))}
         </div>
         <button
           type="button"
           className="btn btn-sm"
-          data-shift={other.id}
-          aria-label={`Swap with ${who}, ${what}`}
+          aria-label={`Swap with ${who}, ${positionDescriptionWithSlot(other)}, ${when}`}
           aria-disabled={disabled || undefined}
           onClick={(event) => {
             // The second click of a double click would answer the next question.
             if (!disabled && event.detail <= 1) {
               onPreviewSwap?.(null);
-              onSwap(other, shownCodes(preview));
+              onSwap(other, shownWarnings(preview));
             }
           }}
         >
@@ -387,6 +495,15 @@ export function SwapPicker({
 
   return (
     <div ref={picker} className="swap-picker">
+      {error && (
+        <>
+          <LoadError message={error} disabled={disabled} onRetry={reload} />
+          <p className="field-help">
+            The return shift could not be checked here. Choosing Swap checks
+            both shifts before saving.
+          </p>
+        </>
+      )}
       <div className="as-search">
         <input
           type="search"
@@ -400,7 +517,7 @@ export function SwapPicker({
           }}
           onKeyDown={(e) => {
             // Escape clears the search first, and closes the panel after that.
-            if (e.key !== "Escape" || !swapSearch) return;
+            if (!firstEscape(e.nativeEvent) || !swapSearch) return;
             e.preventDefault();
             setSwapSearch("");
             setSwapLimit(SWAP_PAGE_SIZE);
@@ -413,6 +530,7 @@ export function SwapPicker({
           type="button"
           className={`btn btn-sm${samePositionOnly ? " btn-primary" : ""}`}
           aria-pressed={samePositionOnly}
+          title={positionTitle(row)}
           onClick={() => setSamePositionOnly((v) => !v)}
         >
           Only {positionLabel(row)}
@@ -432,9 +550,12 @@ export function SwapPicker({
       {recommended.length > 0 && (
         <>
           <h4>
-            Rest and days in a row are fine (
+            Rest and consecutive days OK (
             {groupCount(recommended.length, matches.rec.length)})
           </h4>
+          <p className="field-help">
+            Overtime, hour caps, and weekend limits are checked on save.
+          </p>
           <ol className="as-list">{recommended.map(renderRow)}</ol>
         </>
       )}
@@ -451,10 +572,11 @@ export function SwapPicker({
         <button
           type="button"
           className="btn btn-sm as-more"
-          onClick={() => {
+          onClick={(event) => {
             setSwapLimit((limit) => limit + SWAP_PAGE_SIZE);
             focusAdded(
               matches.rec[recommended.length] ?? matches.caut[caution.length],
+              event.detail > 0,
             );
           }}
         >
@@ -480,9 +602,9 @@ export function SwapPicker({
                 <button
                   type="button"
                   className="btn btn-sm as-more"
-                  onClick={() => {
+                  onClick={(event) => {
                     setBlockedLimit((limit) => limit + BLOCKED_PAGE_SIZE);
-                    focusAdded(blocked[blockedLimit]);
+                    focusAdded(blocked[blockedLimit], event.detail > 0);
                   }}
                 >
                   Show more ({blockedLimit} of {blocked.length} shown)
@@ -492,7 +614,25 @@ export function SwapPicker({
           )}
         </details>
       )}
-      {recommended.length + caution.length + blocked.length === 0 && (
+      {matches.excluded > 0 && (
+        <details className="as-fold" open={!totalVisible && !blocked.length}>
+          <summary>
+            {plural(
+              matches.excluded,
+              "shift can’t be swapped",
+              "shifts can’t be swapped",
+            )}
+          </summary>
+          <ul>
+            {[...matches.reasons].map(([reason, count]) => (
+              <li key={reason}>
+                {reason} ({count})
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {!matches.excluded && !totalVisible && !blocked.length && (
         <p className="as-no">No unlocked shift matches.</p>
       )}
     </div>

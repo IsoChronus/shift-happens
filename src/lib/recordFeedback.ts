@@ -1,6 +1,8 @@
 import { describeError, describeWarnings } from "./errors";
 import { unreachableResult, type CommandResult } from "./ipc";
 
+export const CHANGES_DISCARDED = "Changes discarded.";
+
 export const errorText = (error: unknown) =>
   error instanceof Error && error.message
     ? error.message

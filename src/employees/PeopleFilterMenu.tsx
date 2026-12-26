@@ -2,18 +2,19 @@ import type { EmploymentType, HolidayGroup } from "../lib/employees";
 import type { RecordFilter } from "../lib/records";
 import { Popover } from "../Popover";
 import {
-  isFiltered,
+  activeFilterCount,
+  everyone,
   type PeopleCounts,
   type PeopleFilters,
 } from "./peopleFilters";
 import { typeChoices } from "./sentences";
 
 const statusChoices: readonly (readonly [RecordFilter, string])[] = [
-  ["current", "Active and inactive"],
-  ["active", "Active only"],
-  ["inactive", "Inactive only"],
+  ["current", "Current (active and inactive)"],
+  ["active", "Active"],
+  ["inactive", "Inactive"],
   ["archived", "Archived"],
-  ["all", "Everyone, archived too"],
+  ["all", "All (including archived)"],
 ];
 
 export function PeopleFilterMenu({
@@ -55,10 +56,11 @@ export function PeopleFilterMenu({
       </span>
     </label>
   );
-  const on = isFiltered(filters);
+  const count = activeFilterCount(filters, activeOnly);
+  const on = count > 0;
   return (
     <Popover
-      label={on ? "Filter, on" : "Filter"}
+      label={on ? `Filter (${count})` : "Filter"}
       className={`btn${on ? " is-on" : ""}`}
       disabled={disabled}
       panelLabel="Filter people"
@@ -127,8 +129,27 @@ export function PeopleFilterMenu({
         <legend className="field-label">Only people who</legend>
         {check("nights", "Work nights", counts?.nights)}
         {check("weekends", "Work weekends", counts?.weekends)}
-        {check("entered", "Need availability entered", counts?.entered)}
+        {check(
+          "entered",
+          "Need availability entered for every shift",
+          counts?.entered,
+        )}
       </fieldset>
+      {on && (
+        <div className="people-filter-foot">
+          <button
+            type="button"
+            className="btn btn-sm btn-quiet"
+            onClick={() =>
+              onChange(
+                activeOnly ? { ...everyone, status: filters.status } : everyone,
+              )
+            }
+          >
+            Reset filters
+          </button>
+        </div>
+      )}
     </Popover>
   );
 }

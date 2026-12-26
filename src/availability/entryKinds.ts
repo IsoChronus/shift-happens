@@ -4,8 +4,10 @@ import { newEntry } from "./useEntryEditor";
 
 export interface EntryKind {
   readonly label: string;
+  readonly group: "Time off" | "Availability";
   /** How it will look on the calendar. */
   readonly looks: BarKind;
+  readonly swatchClass?: string;
   readonly kind:
     | { readonly status: "approved" | "requested" }
     | { readonly type: AvailabilityType };
@@ -15,18 +17,42 @@ export interface EntryKind {
 export const entryKinds: readonly EntryKind[] = [
   {
     label: "Approved time off",
+    group: "Time off",
     looks: "off",
     kind: { status: "approved" },
   },
   {
     label: "Time off request",
+    group: "Time off",
     looks: "asked",
     kind: { status: "requested" },
   },
-  { label: "Unavailable", looks: "away", kind: { type: "unavailable" } },
-  { label: "Hard block", looks: "away", kind: { type: "hard_block" } },
-  { label: "Available", looks: "can", kind: { type: "available" } },
-  { label: "Preferred", looks: "can", kind: { type: "preferred" } },
+  {
+    label: "Unavailable",
+    group: "Availability",
+    looks: "away",
+    kind: { type: "unavailable" },
+  },
+  {
+    label: "Hard block",
+    group: "Availability",
+    looks: "away",
+    swatchClass: "is-hard",
+    kind: { type: "hard_block" },
+  },
+  {
+    label: "Available",
+    group: "Availability",
+    looks: "can",
+    kind: { type: "available" },
+  },
+  {
+    label: "Preferred",
+    group: "Availability",
+    looks: "can",
+    swatchClass: "is-preferred",
+    kind: { type: "preferred" },
+  },
 ];
 
 export function draftOf(

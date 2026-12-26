@@ -1,3 +1,4 @@
+import { appendToGroup, groupBy } from "../lib/grouping";
 import { shortWeekdays, sundayFirst, weekdayLabels } from "../lib/calendar";
 import type { Employee, TimeOfDay } from "../lib/employees";
 import type { Weekday } from "../lib/ipc";
@@ -9,7 +10,14 @@ import {
   type Position,
 } from "../lib/positionsCoverage";
 import { isActive } from "../lib/records";
-import type { ShiftTemplate } from "../lib/shiftTemplates";
+import { accumulateCoverage, addShiftToCycle } from "../lib/shiftTime";
+import {
+  positionHeadings,
+  restrictionTargetLabels,
+  type ShiftTemplate,
+} from "../lib/shiftTemplates";
+import { staffNameKey } from "../lib/staffLabels";
+import { shiftGroup } from "../lib/timeOfDay";
 
 const DAY = 1440;
 /** The most people one shift can ask for on one day. */
@@ -56,7 +64,45 @@ export interface CellEdit {
 }
 export type Edits = ReadonlyMap<string, CellEdit>;
 
-export type ShiftsById = ReadonlyMap<string, ShiftTemplate>;
+/** Resolve names before filtering so a saved item and its picker agree. */
+export function coveragePositions(rows: readonly Position[]) {
+  const { labels, titles } = positionHeadings(rows);
+  const options = restrictionTargetLabels(rows);
+  return rows.map((row) => ({
+    ...row,
+    columnLabel: labels.get(row.id)!,
+    columnTitle: titles.get(row.id)!,
+    optionLabel: options.get(row.id)!,
+  }));
+}
+
+export function coverageShifts(rows: readonly ShiftTemplate[]) {
+  const options = restrictionTargetLabels(rows, true);
+  // A short code can also equal another shift's expanded label.
+  const optionKeys = new Set([...options.values()].map(staffNameKey));
+  const shortKey = (s: ShiftTemplate) =>
+    staffNameKey(s.display_label ?? s.name);
+  const columns = groupBy(rows, shortKey);
+  const clocks = groupBy(rows, shiftClock);
+  return rows.map((row) => {
+    const optionLabel = options.get(row.id)!;
+    const key = shortKey(row);
+    const hours = shiftClock(row);
+    return {
+      ...row,
+      optionLabel,
+      columnLabel:
+        columns.get(key)!.length > 1 || optionKeys.has(key)
+          ? optionLabel
+          : (row.display_label ?? row.name),
+      clockLabel: clocks.get(hours)!.length > 1 ? optionLabel : hours,
+    };
+  });
+}
+
+export type CoveragePosition = ReturnType<typeof coveragePositions>[number];
+export type CoverageShift = ReturnType<typeof coverageShifts>[number];
+export type ShiftsById = ReadonlyMap<string, CoverageShift>;
 
 export const lineKey = (line: Omit<NeedLine, "count">) =>
   `${line.shiftId}|${line.start}|${line.end}`;
@@ -74,9 +120,7 @@ export function savedLines(week: WeekPlans) {
   for (const day of sundayFirst)
     for (const item of week[day]?.items ?? []) {
       const key = cellKey({ day, positionId: item.shift_position_id });
-      const lines = cells.get(key);
-      if (lines) lines.push(itemLine(item));
-      else cells.set(key, [itemLine(item)]);
+      appendToGroup(cells, key, itemLine(item));
     }
   return cells;
 }
@@ -189,14 +233,26 @@ const minuteOf = (time: string) => {
   const digits = clock(time);
   return Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2, 4));
 };
-export const shiftClock = (shift: ShiftTemplate | undefined) =>
-  shift
-    ? `${clock(shift.start_time)}–${clock(shift.end_time)}`
-    : "shift unavailable";
+const shiftClock = (shift: ShiftTemplate) =>
+  `${clock(shift.start_time)}–${clock(shift.end_time)}`;
+export const withShiftDay = (label: string, start: number) =>
+  start ? label + " next day" : label;
+export const coverageClock = (
+  shift: CoverageShift | undefined,
+  start: number,
+) => (shift ? withShiftDay(shift.clockLabel, start) : "shift unavailable");
 export const shiftTimeOfDay = (
   shift: ShiftTemplate | undefined,
-): TimeOfDay | null =>
-  shift ? (shift.is_night_shift ? "night" : shift.time_of_day) : null;
+): TimeOfDay | null => (shift ? shiftGroup(shift) : null);
+
+export function cellHours(lines: readonly NeedLine[], shifts: ShiftsById) {
+  return lines
+    .map((line) => {
+      const hours = coverageClock(shifts.get(line.shiftId), line.start);
+      return lines.length > 1 ? `${line.count} on ${hours}` : hours;
+    })
+    .join(", ");
+}
 
 const joined = (words: readonly string[]) =>
   words.length < 2
@@ -240,18 +296,27 @@ export function hoursNote(
   if (!base) return "Not in the normal week";
   const times = (lines: readonly NeedLine[]) =>
     joined([
-      ...new Set(lines.map((line) => shiftClock(shifts.get(line.shiftId)))),
+      ...new Set(
+        lines.map((line) =>
+          coverageClock(shifts.get(line.shiftId), line.start),
+        ),
+      ),
     ]);
   const only = (lines: readonly NeedLine[]) =>
     lines.length === 1 ? shifts.get(lines[0]!.shiftId) : undefined;
   const usual = only(base.lines);
   const exceptions = others.map(({ lines, days }) => {
     const shift = only(lines);
-    if (!shift || !usual) return `${dayList(days)} ${times(lines)}`;
+    if (!shift || !usual || lines[0]?.start !== base.lines[0]?.start)
+      return `${dayList(days)} ${times(lines)}`;
     // Two shifts can have the same clock times and differ in name only.
-    if (shift.end_time === usual.end_time)
+    // Only abbreviate to "from HHMM" when the clock alone identifies the shift.
+    if (
+      shift.end_time === usual.end_time &&
+      shift.clockLabel === shiftClock(shift)
+    )
       return shift.start_time === usual.start_time
-        ? `${dayList(days)} ${shift.name}`
+        ? `${dayList(days)} ${shift.columnLabel}`
         : `${dayList(days)} from ${clock(shift.start_time)}`;
     return `${dayList(days)} ${times(lines)}`;
   });
@@ -259,28 +324,84 @@ export function hoursNote(
 }
 
 const WEEK = 7 * DAY;
+const PROFILE_START = 7 * 60;
 
-/** People at work in each minute of the week, from Sunday 0000. */
+/** Headcount on the repeating civil week, including the part of Saturday
+ * night that continues on Sunday. Both views use the saved day offsets. */
 export function peopleAtWork(
   cells: Iterable<{ day: Weekday; lines: readonly NeedLine[] }>,
   shifts: ShiftsById,
-): readonly number[] {
-  const minutes = new Array<number>(WEEK).fill(0);
-  for (const { day, lines } of cells)
+) {
+  const categories = {
+    day: new Int32Array(WEEK),
+    evening: new Int32Array(WEEK),
+    night: new Int32Array(WEEK),
+  };
+  for (const { day, lines } of cells) {
+    const midnight = sundayFirst.indexOf(day) * DAY;
     for (const line of lines) {
       const shift = shifts.get(line.shiftId);
       if (!shift) continue;
-      const midnight = sundayFirst.indexOf(day) * DAY;
       const start = midnight + line.start * DAY + minuteOf(shift.start_time);
       const end = midnight + line.end * DAY + minuteOf(shift.end_time);
-      for (let minute = start; minute < end; minute++)
-        minutes[minute % WEEK]! += line.count;
+      addShiftToCycle(categories[shiftGroup(shift)], start, end, line.count);
     }
-  return minutes;
+  }
+  for (const counts of Object.values(categories)) accumulateCoverage(counts);
+  return categories;
 }
 
-/** The charts start at 0600, in the last hour of the night shift. */
-const PROFILE_START = 6 * 60;
+export type WeeklyStaffing = ReturnType<typeof peopleAtWork>;
+
+const round1 = (value: number) => Math.round(value * 10) / 10;
+
+/**
+ * Sample every minute of each hour so mid-hour gaps (such as 1430–1500) are
+ * never hidden, while keeping rounded day/evening/night components reconciled
+ * with each hour's displayed average total.
+ */
+export function hourlyStaffing(work: WeeklyStaffing, days: readonly Weekday[]) {
+  const divisor = Math.max(1, days.length) * 60;
+  const buckets = Array.from({ length: 24 }, (_, slot) => {
+    const hour = PROFILE_START / 60 + slot;
+    let sumDay = 0;
+    let sumEve = 0;
+    let sumNight = 0;
+    let minTotal = days.length > 0 ? Infinity : 0;
+    let peakTotal = 0;
+    for (const day of days) {
+      const base = sundayFirst.indexOf(day) * DAY + hour * 60;
+      for (let m = 0; m < 60; m++) {
+        const at = (base + m) % WEEK;
+        const d = work.day[at]!;
+        const e = work.evening[at]!;
+        const n = work.night[at]!;
+        const t = d + e + n;
+        sumDay += d;
+        sumEve += e;
+        sumNight += n;
+        if (t < minTotal) minTotal = t;
+        if (t > peakTotal) peakTotal = t;
+      }
+    }
+    const day = round1(sumDay / divisor);
+    const evening = round1(sumEve / divisor);
+    const night = round1(sumNight / divisor);
+    const total = round1(day + evening + night);
+    return {
+      hour: hour % 24,
+      day,
+      evening,
+      night,
+      total,
+      minTotal: Number.isFinite(minTotal) ? minTotal : 0,
+      peakTotal,
+    };
+  });
+  const min = Math.min(...buckets.map((bucket) => bucket.minTotal));
+  const peak = Math.max(...buckets.map((bucket) => bucket.peakTotal));
+  return { buckets, min, peak };
+}
 
 export interface Stretch {
   /** Minutes from the start of the profile. */
@@ -289,20 +410,27 @@ export interface Stretch {
   readonly people: number;
 }
 
-/** One day from 0600 to 0600, as stretches with the same number of people. */
+/** The chart's 0700–0700 window, including every change between hours. */
 export function dayProfile(
-  week: readonly number[],
+  week: WeeklyStaffing,
   day: Weekday,
 ): readonly Stretch[] {
   const first = sundayFirst.indexOf(day) * DAY + PROFILE_START;
-  const at = (minute: number) => week[(first + minute) % WEEK] ?? 0;
+  const at = (minute: number) => {
+    const i = (first + minute) % WEEK;
+    return week.day[i]! + week.evening[i]! + week.night[i]!;
+  };
   const stretches: Stretch[] = [];
   let from = 0;
-  for (let to = 1; to <= DAY; to++)
-    if (to === DAY || at(to) !== at(from)) {
-      stretches.push({ from, to, people: at(from) });
-      from = to;
-    }
+  let people = at(0);
+  for (let to = 1; to < DAY; to++) {
+    const next = at(to);
+    if (next === people) continue;
+    stretches.push({ from, to, people });
+    from = to;
+    people = next;
+  }
+  stretches.push({ from, to: DAY, people });
   return stretches;
 }
 
@@ -357,14 +485,21 @@ export function saveSteps(
 ): readonly SaveStep[] {
   const steps: SaveStep[] = [];
   const removals: SaveStep[] = [];
+  const originals = new Map<string, CoverageItem[]>();
+  for (const day of sundayFirst) {
+    for (const item of week[day]?.items ?? []) {
+      const key = cellKey({ day, positionId: item.shift_position_id });
+      if (!changed.has(key)) continue;
+      appendToGroup(originals, key, item);
+    }
+  }
   for (const [key, { lines }] of changed) {
     const { day, positionId } = cellOf(key);
     const plan = week[day];
     if (!plan) continue;
     const wanted = new Map(lines.map((line) => [lineKey(line), line]));
     const spare: CoverageItem[] = [];
-    for (const item of plan.items) {
-      if (item.shift_position_id !== positionId) continue;
+    for (const item of originals.get(key) ?? []) {
       const line = itemLine(item);
       const match = wanted.get(lineKey(line));
       wanted.delete(lineKey(line));
@@ -377,6 +512,7 @@ export function saveSteps(
           data: { ...coverageItemData(item), required_count: match.count },
         });
     }
+    let reused = 0;
     for (const line of wanted.values()) {
       const change = {
         shift_template_id: line.shiftId,
@@ -385,7 +521,7 @@ export function saveSteps(
         actual_end_day_offset: line.end,
       };
       // A swapped shift keeps its record, and with it the note and label.
-      const row = spare.shift();
+      const row = spare[reused++];
       if (row)
         steps.push({
           kind: "update",
@@ -408,19 +544,20 @@ export function saveSteps(
           },
         });
     }
-    for (const row of spare) removals.push({ kind: "archive", key, row });
+    for (const row of spare.slice(reused))
+      removals.push({ kind: "archive", key, row });
   }
   return [...steps, ...removals];
 }
 
-export const positionCode = (position: Position | undefined) =>
-  position ? position.display_label || position.name : "Unknown position";
+export const positionName = (position: CoveragePosition | undefined) =>
+  position?.columnTitle ?? "Unknown position";
 
 /** "T3 on Monday". */
 export function cellName(
   key: string,
-  positions: ReadonlyMap<string, Position>,
+  positions: ReadonlyMap<string, CoveragePosition>,
 ) {
   const { day, positionId } = cellOf(key);
-  return `${positionCode(positions.get(positionId))} on ${weekdayLabels[day]}`;
+  return `${positionName(positions.get(positionId))} on ${weekdayLabels[day]}`;
 }

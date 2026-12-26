@@ -1,7 +1,13 @@
 import { useId, useMemo, useState } from "react";
 import { Link } from "react-router";
 import { ModalDialog } from "../components/ModalDialog";
+import { useReviewPages } from "../hooks/useReviewPages";
 import { useAnnouncement } from "../lib/announce";
+import {
+  positionTitleWithSlot,
+  positionWithSlot,
+  type AssignmentIndex,
+} from "../lib/board";
 import {
   exclusionLabels,
   warningLabels,
@@ -10,10 +16,13 @@ import {
   type RebuildResult,
 } from "../lib/generation";
 import { formatHours } from "../lib/duration";
+import { holidaysPath } from "../lib/holidays";
 import type { AppError } from "../lib/ipc";
 import { parseLocalDate } from "../lib/localDate";
+import type { Assignment } from "../lib/schedules";
 import { capitalize } from "../lib/text";
-import { clockAt, dayTitle } from "../lib/handoffWeeks";
+import { dayTitle, scheduleClock } from "../lib/handoffWeeks";
+import { KEEP_DRAFT } from "./unkeptDrafts";
 
 const limitLabels: Readonly<Record<string, string>> = {
   assignments: "Shifts",
@@ -69,7 +78,7 @@ export function FatalDetails({ error }: { error: AppError }) {
           Set the two-week pay period start in Rules
         </Link>
       ) : error.code === "holiday_collision" ? (
-        <Link className="btn btn-sm" to="/holidays">
+        <Link className="btn btn-sm" to={holidaysPath(c.key)}>
           Open Holidays
         </Link>
       ) : c.key && parseLocalDate(c.key).ok ? (
@@ -92,7 +101,18 @@ export function FatalDetails({ error }: { error: AppError }) {
     </div>
   );
 }
-function WarningDetail({ warning }: { warning: GenerationWarning }) {
+const coverageKey = (date: string, item: string | null, index: number) =>
+  JSON.stringify([date, item, index]);
+
+function WarningDetail({
+  warning,
+  shift,
+  extra,
+}: {
+  warning: GenerationWarning;
+  shift: Assignment | undefined;
+  extra: number | undefined;
+}) {
   const { slot, facts } = warning.context;
   const excessMinutes = facts?.excess_minutes;
   return (
@@ -100,8 +120,22 @@ function WarningDetail({ warning }: { warning: GenerationWarning }) {
       <strong>{warningLabels[warning.code]}</strong>
       {slot && (
         <p>
-          {dayTitle(slot.schedule_date)}, {clockAt(slot.actual_start)}–
-          {clockAt(slot.actual_end)}, slot {slot.slot_index}
+          {dayTitle(slot.schedule_date)},{" "}
+          {shift && (
+            <span title={positionTitleWithSlot(shift)}>
+              {positionWithSlot(shift)}{" "}
+            </span>
+          )}
+          {scheduleClock(
+            slot.schedule_date,
+            slot.actual_start,
+            slot.actual_end,
+          )}
+          {extra !== undefined && `, extra shift ${extra}`}
+          {!shift &&
+            (slot.coverage_item_id === null
+              ? ", extra shift"
+              : `, slot ${slot.slot_index}`)}
         </p>
       )}
       {typeof excessMinutes === "number" && (
@@ -128,27 +162,44 @@ function WarningDetail({ warning }: { warning: GenerationWarning }) {
   );
 }
 
-type Built = Pick<
-  GenerationResult | RebuildResult,
-  "warnings" | "warning_counts" | "total_warning_count" | "details_truncated"
->;
-
-const PAGE = 50;
-
 /** What the build had to choose, and why some shifts stayed open. */
 export function BuildNotes({
   built,
+  roster,
   issuesHref,
-  onOpenIssues,
   onClose,
 }: {
-  built: Built;
+  built: GenerationResult | RebuildResult;
+  roster: AssignmentIndex;
   issuesHref: string;
-  onOpenIssues?: (() => void) | undefined;
   onClose: () => void;
 }) {
   const titleId = useId();
   const [page, setPage] = useState(0);
+  const { coverage, extras } = useMemo(() => {
+    const coverage = new Map<string, Assignment>();
+    const extras = new Map<string, number>();
+    const perDay = new Map<string, number>();
+    const rebuilt = "changes" in built;
+    for (const row of roster.rows) {
+      if (row.coverage_item_id === null) {
+        if (!rebuilt) continue;
+        const index = (perDay.get(row.schedule_date) ?? 0) + 1;
+        perDay.set(row.schedule_date, index);
+        extras.set(row.id, index);
+      } else if (!rebuilt) {
+        coverage.set(
+          coverageKey(
+            row.schedule_date,
+            row.coverage_item_id,
+            row.coverage_slot_index_snapshot,
+          ),
+          row,
+        );
+      }
+    }
+    return { coverage, extras };
+  }, [built, roster.rows]);
   const details = useMemo(
     () =>
       built.details_truncated
@@ -170,7 +221,7 @@ export function BuildNotes({
     }
     return [...totals].sort((a, b) => b[1] - a[1]).slice(0, 5);
   }, [details]);
-  const pages = Math.ceil(details.length / PAGE);
+  const pages = useReviewPages(details, page, setPage, "notes");
   return (
     <ModalDialog aria-labelledby={titleId} busy={false} onClose={onClose}>
       <div className="dialog-head">
@@ -212,37 +263,38 @@ export function BuildNotes({
       )}
       <details className="draft-note-details">
         <summary>Shift by shift ({details.length})</summary>
+        {pages.top}
         <ul className="finding-list is-warning">
-          {details.slice(page * PAGE, (page + 1) * PAGE).map((warning) => (
-            <WarningDetail key={warning.warning_id} warning={warning} />
-          ))}
+          {pages.visible.map((warning) => {
+            const { assignment_id, slot } = warning.context;
+            const shift = assignment_id
+              ? roster.get(assignment_id)
+              : slot &&
+                coverage.get(
+                  coverageKey(
+                    slot.schedule_date,
+                    slot.coverage_item_id,
+                    slot.slot_index,
+                  ),
+                );
+            return (
+              <WarningDetail
+                key={
+                  assignment_id
+                    ? `${assignment_id}:${warning.code}`
+                    : warning.warning_id
+                }
+                warning={warning}
+                shift={shift}
+                extra={assignment_id ? extras.get(assignment_id) : undefined}
+              />
+            );
+          })}
         </ul>
-        {pages > 1 && (
-          <div className="cluster draft-pager">
-            <button
-              type="button"
-              className="btn btn-sm"
-              aria-disabled={page === 0}
-              onClick={() => setPage((at) => Math.max(0, at - 1))}
-            >
-              Previous
-            </button>
-            <span className="muted">
-              Page {page + 1} of {pages}
-            </span>
-            <button
-              type="button"
-              className="btn btn-sm"
-              aria-disabled={page + 1 >= pages}
-              onClick={() => setPage((at) => Math.min(pages - 1, at + 1))}
-            >
-              Next
-            </button>
-          </div>
-        )}
+        {pages.bottom}
       </details>
       <div className="dialog-actions">
-        <Link className="btn" to={issuesHref} onClick={onOpenIssues}>
+        <Link className="btn" to={issuesHref} state={KEEP_DRAFT}>
           Open the schedule check
         </Link>
         <button type="button" className="btn btn-primary" onClick={onClose}>

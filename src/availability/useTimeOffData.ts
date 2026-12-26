@@ -1,28 +1,31 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useAsyncQuery, useCommandQuery } from "../hooks/useCommandQuery";
 import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
-import type { AttentionSummary } from "../lib/attentionSignals";
+import { listPendingPto, pendingRequests } from "../lib/attentionSignals";
 import {
+  affectedShifts,
+  listAvailability,
   listPto,
-  loadSchedulingEntries,
+  listSchedulingPto,
   type PtoEntry,
 } from "../lib/availabilityPto";
-import type { Employee } from "../lib/employees";
+import { appendToGroup } from "../lib/grouping";
 import { readCommandResult } from "../lib/ipc";
 import { moveDate } from "../lib/localDate";
 import { isActive } from "../lib/records";
 import {
   getCurrentSchedule,
-  listAssignments,
+  listAssignmentsOn,
   listSchedules,
-  type Assignment,
   type Schedule,
 } from "../lib/schedules";
-import { lastTouchedDate } from "./intervalPreview";
+import { touches, type requestBounds } from "./intervalPreview";
+import { withAnswers } from "./timeOffBars";
 import { findHome } from "./timeOffWeeks";
 
 const EVERYONE = { employee_id: null, filter: "active" as const };
 const NO_SCHEDULES: readonly Schedule[] = [];
+export const LAST_DAY = "9999-12-31";
 
 /** The saved schedules, and the one the page opens on. */
 export function useHome(today: string) {
@@ -50,83 +53,216 @@ export function useHome(today: string) {
     () => (opened ? findHome(current, schedules, today) : null),
     [opened, current, schedules, today],
   );
-  return { home, schedules, schedulesKnown: data !== null, error, reload };
+  return {
+    home,
+    schedules,
+    schedulesKnown: query.currentData !== null,
+    error,
+    reload,
+  };
 }
 
 /** Every request that waits for an answer, whatever dates are on screen and
  * whoever the calendar is filtered to. */
-export function useRequests(staff: readonly Employee[]) {
-  const query = useCommandQuery("requests", () =>
-    // Keep notes: approve, deny and undo send the whole entry back.
-    listPto({ ...EVERYONE, start_date: null, end_date: null }, "requested"),
-  );
+export function useRequests(names: ReadonlyMap<string, string>) {
+  const query = useCommandQuery("requests", listPendingPto);
   useOtherScreenChanges(query.reload);
-  const pending = useMemo<AttentionSummary["pendingPto"]>(() => {
-    const names = new Map(
-      staff.filter(isActive).map((e) => [e.id, e.display_name]),
+  const pending = useMemo(
+    () => pendingRequests(query.data ?? [], names),
+    [query.data, names],
+  );
+  function applyPto(changes: readonly PtoEntry[]) {
+    if (!query.currentData) return query.reload();
+    query.accept(
+      withAnswers(
+        query.currentData,
+        changes,
+        (entry) => isActive(entry) && entry.status === "requested",
+      ),
     );
-    return (query.data ?? [])
-      .flatMap((entry) => {
-        const employeeName = names.get(entry.employee_id);
-        return employeeName === undefined ? [] : [{ entry, employeeName }];
-      })
-      .sort((a, b) => a.entry.start_date.localeCompare(b.entry.start_date));
-  }, [query.data, staff]);
-  return { ...query, pending };
+  }
+  return { ...query, pending, applyPto };
 }
 
-/** Everything that affects scheduling on these dates. */
+/** The editable calendar includes requests and preferences. Outside it, the
+ * request cards only need existing absences. They have the requests already. */
 export function useEntriesBetween(
-  from: string,
-  to: string,
-  /** The entries open in the editor from here, which needs their notes. */
+  dates: ReturnType<typeof requestBounds> | null,
   editable: boolean,
 ) {
-  const query = useAsyncQuery(
-    from && to ? JSON.stringify([from, to]) : null,
-    () =>
-      loadSchedulingEntries({
-        ...EVERYONE,
-        start_date: from,
-        end_date: to,
-        ...(editable ? {} : { omit_notes: true as const }),
-      }),
+  const key =
+    dates?.start_date && dates.end_date
+      ? JSON.stringify([dates, editable])
+      : null;
+  const filters = { ...EVERYONE, ...dates! };
+  const availability = useCommandQuery(key, () =>
+    listAvailability(
+      editable
+        ? filters
+        : { ...filters, omit_notes: true, blocking_only: true },
+      null,
+    ),
   );
-  useOtherScreenChanges(query.reload);
-  // Another range's entries would leave days looking free.
-  return { ...query, data: query.stale ? null : query.data };
-}
-
-/** From the day before the first of these requests to the day after the last,
- * which is as far as the nights beside them reach. */
-export function requestSpan(entries: readonly PtoEntry[]) {
-  let from = "";
-  let to = "";
-  for (const entry of entries) {
-    const last = lastTouchedDate(entry);
-    if (!from || entry.start_date < from) from = entry.start_date;
-    if (last > to) to = last;
-  }
-  return { from: moveDate(from, -1) || from, to: moveDate(to, 1) || to };
-}
-
-/** The shifts of these schedules, by schedule. */
-export function useShifts(owners: readonly Schedule[]) {
-  return useAsyncQuery<ReadonlyMap<string, readonly Assignment[]>>(
-    owners.length
-      ? JSON.stringify(owners.map((plan) => [plan.id, plan.revision]))
-      : null,
-    async () =>
-      new Map(
-        await Promise.all(
-          owners.map(
-            async (plan) =>
-              [
-                plan.id,
-                readCommandResult(await listAssignments(plan.id)),
-              ] as const,
-          ),
-        ),
+  const pto = useCommandQuery(key, () =>
+    editable
+      ? listSchedulingPto(filters)
+      : listPto({ ...filters, omit_notes: true }, "approved"),
+  );
+  function applyPto(changes: readonly PtoEntry[]) {
+    if (!dates || !key) return;
+    if (!pto.currentData) return pto.reload();
+    // Remove moved or archived rows from their previous window too.
+    pto.accept(
+      withAnswers(
+        pto.currentData,
+        changes,
+        (entry) =>
+          isActive(entry) &&
+          (entry.status === "approved" ||
+            (editable && entry.status === "requested")) &&
+          touches(entry, dates.start_date, dates.end_date) &&
+          (!dates.date_ranges ||
+            dates.date_ranges.some(([from, to]) => touches(entry, from, to))),
       ),
+    );
+  }
+  function reload(kind?: "availability" | "pto") {
+    if (kind !== "pto") availability.reload();
+    if (kind !== "availability") pto.reload();
+  }
+  useOtherScreenChanges(reload);
+  // Never mix ranges. Keep the last displayed entries while refreshing
+  // either list, and wait for both before suggesting or approving dates.
+  const data = useMemo(() => {
+    if (availability.stale || pto.stale || !availability.data || !pto.data)
+      return null;
+    return { availability: availability.data, pto: pto.data };
+  }, [availability.stale, pto.stale, availability.data, pto.data]);
+  return {
+    data,
+    currentData: availability.currentData && pto.currentData && data,
+    error: availability.error || pto.error,
+    loading: availability.loading || pto.loading,
+    applyPto,
+    reload,
+  };
+}
+
+/** Full days end at the following midnight. The last supported date has
+ * no following midnight, so read its representable hours separately. */
+async function shiftsThrough(entry: PtoEntry, first: string, through: string) {
+  const end = through === LAST_DAY ? moveDate(through, -1) : through;
+  const shifts =
+    first <= end
+      ? await affectedShifts({
+          ...entry,
+          start_date: first,
+          end_date: end,
+          is_full_day: true,
+          start_time: null,
+          end_time: null,
+        })
+      : [];
+  if (through !== LAST_DAY) return shifts;
+  const finalDay = await affectedShifts({
+    ...entry,
+    start_date: through,
+    end_date: through,
+    is_full_day: false,
+    start_time: "0000",
+    end_time: "2359",
+  });
+  // The full-day read already includes shifts carrying into the final day.
+  return first === through
+    ? finalDay
+    : [
+        ...shifts,
+        ...finalDay.filter((s) => s.actual_start_datetime >= through),
+      ];
+}
+
+/** Keep the last nonempty group while its inputs refresh. A new group
+ * retains only the reads it still needs, including pending ones. Drop failed
+ * reads so a retry only repeats those requests. */
+function useShiftReads<T>(
+  scope: string | null,
+  parts: readonly { id: string; key: string; read: () => Promise<T> }[],
+) {
+  const reads = useRef(new Map<string, Promise<T>>());
+  useEffect(() => {
+    reads.current.clear();
+  }, [scope]);
+  const key = useMemo(
+    () =>
+      scope === null || parts.length === 0
+        ? null
+        : scope + "/" + JSON.stringify(parts.map((p) => p.key)),
+    [scope, parts],
   );
+  const query = useAsyncQuery(key, async () => {
+    const previous = reads.current;
+    const active = new Map<string, Promise<T>>();
+    reads.current = active;
+    const rows = await Promise.all(
+      parts.map(async ({ id, key, read }) => {
+        const request = previous.get(key) ?? read();
+        active.set(key, request);
+        try {
+          return [id, await request] as const;
+        } catch (error) {
+          active.delete(key);
+          throw error;
+        }
+      }),
+    );
+    return new Map(rows);
+  });
+  function invalidate() {
+    reads.current.clear();
+    query.reload();
+  }
+  return { ...query, invalidate };
+}
+
+/** Alternative dates use every non-archived plan, not only the one shown.
+ * Answering one request leaves the other employees' shifts unchanged. */
+export function useStripShifts(
+  people: ReadonlyMap<string, PtoEntry>,
+  first: string,
+  through: string,
+  schedules: readonly Schedule[] | null,
+) {
+  // Moving a request can temporarily empty the candidate list while the
+  // absences reload. The shifts still belong to the same dates and plans.
+  const plans = first && through ? schedules : null;
+  const scope = useMemo(
+    () =>
+      plans &&
+      JSON.stringify([first, through, plans.map((p) => [p.id, p.revision])]),
+    [first, through, plans],
+  );
+  const parts = useMemo(
+    () =>
+      [...people].map(([id, entry]) => ({
+        id,
+        key: id,
+        read: () => shiftsThrough(entry, first, through),
+      })),
+    [people, first, through],
+  );
+  return useShiftReads(scope, parts);
+}
+
+/** The calendar and pending requests can need different parts of one schedule. */
+export function useShifts(owners: ReadonlyMap<string, Schedule>) {
+  const parts = useMemo(() => {
+    const found = new Map<Schedule, string[]>();
+    for (const [date, plan] of owners) appendToGroup(found, plan, date);
+    return [...found].map(([plan, dates]) => ({
+      id: plan.id,
+      key: JSON.stringify([plan.id, plan.revision, dates]),
+      read: () => listAssignmentsOn(plan, dates).then(readCommandResult),
+    }));
+  }, [owners]);
+  return useShiftReads(parts.length ? "assignments" : null, parts);
 }

@@ -1,5 +1,10 @@
 import { listPto, type PtoEntry } from "./availabilityPto";
-import { BACKUP_STALE_DAYS, backupAgeDays, getBackupScreen } from "./backup";
+import {
+  BACKUP_STALE_DAYS,
+  backupAgeDays,
+  getBackupScreen,
+  type BackupScreen,
+} from "./backup";
 import { listEmployees } from "./employees";
 import {
   getSettings,
@@ -7,9 +12,15 @@ import {
   type CommandResult,
   type SettingView,
 } from "./ipc";
-import { moveDate } from "./localDate";
 import { isActive } from "./records";
-import { listSchedules, type Schedule } from "./schedules";
+import {
+  draftDeadlines,
+  listSchedules,
+  planChoiceDetails,
+  planChoiceLabel,
+  publicationLead,
+  type Schedule,
+} from "./schedules";
 import { loadSetupStatus, type SetupItem } from "./setup";
 import { shortNames } from "./shortNames";
 import { staffLabels } from "./staffLabels";
@@ -30,6 +41,13 @@ export interface AttentionSummary {
   readonly incomplete: boolean;
   /** What to call each active employee in a sentence, by id. */
   readonly staff: ReadonlyMap<string, string>;
+  /** Full labels for incoming requests, including people with the same name. */
+  readonly staffNames: ReadonlyMap<string, string>;
+  /** Include published copies and plans outside the reminder window. */
+  readonly planLabels: ReadonlyMap<
+    string,
+    { label: string; detail: string | undefined }
+  >;
   readonly pendingPto: readonly PendingPtoItem[];
   readonly dueDrafts: readonly DueDraftItem[];
   readonly awaitingPublication: readonly Schedule[];
@@ -37,6 +55,7 @@ export interface AttentionSummary {
   /** No successful backup to date the age from. */
   readonly backupNeverSaved: boolean;
   readonly backupLastFailed: boolean;
+  readonly backupRestoreWarning: string | null;
   readonly backupStale: boolean;
   /** The setup checklist, while no schedule is planned; null otherwise. */
   readonly setup: readonly SetupItem[] | null;
@@ -46,33 +65,48 @@ export interface AttentionSummary {
 export const EMPTY_ATTENTION: AttentionSummary = {
   incomplete: false,
   staff: new Map(),
+  staffNames: new Map(),
+  planLabels: new Map(),
   pendingPto: [],
   dueDrafts: [],
   awaitingPublication: [],
   backupAgeDays: null,
   backupNeverSaved: false,
   backupLastFailed: false,
+  backupRestoreWarning: null,
   backupStale: false,
   setup: null,
   totalCount: 0,
 };
+
+function planLabels(
+  schedules: readonly Schedule[],
+): AttentionSummary["planLabels"] {
+  const details = planChoiceDetails(schedules);
+  return new Map(
+    schedules.map((plan) => {
+      const detail = details.get(plan.id);
+      return [
+        plan.id,
+        { label: planChoiceLabel(plan, detail), detail },
+      ] as const;
+    }),
+  );
+}
 
 function findDueDrafts(
   schedules: readonly Schedule[],
   settings: readonly SettingView[],
   today: string,
 ): readonly DueDraftItem[] {
-  const leadSetting = settings.find(
-    (s) => s.key === "publication_lead_days",
-  )?.value;
-  if (leadSetting?.kind !== "integer") return [];
-  const through = moveDate(today, 7) || "9999-12-31";
+  const lead = publicationLead(settings);
+  if (lead === null) return [];
+  const deadlines = draftDeadlines(schedules, lead, today);
 
   const dueDrafts: DueDraftItem[] = [];
   for (const s of schedules) {
-    if (s.status !== "draft") continue;
-    const deadline = moveDate(s.start_date, -leadSetting.value);
-    if (deadline && deadline <= through && s.end_date >= today) {
+    const deadline = deadlines.get(s.id);
+    if (deadline) {
       dueDrafts.push({
         schedule: s,
         deadline,
@@ -83,9 +117,121 @@ function findDueDrafts(
   return dueDrafts.sort((a, b) => a.deadline.localeCompare(b.deadline));
 }
 
+/** Keep notes because approve, deny and undo send the whole entry back. */
+export const listPendingPto = () =>
+  listPto(
+    { employee_id: null, filter: "active", start_date: null, end_date: null },
+    "requested",
+  );
+
+/** Both request lists use the same active staff and the desktop's date order. */
+export function pendingRequests(
+  requests: readonly PtoEntry[],
+  names: ReadonlyMap<string, string>,
+): readonly PendingPtoItem[] {
+  return requests.flatMap((entry) => {
+    const employeeName = names.get(entry.employee_id);
+    return employeeName === undefined ? [] : [{ entry, employeeName }];
+  });
+}
+
 /** Null when the read failed. */
 const readOrNull = <T>(request: Promise<CommandResult<T>>) =>
   request.then(readCommandResult).catch(() => null);
+
+function backupStatus(backup: BackupScreen, hasSchedules: boolean) {
+  const saved = backup.last_successful_backup;
+  const age = saved ? backupAgeDays(saved.completed_at) : null;
+  const backupLastFailed = backup.last_manual_backup?.status === "failed";
+  const backupRestoreWarning = backup.restore_size_warning?.message ?? null;
+  // Prompt for the first copy once a schedule exists, but always flag a failed attempt.
+  const backupNeverSaved = !saved && hasSchedules;
+  return {
+    backupAgeDays: age,
+    backupNeverSaved,
+    backupLastFailed,
+    backupRestoreWarning,
+    backupStale:
+      backupLastFailed ||
+      backupNeverSaved ||
+      !!backupRestoreWarning ||
+      (age !== null && age > BACKUP_STALE_DAYS),
+  };
+}
+
+function counted(
+  summary: Omit<AttentionSummary, "totalCount">,
+): AttentionSummary {
+  const unfinishedSetup = summary.setup
+    ? summary.setup.filter((item) => item.state !== "ok").length
+    : 0;
+  const totalCount =
+    summary.pendingPto.length +
+    summary.dueDrafts.length +
+    summary.awaitingPublication.length +
+    Number(summary.backupStale) +
+    unfinishedSetup;
+  return { ...summary, totalCount };
+}
+
+/** After a backup, all other sections of a complete summary are still current. */
+export async function refreshBackupStatus(
+  previous: AttentionSummary,
+): Promise<AttentionSummary> {
+  const screen = await readOrNull(getBackupScreen());
+  if (!screen?.history_available) return { ...previous, incomplete: true };
+  return counted({
+    ...previous,
+    ...backupStatus(screen, previous.setup === null),
+  });
+}
+
+/** A time off decision doesn't change the active staff or their labels. */
+export async function refreshRequests(
+  previous: AttentionSummary,
+): Promise<AttentionSummary> {
+  const requests = await readOrNull(listPendingPto());
+  if (!requests) return { ...previous, incomplete: true };
+  return counted({
+    ...previous,
+    pendingPto: pendingRequests(requests, previous.staffNames),
+  });
+}
+
+/** Changing the publication lead only affects reminders for live drafts. */
+export async function refreshDraftDeadlines(
+  previous: AttentionSummary,
+  today: string,
+): Promise<AttentionSummary> {
+  const [drafts, settings] = await Promise.all([
+    readOrNull(listSchedules("draft")),
+    readOrNull(getSettings()),
+  ]);
+  if (!drafts || !settings) return { ...previous, incomplete: true };
+  return counted({
+    ...previous,
+    dueDrafts: findDueDrafts(drafts, settings, today),
+  });
+}
+
+const awaitingPublication = (s: Schedule, today: string) =>
+  s.status === "final" &&
+  !s.archived_at &&
+  !s.published_on &&
+  s.end_date >= today;
+
+/** Recording or correcting a publication doesn't change draft deadlines. */
+export async function refreshPublications(
+  previous: AttentionSummary,
+  today: string,
+): Promise<AttentionSummary> {
+  const finals = await readOrNull(listSchedules("final"));
+  if (!finals) return { ...previous, incomplete: true };
+  return counted({
+    ...previous,
+    awaitingPublication: finals.filter((s) => awaitingPublication(s, today)),
+  });
+}
 
 /**
  * Everything that waits for the manager, for the Inbox and the count on its
@@ -97,18 +243,7 @@ export async function loadAttentionSummary(
   previous: AttentionSummary,
 ): Promise<AttentionSummary> {
   const [requests, employees, schedules, settings, screen] = await Promise.all([
-    readOrNull(
-      // Keep notes: approve, deny and undo send the whole entry back.
-      listPto(
-        {
-          employee_id: null,
-          filter: "active",
-          start_date: null,
-          end_date: null,
-        },
-        "requested",
-      ),
-    ),
+    readOrNull(listPendingPto()),
     // All of them, so a shared name gets the same label as on Time off.
     readOrNull(listEmployees("all", null, "", { omit_notes: true })),
     readOrNull(listSchedules("non_archived")),
@@ -122,65 +257,33 @@ export async function loadAttentionSummary(
   const active = staffLabels(employees ?? [])
     .employees()
     .filter(isActive);
-  const empNameById = new Map(active.map((e) => [e.id, e.display_name]));
+  const staffNames = employees
+    ? new Map(active.map((e) => [e.id, e.display_name]))
+    : previous.staffNames;
   const pendingPto =
     requests && employees
-      ? requests
-          .filter(
-            (entry) =>
-              entry.status === "requested" &&
-              empNameById.has(entry.employee_id),
-          )
-          .sort((a, b) => a.start_date.localeCompare(b.start_date))
-          .map((entry) => ({
-            entry,
-            employeeName: empNameById.get(entry.employee_id) ?? "Employee",
-          }))
+      ? pendingRequests(requests, staffNames)
       : previous.pendingPto;
-
-  let { dueDrafts, awaitingPublication } = previous;
-  if (schedules) {
-    const current = schedules.filter((s) => !s.archived_at);
-    awaitingPublication = current.filter(
-      (s) => s.status === "final" && !s.published_on,
-    );
-    if (settings) dueDrafts = findDueDrafts(current, settings, today);
-  }
-
-  let {
-    backupAgeDays: ageDays,
-    backupNeverSaved,
-    backupLastFailed,
-    backupStale,
-  } = previous;
-  if (backup && schedules) {
-    const saved = backup.last_successful_backup;
-    ageDays = saved ? backupAgeDays(saved.completed_at) : null;
-    backupLastFailed = backup.last_manual_backup?.status === "failed";
-    // Without a schedule there is nothing to back up yet.
-    backupNeverSaved = !saved && schedules.length > 0;
-    // A failed attempt still needs a retry, even after an earlier save.
-    backupStale = saved
-      ? backupLastFailed || (ageDays !== null && ageDays > BACKUP_STALE_DAYS)
-      : backupNeverSaved;
-  }
 
   let setup = schedules?.length ? null : previous.setup;
   let setupFailed = false;
   if (schedules?.length === 0) {
-    const status = await loadSetupStatus(today).catch(() => null);
+    const status = await loadSetupStatus(today, {
+      activeEmployeeCount: employees ? active.length : null,
+      settings,
+    }).catch(() => null);
     if (status) setup = status;
     else setupFailed = true;
   }
 
-  const totalCount =
-    pendingPto.length +
-    dueDrafts.length +
-    awaitingPublication.length +
-    (backupStale ? 1 : 0) +
-    (setup ? 1 : 0);
-
-  return {
+  return counted({
+    ...previous,
+    ...(backup
+      ? backupStatus(
+          backup,
+          schedules ? schedules.length > 0 : previous.setup === null,
+        )
+      : {}),
     incomplete:
       !requests ||
       !employees ||
@@ -189,14 +292,16 @@ export async function loadAttentionSummary(
       !backup ||
       setupFailed,
     staff: employees ? shortNames(active) : previous.staff,
+    staffNames,
+    planLabels: schedules ? planLabels(schedules) : previous.planLabels,
     pendingPto,
-    dueDrafts,
-    awaitingPublication,
-    backupAgeDays: ageDays,
-    backupNeverSaved,
-    backupLastFailed,
-    backupStale,
+    dueDrafts:
+      schedules && settings
+        ? findDueDrafts(schedules, settings, today)
+        : previous.dueDrafts,
+    awaitingPublication: schedules
+      ? schedules.filter((s) => awaitingPublication(s, today))
+      : previous.awaitingPublication,
     setup,
-    totalCount,
-  };
+  });
 }

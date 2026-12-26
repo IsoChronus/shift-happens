@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { appendToGroup } from "../lib/grouping";
+import { useMemo } from "react";
 import { useCommandQuery } from "../hooks/useCommandQuery";
 import { formatHours } from "../lib/duration";
 import { dayAndTime } from "../lib/handoffWeeks";
@@ -13,8 +14,17 @@ import {
   type SchedulingPolicy,
 } from "../lib/schedulingPolicy";
 import { staffLabels } from "../lib/staffLabels";
+import type { NeighborSide } from "./boardWeeks";
 
 export type RunKind = "work" | "night" | "long";
+export function countsForRun(a: Assignment, kind: RunKind) {
+  if (kind === "night") return a.shift_night_snapshot;
+  if (kind === "long")
+    return (
+      a.shift_paid_minutes_snapshot + a.shift_lunch_minutes_snapshot >= 12 * 60
+    );
+  return true;
+}
 type Edge = {
   shifts: Shift[];
   runs: Record<string, Record<RunKind, number>>;
@@ -34,30 +44,45 @@ type Shift = Pick<
   | "shift_paid_minutes_snapshot"
   | "shift_recovery_snapshot"
   | "assignment_source"
->;
-function useNeighbor(options: readonly Schedule[], previous: boolean) {
-  const [choice, setChoice] = useState<string>();
+> &
+  Partial<Pick<Assignment, "id">>;
+
+/** A missing choice uses the sole final. An empty id explicitly clears it. */
+export type NeighborChoices = Partial<Record<NeighborSide, string>>;
+
+interface NeighborSelection {
+  choices: NeighborChoices | undefined;
+  onChoose: (side: NeighborSide, id: string) => void;
+}
+
+function useNeighbor(
+  options: readonly Schedule[],
+  side: NeighborSide,
+  { choices, onChoose }: NeighborSelection,
+) {
+  const choice = choices?.[side];
   const selected =
     choice === undefined && options.length === 1
       ? options[0]
       : options.find((s) => s.id === choice);
-  const { currentData, loading, error, reload } = useCommandQuery(
+  const { currentData, loading, error, errorCode, reload } = useCommandQuery(
     selected ? `${selected.id}:${selected.revision}` : null,
     () =>
       desktopInvoke<Edge>("get_boundary_shifts", {
         request: {
           schedule: { id: selected?.id, expected_revision: selected?.revision },
-          previous,
+          previous: side === "previous",
         },
       }),
   );
   return {
     options,
     selected,
-    onChoose: setChoice,
+    onChoose: (id: string) => onChoose(side, id),
     edge: currentData,
     loading,
     error,
+    errorCode,
     reload,
   };
 }
@@ -90,10 +115,8 @@ function crossingRuns(
       night: false,
       long: false,
     };
-    day.night ||= a.shift_night_snapshot;
-    // Assignment loading verifies both durations against the actual interval.
-    day.long ||=
-      a.shift_paid_minutes_snapshot + a.shift_lunch_minutes_snapshot >= 12 * 60;
+    day.night ||= countsForRun(a, "night");
+    day.long ||= countsForRun(a, "long");
     days.set(a.schedule_date, day);
     grouped.set(id, days);
   }
@@ -154,8 +177,7 @@ function analyze(
   policy: SchedulingPolicy,
 ) {
   const alerts: {
-    readonly employeeId: string;
-    readonly date: string;
+    readonly assignmentId: string | undefined;
     readonly text: string;
   }[] = [];
   const weeks = new Map<
@@ -179,10 +201,16 @@ function analyze(
   if (after && last && last.endInclusive > schedule.end_date)
     weeks.set(last.start, new Map());
   const grouped = new Map<string, Shift[]>();
-  // Time a person's shifts share, as in a double shift, is paid once.
-  const paid = paidOnce<Shift>([...rows, ...(before ?? []), ...(after ?? [])]);
+  // A shared week contains at most six draft dates. The seventh can
+  // overlap an overnight shift in that week and change its paid minutes.
   const startLimit = moveDate(schedule.start_date, 6) || schedule.end_date;
   const endLimit = moveDate(schedule.end_date, -6) || schedule.start_date;
+  const edgeRows = rows.filter(
+    (a) => a.schedule_date <= startLimit || a.schedule_date >= endLimit,
+  );
+  const paid = paidOnce<Shift>(
+    weeks.size ? [...edgeRows, ...(before ?? []), ...(after ?? [])] : [],
+  );
   function add(a: Shift) {
     const id = a.assigned_employee_id;
     if (!id) return;
@@ -190,9 +218,7 @@ function analyze(
       const display = a.roster_label ?? a.employee_display_name_snapshot;
       names.set(id, display ? labels.label(id, display) : "Employee");
     }
-    const group = grouped.get(id);
-    if (group) group.push(a);
-    else grouped.set(id, [a]);
+    appendToGroup(grouped, id, a);
     const week =
       first &&
       a.schedule_date >= first.start &&
@@ -216,22 +242,27 @@ function analyze(
     item[a.schedule_id === schedule.id ? "draft" : "final"] += paid(a);
     totals.set(id, item);
   }
-  for (const a of rows)
-    if (a.schedule_date <= startLimit || a.schedule_date >= endLimit) add(a);
+  edgeRows.forEach(add);
   before?.forEach(add);
   after?.forEach(add);
-  function checkRest(prior: Shift, current: Shift, id: string, name: string) {
+  // Only the draft rows carry IDs. Two finals can have a short gap
+  // across a one-day draft, with no draft assignment to open.
+  function checkRest(
+    prior: Shift,
+    current: Shift,
+    name: string,
+    generatedOnly = false,
+  ) {
     if (prior.schedule_id === current.schedule_id) return;
     const rest = shortRestMinutes(prior, current, policy);
     if (rest === null) return;
     const manual =
       prior.assignment_source === "manual" ||
       current.assignment_source === "manual";
-    const draftShift = prior.schedule_id === schedule.id ? prior : current;
+    const gap = generatedOnly ? "between generated shifts" : "rest";
     alerts.push({
-      employeeId: id,
-      date: draftShift.schedule_date,
-      text: `${name}, ${formatHours(rest)} rest from ${dayAndTime(prior.actual_end_datetime)} to ${dayAndTime(current.actual_start_datetime)} (at least ${formatHours(policy.minimumRestMinutes)}${manual ? ", placed by hand" : ""})`,
+      assignmentId: prior.id ?? current.id,
+      text: `${name}, ${formatHours(rest)} ${gap} from ${dayAndTime(prior.actual_end_datetime)} to ${dayAndTime(current.actual_start_datetime)} (at least ${formatHours(policy.minimumRestMinutes)}${manual ? ", placed by hand" : ""})`,
     });
   }
   for (const [id, items] of grouped) {
@@ -247,31 +278,31 @@ function analyze(
     );
     let latest: Shift | undefined;
     let generated: Shift | undefined;
-    const active: Shift[] = [];
+    // Only compare shifts from different rosters. Expire old entries when
+    // another roster is visited, even for a large group of parallel slots.
+    const active = new Map<string, Shift[]>();
     for (const current of items) {
-      for (let i = active.length - 1; i >= 0; i--) {
-        const prior = active[i]!;
-        if (prior.actual_end_datetime <= current.actual_start_datetime) {
-          active.splice(i, 1);
-          continue;
-        }
-        if (prior.schedule_id !== current.schedule_id) {
-          const draftShift =
-            prior.schedule_id === schedule.id ? prior : current;
+      for (const [plan, shifts] of active) {
+        if (plan === current.schedule_id || !shifts.length) continue;
+        const overlaps = shifts.filter(
+          (s) => s.actual_end_datetime > current.actual_start_datetime,
+        );
+        active.set(plan, overlaps);
+        for (let i = overlaps.length - 1; i >= 0; i--) {
+          const prior = overlaps[i]!;
           alerts.push({
-            employeeId: id,
-            date: draftShift.schedule_date,
+            assignmentId: prior.id ?? current.id,
             text: `${name}, two shifts at once from ${dayAndTime(current.actual_start_datetime)} to ${dayAndTime(prior.actual_end_datetime < current.actual_end_datetime ? prior.actual_end_datetime : current.actual_end_datetime)}`,
           });
         }
       }
-      active.push(current);
-      if (latest) checkRest(latest, current, id, name);
+      appendToGroup(active, current.schedule_id, current);
+      if (latest) checkRest(latest, current, name);
       // Show manual overrides as well as the generated-only gaps that
       // validation would report if the rosters were a single schedule.
       if (current.assignment_source === "generated") {
         if (generated && generated !== latest)
-          checkRest(generated, current, id, name);
+          checkRest(generated, current, name, true);
         generated = stretchEnd(generated, current, policy);
       }
       latest = stretchEnd(latest, current, policy);
@@ -291,6 +322,7 @@ export function useBoundary(
   schedules: readonly Schedule[],
   assignments: readonly Assignment[],
   policy: SchedulingPolicy,
+  selection: NeighborSelection,
 ) {
   const finals = schedules.filter(
     (s) => s.status === "final" && !s.archived_at && s.id !== schedule.id,
@@ -299,11 +331,13 @@ export function useBoundary(
   const dayAfter = moveDate(schedule.end_date, 1);
   const previous = useNeighbor(
     finals.filter((s) => s.end_date === dayBefore),
-    true,
+    "previous",
+    selection,
   );
   const next = useNeighbor(
     finals.filter((s) => s.start_date === dayAfter),
-    false,
+    "next",
+    selection,
   );
   const { alerts, weeks, runs } = useMemo(
     () => analyze(schedule, assignments, previous.edge, next.edge, policy),
@@ -312,6 +346,10 @@ export function useBoundary(
   const threshold = policy.weeklyOvertimeThresholdMinutes;
   const isOvertime = (t: { draft: number; final: number }) =>
     t.draft + t.final > threshold;
+  const over = new Set<string>();
+  for (const totals of weeks.values())
+    for (const item of totals.values())
+      if (isOvertime(item)) over.add(item.employeeId);
   return {
     previous,
     next,
@@ -321,10 +359,7 @@ export function useBoundary(
     longRuns: runs.filter(
       (r) => r.kind === "work" && r.count > policy.maxConsecutiveWorkdays,
     ).length,
-    overtime: Array.from(weeks.values()).reduce(
-      (sum, totals) => sum + [...totals.values()].filter(isOvertime).length,
-      0,
-    ),
+    overtime: over.size,
     isOvertime,
     hasEdge: !!(previous.edge || next.edge),
     /** What was compared, for a sentence such as "No short rest between …". */

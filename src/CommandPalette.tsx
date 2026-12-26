@@ -5,7 +5,7 @@ import {
   useState,
   type KeyboardEvent,
 } from "react";
-import { SearchIcon } from "./components/icons";
+import { CloseIcon, SearchIcon } from "./components/icons";
 import { ModalDialog } from "./components/ModalDialog";
 import type { CommandActions } from "./typeIt/commandActions";
 import { CommandOptions } from "./typeIt/CommandOptions";
@@ -18,52 +18,39 @@ import {
 } from "./typeIt/commands";
 
 interface CommandPaletteProps {
-  open: boolean;
   onClose: () => void;
   actions: CommandActions;
 }
 
-/**
- * Spotlight Glass Command Dock (Surface 4 Bold).
- * Migrated to ModalDialog, adds SearchIcon, custom clear button, Home/End/
- * PageUp/PageDown keyboard navigation, and inline Help answer preview.
- */
-export function CommandPalette({
-  open,
-  onClose,
-  actions,
-}: CommandPaletteProps) {
+/** Each opening starts a fresh search with the current staff and schedules. */
+export function CommandPalette({ onClose, actions }: CommandPaletteProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
-  const [activeIndex, setActiveIndex] = useState(0);
-  const [recentIds, setRecentIds] = useState<string[]>(() => readRecents());
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [recentIds] = useState(readRecents);
   const keyboardNavRef = useRef(false);
-  const { items, isLoading, hasFailed } = useCommandItems(open, actions);
-  const [wasOpen, setWasOpen] = useState(open);
-  if (open !== wasOpen) {
-    setWasOpen(open);
-    if (open) {
-      setQuery("");
-      setActiveIndex(0);
-      setRecentIds(readRecents());
-    }
-  }
+  const { items, isLoading, hasFailed } = useCommandItems(actions);
 
   useEffect(() => {
-    if (!open) return;
-    const frame = requestAnimationFrame(() => inputRef.current?.focus());
-    return () => cancelAnimationFrame(frame);
-  }, [open]);
+    inputRef.current?.focus();
+  }, []);
 
   const filtered = useMemo(
     () => searchCommands(items, query, recentIds),
     [items, query, recentIds],
   );
-  const safeIndex =
-    filtered.length === 0 ? 0 : Math.min(activeIndex, filtered.length - 1);
-  const activeItem = filtered[safeIndex];
+  // Clamp back to 0 whenever the active item filters out so Enter always works.
+  const matchedIndex =
+    selectedId === null
+      ? 0
+      : filtered.findIndex((item) => item.id === selectedId);
+  const activeIndex =
+    filtered.length === 0 ? -1 : matchedIndex >= 0 ? matchedIndex : 0;
+  const activeItem = activeIndex >= 0 ? filtered[activeIndex] : undefined;
 
-  if (!open) return null;
+  function highlight(index: number) {
+    setSelectedId(filtered[index]?.id ?? null);
+  }
 
   function choose(item: CommandItem) {
     recordRecent(item.id);
@@ -72,13 +59,15 @@ export function CommandPalette({
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLDialogElement>) {
-    if (event.nativeEvent.isComposing) return;
+    if (event.defaultPrevented || event.nativeEvent.isComposing) return;
     const len = filtered.length;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
+      if (len === 0) return;
       keyboardNavRef.current = true;
-      const step = event.key === "ArrowDown" ? 1 : -1;
-      setActiveIndex((i) => (len === 0 ? 0 : (i + step + len) % len));
+      if (event.key === "ArrowDown")
+        highlight(activeIndex + 1 < len ? activeIndex + 1 : 0);
+      else highlight(activeIndex > 0 ? activeIndex - 1 : len - 1);
       if (event.target !== inputRef.current) inputRef.current?.focus();
       return;
     }
@@ -86,25 +75,25 @@ export function CommandPalette({
     if (event.key === "PageDown" && len > 0) {
       event.preventDefault();
       keyboardNavRef.current = true;
-      setActiveIndex((i) => Math.min(len - 1, i + 6));
+      highlight(Math.min(len - 1, activeIndex + 6));
       return;
     }
     if (event.key === "PageUp" && len > 0) {
       event.preventDefault();
       keyboardNavRef.current = true;
-      setActiveIndex((i) => Math.max(0, i - 6));
+      highlight(Math.max(0, activeIndex - 6));
       return;
     }
     if (event.key === "Escape" && query.trim() !== "") {
       event.preventDefault();
       event.stopPropagation();
       setQuery("");
-      setActiveIndex(0);
+      setSelectedId(null);
       return;
     }
     if (event.key === "Enter" && activeItem) {
       event.preventDefault();
-      choose(activeItem);
+      if (!event.repeat) choose(activeItem);
     }
   }
 
@@ -112,7 +101,7 @@ export function CommandPalette({
     <ModalDialog
       busy={false}
       className="cmdk-dialog"
-      aria-label="Command dock"
+      aria-label="Command palette"
       onKeyDown={handleKeyDown}
       onClose={onClose}
     >
@@ -125,18 +114,20 @@ export function CommandPalette({
             ref={inputRef}
             type="search"
             role="combobox"
-            aria-label="Jump to an employee, schedule, screen, action, theme, or help answer"
+            autoComplete="off"
+            spellCheck={false}
+            aria-label="Jump to an employee, schedule, screen, action, or help answer"
             aria-expanded={filtered.length > 0}
             aria-controls="cmdk-listbox"
             aria-activedescendant={
               activeItem ? `cmdk-listbox-${activeItem.id}` : undefined
             }
             className="cmdk-input"
-            placeholder="Jump to a person, schedule, screen, theme, or type ? for help…"
+            placeholder="Search people, schedules, screens, or type ? for help…"
             value={query}
             onChange={(event) => {
               setQuery(event.target.value);
-              setActiveIndex(0);
+              setSelectedId(null);
             }}
           />
           {query && (
@@ -146,7 +137,7 @@ export function CommandPalette({
               aria-label="Clear search"
               onClick={() => {
                 setQuery("");
-                setActiveIndex(0);
+                setSelectedId(null);
                 inputRef.current?.focus();
               }}
             >
@@ -155,11 +146,12 @@ export function CommandPalette({
           )}
           <button
             type="button"
-            className="btn btn-quiet btn-sm"
-            aria-label="Close (Esc)"
+            className="btn btn-quiet btn-sm modal-close-btn"
+            aria-label="Close command palette (Esc)"
+            title="Close (Esc)"
             onClick={onClose}
           >
-            Esc
+            <CloseIcon />
           </button>
         </div>
         <p className="visually-hidden" role="status">
@@ -169,61 +161,31 @@ export function CommandPalette({
         </p>
         {filtered.length === 0 && (
           <p className="cmdk-empty">
-            No matching staff, schedules, screens, actions, themes, or help
-            topics.
+            No matching staff, schedules, screens, actions, or help topics.
           </p>
         )}
-        <div className="cmdk-body-split">
-          <CommandOptions
-            id="cmdk-listbox"
-            items={filtered}
-            query={query}
-            activeIndex={safeIndex}
-            onActivate={setActiveIndex}
-            onChoose={choose}
-            keyboardNavRef={keyboardNavRef}
-          />
-          {activeItem && (
-            <aside className="cmdk-preview-pane" aria-label="Selection preview">
-              <span className="cmdk-preview-kicker">{activeItem.group}</span>
-              <h3>{activeItem.label}</h3>
-              {activeItem.swatches && activeItem.swatches.length > 0 && (
-                <div className="cmdk-preview-swatches" aria-hidden="true">
-                  {activeItem.swatches.map((color, idx) => (
-                    <span
-                      key={idx}
-                      className="cmdk-preview-swatch"
-                      style={{ background: color }}
-                    />
-                  ))}
-                </div>
-              )}
-              {activeItem.previewParagraphs ? (
-                activeItem.previewParagraphs
-                  .slice(0, 2)
-                  .map((para, idx) => <p key={idx}>{para}</p>)
-              ) : (
-                <p>{activeItem.detail}</p>
-              )}
-              <p className="fine-print">
-                Press <kbd>Enter</kbd> to{" "}
-                {activeItem.group === "Help answers"
-                  ? "open this guide in Help"
-                  : activeItem.group === "Color themes"
-                    ? "apply this theme"
-                    : "open"}
-                {activeItem.shortcut ? ` (${activeItem.shortcut})` : ""}.
-              </p>
-            </aside>
-          )}
-        </div>
+        <CommandOptions
+          id="cmdk-listbox"
+          items={filtered}
+          query={query}
+          activeIndex={activeIndex}
+          onActivate={setSelectedId}
+          onChoose={choose}
+          keyboardNavRef={keyboardNavRef}
+        />
+        {activeItem?.previewParagraphs && (
+          <div className="cmdk-help-preview" aria-label="Help summary">
+            <strong>{activeItem.label}</strong>
+            <p>{activeItem.previewParagraphs[0]}</p>
+          </div>
+        )}
         <footer className="cmdk-footer">
           <span>
             {isLoading
               ? "Refreshing staff & schedules…"
               : hasFailed
                 ? "Some staff or schedule records couldn’t load."
-                : "Type a staff name, schedule, “? overtime”, or theme"}
+                : "Type a staff name, schedule, or “? overtime”"}
           </span>
           <span>↑↓ move · Enter select · Esc clear/close</span>
         </footer>

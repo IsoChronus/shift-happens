@@ -1,25 +1,14 @@
+import { appendToGroup, groupBy } from "../lib/grouping";
 import {
-  approvedWindows,
-  overlappingCoworkerIds,
+  type approvedWindows,
+  overlappingEntries,
+  ownTimeOffConflict,
 } from "../availability/intervalPreview";
-import type { PtoEntry } from "../lib/availabilityPto";
+import type { AffectedShift, PtoEntry } from "../lib/availabilityPto";
 import { positionLabel } from "../lib/board";
-import { moveDate } from "../lib/localDate";
-import { scheduleHref, type Assignment } from "../lib/schedules";
+import { scheduleHref } from "../lib/schedules";
 import { plural } from "../lib/text";
 import { andList, datesText, dayText, daysBetween } from "./words";
-
-/** The part of a shift `get_pto_impact` returns that this page reads. */
-export type AffectedShift = Pick<
-  Assignment,
-  | "id"
-  | "schedule_id"
-  | "position_seed_key_snapshot"
-  | "position_name_snapshot"
-  | "position_display_snapshot"
-  | "actual_start_datetime"
-  | "actual_end_datetime"
->;
 
 /** What approving means for the schedule. `shifts` is null when the check
  * failed. A decision never changes assignments, so the shifts still have to be
@@ -46,9 +35,10 @@ export function shiftsSentence(
       : codes.length <= 3
         ? `${plural(shifts.length, "shift")} (${andList(codes)})`
         : plural(shifts.length, "shift");
+  const separator = dates.startsWith("across ") ? " " : ", ";
   return approved
-    ? `${count} to move, ${dates}.`
-    : `Approving leaves ${count} to move, ${dates}.`;
+    ? `${count} to move${separator}${dates}.`
+    : `Approving leaves ${count} to move${separator}${dates}.`;
 }
 
 /** Opens the first shift to move, on its schedule. */
@@ -72,74 +62,77 @@ export const MAX_DAYS = 3660;
 
 /** When a coworker is off, measured against the request's own dates. */
 function offDuring(entry: PtoEntry, theirs: readonly PtoEntry[]) {
-  const length = Math.min(
-    daysBetween(entry.start_date, entry.end_date) + 1,
-    MAX_DAYS,
-  );
+  const length = daysBetween(entry.start_date, entry.end_date) + 1;
   if (!entry.is_full_day)
     return length === 1 ? "also off at that time" : "also off then";
-  const full = theirs.filter((other) => other.is_full_day);
-  const covered: number[] = [];
-  for (let i = 0; i < length; i++) {
-    const date = moveDate(entry.start_date, i);
-    if (full.some((o) => o.start_date <= date && o.end_date >= date))
-      covered.push(i);
+  // list_pto returns start-date order. Merge full days without enumerating
+  // every date, even for a request spanning many years.
+  let first = "";
+  let last = "";
+  let partial = false;
+  let gap = false;
+  for (const other of theirs) {
+    if (!other.is_full_day) {
+      partial = true;
+      continue;
+    }
+    const start =
+      other.start_date < entry.start_date ? entry.start_date : other.start_date;
+    const end =
+      other.end_date > entry.end_date ? entry.end_date : other.end_date;
+    if (!first) first = start;
+    if (last && daysBetween(last, start) > 1) gap = true;
+    if (end > last) last = end;
   }
-  if (!covered.length)
+  if (!first)
     return length === 1
       ? "off for part of that day"
       : "off for part of that time";
-  if (covered.length === length)
+  if (!gap && first === entry.start_date && last === entry.end_date)
     return length === 1
       ? "also off that day"
       : length === 2
         ? "off both days"
         : "off the whole time";
-  if (theirs.length > full.length) return "off for part of that time";
-  const first = covered[0]!;
-  const last = covered.at(-1)!;
-  const day = (index: number) => dayText(moveDate(entry.start_date, index));
-  if (covered.length === 1) return `off ${day(first)}`;
-  if (last - first + 1 !== covered.length) return "off some of those days";
-  if (first === 0) return `off until ${day(last)}`;
-  return last === length - 1
-    ? `off from ${day(first)}`
-    : `off ${day(first)} to ${day(last)}`;
+  if (partial) return "off for part of that time";
+  if (gap) return "off some of those days";
+  if (first === last) return `off ${dayText(first)}`;
+  if (first === entry.start_date) return `off until ${dayText(last)}`;
+  return last === entry.end_date
+    ? `off from ${dayText(first)}`
+    : `off ${dayText(first)} to ${dayText(last)}`;
 }
 
 const NAMED_COWORKERS = 3;
 
-/** Who else has approved time off then. `approved` is null when it couldn't
- * be read; `names` holds active staff only. */
+/** Which approvals overlap this request, grouped without parsing them again. */
 export function coworkersSentence(
   entry: PtoEntry,
-  approved: readonly PtoEntry[] | null,
+  approved: ReturnType<typeof approvedWindows<PtoEntry>>,
   names: ReadonlyMap<string, string>,
 ) {
-  if (!approved) return "Couldn't check who else is off.";
-  const active = (id: string) => names.has(id);
-  const ids = overlappingCoworkerIds(entry, approvedWindows(approved, active));
-  if (!ids.size) return "No other time off.";
-  if (ids.size > NAMED_COWORKERS)
-    return `${plural(ids.size, "other person", "other people")} are off then too.`;
+  const matches = groupBy(
+    overlappingEntries(entry, approved, entry.id),
+    (other) => other.employee_id,
+  );
+  const own = matches.delete(entry.employee_id) ? ownTimeOffConflict : "";
+  if (!matches.size) return own || "No other time off.";
+  const prefix = own ? `${own} ` : "";
+  if (matches.size > NAMED_COWORKERS)
+    return `${prefix}${plural(matches.size, "other person", "other people")} are off then too.`;
   const byPhrase = new Map<string, string[]>();
-  for (const id of ids) {
-    const phrase = offDuring(
-      entry,
-      approved.filter(
-        (other) =>
-          other.employee_id === id &&
-          overlappingCoworkerIds(entry, approvedWindows([other], active)).size,
-      ),
-    );
-    byPhrase.set(phrase, [...(byPhrase.get(phrase) ?? []), names.get(id)!]);
+  for (const [id, theirs] of matches) {
+    const phrase = offDuring(entry, theirs);
+    appendToGroup(byPhrase, phrase, names.get(id)!);
   }
   return (
+    prefix +
     [...byPhrase]
       .map(
         ([phrase, people]) =>
           `${andList(people)} ${people.length === 1 ? "is" : "are"} ${phrase}`,
       )
-      .join(". ") + "."
+      .join(". ") +
+    "."
   );
 }

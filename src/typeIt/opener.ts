@@ -19,6 +19,17 @@ export function openTypeIt() {
   return true;
 }
 
+/** New schedule can resume a draft without an id in its address. The
+ * command palette needs the same draft the manager is looking at. */
+let draftId: string | null = null;
+export function registerDraft(id: string | null) {
+  draftId = id;
+  return () => {
+    if (draftId === id) draftId = null;
+  };
+}
+export const displayedDraftId = () => draftId;
+
 /** What was typed, on its way to another schedule that has the day in it. */
 let carried: { readonly scheduleId: string; readonly text: string } | null =
   null;

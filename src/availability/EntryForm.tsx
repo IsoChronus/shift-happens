@@ -9,7 +9,7 @@ import { useCommandQuery } from "../hooks/useCommandQuery";
 import { useLocalToday } from "../hooks/useLocalToday";
 import { ImpactPreview, Recurrence } from "./EntryReview";
 import { useImpact, useRecurrence } from "./useEntryReview";
-import { useBlocker, useLocation, useNavigate } from "react-router";
+import { useNavigate } from "react-router";
 import { DirtySwitchDialog } from "../RecordControls";
 import {
   useCallback,
@@ -36,7 +36,7 @@ import { isActive } from "../lib/records";
 import { focusNearestHeading } from "../lib/focusNearestHeading";
 import { displayFriendlyDate, displayLocalDate } from "../lib/localDate";
 import { useRevealOnMount } from "../lib/reveal";
-import { intervalPreview } from "./intervalPreview";
+import { intervalPreview, type ApprovalOverlap } from "./intervalPreview";
 import { useAnnouncement } from "../lib/announce";
 
 const EARLIER_DATE = "Switch to This date to edit an earlier entry.";
@@ -61,7 +61,7 @@ export function EntryForm({
   initial,
   employees,
   busy,
-  coworkerCount,
+  overlap,
   onSave,
   onCancel,
   closeRequest,
@@ -73,11 +73,12 @@ export function EntryForm({
   initial: EntryDraft;
   employees: readonly Employee[];
   busy: boolean;
-  coworkerCount?: number | undefined;
+  overlap?: ApprovalOverlap | undefined;
   onSave: (
     data: EntryDraft,
     dates?: readonly string[],
     following?: readonly Occurrence[],
+    onSaved?: () => void,
   ) => void;
   onCancel: () => void;
   closeRequest: RefObject<(() => void) | null>;
@@ -115,7 +116,7 @@ export function EntryForm({
   const impact = useImpact(
     data,
     !archived && !invalidEmployee,
-    unchangedWindow ? coworkerCount : undefined,
+    unchangedWindow ? overlap : undefined,
     row?.id ?? null,
   );
   const series = useRecurrence(data, !row);
@@ -145,23 +146,23 @@ export function EntryForm({
         : `${employee?.display_name} is inactive or archived. Set Entry status to Inactive or choose an active employee.`;
   useAnnouncement(employeeNotice, "assertive");
   const navigate = useNavigate();
-  const { pathname } = useLocation();
   const [closing, setClosing] = useState(false);
+  const [pendingNav, setPendingNav] = useState<string | null>(null);
   // Review & approve opens a requested entry with approval preselected.
   const dirty =
     series.active ||
     JSON.stringify(data) !== JSON.stringify(row ? entryData(row) : initial);
-  const blocker = useBlocker(
-    ({ currentLocation, nextLocation }) =>
-      dirty &&
-      (currentLocation.pathname !== nextLocation.pathname ||
-        currentLocation.search !== nextLocation.search),
-  );
   const openShift = useCallback(
     (to: string) => {
-      if (!busy) void navigate(to);
+      if (busy) return;
+      if (dirty) {
+        setPendingNav(to);
+        return;
+      }
+      onCancel();
+      requestAnimationFrame(() => void navigate(to));
     },
-    [busy, navigate],
+    [busy, dirty, navigate, onCancel],
   );
   function leave() {
     if (busy) return;
@@ -192,7 +193,7 @@ export function EntryForm({
     [employees],
   );
   useWindowDraft(
-    dirty,
+    busy ? "saving" : dirty,
     noun +
       " for " +
       (employee?.display_name ?? "this employee") +
@@ -203,20 +204,40 @@ export function EntryForm({
   useRevealOnMount(root);
   return (
     <>
-      {(closing || blocker.state === "blocked") && (
+      {closing && (
         <DirtySwitchDialog
           subject={noun + " entry"}
           busy={busy}
-          onCancel={() => {
-            setClosing(false);
-            blocker.reset?.();
-          }}
+          onCancel={() => setClosing(false)}
+          onDiscard={onCancel}
+        />
+      )}
+      {pendingNav && (
+        <DirtySwitchDialog
+          subject={noun + " entry"}
+          busy={busy}
+          onSaveAndContinue={
+            !disabled
+              ? () => {
+                  const dest = pendingNav;
+                  setPendingNav(null);
+                  onSave(
+                    data,
+                    series.selected,
+                    occurrences ?? undefined,
+                    () => {
+                      void navigate(dest);
+                    },
+                  );
+                }
+              : undefined
+          }
+          onCancel={() => setPendingNav(null)}
           onDiscard={() => {
-            // A link to this same page closes the editor when the address
-            // changes. Closing it first would return focus to a cell or row
-            // that the link then replaces.
-            if (blocker.location?.pathname !== pathname) onCancel();
-            blocker.proceed?.();
+            const dest = pendingNav;
+            setPendingNav(null);
+            onCancel();
+            requestAnimationFrame(() => void navigate(dest));
           }}
         />
       )}
@@ -314,6 +335,7 @@ export function EntryForm({
                       if ("entry_type" in data) {
                         const { entry_type, ...shared } = data;
                         void entry_type;
+                        series.setRepeat(false);
                         setData({ ...shared, status: "requested" });
                         onKindChange?.("pto");
                       }
@@ -328,6 +350,7 @@ export function EntryForm({
                       if ("status" in data) {
                         const { status, ...shared } = data;
                         void status;
+                        series.setRepeat(false);
                         setData({ ...shared, entry_type: "unavailable" });
                         onKindChange?.("availability");
                       }
@@ -410,14 +433,25 @@ export function EntryForm({
                 </div>
               </div>
             )}
-            {(row !== null || invalidEmployee) && (
-              <ActiveStatusField
-                label="Entry status"
-                value={data.active_status}
-                onChange={(status) =>
-                  setData((d) => ({ ...d, active_status: status }))
-                }
-              />
+            {(row !== null ||
+              invalidEmployee ||
+              data.active_status === "inactive") && (
+              <details
+                className="entry-status-disclosure"
+                open={invalidEmployee || data.active_status === "inactive"}
+              >
+                <summary>
+                  Record status:{" "}
+                  {data.active_status === "active" ? "Active" : "Inactive"}
+                </summary>
+                <ActiveStatusField
+                  label="Entry status"
+                  value={data.active_status}
+                  onChange={(status) =>
+                    setData((d) => ({ ...d, active_status: status }))
+                  }
+                />
+              </details>
             )}
           </div>
         </fieldset>
@@ -508,6 +542,7 @@ export function EntryForm({
                   Start time
                   <TimeInput
                     value={data.start_time}
+                    showPresets
                     onChange={(time) =>
                       setData((d) => ({ ...d, start_time: time }))
                     }
@@ -518,6 +553,7 @@ export function EntryForm({
                   <TimeInput
                     value={data.end_time}
                     start={data.start_time}
+                    showPresets
                     onChange={(time) =>
                       setData((d) => ({ ...d, end_time: time }))
                     }
@@ -573,7 +609,7 @@ export function EntryForm({
             onChange={(text) => setData((d) => ({ ...d, notes: text || null }))}
           />
         </fieldset>
-        <div className="form-actions avail-sticky-footer">
+        <div className="form-actions">
           {!archived && (
             <button
               type="submit"

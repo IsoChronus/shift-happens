@@ -5,7 +5,7 @@ import {
 } from "../components/RecordStatusTag";
 import type { HolidayListEntry, HolidaySet } from "../lib/holidays";
 import { displayFriendlyDate } from "../lib/localDate";
-import { holidaySets } from "./labels";
+import { holidaySets, type HolidayLabel } from "./labels";
 
 function HolidaySetTag({ set }: { set: HolidaySet }) {
   const label = holidaySets.find((s) => s.value === set)?.label ?? set;
@@ -21,37 +21,80 @@ function HolidaySetTag({ set }: { set: HolidaySet }) {
 export function HolidayList({
   year,
   rows,
+  totalCount,
+  collisionDates,
+  labelHoliday,
   selectedId,
   dirty = false,
   busy,
   headingRef,
   onChoose,
+  onResetFilters,
+  onAdd,
 }: {
   /** The year the rows' dates are for. */
   year: number;
   rows: readonly HolidayListEntry[];
+  totalCount: number;
+  collisionDates: ReadonlySet<string>;
+  labelHoliday: HolidayLabel;
   selectedId: string | null;
   dirty?: boolean | undefined;
   busy: boolean;
   /** The list's count line, which takes focus after an archive. */
   headingRef: RefObject<HTMLParagraphElement | null>;
   onChoose: (row: HolidayListEntry) => void;
+  onResetFilters?: (() => void) | undefined;
+  onAdd?: (() => void) | undefined;
 }) {
   return (
     <div className="split-list">
       <p ref={headingRef} tabIndex={-1} className="split-list-header">
         <span>
-          {rows.length === 0
-            ? "No holidays match these filters"
-            : rows.length === 1
-              ? "1 holiday"
-              : `${rows.length} holidays`}
+          {totalCount === 0
+            ? "No holidays added yet"
+            : rows.length === 0
+              ? "No holidays match these filters"
+              : rows.length === 1
+                ? "1 holiday"
+                : `${rows.length} holidays`}
         </span>
       </p>
-      {rows.length > 0 && (
+      {rows.length === 0 ? (
+        <div className="empty" style={{ margin: 12 }}>
+          <p>
+            {totalCount === 0
+              ? "No holidays added yet."
+              : "No holidays match these filters."}
+          </p>
+          {totalCount === 0 && onAdd ? (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={busy}
+              onClick={onAdd}
+            >
+              Add holiday
+            </button>
+          ) : (
+            onResetFilters && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={onResetFilters}
+              >
+                Reset filters
+              </button>
+            )
+          )}
+        </div>
+      ) : (
         <ul className="record-list" aria-label="Holidays">
           {rows.map((row) => {
             const selected = row.id === selectedId;
+            const hasCollision =
+              row.resolved_date !== null &&
+              collisionDates.has(row.resolved_date);
             return (
               <li key={row.id}>
                 <button
@@ -62,8 +105,11 @@ export function HolidayList({
                   onClick={() => onChoose(row)}
                 >
                   <span className="record-title">
-                    {row.name}
+                    {labelHoliday(row)}
                     {selected && dirty && <UnsavedIndicator />}
+                    {hasCollision && (
+                      <span className="tag tag-warn">Collision</span>
+                    )}
                     <RecordStatusTag record={row} />
                   </span>
                   <span className="record-meta hol-item-meta">

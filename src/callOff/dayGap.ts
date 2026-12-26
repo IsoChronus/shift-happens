@@ -1,9 +1,10 @@
-import { isOpen, positionLabel } from "../lib/board";
-import { localDateOrdinal, moveDate, parseLocalDate } from "../lib/localDate";
+import { appendToGroup } from "../lib/grouping";
+import { isOpen, positionCode, positionLabel } from "../lib/board";
+import { localDateOrdinal, parseLocalDate, windowDate } from "../lib/localDate";
 import { wallClockMinutes } from "../lib/localDateTime";
-import { minutesClock } from "../lib/localTime";
+import { clockWithDay as clock } from "../lib/localTime";
+import { shiftEvents } from "../lib/shiftTime";
 import type { Assignment } from "../lib/schedules";
-import { plural } from "../lib/text";
 
 const HOUR = 60;
 const DAY = 24 * HOUR;
@@ -17,7 +18,7 @@ interface Span {
 
 export interface GapBar extends Span {
   readonly shift: Assignment;
-  /** Belongs to the day before or after, and only its end or start is seen. */
+  /** Belongs to the schedule day before or after this one. */
   readonly carried: boolean;
   /** Nobody works it: it is open, or its person is the one who is out. */
   readonly empty: boolean;
@@ -40,10 +41,12 @@ export interface GapStep extends Span {
 export interface DayGap {
   readonly axis: Span;
   readonly target: Span;
-  readonly covered: boolean;
+  readonly assigned: boolean;
+  /** Another shift the replacement is working at the same time, if any. */
+  readonly overlap: Assignment | null;
   readonly lanes: readonly GapLane[];
   readonly steps: readonly GapStep[];
-  /** The hours of the shift with the fewest people. Empty once covered. */
+  /** The hours of the shift with the fewest people. Empty once assigned. */
   readonly thin: readonly (Span & { readonly working: number })[];
   /** Other shifts of the day that still need someone. */
   readonly otherOpen: readonly Assignment[];
@@ -51,27 +54,25 @@ export interface DayGap {
   readonly unreadable: number;
 }
 
-export const clock = (minute: number) => minutesClock(minute).replace(":", "");
-
 const overlaps = (a: Span, b: Span) => a.start < b.end && a.end > b.start;
 
 /**
- * The day around a shift that lost its person. `out` holds the shifts of that
+ * The day around a shift that lost its person. `out` identifies shifts of that
  * person that nobody works, and `assignments` reaches at least one day further
  * on both sides, because a night runs into the next morning. Null when the
  * times of the shift itself cannot be read.
  */
 export function dayGap(
   target: Assignment,
-  out: ReadonlySet<string>,
+  out: (shift: Assignment) => boolean,
   assignments: readonly Assignment[],
   nameOf: (shift: Assignment) => string,
 ): DayGap | null {
   const date = parseLocalDate(target.schedule_date);
   if (!date.ok) return null;
   const origin = localDateOrdinal(date.value) * DAY;
-  const yesterday = moveDate(target.schedule_date, -1);
-  const tomorrow = moveDate(target.schedule_date, 1);
+  const yesterday = windowDate(target.schedule_date, -1);
+  const tomorrow = windowDate(target.schedule_date, 1);
 
   let unreadable = 0;
   const own: GapBar[] = [];
@@ -83,7 +84,7 @@ export function dayGap(
     const to = wallClockMinutes(shift.actual_end_datetime);
     const carried = day !== target.schedule_date;
     if (from === null || to === null || to <= from) {
-      if (!carried) unreadable++;
+      unreadable++;
       continue;
     }
     (carried ? near : own).push({
@@ -91,7 +92,7 @@ export function dayGap(
       start: from - origin,
       end: to - origin,
       carried,
-      empty: isOpen(shift) || out.has(shift.id),
+      empty: isOpen(shift) || out(shift),
     });
   }
   const wanted = own.find((bar) => bar.shift.id === target.id);
@@ -103,9 +104,10 @@ export function dayGap(
     first = Math.min(first, bar.start);
     last = Math.max(last, bar.end);
   }
-  // A little room before the first bar.
+  // Keep the margin within the day. Earlier minutes could need shifts
+  // belonging to two schedule days before this one.
   const axis: Span = {
-    start: Math.floor((first - 15) / HOUR) * HOUR,
+    start: Math.max(0, Math.floor((first - 15) / HOUR) * HOUR),
     end: Math.ceil(last / HOUR) * HOUR,
   };
   const inside = near.filter((bar) => overlaps(bar, axis));
@@ -118,43 +120,79 @@ export function dayGap(
       a.shift.coverage_slot_index_snapshot -
         b.shift.coverage_slot_index_snapshot,
   );
-  const lanes = own.map((bar) => ({
-    key: bar.shift.id,
-    label: positionLabel(bar.shift),
-    bars: [bar],
-  }));
+  const lanes: { key: string; label: string; bars: GapBar[] }[] = [];
+  // Neighboring reads can qualify the same code differently. Keep distinct
+  // positions and renamed captures out of one another's labeled lanes.
+  const byPosition = new Map<string, typeof lanes>();
+  const laneKey = (shift: Assignment) =>
+    JSON.stringify([
+      shift.shift_position_id,
+      shift.position_name_snapshot,
+      positionCode(shift),
+    ]);
+  function addLane(bar: GapBar) {
+    const label = positionLabel(bar.shift);
+    const lane = { key: bar.shift.id, label, bars: [bar] };
+    lanes.push(lane);
+    appendToGroup(byPosition, laneKey(bar.shift), lane);
+  }
+  own.forEach(addLane);
   // Last night's M belongs beside tonight's M. One without such a place gets
   // its own lane only when it says something about the shift to cover. The
   // next morning's shifts are counted but not drawn, unless they meet it too.
   for (const bar of inside) {
     if (bar.start >= axis.start && !overlaps(bar, wanted)) continue;
-    const label = positionLabel(bar.shift);
-    const lane = lanes.find(
-      (l) => l.label === label && !l.bars.some((other) => overlaps(other, bar)),
-    );
+    const lane = byPosition
+      .get(laneKey(bar.shift))
+      ?.find((l) => !l.bars.some((other) => overlaps(other, bar)));
     if (lane) lane.bars.push(bar);
-    else if (overlaps(bar, wanted) && !bar.empty)
-      lanes.push({ key: bar.shift.id, label, bars: [bar] });
+    else if (overlaps(bar, wanted) && !bar.empty) addLane(bar);
   }
   for (const lane of lanes) lane.bars.sort((a, b) => a.start - b.start);
 
-  const covered = !wanted.empty;
-  const working = [...own, ...inside].filter((bar) => !bar.empty);
-  const cuts = new Set([axis.start, axis.end, wanted.start, wanted.end]);
-  for (const { start, end } of working)
-    for (const at of [start, end])
-      if (at > axis.start && at < axis.end) cuts.add(at);
-  const times = [...cuts].sort((a, b) => a - b);
+  const assigned = !wanted.empty;
+  let overlap: Assignment | null = null;
+  // Count active shifts by person so a double contributes one worker until
+  // both shifts end. Include the target even when nobody can cover it.
+  const events = shiftEvents<GapBar>(
+    axis.start,
+    axis.end,
+    wanted.start,
+    wanted.end,
+  );
+  for (const group of [own, inside])
+    for (const bar of group) {
+      if (bar.empty) continue;
+      if (
+        assigned &&
+        !overlap &&
+        bar !== wanted &&
+        bar.shift.assigned_employee_id === target.assigned_employee_id &&
+        overlaps(bar, wanted)
+      )
+        overlap = bar.shift;
+      events.add(
+        Math.max(axis.start, bar.start),
+        Math.min(axis.end, bar.end),
+        bar,
+      );
+    }
+  const people = new Map<string, Set<GapBar>>();
+  function update(bar: GapBar, add: boolean) {
+    const id = bar.shift.assigned_employee_id;
+    if (!id) return;
+    const active = people.get(id) ?? new Set<GapBar>();
+    if (add) active.add(bar);
+    else active.delete(bar);
+    if (active.size) people.set(id, active);
+    else people.delete(id);
+  }
   const steps: GapStep[] = [];
-  for (let i = 1; i < times.length; i++) {
-    const span = { start: times[i - 1]!, end: times[i]! };
-    // Someone on a double shift is still one person.
-    const people = new Map<string, string>();
-    for (const bar of working)
-      if (overlaps(bar, span))
-        people.set(bar.shift.assigned_employee_id!, nameOf(bar.shift));
-    const [alone = null] = people.size === 1 ? people.values() : [];
-    const missing = !covered && overlaps(wanted, span) ? 1 : 0;
+  events.segments(update, (start, end) => {
+    const span = { start, end };
+    const [only] = people.size === 1 ? people.values() : [];
+    const alone = only ? nameOf(only.values().next().value!.shift) : null;
+    const missing = !assigned && overlaps(wanted, span) ? 1 : 0;
     const before = steps.at(-1);
     if (
       before &&
@@ -164,7 +202,7 @@ export function dayGap(
     )
       steps[steps.length - 1] = { ...before, end: span.end };
     else steps.push({ ...span, working: people.size, missing, alone });
-  }
+  });
 
   const short = steps.filter((step) => step.missing);
   const fewest = Math.min(...short.map((step) => step.working));
@@ -179,7 +217,8 @@ export function dayGap(
   return {
     axis,
     target: { start: wanted.start, end: wanted.end },
-    covered,
+    assigned,
+    overlap,
     lanes,
     steps,
     thin,
@@ -207,9 +246,6 @@ export function gapTicks({
 
 const during = ({ start, end }: Span) =>
   `from ${clock(start)} to ${clock(end)}`;
-
-/** "1 person", "3 people" */
-export const peopleCount = (count: number) => plural(count, "person", "people");
 
 function joined(parts: readonly string[]) {
   return parts.length < 2

@@ -6,7 +6,7 @@ import {
 } from "./ipc";
 import { editorFindingLabels } from "./editorText";
 import type { HistoryState } from "./scheduleEditor";
-import type { Schedule } from "./schedules";
+import type { Assignment, Schedule } from "./schedules";
 
 /** A read or generation result as either its data or the error to show. */
 export function commandOutcome<T>(
@@ -84,12 +84,12 @@ export interface GenerationReadiness {
     readonly minimum_rest_minutes_between_shifts: number;
     readonly weekly_overtime_threshold_minutes: number;
   };
-  /** Approved time off touching the chosen dates. It blocks a shift. */
+  /** Approved time off touching the chosen dates or shifts running past them. */
   readonly approved_time_off: TimeOffSummary;
-  /** Waiting requests touching the chosen dates. Generation works around them
+  /** Waiting requests touching those dates or shifts. Generation works around them
    *  where it can, but they block nothing. */
   readonly requested_time_off: TimeOffSummary;
-  /** The other waiting requests, wholly before or after the chosen dates. */
+  /** Waiting requests outside the plan. */
   readonly requested_time_off_elsewhere: TimeOffSummary;
   /** The unarchived schedule that ends last before the chosen dates begin.
    *  Generation starts everyone's hours and rest from zero and does not read
@@ -121,7 +121,6 @@ export interface GenerationReadiness {
   readonly partial_minimum_periods: readonly PartialMinimumPeriod[];
 }
 export type GenerationCode =
-  | "candidate_eligibility_data_incomplete"
   | "generation_warning_output_limit_exceeded"
   | "open_shift_no_qualifying_candidate"
   | "overtime_avoidance_failed"
@@ -130,8 +129,6 @@ export type GenerationCode =
   | "requested_pto_avoidance_failed"
   | "soft_rule_data_incomplete";
 export const warningLabels: Record<GenerationCode, string> = {
-  candidate_eligibility_data_incomplete:
-    "Some employees couldn't be checked for eligibility",
   generation_warning_output_limit_exceeded:
     "Warning list was cut off at the limit",
   open_shift_no_qualifying_candidate:
@@ -161,6 +158,8 @@ export interface GenerationWarning {
   readonly code: GenerationCode;
   readonly warning_id: string;
   readonly context: {
+    /** A rebuild reviews saved shifts. A new build plans coverage before IDs exist. */
+    readonly assignment_id?: string;
     readonly slot?: {
       readonly schedule_date: string;
       /** Null for a one-off extra shift that belongs to no coverage item. */
@@ -176,6 +175,38 @@ export interface GenerationWarning {
   readonly source_ids: readonly string[];
   readonly omitted_source_id_count: number;
 }
+
+/** A rebuild identifies the saved assignment. A first build has only its slot. */
+export function openReasons(
+  row: Assignment,
+  warnings: readonly GenerationWarning[] | undefined,
+) {
+  if (!row.open_shift) return [];
+  const match = warnings?.find(
+    ({ code, context: { assignment_id, slot } }) =>
+      code === "open_shift_no_qualifying_candidate" &&
+      (assignment_id !== undefined
+        ? assignment_id === row.id
+        : row.assignment_source === "generated" &&
+          slot?.schedule_date === row.schedule_date &&
+          slot.coverage_item_id === row.coverage_item_id &&
+          slot.slot_index === row.coverage_slot_index_snapshot),
+  );
+  const counts = match?.context.facts?.exclusion_counts;
+  if (!counts || typeof counts !== "object" || Array.isArray(counts)) return [];
+  return Object.entries(counts)
+    .flatMap(([code, count]) =>
+      typeof count === "number" && count > 0
+        ? {
+            code,
+            label: exclusionLabels[code] ?? code.replaceAll("_", " "),
+            count,
+          }
+        : [],
+    )
+    .sort((a, b) => b.count - a.count);
+}
+
 export interface GenerationResult {
   readonly schedule: Schedule;
   readonly assignment_count: number;
@@ -272,6 +303,14 @@ export interface GenerateScheduleRequest {
 export const getGenerationReadiness = (start_date: string, end_date: string) =>
   desktopInvoke<GenerationReadiness>("get_generation_readiness", {
     request: { start_date, end_date },
+  });
+type SetupReadiness = Pick<
+  GenerationReadiness,
+  "active_employee_count" | "two_week_anchor_required" | "two_week_anchor_date"
+>;
+export const getSetupReadiness = (start_date: string, end_date: string) =>
+  desktopInvoke<SetupReadiness>("get_generation_readiness", {
+    request: { start_date, end_date, summary_only: true },
   });
 export const generateSchedule = (request: GenerateScheduleRequest) =>
   desktopInvoke<GenerationResult>("generate_schedule", { request });

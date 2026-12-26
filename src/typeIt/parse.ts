@@ -1,10 +1,16 @@
-import { positionLabel, type AssignmentIndex } from "../lib/board";
+import { appendToGroup } from "../lib/grouping";
+import {
+  positionCode,
+  positionLabel,
+  type AssignmentIndex,
+} from "../lib/board";
 import type { Assignment } from "../lib/schedules";
 import { shortNames } from "../lib/shortNames";
 import { staffNameKey } from "../lib/staffLabels";
 import { timeOfDayOf } from "../lib/timeOfDay";
 import {
   DATE_WORDS,
+  RANGE_WORDS,
   readDateItems,
   readDates,
   WEEKDAY_WORDS,
@@ -45,6 +51,9 @@ interface Phrase<T> {
 
 interface Calls {
   readonly code: string;
+  readonly label: string;
+  /** The board label as a phrase that can select just this position. */
+  readonly typed: string;
   readonly all: ReadonlySet<string>;
 }
 /** The names, shifts and days of the open schedule. */
@@ -54,8 +63,8 @@ export interface Book extends Span {
   readonly roster: AssignmentIndex;
   /** The code on the card, and everything else the shift can be called. */
   readonly callsOf: (row: Assignment) => Calls;
-  /** Every code on the board. A code never means anything wider. */
-  readonly codes: ReadonlySet<string>;
+  /** Raw codes and qualified board labels take precedence over shift aliases. */
+  readonly codes: ReadonlyMap<string, string>;
   readonly labels: ReadonlyMap<string, string>;
   readonly names: Phrases<readonly string[]>;
   readonly shifts: Phrases<string>;
@@ -69,9 +78,7 @@ function phraseList<T>(entries: Iterable<readonly [string, T]>): Phrases<T> {
     const words = text.split(" ");
     const [first] = words;
     if (!first) continue;
-    const list = byWord.get(first);
-    if (list) list.push({ words, value });
-    else byWord.set(first, [{ words, value }]);
+    appendToGroup(byWord, first, { words, value });
   }
   for (const list of byWord.values())
     list.sort((a, b) => b.words.length - a.words.length);
@@ -181,12 +188,26 @@ const TIME_WORDS = {
   evening: ["evening", "eve"],
   night: ["night"],
 } as const;
+const TIME_WORD_SET: ReadonlySet<string> = new Set(
+  Object.values(TIME_WORDS).flat(),
+);
+const TRAILING_DATE_CONNECTORS: ReadonlySet<string> = new Set([
+  "this",
+  "next",
+  ...[...RANGE_WORDS].filter((word) => word !== "-"),
+]);
 
-function callsFor(row: Assignment): Calls {
+function callsFor(row: Assignment, codes: Map<string, string>): Calls {
   const { position_name_snapshot: name } = row;
+  const remember = (text: string) => {
+    const key = keysOf(text).join(" ");
+    if (key) codes.set(key, text);
+    return key;
+  };
+  const code = remember(positionCode(row));
+  const label = row.roster_position_label ? remember(positionLabel(row)) : code;
   const all = new Set(
     [
-      positionLabel(row),
       name,
       // "Midnight / Night Shift" answers to either half.
       ...name.split(/[/&]/u),
@@ -197,7 +218,9 @@ function callsFor(row: Assignment): Calls {
       .map((text) => keysOf(text).join(" "))
       .filter(Boolean),
   );
-  return { code: keysOf(positionLabel(row)).join(" "), all };
+  if (code) all.add(code);
+  if (label) all.add(label);
+  return { code, label, typed: label, all };
 }
 
 export function buildBook(roster: AssignmentIndex, span: Span): Book {
@@ -245,8 +268,11 @@ export function buildBook(roster: AssignmentIndex, span: Span): Book {
     }),
   );
   const calls = new Map<string, Calls>();
+  const codes = new Map<string, string>();
   const callsOf = (row: Assignment) => {
     const key = [
+      row.shift_position_id,
+      row.roster_position_label,
       row.position_seed_key_snapshot,
       row.position_name_snapshot,
       row.position_display_snapshot,
@@ -255,11 +281,28 @@ export function buildBook(roster: AssignmentIndex, span: Span): Book {
       timeOfDayOf(row),
     ].join("\n");
     let found = calls.get(key);
-    if (!found) calls.set(key, (found = callsFor(row)));
+    if (!found) calls.set(key, (found = callsFor(row, codes)));
     return found;
   };
   const rowCalls = new Set(roster.rows.map(callsOf));
   const shiftNames = new Set([...rowCalls].flatMap(({ all }) => [...all]));
+  // Buyer and a position literally named B can both use B. Keep plain B
+  // broad, but let "position B" select the latter by its board label.
+  const shared = new Set(
+    [...rowCalls]
+      .filter(({ code, label }) => code !== label)
+      .map(({ code }) => code),
+  );
+  if (shared.size) {
+    for (const [key, entry] of calls) {
+      if (!entry.label || !shared.has(entry.label)) continue;
+      const typed = `position ${entry.label}`;
+      if (shiftNames.has(typed) || byName.has(typed)) continue;
+      calls.set(key, { ...entry, typed });
+      codes.set(typed, codes.get(entry.label)!);
+    }
+    for (const { typed } of calls.values()) if (typed) shiftNames.add(typed);
+  }
   return {
     ...span,
     roster,
@@ -274,7 +317,7 @@ export function buildBook(roster: AssignmentIndex, span: Span): Book {
         active: false,
       },
     callsOf,
-    codes: new Set(Array.from(rowCalls, ({ code }) => code)),
+    codes,
     labels: new Map(people.map(({ id, label }) => [staffNameKey(label), id])),
     names: phraseList(
       Array.from(byName, ([name, ids]) => [name, [...ids]] as const).filter(
@@ -285,10 +328,13 @@ export function buildBook(roster: AssignmentIndex, span: Span): Book {
     vocabulary: [
       ...new Set(
         [
+          // Only valid standalone single-word tokens belong in typo suggestions.
           ...[...SMALL_WORDS.byWord.values()].flatMap((list) =>
-            list.flatMap(({ words }) => words),
+            list
+              .filter(({ words }) => words.length === 1)
+              .map(({ words }) => words[0]!),
           ),
-          ...[...shiftNames].flatMap((name) => name.split(" ")),
+          ...[...shiftNames].filter((name) => !name.includes(" ")),
           ...DATE_WORDS,
         ].filter((word) => /\p{L}/u.test(word)),
       ),
@@ -316,12 +362,17 @@ export interface Meaning {
   readonly names: readonly NameGroup[];
   readonly verbs: readonly { verb: Verb; at: readonly number[] }[];
   /** What the shift is called. Every word has to fit it. */
-  readonly calls: readonly string[];
-  readonly clock: {
+  readonly calls: readonly { name: string; at: readonly number[] }[];
+  readonly clocks: readonly {
+    /** +0d and +1d distinguish identical clocks on different start dates. */
+    readonly offset: 0 | 1 | null;
     readonly start: string;
     readonly end: string | null;
-  } | null;
+    readonly at: readonly number[];
+  }[];
+  readonly incompleteClock: boolean;
   readonly shiftAt: readonly number[];
+  readonly dateAt: readonly number[];
   readonly dates: DateReading;
   readonly unknown: readonly Unknown[];
   /** The last word can still become something. */
@@ -478,22 +529,74 @@ export function parse(text: string, book: Book): Meaning {
 
   const verbs: { verb: Verb; at: readonly number[] }[] = [];
   const calls: { name: string; at: readonly number[] }[] = [];
-  const clockAt: number[] = [];
-  let clock: Meaning["clock"] = null;
+  const clocks: Meaning["clocks"][number][] = [];
   let all = false;
   const reserved = new Set<number>();
+  const hasExplicitShiftElsewhere = (skipIndex: number) =>
+    tokens.some((token, idx) => {
+      if (idx === skipIndex || used.has(idx)) return false;
+      const key = token.key;
+      if (clockOf(key) !== null) return true;
+      const match = phraseAt(book.shifts, idx);
+      return (
+        match !== null &&
+        !(
+          match.end === idx + 1 &&
+          TIME_WORD_SET.has(match.value) &&
+          !book.codes.has(match.value)
+        )
+      );
+    });
+  const hasPersonVerbElsewhere = (skipIndex: number) =>
+    tokens.some((_, idx) => {
+      if (idx === skipIndex || used.has(idx)) return false;
+      const m = phraseAt(SMALL_WORDS, idx);
+      return (
+        m !== null &&
+        (m.value === "off" || m.value === "sick" || m.value === "swap")
+      );
+    });
   for (let i = 0; i < tokens.length; i++) {
     if (used.has(i) || reserved.has(i)) continue;
-    // "mark open" can be about somebody called Mark.
-    const isMark = keyAt(i) === "mark";
-    const isPerson = isMark && nameWords.has("mark");
-    const small = isPerson ? null : phraseAt(SMALL_WORDS, i);
+    const word = keyAt(i) ?? "";
+    // "mark open", "an", "go", "to" can be somebody's name.
+    const isMark = word === "mark";
+    const isMarkPerson = isMark && nameWords.has("mark");
+    const rawSmall = isMarkPerson ? null : phraseAt(SMALL_WORDS, i);
+    const nextIsNameWord =
+      i + 1 < tokens.length &&
+      !used.has(i + 1) &&
+      (tokens[i + 1]!.quote !== null || nameWords.has(tokens[i + 1]!.key));
+    const smallIsPerson =
+      rawSmall !== null &&
+      rawSmall.value === "skip" &&
+      rawSmall.end === i + 1 &&
+      nameWords.has(word) &&
+      !(word === "to" && nextIsNameWord);
+    const small = smallIsPerson ? null : rawSmall;
     // "mark T1 Jan 5 open": "open" says it all.
-    if (isMark && !isPerson && !small && tokens.some((t) => t.key === "open"))
+    if (
+      isMark &&
+      !isMarkPerson &&
+      !small &&
+      tokens.some((t) => t.key === "open")
+    )
       reserved.add(i);
-    const shift = phraseAt(book.shifts, i);
+    const rawShift = phraseAt(book.shifts, i);
+    // Staff named "Eve", "Day", or "Night" win over time-of-day shift aliases
+    // when another shift code or person-taking verb is already present.
+    const shiftIsPerson =
+      rawShift !== null &&
+      rawShift.end === i + 1 &&
+      TIME_WORD_SET.has(rawShift.value) &&
+      !book.codes.has(rawShift.value) &&
+      nameWords.has(word) &&
+      (hasExplicitShiftElsewhere(i) || hasPersonVerbElsewhere(i));
+    const shift = shiftIsPerson ? null : rawShift;
     // "day off" is longer than the day shift, "night shift" than "night".
-    const start = clockOf(keyAt(i));
+    const offset = word === "+1d" ? 1 : word === "+0d" ? 0 : null;
+    const clockIndex = offset === null ? i : i + 1;
+    const start = clockOf(keyAt(clockIndex));
     if (shift && (!small || shift.end >= small.end)) {
       const at = range(i, shift.end);
       calls.push({ name: shift.value, at });
@@ -504,10 +607,10 @@ export function parse(text: string, book: Book): Meaning {
       else if (small.value !== "skip") verbs.push({ verb: small.value, at });
       for (const n of at) reserved.add(n);
     } else if (start !== null) {
-      const end = keyAt(i + 1) === "-" ? clockOf(keyAt(i + 2)) : null;
-      const at = range(i, end === null ? i + 1 : i + 3);
-      clock = { start, end };
-      clockAt.push(...at);
+      const end =
+        keyAt(clockIndex + 1) === "-" ? clockOf(keyAt(clockIndex + 2)) : null;
+      const at = range(i, clockIndex + (end === null ? 1 : 3));
+      clocks.push({ start, end, offset, at });
       for (const n of at) reserved.add(n);
     }
   }
@@ -572,13 +675,19 @@ export function parse(text: string, book: Book): Meaning {
   const begins = (key: string) =>
     /^\d{1,2}\/$|^\d{3}$/.test(key) ||
     book.vocabulary.some((word) => word.startsWith(key)) ||
+    [...SMALL_WORDS.byWord.keys()].some((word) => word.startsWith(key)) ||
+    [...book.shifts.byWord.keys()].some((word) => word.startsWith(key)) ||
     (canBeInitial(key) &&
       book.people.some(({ words }) => fits(words, [{ key, whole: false }])));
-  const unfinished =
-    isTyping &&
+  const trailingDateConnector =
     rest.includes(lastWord) &&
-    lastWord !== monthAt &&
-    begins(tokens[lastWord]!.key);
+    TRAILING_DATE_CONNECTORS.has(tokens[lastWord]!.key);
+  const unfinished =
+    trailingDateConnector ||
+    (isTyping &&
+      rest.includes(lastWord) &&
+      lastWord !== monthAt &&
+      begins(tokens[lastWord]!.key));
   const unknown = rest
     .filter((i) => i !== monthAt && !(unfinished && i === lastWord))
     .map((at): Unknown => {
@@ -616,13 +725,28 @@ export function parse(text: string, book: Book): Meaning {
 
   const keep = (at: readonly number[]) => at.every((i) => !isName(i));
   const shiftNames = calls.filter(({ at }) => keep(at));
+  const shiftClocks = clocks.filter(({ at }) => keep(at));
+  // Names, dates, labels and complete ranges already own their dashes.
+  // "May 10 - 0645" has a separator, but "-0645" is missing a start.
+  const freeDash = (i: number) => keyAt(i) === "-" && !reserved.has(i);
+  const incompleteClock = shiftClocks.some(({ at }) => {
+    const first = at[0]!;
+    const last = at.at(-1)!;
+    return (
+      (freeDash(first - 1) && (first === 1 || tokens[first]!.glued)) ||
+      (freeDash(last + 1) &&
+        (last + 2 === tokens.length || tokens[last + 1]!.glued))
+    );
+  });
   return {
     tokens,
     names,
     verbs: verbs.filter(({ at }) => keep(at)),
-    calls: shiftNames.map(({ name }) => name),
-    clock,
-    shiftAt: [...shiftNames.flatMap(({ at }) => at), ...clockAt],
+    calls: shiftNames,
+    clocks: shiftClocks,
+    incompleteClock,
+    shiftAt: [...shiftNames, ...shiftClocks].flatMap(({ at }) => at),
+    dateAt,
     dates: readDates(items, book),
     unknown,
     unfinished,

@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { memo, useMemo, type ReactNode } from "react";
 import { Link } from "react-router";
 import { LoadError } from "../RecordControls";
 import { useCommandQuery } from "../hooks/useCommandQuery";
@@ -6,27 +6,18 @@ import { formatHours } from "../lib/duration";
 import { listEmployees, type Employee } from "../lib/employees";
 import { minimumsTotal } from "./weeklyNeeds";
 
-/** Straight-time weekly capacity across active staff (uses explicit max or 40h cap). */
-function straightTimeCapacityMinutes(staff: readonly Employee[]) {
+/** A weekly upper bound before availability and assignment rules.
+ * Two-week maxima contribute their weekly average. */
+function straightTimeCapacityMinutes(
+  staff: readonly Employee[],
+  threshold: number,
+) {
   let total = 0;
-  for (const e of staff) {
-    if (e.maximum_period === "week" && e.maximum_paid_minutes !== null) {
-      total += Math.min(2400, e.maximum_paid_minutes);
-    } else if (
-      e.maximum_period === "two_week" &&
-      e.maximum_paid_minutes !== null
-    ) {
-      total += Math.min(2400, Math.round(e.maximum_paid_minutes / 2));
-    } else if (e.employment_type === "full_time") {
-      total += 2400;
-    } else if (e.employment_type === "part_time") {
-      total +=
-        e.minimum_period === "week" && e.minimum_paid_minutes
-          ? Math.max(e.minimum_paid_minutes, 1440)
-          : 1440;
-    } else {
-      total += 960;
-    }
+  for (const person of staff) {
+    const maximum = person.maximum_paid_minutes;
+    const weeks = person.maximum_period === "two_week" ? 2 : 1;
+    total +=
+      maximum === null ? threshold : Math.min(threshold, maximum / weeks);
   }
   return total;
 }
@@ -35,12 +26,14 @@ function straightTimeCapacityMinutes(staff: readonly Employee[]) {
  * The hours in the week's shifts beside the hours the staff's weekly minimums
  * add up to, plus straight-time bench capacity.
  */
-export function SupplyBar({
+export const SupplyBar = memo(function SupplyBar({
+  overtimeThreshold,
   minutes,
   shifts,
   complete,
   version,
 }: {
+  overtimeThreshold: number | null;
   minutes: number;
   shifts: number;
   complete: boolean;
@@ -49,7 +42,15 @@ export function SupplyBar({
   const staff = useCommandQuery(String(version), () =>
     listEmployees("active", null, "", { omit_notes: true }),
   );
-  const minimums = staff.data && minimumsTotal(staff.data);
+  const people = staff.currentData;
+  const minimums = useMemo(() => people && minimumsTotal(people), [people]);
+  const capacity = useMemo(
+    () =>
+      people && overtimeThreshold !== null
+        ? straightTimeCapacityMinutes(people, overtimeThreshold)
+        : null,
+    [people, overtimeThreshold],
+  );
   if (staff.error)
     return (
       <LoadError
@@ -58,10 +59,11 @@ export function SupplyBar({
       />
     );
   const known = complete && minimums !== null;
+  const noActiveStaff = people !== null && people.length === 0;
   const needed = minimums?.minutes ?? 0;
-  const capacity = staff.data ? straightTimeCapacityMinutes(staff.data) : null;
   const spare = minutes - needed;
-  const overCapacity = capacity !== null && minutes > capacity;
+  const overCapacity =
+    !noActiveStaff && capacity !== null && minutes > capacity;
   const scale = Math.max(minutes, needed, capacity ?? 0, 1);
   const uncounted = minimums?.countedInShifts ?? 0;
   return (
@@ -100,25 +102,25 @@ export function SupplyBar({
       </div>
       <p className="wn-supply-amount">
         <b>{minimums ? formatHours(needed) : "–"}</b> min
-        {capacity !== null && (
+        {capacity !== null && !noActiveStaff && (
           <>
             {" · "}
-            <b>{formatHours(capacity)}</b> straight-time cap
+            <b>{formatHours(capacity)}</b> cap
           </>
         )}
       </p>
       <p className="wn-supply-line">
-        {known ? (
-          needed > 0 ? (
-            <strong>
-              {verdict(spare)}
-              {overCapacity && capacity !== null
-                ? ` Exceeds straight-time capacity by ${formatHours(minutes - capacity)}.`
-                : ""}
-            </strong>
-          ) : (
-            "Nobody has a weekly minimum in hours."
-          )
+        {noActiveStaff ? (
+          <strong>No active staff yet.</strong>
+        ) : known ? (
+          <strong>
+            {needed > 0
+              ? verdict(spare)
+              : "Nobody has a weekly minimum in hours."}
+            {overCapacity && capacity !== null
+              ? ` Exceeds straight-time capacity by ${formatHours(minutes - capacity)}.`
+              : ""}
+          </strong>
         ) : complete ? (
           "Reading everyone's weekly minimum…"
         ) : (
@@ -132,12 +134,12 @@ export function SupplyBar({
           </Note>
         )}{" "}
         <Link className="btn-link" to="/employees">
-          Review staff hours →
+          {noActiveStaff ? "Add staff →" : "Review staff hours →"}
         </Link>
       </p>
     </section>
   );
-}
+});
 
 function Note({ children }: { children: ReactNode }) {
   return <span className="wn-supply-note"> {children}</span>;
@@ -145,7 +147,7 @@ function Note({ children }: { children: ReactNode }) {
 
 function verdict(spare: number) {
   if (spare < 0)
-    return `${formatHours(-spare)} short. Someone will be under their minimum every week.`;
-  if (spare === 0) return "Exactly enough for every minimum.";
-  return `Enough for every minimum, with ${formatHours(spare)} to spare.`;
+    return `${formatHours(-spare)} short. Weekly demand falls below the combined minimum hours.`;
+  if (spare === 0) return "Demand matches the combined minimum hours.";
+  return `${formatHours(spare)} above the combined minimum hours.`;
 }

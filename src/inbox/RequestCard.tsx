@@ -1,45 +1,17 @@
 import { useMemo } from "react";
 import { Link } from "react-router";
-import { entryHours } from "../availability/intervalPreview";
-import type { AttentionSummary } from "../lib/attentionSignals";
-import type { PtoEntry } from "../lib/availabilityPto";
+import { entryPeriod } from "../availability/intervalPreview";
 import { RecordFeedback } from "../RecordControls";
-import {
-  coworkersSentence,
-  firstShiftHref,
-  shiftsSentence,
-} from "./requestText";
-import type { useRequestChecks } from "./useRequestChecks";
+import { calendarHref } from "../lib/availabilityPto";
+import { firstShiftHref, shiftsSentence } from "./requestText";
+import { needsInboxCheck, type useRequestChecks } from "./useRequestChecks";
 import type { RequestRow, useRequestDecisions } from "./useRequestDecisions";
-import { countWord, rangeText } from "./words";
-
-/** The time off calendar at the request, which can be months from today. */
-function calendarHref({ employee_id, start_date }: PtoEntry) {
-  const query = new URLSearchParams({
-    employee: employee_id,
-    start: start_date,
-  });
-  return `/availability-pto?${query.toString()}`;
-}
-
-/** What was read as approved, corrected with what was decided since. */
-function approvedNow(
-  approved: readonly PtoEntry[] | null,
-  rows: readonly RequestRow[],
-) {
-  if (!approved) return null;
-  const here = new Set(rows.map((row) => row.entry.id));
-  return [
-    ...approved.filter((entry) => !here.has(entry.id)),
-    ...rows.flatMap((row) => (row.status === "approved" ? row.entry : [])),
-  ].sort((a, b) => a.start_date.localeCompare(b.start_date));
-}
+import { countWord } from "./words";
 
 export function RequestCard({
   decisions,
   checkFor,
   onCheckNow,
-  names,
   selectedKey,
   onDecide,
   onUndo,
@@ -48,7 +20,6 @@ export function RequestCard({
   decisions: ReturnType<typeof useRequestDecisions>;
   checkFor: ReturnType<typeof useRequestChecks>["checkFor"];
   onCheckNow: ReturnType<typeof useRequestChecks>["checkNow"];
-  names: AttentionSummary["staff"];
   selectedKey?: string | null | undefined;
   onDecide: (row: RequestRow, status: "approved" | "denied") => void;
   onUndo: (row: RequestRow) => void;
@@ -78,17 +49,13 @@ export function RequestCard({
             check
               ? [
                   shiftsSentence(entry, check.shifts, false),
-                  coworkersSentence(
-                    entry,
-                    approvedNow(check.approved, rows),
-                    names,
-                  ),
+                  check.coworkers ?? "Couldn't check who else is off.",
                 ].join(" ")
               : "Checking the schedule…",
           ];
         }),
       ),
-    [rows, checkFor, names],
+    [rows, checkFor],
   );
   if (!rows.length && !feedback) return null;
   const waiting = rows.filter((row) => row.status === "requested");
@@ -118,7 +85,7 @@ export function RequestCard({
       {rows.map((row) => {
         const { entry, employeeName, status } = row;
         const decided = status !== "requested";
-        const dates = rangeText(entry.start_date, entry.end_date);
+        const dates = entryPeriod(entry);
         const check = checkFor(entry);
         const shiftCount =
           check && check !== "skipped" ? (check.shifts?.length ?? null) : null;
@@ -147,28 +114,35 @@ export function RequestCard({
                     data-inbox-open
                   >
                     {employeeName}
-                  </Link>{" "}
-                  <span>
-                    {dates}
-                    {entry.is_full_day ? "" : `, ${entryHours(entry)}`}
-                  </span>
+                  </Link>
+                  <span>{dates}</span>
                 </p>
-                {!decided && shiftCount !== null && (
-                  <span
-                    className={`tag ${shiftCount > 0 ? "tag-warn" : "tag-ok"}`}
-                  >
-                    {shiftCount > 0
-                      ? `${shiftCount} ${shiftCount === 1 ? "shift" : "shifts"} to move`
-                      : "Clean"}
-                  </span>
-                )}
-                {!decided && check === "skipped" && (
+                {!decided &&
+                  (shiftCount !== null ? (
+                    <span
+                      className={`tag ${shiftCount > 0 ? "tag-warn" : "tag-ok"}`}
+                    >
+                      {shiftCount > 0
+                        ? `${shiftCount} ${shiftCount === 1 ? "shift" : "shifts"} to move`
+                        : "No shift conflicts"}
+                    </span>
+                  ) : !check ? (
+                    <span className="tag tag-muted">Checking…</span>
+                  ) : check === "skipped" ? (
+                    <span className="tag tag-muted">Not checked</span>
+                  ) : (
+                    <span className="tag tag-danger">Check failed</span>
+                  ))}
+                {status !== "denied" && needsInboxCheck(check) && (
                   <button
                     type="button"
                     className="btn btn-sm btn-quiet"
                     onClick={() => onCheckNow(entry)}
                   >
-                    Check impact
+                    {check === "skipped"
+                      ? "Check impact"
+                      : "Retry impact check"}
+                    <span className="visually-hidden"> for {about}</span>
                   </button>
                 )}
               </div>
@@ -210,7 +184,7 @@ export function RequestCard({
                   </button>
                   <button
                     type="button"
-                    className="btn btn-primary"
+                    className={`btn${shiftCount !== null && !needsInboxCheck(check) ? " btn-primary" : ""}`}
                     aria-label={`Approve time off for ${about}`}
                     aria-keyshortcuts="a"
                     title="Approve (A)"

@@ -10,14 +10,25 @@ export interface EffectItem {
 
 const MOST = 5;
 
-/** The first few, with a button for the rest. */
-export function EffectList({ items }: { items: readonly EffectItem[] }) {
+/** Only format the visible rows. A sorted list can stop at its rule limit. */
+export function EffectList<T>({
+  items,
+  count = items.length,
+  format,
+}: {
+  items: readonly T[];
+  count?: number;
+  format: (item: T) => EffectItem;
+}) {
   const [all, setAll] = useState(false);
+  const visible = all ? count : Math.min(count, MOST);
+  const shown = visible === items.length ? items : items.slice(0, visible);
   return (
     <>
       <ul className="rules-effect-list">
-        {(all ? items : items.slice(0, MOST)).map(
-          ({ id, name, detail, to }) => (
+        {shown.map((item) => {
+          const { id, name, detail, to } = format(item);
+          return (
             <li key={id}>
               {to ? (
                 <Link className="rules-effect-link" to={to}>
@@ -31,17 +42,17 @@ export function EffectList({ items }: { items: readonly EffectItem[] }) {
                 </>
               )}
             </li>
-          ),
-        )}
+          );
+        })}
       </ul>
-      {items.length > MOST && (
+      {count > MOST && (
         <button
           type="button"
           className="btn btn-quiet"
           aria-expanded={all}
           onClick={() => setAll(!all)}
         >
-          {all ? "Show fewer" : `Show all ${items.length}`}
+          {all ? "Show fewer" : `Show all ${count}`}
         </button>
       )}
     </>

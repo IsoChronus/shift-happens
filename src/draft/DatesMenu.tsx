@@ -1,10 +1,10 @@
 import { useState } from "react";
 import { calendarMonthRange, moveDate } from "../lib/localDate";
 import { useAnnouncement } from "../lib/announce";
-import { PERIOD_WEEKS } from "../lib/periods";
+import { MAX_SCHEDULE_DAYS, PERIOD_WEEKS } from "../lib/periods";
 import { MenuChevron, Popover } from "../Popover";
 import { moveMonth, periodLabelWithYear, type Period } from "../year/yearPlan";
-import { MOST_DAYS, validPeriod } from "./draftText";
+import { validPeriod } from "./draftText";
 
 const samePeriod = (a: Period, b: Period) =>
   a.start === b.start && a.end === b.end;
@@ -29,7 +29,7 @@ export function DatesMenu({
   const [draft, setDraft] = useState({ from: period, to: period });
   const typed = samePeriod(draft.from, period) ? draft.to : period;
   const valid = validPeriod(typed);
-  const message = `Choose dates spanning 1–${MOST_DAYS} days.`;
+  const message = `Choose dates spanning 1–${MAX_SCHEDULE_DAYS} days.`;
   useAnnouncement(valid ? null : message);
   const type = (to: Period) => setDraft({ from: period, to });
   const month = moveMonth(typed.start.slice(0, 7), 1);
@@ -64,7 +64,7 @@ export function DatesMenu({
               type="date"
               value={typed.end}
               min={typed.start}
-              max={moveDate(typed.start, MOST_DAYS - 1)}
+              max={moveDate(typed.start, MAX_SCHEDULE_DAYS - 1)}
               aria-invalid={valid ? undefined : true}
               onChange={(e) => type({ ...typed, end: e.target.value })}
             />

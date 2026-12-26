@@ -74,11 +74,6 @@ export const employmentShortLabels: Record<EmploymentType, string> = {
   part_time: "PT",
   prn: "PRN",
 };
-export const timeOfDayLabels: Record<TimeOfDay, string> = {
-  day: "Day",
-  evening: "Evening",
-  night: "Night",
-};
 /** The periods a minimum or maximum can count over. */
 export const periodLabels: Record<Exclude<RulePeriod, "none">, string> = {
   week: "Each workweek",
@@ -181,9 +176,28 @@ export function createEmployee(d: EmployeeData) {
   });
 }
 export const updateEmployee = (e: Employee, employee: EmployeeData) =>
-  desktopInvoke<Employee>("update_employee", {
-    request: { ...revisionRequest(e), employee },
-  });
+  desktopInvoke<Employee>(
+    "update_employee",
+    { request: { ...revisionRequest(e), employee } },
+    (saved) => ({
+      // The directory resolves shared names before filtering by status.
+      staffNames:
+        saved.active_status === e.active_status &&
+        saved.archived_at === e.archived_at &&
+        saved.first_name === e.first_name &&
+        saved.last_name === e.last_name &&
+        saved.display_name === e.display_name,
+      // Validation reads the rule fields, with names and notes omitted.
+      findings: (Object.keys(employeeData(e)) as (keyof EmployeeData)[]).every(
+        (key) =>
+          key === "notes" ||
+          key === "first_name" ||
+          key === "last_name" ||
+          key === "display_name" ||
+          e[key] === saved[key],
+      ),
+    }),
+  );
 export const archiveEmployee = (e: Employee) =>
   desktopInvoke<Employee>("archive_employee", {
     request: revisionRequest(e),
@@ -197,6 +211,7 @@ export interface EmployeeDeletion {
   readonly pto_count: number;
   readonly restriction_count: number;
   readonly set_schedule_count: number;
+  readonly import_name_count: number;
 }
 /** Call with `confirmed: false` first for the preview, then `true` to delete.
  * Anyone on a schedule is blocked: finalized schedules keep them as a record

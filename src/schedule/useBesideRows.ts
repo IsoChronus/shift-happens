@@ -1,78 +1,75 @@
+import { appendToGroup } from "../lib/grouping";
 import { useMemo } from "react";
-import { employeeLabel, isOpen, positionLabel } from "../lib/board";
+import {
+  assignmentsInRange,
+  employeeLabel,
+  isOpen,
+  positionCode,
+} from "../lib/board";
 import type { Assignment } from "../lib/schedules";
+import { staffNameKey } from "../lib/staffLabels";
+import { textSearchKey } from "../lib/text";
 import type { BoardView } from "./useBoardPreferences";
-import type { useBoardRows } from "./useBoardRows";
 
-type BoardRow = ReturnType<typeof useBoardRows>["rows"][number];
+export interface NeighborWindow {
+  readonly assignments: readonly Assignment[];
+  readonly first: string | undefined;
+  readonly last: string | undefined;
+}
 
-const noDates: ReadonlyMap<string, Assignment[]> = new Map();
-const noShifts: readonly Assignment[] = [];
+/** Include every captured spelling, even when a shared short code has
+ * been expanded on the board. */
+export function addPositionAliases(aliases: Set<string>, a: Assignment) {
+  aliases.add(a.position_name_snapshot);
+  aliases.add(positionCode(a));
+  if (a.roster_position_label) aliases.add(a.roster_position_label);
+}
 
 /**
- * Puts the neighboring schedules' shifts beside the board's rows. Someone who
- * only works there gets a row of their own at the end, unless a filter is on.
- * A filter for exactly one person still adds theirs.
+ * Group visible neighboring cards separately from editable shifts. The same
+ * row can have older names or position codes on either side of this schedule.
  */
 export function useBesideRows(
-  rows: readonly BoardRow[],
-  assignments: readonly Assignment[],
   view: BoardView,
-  /** The days in view, first and last. */
-  first: string | undefined,
-  last: string | undefined,
-  filtered: boolean,
-  /** The one row that a filter still lets in. */
-  onlyKey: string | null = null,
+  { assignments, first, last }: NeighborWindow,
 ) {
-  const beside = useMemo(() => {
-    const map = new Map<string, Map<string, Assignment[]>>();
-    if (!first || !last) return map;
-    for (const a of assignments) {
-      if (a.schedule_date < first || a.schedule_date > last) continue;
-      const key =
-        view === "positions"
-          ? a.shift_position_id
-          : isOpen(a)
-            ? "open"
-            : a.assigned_employee_id;
+  return useMemo(() => {
+    const beside = new Map<string, Map<string, Assignment[]>>();
+    const search = new Map<string, string>();
+    if (view === "handoff") return { beside, search };
+    const positions = view === "positions";
+    const names = new Map<string, Set<string>>();
+    for (const a of assignmentsInRange(assignments, first, last)) {
+      const key = positions
+        ? a.shift_position_id
+        : isOpen(a)
+          ? "open"
+          : a.assigned_employee_id;
       if (!key) continue;
-      const byDate = map.get(key) ?? new Map<string, Assignment[]>();
-      map.set(key, byDate);
-      const shifts = byDate.get(a.schedule_date);
-      if (shifts) shifts.push(a);
-      else byDate.set(a.schedule_date, [a]);
+      // Fairness uses the same staff search and groups its own cards.
+      if (view !== "fairness") {
+        const byDate = beside.get(key) ?? new Map<string, Assignment[]>();
+        beside.set(key, byDate);
+        appendToGroup(byDate, a.schedule_date, a);
+      }
+      if (key === "open") continue;
+      const aliases = names.get(key) ?? new Set<string>();
+      names.set(key, aliases);
+      if (positions) addPositionAliases(aliases, a);
+      else {
+        aliases.add(employeeLabel(a));
+        const firstName = a.employee_first_name_snapshot;
+        const lastName = a.employee_last_name_snapshot;
+        const full =
+          firstName && lastName
+            ? firstName + " " + lastName
+            : firstName || lastName;
+        if (full) aliases.add(full);
+      }
     }
-    return map;
+    const normalize = positions ? textSearchKey : staffNameKey;
+    for (const [key, aliases] of names)
+      search.set(key, Array.from(aliases, normalize).join("\n"));
+    return { beside, search };
   }, [assignments, view, first, last]);
-  const shown = useMemo(() => {
-    if ((filtered && !onlyKey) || !beside.size) return rows;
-    const known = new Set(rows.map((row) => row.key));
-    const extra: BoardRow[] = [];
-    for (const [key, byDate] of beside) {
-      const shift = byDate.values().next().value?.[0];
-      if (known.has(key) || !shift || (filtered && key !== onlyKey)) continue;
-      const row: BoardRow = {
-        key,
-        label:
-          key === "open"
-            ? "Open shifts"
-            : view === "positions"
-              ? positionLabel(shift)
-              : employeeLabel(shift),
-        open: key === "open",
-        items: noShifts,
-        weekItems: noShifts,
-        byDate: noDates as BoardRow["byDate"],
-        allByDate: noDates as BoardRow["allByDate"],
-      };
-      if (row.open) extra.unshift(row);
-      else extra.push(row);
-    }
-    if (!extra.length) return rows;
-    return extra[0]!.open
-      ? [extra[0]!, ...rows, ...extra.slice(1)]
-      : [...rows, ...extra];
-  }, [rows, beside, view, filtered, onlyKey]);
-  return { rows: shown, beside };
 }

@@ -1,13 +1,14 @@
 import { positionLabel } from "./board";
 import type { TimeOfDay } from "./employees";
 import { readCommandResult, type CommandResult } from "./ipc";
+import { parseLocalDate } from "./localDate";
 import { readPreference, writePreference } from "./preferences";
 import {
   savedKind,
   type EditorAction,
   type EditorOutcome,
 } from "./scheduleEditor";
-import { listSchedules, type Assignment, type Schedule } from "./schedules";
+import { getSchedule, type Assignment, type Schedule } from "./schedules";
 import { TIMES_OF_DAY, timeOfDayOf } from "./timeOfDay";
 
 /** The last edits made to a schedule, kept on this computer so the Inbox can
@@ -32,7 +33,10 @@ export type ChangeKind = (typeof changeKinds)[number];
 export interface ChangedShift {
   readonly id: string;
   readonly code: string;
+  /** The operational date locates the shift on the mini board. */
   readonly date: string;
+  /** Older changes don't record starts on the following calendar day. */
+  readonly startsNextDay?: boolean;
   readonly time: TimeOfDay;
   /** Who had the shift after the change. Null when it was open. */
   readonly personId: string | null;
@@ -48,6 +52,8 @@ export interface RecentChange {
   /** When it was saved, in milliseconds: the time the save gave its schedule,
    * so the two can be compared. */
   readonly at: number;
+  /** Older saved changes only recorded the millisecond timestamp. */
+  readonly revision?: number;
 }
 
 const STORAGE_KEY = "shifthappens.recentChanges";
@@ -98,19 +104,23 @@ function changedShift(row: SavedShift): ChangedShift {
     id: row.id,
     code: positionLabel(row),
     date: row.schedule_date,
+    startsNextDay: row.coverage_start_offset_snapshot === 1,
     time: timeOfDayOf(row),
     personId: row.open_shift ? null : row.assigned_employee_id,
   };
 }
 
 function keep(change: RecentChange) {
-  const ids = new Set([change.shift.id, change.other?.id]);
+  const ids = new Set([change.shift.id]);
+  if (change.other) ids.add(change.other.id);
   const others = readRecentChanges().filter(
     (earlier) =>
       !ids.has(earlier.shift.id) &&
-      // Locking a whole week is many saves. One line stands for all of them.
+      !(earlier.other && ids.has(earlier.other.id)) &&
+      // Keep just the most recent lock or unlock of each kind per schedule.
       !(
         (change.kind === "locked" || change.kind === "unlocked") &&
+        earlier.scheduleId === change.scheduleId &&
         earlier.kind === change.kind
       ),
   );
@@ -138,6 +148,7 @@ export function rememberChange(
     takenFrom:
       command.kind === "edit" && kind === "opened" ? command.previousId : null,
     at: Date.parse(schedule.updated_at),
+    revision: schedule.revision,
   });
 }
 
@@ -150,6 +161,7 @@ export function rememberRemoval(row: Assignment, schedule: Schedule) {
     other: null,
     takenFrom: null,
     at: Date.parse(schedule.updated_at),
+    revision: schedule.revision,
   });
 }
 
@@ -163,6 +175,9 @@ function isChangedShift(value: unknown): value is ChangedShift {
     typeof value.id === "string" &&
     typeof value.code === "string" &&
     typeof value.date === "string" &&
+    parseLocalDate(value.date).ok &&
+    (value.startsNextDay === undefined ||
+      typeof value.startsNextDay === "boolean") &&
     TIMES_OF_DAY.some((time) => time === value.time) &&
     (value.personId === null || typeof value.personId === "string")
   );
@@ -174,10 +189,36 @@ function isRecentChange(value: unknown): value is RecentChange {
     changeKinds.some((kind) => kind === value.kind) &&
     typeof value.scheduleId === "string" &&
     typeof value.at === "number" &&
+    (value.revision === undefined || Number.isSafeInteger(value.revision)) &&
     isChangedShift(value.shift) &&
     (value.other === null || isChangedShift(value.other)) &&
     (value.takenFrom === null || typeof value.takenFrom === "string")
   );
+}
+
+/** A newly created workspace has no schedules to resume. */
+export function clearRecentChanges() {
+  writePreference(STORAGE_KEY, "[]");
+}
+
+/** Removes saved recent-change entries for a schedule that was deleted. */
+export function forgetScheduleChanges(scheduleId: string) {
+  const changes = readRecentChanges();
+  const kept = changes.filter((change) => change.scheduleId !== scheduleId);
+  if (kept.length < changes.length) {
+    writePreference(STORAGE_KEY, JSON.stringify(kept));
+  }
+}
+
+export function recentScheduleIds(changes: readonly RecentChange[]) {
+  return [...new Set(changes.map((change) => change.scheduleId))];
+}
+
+/** A deleted schedule is absent. Other failures must not erase recent work. */
+export async function loadRecentSchedule(id: string) {
+  const result = await getSchedule(id);
+  if ("error" in result && result.error.code === "not_found") return null;
+  return readCommandResult(result);
 }
 
 /** After a restore, forgets the edits that the restored schedules don't hold.
@@ -186,13 +227,21 @@ function isRecentChange(value: unknown): value is RecentChange {
 export async function forgetLostChanges() {
   const changes = readRecentChanges();
   if (!changes.length) return;
-  const schedules = readCommandResult(await listSchedules("all"));
-  const times = new Map(
-    schedules.map(({ id, updated_at }) => [id, Date.parse(updated_at)]),
+  const restored = new Map(
+    await Promise.all(
+      recentScheduleIds(changes).map(
+        async (id) => [id, await loadRecentSchedule(id)] as const,
+      ),
+    ),
   );
-  const kept = changes.filter(
-    ({ scheduleId, at }) => at <= (times.get(scheduleId) ?? at),
-  );
+  const kept = changes.filter(({ scheduleId, at, revision }) => {
+    const plan = restored.get(scheduleId);
+    return (
+      plan &&
+      at <= Date.parse(plan.updated_at) &&
+      (revision === undefined || revision <= plan.revision)
+    );
+  });
   if (kept.length < changes.length)
     writePreference(STORAGE_KEY, JSON.stringify(kept));
 }
@@ -203,7 +252,9 @@ export function readRecentChanges(): readonly RecentChange[] {
   if (!stored) return [];
   try {
     const parsed: unknown = JSON.parse(stored);
-    return Array.isArray(parsed) ? parsed.filter(isRecentChange) : [];
+    return Array.isArray(parsed)
+      ? parsed.filter(isRecentChange).slice(0, KEEP)
+      : [];
   } catch {
     return [];
   }

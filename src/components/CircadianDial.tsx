@@ -1,11 +1,12 @@
+import type { ReactNode } from "react";
 import { formatHours } from "../lib/duration";
 import type { TimeOfDay } from "../lib/employees";
-import { minutesClock } from "../lib/localTime";
+import { clockWithDay } from "../lib/localTime";
 
 export interface DialSlice {
   readonly id: string;
   readonly label: string;
-  /** Start minute from 00:00 (0..1440). */
+  /** Minutes from midnight on the schedule date, including next-day starts. */
   readonly startMin: number;
   /** End minute; may exceed 1440 for overnight shifts. */
   readonly endMin: number;
@@ -21,6 +22,9 @@ const CY = 140;
 /** 07:00 sits at 12 o'clock (top) so day, evening, and night sweep naturally clockwise. */
 const TOP_MINUTE = 7 * 60;
 
+const sliceClock = (slice: DialSlice) =>
+  `${clockWithDay(slice.startMin)}–${clockWithDay(slice.endMin)}`;
+
 function angleForMinute(minute: number): number {
   const offset = (((minute - TOP_MINUTE) % 1440) + 1440) % 1440;
   return (offset / 1440) * 360 - 90;
@@ -32,9 +36,16 @@ function polar(radius: number, deg: number): [number, number] {
 }
 
 function arcPath(radius: number, startMin: number, endMin: number): string {
-  const span = Math.min(1435, Math.max(15, endMin - startMin));
+  const span = endMin - startMin;
+  if (span >= 1440) {
+    const a1 = angleForMinute(startMin);
+    const mid = a1 + 180;
+    const [x1, y1] = polar(radius, a1);
+    const [xm, ym] = polar(radius, mid);
+    return `M ${x1.toFixed(2)} ${y1.toFixed(2)} A ${radius} ${radius} 0 1 1 ${xm.toFixed(2)} ${ym.toFixed(2)} A ${radius} ${radius} 0 1 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
+  }
   const a1 = angleForMinute(startMin);
-  const a2 = a1 + (span / 1440) * 360;
+  const a2 = angleForMinute(endMin);
   const [x1, y1] = polar(radius, a1);
   const [x2, y2] = polar(radius, a2);
   const large = span > 720 ? 1 : 0;
@@ -47,14 +58,13 @@ function wedgePath(
   startMin: number,
   endMin: number,
 ): string {
-  const span = Math.min(1435, Math.max(15, endMin - startMin));
   const a1 = angleForMinute(startMin);
-  const a2 = a1 + (span / 1440) * 360;
+  const a2 = angleForMinute(endMin);
   const [ox1, oy1] = polar(outerR, a1);
   const [ox2, oy2] = polar(outerR, a2);
   const [ix2, iy2] = polar(innerR, a2);
   const [ix1, iy1] = polar(innerR, a1);
-  const large = span > 720 ? 1 : 0;
+  const large = endMin - startMin > 720 ? 1 : 0;
   return [
     `M ${ox1.toFixed(2)} ${oy1.toFixed(2)}`,
     `A ${outerR} ${outerR} 0 ${large} 1 ${ox2.toFixed(2)} ${oy2.toFixed(2)}`,
@@ -91,27 +101,62 @@ export function CircadianDial({
   coverageSummary,
   overlapMinutes = 0,
   activeMinute = null,
-  stepLabel = "15m",
   onSelect,
-  onStep,
+  adjustments,
 }: {
   readonly slices: readonly DialSlice[];
   readonly title?: string | undefined;
   readonly coverageSummary?: string | undefined;
   readonly overlapMinutes?: number | undefined;
   readonly activeMinute?: number | null | undefined;
-  readonly stepLabel?: string | undefined;
   readonly onSelect?: ((id: string) => void) | undefined;
-  readonly onStep?:
-    ((end: "start_time" | "end_time", direction: 1 | -1) => void) | undefined;
+  readonly adjustments?: ReactNode;
 }) {
   const selected = slices.find((s) => s.selected) ?? null;
 
-  // Distribute slices evenly across each band's radial lane so 4+ shifts never collide.
+  // When a band has many identical-span shifts (>6), aggregate identical spans
+  // so radial strokes never smear over each other while keeping selection distinct.
+  const bandCounts: Record<TimeOfDay, number> = {
+    day: 0,
+    evening: 0,
+    night: 0,
+  };
+  for (const s of slices) bandCounts[s.category] += 1;
+  const displaySlices: DialSlice[] = [];
+  const grouped = new Map<
+    string,
+    { first: DialSlice; count: number; hasSelected: boolean }
+  >();
+  for (const slice of slices) {
+    if (bandCounts[slice.category] <= 6 || slice.selected) {
+      displaySlices.push(slice);
+      continue;
+    }
+    const key = `${slice.category}|${slice.startMin}|${slice.endMin}|${Boolean(slice.open)}`;
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      grouped.set(key, { first: slice, count: 1, hasSelected: false });
+    }
+  }
+  for (const { first, count } of grouped.values()) {
+    displaySlices.push(
+      count === 1
+        ? first
+        : {
+            ...first,
+            label: `${sliceClock(first)} × ${count}`,
+            subtitle: `${count} shifts`,
+          },
+    );
+  }
+
+  // Distribute slices evenly across each band's radial lane so shifts never collide.
   const totals: Record<TimeOfDay, number> = { day: 0, evening: 0, night: 0 };
-  for (const s of slices) totals[s.category] += 1;
+  for (const s of displaySlices) totals[s.category] += 1;
   const seen: Record<TimeOfDay, number> = { day: 0, evening: 0, night: 0 };
-  const positioned = slices.map((slice) => {
+  const positioned = displaySlices.map((slice) => {
     const idx = seen[slice.category]++;
     const total = totals[slice.category];
     const [outer, inner] = BAND_RANGE[slice.category];
@@ -128,6 +173,15 @@ export function CircadianDial({
           : 7;
     return { slice, radius, strokeWidth };
   });
+
+  const activeAtPlayhead =
+    activeMinute !== null
+      ? slices.filter(
+          (s) => activeMinute >= s.startMin && activeMinute < s.endMin,
+        ).length
+      : 0;
+  const truncateCenter = (text: string) =>
+    text.length > 12 ? `${text.slice(0, 11)}…` : text;
 
   const lowPath = wedgePath(46, 114, 2 * 60, 6 * 60);
   const [lowX, lowY] = polar(78, angleForMinute(4 * 60));
@@ -215,7 +269,7 @@ export function CircadianDial({
             const stroke = slice.open
               ? "var(--open-line)"
               : COLOR_VAR[slice.category];
-            const clockText = `${minutesClock(slice.startMin).replace(":", "")}–${minutesClock(slice.endMin).replace(":", "")}`;
+            const clockText = sliceClock(slice);
             const aria = `${slice.label}, ${clockText}${slice.subtitle ? `, ${slice.subtitle}` : ""}`;
             return (
               <g key={slice.id}>
@@ -285,9 +339,9 @@ export function CircadianDial({
             className="circadian-center-main"
           >
             {activeMinute !== null
-              ? minutesClock(activeMinute).replace(":", "")
+              ? clockWithDay(activeMinute)
               : selected
-                ? selected.label.slice(0, 11)
+                ? truncateCenter(selected.label)
                 : `${slices.length} shift${slices.length === 1 ? "" : "s"}`}
           </text>
           <text
@@ -296,13 +350,15 @@ export function CircadianDial({
             textAnchor="middle"
             className="circadian-center-sub"
           >
-            {selected
-              ? `${minutesClock(selected.startMin).replace(":", "")}–${minutesClock(selected.endMin).replace(":", "")}`
-              : overlapMinutes > 0
-                ? `${formatHours(overlapMinutes)} overlap`
-                : "24h ring"}
+            {activeMinute !== null
+              ? `${activeAtPlayhead} on duty`
+              : selected
+                ? sliceClock(selected)
+                : overlapMinutes > 0
+                  ? `${formatHours(overlapMinutes)} overlap`
+                  : "24h ring"}
           </text>
-          {selected?.paidMinutes != null && (
+          {activeMinute === null && selected?.paidMinutes != null && (
             <text
               x={CX}
               y={CY + 24}
@@ -319,7 +375,9 @@ export function CircadianDial({
         <h4>{title}</h4>
         <p className="fine-print">
           {coverageSummary ??
-            "Shaded band marks 0200–0600 low alertness. Click or press Enter on any arc to inspect that shift."}
+            (onSelect
+              ? "Shaded band marks 0200–0600 low alertness. Click or press Enter on any arc to inspect that shift."
+              : "Shaded band marks 0200–0600 low alertness.")}
         </p>
         <div className="circadian-legend">
           <span>
@@ -339,41 +397,12 @@ export function CircadianDial({
           </span>
         </div>
 
-        {selected && onStep && (
+        {selected && adjustments && (
           <div className="circadian-steppers">
             <span className="fine-print">
               Adjust <strong>{selected.label}</strong>:
             </span>
-            <div className="cluster">
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => onStep("start_time", -1)}
-              >
-                Start −{stepLabel}
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => onStep("start_time", 1)}
-              >
-                Start +{stepLabel}
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => onStep("end_time", -1)}
-              >
-                End −{stepLabel}
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => onStep("end_time", 1)}
-              >
-                End +{stepLabel}
-              </button>
-            </div>
+            <div className="cluster">{adjustments}</div>
           </div>
         )}
       </div>

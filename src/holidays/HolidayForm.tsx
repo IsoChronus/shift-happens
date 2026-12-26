@@ -1,23 +1,26 @@
-import type { RefObject } from "react";
+import { useId, type RefObject } from "react";
 import { Link } from "react-router";
 import { LoadError, RecordNameField, SaveStatusPill } from "../RecordControls";
 import { DirtyBar } from "../components/DirtyBar";
 import { RecordStatusTag } from "../components/RecordStatusTag";
 import { NotesInput, ActiveStatusField } from "../components/RecordFields";
+import { useAnnouncement } from "../lib/announce";
 import type { Holiday, HolidayData, RotationPreview } from "../lib/holidays";
-import type { CoverageTemplate } from "../lib/positionsCoverage";
 import type { Feedback } from "../lib/recordFeedback";
 import { HolidayDateFields } from "./HolidayDateFields";
-import { holidaySets } from "./labels";
+import { holidaySets, type HolidayLabel } from "./labels";
 
 export function HolidayForm({
   row,
+  labelHoliday,
   data,
   initial,
   dirty,
   year,
   rotation,
   templates,
+  selectedPlanLabel,
+  planProblem,
   templatesError,
   busy,
   feedback,
@@ -30,6 +33,7 @@ export function HolidayForm({
   onArchive,
 }: {
   row: Holiday | null;
+  labelHoliday: HolidayLabel;
   /** The edited values; the page keeps them. */
   data: HolidayData;
   /** The saved values, or the blank holiday; Discard resets to these. */
@@ -37,8 +41,10 @@ export function HolidayForm({
   dirty: boolean;
   year: number;
   rotation?: RotationPreview | undefined;
-  /** Custom coverage a holiday can use, or null while it loads. */
-  templates: readonly CoverageTemplate[] | null;
+  /** Custom coverage a holiday can use, or null until verified. */
+  templates: readonly { id: string; label: string }[] | null;
+  selectedPlanLabel: string | undefined;
+  planProblem: string;
   templatesError: string;
   busy: boolean;
   feedback?: Feedback | null | undefined;
@@ -53,24 +59,25 @@ export function HolidayForm({
 }) {
   const archived = row?.archived_at != null;
   const custom = data.coverage_behavior === "custom";
-  // A template the holiday still points at but that can no longer be chosen.
+  const problemId = useId();
+  const saveDisabled = archived || !!planProblem;
+  useAnnouncement(planProblem, "assertive");
+  // Keep the selected ID in the control even during a reload or failure.
   const previousTemplate =
-    templates !== null &&
-    data.custom_coverage_template_id !== null &&
-    !templates.some((t) => t.id === data.custom_coverage_template_id);
+    data.custom_coverage_template_id !== null && !selectedPlanLabel;
   return (
     <form
       ref={formRef}
       className="hol-form"
       onSubmit={(e) => {
         e.preventDefault();
-        onSave(data);
+        if (!busy && !saveDisabled) onSave(data);
       }}
     >
       <div className="detail-header">
         <div>
           <h2 ref={headingRef} tabIndex={-1}>
-            {row ? row.name : "New holiday"}
+            {row ? labelHoliday(row) : "New holiday"}
           </h2>
         </div>
         <div className="cluster">
@@ -83,7 +90,7 @@ export function HolidayForm({
             disabled={busy}
             onClick={onCancel}
           >
-            Close
+            {row ? "Close" : "Cancel"}
           </button>
         </div>
       </div>
@@ -91,6 +98,7 @@ export function HolidayForm({
         dirty={dirty}
         busy={busy}
         saveLabel="Save holiday"
+        saveDisabled={saveDisabled}
         onDiscard={() => onChange(initial)}
       />
       {archived && (
@@ -185,7 +193,11 @@ export function HolidayForm({
               Custom coverage plan
               <select
                 required
+                disabled={templates === null}
+                aria-describedby={planProblem ? problemId : undefined}
+                aria-invalid={!!planProblem && templates !== null}
                 value={data.custom_coverage_template_id ?? ""}
+                title={selectedPlanLabel}
                 onChange={(e) =>
                   onChange({
                     ...data,
@@ -203,12 +215,16 @@ export function HolidayForm({
                     value={data.custom_coverage_template_id ?? ""}
                     disabled
                   >
-                    Previous plan (no longer available)
+                    {templates !== null
+                      ? "Previous plan (no longer available)"
+                      : templatesError
+                        ? "Selected plan (couldn’t verify)"
+                        : "Checking selected plan…"}
                   </option>
                 )}
                 {templates?.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
+                  <option key={t.id} value={t.id} title={t.label}>
+                    {t.label}
                   </option>
                 ))}
               </select>
@@ -218,20 +234,29 @@ export function HolidayForm({
         {custom && templatesError && (
           <LoadError message={templatesError} onRetry={onRetryTemplates} />
         )}
+        {planProblem && (
+          <p className="field-error" id={problemId}>
+            {planProblem}
+          </p>
+        )}
         {custom && templates?.length === 0 && (
           <p className="field-help">
-            No holiday plan has any shifts yet. Add one under{" "}
+            No active holiday plan has shifts. Add one under{" "}
             <Link to="/positions-coverage?plans=holiday">
               Coverage plans and holidays
             </Link>
             .
           </p>
         )}
-        {custom && previousTemplate && (
-          <p className="field-help">
-            Choose a current plan before making this holiday active.
-          </p>
-        )}
+        {custom &&
+          previousTemplate &&
+          templates &&
+          !planProblem &&
+          !archived && (
+            <p className="field-help">
+              Choose a current plan before making this holiday active.
+            </p>
+          )}
       </fieldset>
       <fieldset className="form-section" disabled={busy || archived}>
         <legend>Notes</legend>
@@ -241,19 +266,15 @@ export function HolidayForm({
         />
       </fieldset>
       <div className="form-actions">
-        {!archived && !dirty && !row && (
-          <button className="btn btn-primary" type="submit" disabled={busy}>
+        {!archived && (
+          <button
+            className="btn btn-primary"
+            type="submit"
+            disabled={busy || saveDisabled || (row !== null && !dirty)}
+          >
             {busy ? "Saving…" : "Save holiday"}
           </button>
         )}
-        <button
-          className="btn btn-quiet"
-          type="button"
-          disabled={busy}
-          onClick={onCancel}
-        >
-          {archived ? "Close" : "Cancel"}
-        </button>
         {row && !archived && (
           <>
             <span className="spacer" />

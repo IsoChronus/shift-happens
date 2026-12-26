@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { localNow } from "../callOff/absence";
 import type { AssignmentIndex } from "../lib/board";
 import { rankCandidates, type RankedCandidate } from "../lib/candidateRanking";
@@ -6,7 +6,12 @@ import { readCommandResult } from "../lib/ipc";
 import { getCandidates, type Candidates } from "../lib/scheduleEditor";
 import type { SchedulingPolicy } from "../lib/schedulingPolicy";
 import type { Assignment } from "../lib/schedules";
-import { findDominoChains, type DominoChain } from "./dominoSwap";
+import {
+  findDominoChains,
+  removalExceedsPayLimit,
+  type CoverDecision,
+  type DominoChain,
+} from "./dominoSwap";
 
 /** A move of two people, with what the editor says about the second one. */
 export interface TwoPersonMove extends DominoChain {
@@ -23,29 +28,46 @@ export interface TwoPersonMoves {
 }
 
 const noMoves: TwoPersonMoves = { list: [], isOld: false, hasFailed: false };
-/** Each check asks the editor about one person. */
+/** Bound both the number of people tried and the number of editor reads. */
 const MOST_CHECKS = 20;
+const MOST_MOVES = 2;
+// At most ten retried shifts per search. Keep large staff lists targeted.
+const MAX_COVER_LIST = 100;
 /** With one of these, the move solves nothing. */
 const TOO_MUCH: ReadonlySet<string> = new Set([
   "projected_overtime",
   "maximum_paid_minutes_exceeded",
   "requested_pto_overlap",
+  "weekday_availability_missing",
 ]);
 
-async function checkCover(
+function checkCover(
   { shiftA, empBId }: DominoChain,
+  read: Candidates,
+  revision: number,
   roster: AssignmentIndex,
   policy: SchedulingPolicy,
-): Promise<RankedCandidate | null> {
-  const { candidates } = readCommandResult(
-    await getCandidates(shiftA.schedule_id, shiftA.id, empBId),
-  );
-  const [person] = rankCandidates(candidates, shiftA, roster, policy);
-  return person?.employeeId === empBId &&
-    person.tone !== "off" &&
-    !person.candidate.warnings.some((w) => TOO_MUCH.has(w.code))
-    ? person
-    : null;
+): RankedCandidate | "stale" | "next-shift" | "details" | null {
+  if (
+    read.schedule_id !== shiftA.schedule_id ||
+    read.assignment_id !== shiftA.id ||
+    read.schedule_revision !== revision ||
+    read.assignment_revision !== shiftA.revision
+  )
+    return "stale";
+  // The new shift for A cannot overlap any retained shift, so it cannot
+  // undo pay restored by giving this one up. Trying another B won't help.
+  if (removalExceedsPayLimit(read)) return "next-shift";
+  const candidate = read.candidates.find((one) => one.employee_id === empBId);
+  if (
+    !candidate ||
+    candidate.status === "blocked" ||
+    candidate.warnings.some((w) => TOO_MUCH.has(w.code))
+  )
+    return null;
+  if (candidate.details_deferred) return "details";
+  const [person] = rankCandidates([candidate], shiftA, roster, policy);
+  return person && person.tone !== "off" ? person : null;
 }
 
 /**
@@ -57,63 +79,140 @@ async function checkCover(
 export function useTwoPersonMoves(
   row: Assignment | null,
   candidateRead: Candidates | null,
+  ranked: readonly RankedCandidate[] | null,
   roster: AssignmentIndex | undefined,
   policy: SchedulingPolicy | undefined,
+  absentId?: string,
 ): TwoPersonMoves {
   const [found, setFound] = useState<{
     readonly rowId: string;
+    readonly absentId: string | undefined;
     readonly read: Candidates;
     readonly list: readonly TwoPersonMove[];
     readonly hasFailed: boolean;
   } | null>(null);
 
+  // Saving notes keeps the eligibility list, including the checks for the
+  // second person. A note on their shift still changes its write revision.
+  const sameTarget = found?.rowId === row?.id && found?.absentId === absentId;
+  const current =
+    sameTarget &&
+    !!found &&
+    found.read.candidates === candidateRead?.candidates;
+  const checked = current && !found.hasFailed;
+  const list = useMemo(() => {
+    if (!current || !roster || found.read === candidateRead)
+      return found?.list ?? [];
+    return found.list.map((move) => ({
+      ...move,
+      shiftA: roster.get(move.shiftA.id) ?? move.shiftA,
+    }));
+  }, [current, found, candidateRead, roster]);
+
   useEffect(() => {
-    if (!row || !candidateRead || !roster || !policy) return;
+    if (checked || !row || !candidateRead || !ranked || !roster || !policy)
+      return;
     let isCurrent = true;
     async function check(
       target: Assignment,
       read: Candidates,
+      direct: readonly RankedCandidate[],
       index: AssignmentIndex,
       rules: SchedulingPolicy,
     ) {
-      const covers = new Map<string, RankedCandidate>();
-      const refused = new Set<string>();
-      const now = localNow();
+      const list: TwoPersonMove[] = [];
       let hasFailed = false;
-      let chains = findDominoChains(target, read, index, rules, now);
-      for (let checks = 0; checks < MOST_CHECKS; checks++) {
-        const next = chains.find((chain) => !covers.has(chain.id));
-        if (!next) break;
-        let cover: RankedCandidate | null = null;
+      const chains = findDominoChains(
+        target,
+        read,
+        direct,
+        index,
+        rules,
+        localNow(),
+        absentId,
+      );
+      // The generator tries everyone for a shift before moving to the next.
+      // Start with one person. If the first cannot cover, one list can
+      // answer the remaining checks without reloading the whole schedule.
+      let previous = "";
+      // Undefined until tried. A failed list falls back to individual reads.
+      let covers: Candidates | null | undefined;
+      let reads = 0;
+      async function load(shift: Assignment, person?: string) {
+        reads++;
+        return readCommandResult(
+          await getCandidates(shift.schedule_id, shift.id, person),
+        );
+      }
+      let decision: CoverDecision = "next-person";
+      for (
+        let checks = 0;
+        checks < MOST_CHECKS && reads < MOST_CHECKS && list.length < MOST_MOVES;
+        checks++
+      ) {
+        const next = chains.next(decision);
+        if (next.done) break;
+        const { shiftA, empBId } = next.value;
+        const repeat = previous === shiftA.id;
+        if (!repeat) covers = undefined;
+        previous = shiftA.id;
+        if (
+          repeat &&
+          covers === undefined &&
+          index.employeesById.size <= MAX_COVER_LIST &&
+          checks + 1 < MOST_CHECKS &&
+          reads + 1 < MOST_CHECKS
+        ) {
+          covers = await load(shiftA).catch(() => null);
+          if (!isCurrent) return;
+        }
+        const assess = (answer: Candidates) =>
+          checkCover(next.value, answer, read.schedule_revision, index, rules);
+        let cover: ReturnType<typeof checkCover> = null;
         try {
-          cover = await checkCover(next, index, rules);
+          const answer = covers ?? (await load(shiftA, empBId));
+          if (!isCurrent) return;
+          cover = assess(answer);
+          if (cover === "details" && reads < MOST_CHECKS) {
+            const full = await load(shiftA, empBId);
+            if (!isCurrent) return;
+            cover = assess(full);
+          }
         } catch {
           hasFailed = true;
         }
         if (!isCurrent) return;
-        if (cover) covers.set(next.id, cover);
-        else {
-          refused.add(next.id);
-          chains = findDominoChains(target, read, index, rules, now, refused);
+        if (cover === "stale") {
+          // Even earlier answers now describe a different plan.
+          list.length = 0;
+          hasFailed = true;
+          break;
         }
+        if (cover === "details") {
+          hasFailed = true;
+          decision = "next-person";
+        } else if (cover === "next-shift") decision = cover;
+        else if (cover) {
+          decision = "accepted";
+          list.push({ ...next.value, cover });
+        } else decision = "next-person";
       }
+      if (!isCurrent) return;
       setFound({
         rowId: target.id,
+        absentId,
         read,
         hasFailed,
-        list: chains.flatMap((chain) => {
-          const cover = covers.get(chain.id);
-          return cover ? [{ ...chain, cover }] : [];
-        }),
+        list,
       });
     }
-    void check(row, candidateRead, roster, policy);
+    void check(row, candidateRead, ranked, roster, policy);
     return () => {
       isCurrent = false;
     };
-  }, [row, candidateRead, roster, policy]);
+  }, [row, candidateRead, ranked, roster, policy, absentId, checked]);
 
-  if (!row || found?.rowId !== row.id) return noMoves;
-  const { list, hasFailed, read } = found;
-  return { list, hasFailed, isOld: read !== candidateRead };
+  if (!row || !candidateRead) return noMoves;
+  if (!sameTarget || !found) return { ...noMoves, isOld: true };
+  return { list, hasFailed: found.hasFailed, isOld: !current };
 }

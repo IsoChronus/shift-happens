@@ -1,23 +1,27 @@
-import { sundayFirst, weekdayLabels } from "../lib/calendar";
+import { memo } from "react";
+import { weekdayLabels } from "../lib/calendar";
 import type { Weekday } from "../lib/ipc";
-import { dayProfile, profileClock, type Stretch } from "./weeklyNeeds";
+import {
+  dayProfile,
+  profileClock,
+  type Stretch,
+  type WeeklyStaffing,
+} from "./weeklyNeeds";
 
 const span = (stretch: Stretch) =>
   `${profileClock(stretch.from)}–${profileClock(stretch.to)}: ${stretch.people}`;
 
 /** Daily staffing stretches in words, respecting the workplace workweek start. */
-export function ProfileList({
+export const ProfileList = memo(function ProfileList({
   week,
-  isShown,
-  orderedDays = sundayFirst,
+  orderedDays,
 }: {
-  week: readonly number[];
-  isShown: (day: Weekday) => boolean;
-  orderedDays?: readonly Weekday[];
+  week: WeeklyStaffing;
+  orderedDays: readonly Weekday[];
 }) {
   return (
     <dl className="wn-profile-list">
-      {orderedDays.filter(isShown).map((day) => (
+      {orderedDays.map((day) => (
         <div key={day}>
           <dt>{weekdayLabels[day]}</dt>
           <dd>{dayProfile(week, day).map(span).join(", ")}</dd>
@@ -25,4 +29,4 @@ export function ProfileList({
       ))}
     </dl>
   );
-}
+});

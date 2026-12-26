@@ -6,10 +6,11 @@ import { useAnnouncement } from "../lib/announce";
 import { type AssignmentIndex } from "../lib/board";
 import {
   hoursChange,
+  noFreeCandidates,
   type RankedCandidate,
   whyNot,
 } from "../lib/candidateRanking";
-import type { SchedulingPolicy } from "../lib/schedulingPolicy";
+import { firstEscape } from "../lib/dialogFocus";
 import type { Assignment } from "../lib/schedules";
 import { shortNames } from "../lib/shortNames";
 import { plural } from "../lib/text";
@@ -24,21 +25,22 @@ const SEARCH_FROM = 8;
 /** A longer list of who cannot starts closed. */
 const NAMES_OFF = 12;
 
-function leadText(ready: number, caution: number, hasMoves: boolean) {
+function leadText(ranked: readonly RankedCandidate[], hasMoves: boolean) {
+  const ready = ranked.filter((person) => person.tone === "ready").length;
+  const caution = ranked.filter((person) => person.tone === "caution").length;
   if (ready) {
     const who =
       ready === 1
         ? "1 person is ready to take it."
         : `${ready} people are ready to take it.`;
     return caution
-      ? `${who} The rest come with a trade-off, smallest first.`
+      ? `${who} ${caution} more with a trade-off, smallest first.`
       : who;
   }
   if (caution)
     return `Nobody is free without a trade-off.${caution > 1 ? " Smallest one first." : ""}`;
-  return hasMoves
-    ? "Nobody can take it without moving another shift."
-    : "Nobody can take it.";
+  const reason = noFreeCandidates(ranked);
+  return hasMoves ? `${reason} A two-person move could free someone.` : reason;
 }
 
 /** "4 more, all with overtime or short rest" */
@@ -103,10 +105,10 @@ function Row({
         {hours && <span className="as-hours">{hours}</span>}
         <small>{reason}</small>
       </button>
-      {isOn && action && (
+      {action && (
         <button
           type="button"
-          className="btn btn-primary btn-sm as-go"
+          className={`btn btn-sm as-go${isOn ? " btn-primary" : ""}`}
           aria-label={label}
           aria-disabled={waiting || undefined}
           onClick={(event) => {
@@ -131,7 +133,6 @@ export function AssignNames({
   chain,
   isChosen,
   roster,
-  policy,
   waiting,
   onReload,
   onPick,
@@ -146,7 +147,6 @@ export function AssignNames({
   chain: TwoPersonMove | null;
   isChosen: boolean;
   roster: AssignmentIndex;
-  policy: SchedulingPolicy;
   waiting: boolean;
   onReload: () => void;
   onPick: (id: string) => void;
@@ -205,9 +205,7 @@ export function AssignNames({
       button.focus({ preventScroll: true });
   }, [chosenId]);
 
-  const ready = ranked.filter((person) => person.tone === "ready").length;
-  const caution = ranked.filter((person) => person.tone === "caution").length;
-  const lead = leadText(ready, caution, moves.list.length > 0);
+  const lead = leadText(ranked, moves.list.length > 0);
   useAnnouncement(lead, "polite", ranked);
 
   const nameOf = (id: string, name: string) => short.get(id) ?? name;
@@ -252,11 +250,10 @@ export function AssignNames({
             onClick={(event) => {
               const names = event.currentTarget.previousElementSibling;
               setLimit(limit + PAGE_SIZE);
-              // The button goes with the last page, so the first name that page
-              // adds takes the focus.
+              // Keep keyboard focus with the new names on every page.
               focusAfterRender(
                 () => names?.children[limit]?.querySelector("button"),
-                true,
+                event.detail > 0,
               );
             }}
           >
@@ -267,14 +264,14 @@ export function AssignNames({
     );
   };
 
-  const working = off.filter((person) => person.clash);
-  const blocked = off.filter((person) => !person.clash);
-  const offRows = [...working, ...blocked];
   const isLongOff = off.length > NAMES_OFF && !isSearching;
   const offPick = pick?.tone === "off" ? pick : null;
   const offText = (
-    <ul className="as-off-grid" aria-label="Unavailable staff">
-      {offRows.map((person) => (
+    <ul
+      className="as-off-grid"
+      aria-label="Staff with overlaps or restrictions"
+    >
+      {off.map((person) => (
         <li key={person.employeeId} className="as-off-item">
           <button
             type="button"
@@ -308,7 +305,7 @@ export function AssignNames({
             }}
             onKeyDown={(event) => {
               // Escape clears the search first, and closes the panel after that.
-              if (event.key !== "Escape" || !search) return;
+              if (!firstEscape(event.nativeEvent) || !search) return;
               event.preventDefault();
               setSearch("");
               setLimit(PAGE_SIZE);
@@ -332,24 +329,32 @@ export function AssignNames({
       )}
 
       {moves.list.length > 0 && !isSearching && (
-        <div
-          className="as-domino-wrap"
-          onMouseEnter={() => {
-            const first = moves.list[0];
-            if (first) onPreview(first.id);
-          }}
-          onMouseLeave={() => onPreview("")}
-        >
-          <h3>Or move two people</h3>
-          <DominoArcCanvas
-            target={row}
-            roster={roster}
-            policy={policy}
-            moves={moves}
-            busy={waiting}
-            compact
-            onApplyDomino={onApplyDomino}
-          />
+        <div className="as-domino-wrap">
+          {able.some((p) => p.tone === "ready") ? (
+            <details className="as-fold">
+              <summary>2-person moves ({moves.list.length})</summary>
+              <DominoArcCanvas
+                target={row}
+                onPreview={onPreview}
+                onPick={onPick}
+                moves={moves}
+                busy={waiting}
+                onApplyDomino={onApplyDomino}
+              />
+            </details>
+          ) : (
+            <>
+              <h3>Or move two people</h3>
+              <DominoArcCanvas
+                target={row}
+                onPreview={onPreview}
+                onPick={onPick}
+                moves={moves}
+                busy={waiting}
+                onApplyDomino={onApplyDomino}
+              />
+            </>
+          )}
         </div>
       )}
       {moves.hasFailed && !moves.isOld && (
@@ -361,7 +366,7 @@ export function AssignNames({
 
       {off.length > 0 && (
         <>
-          <h3>Not available</h3>
+          <h3>Overlaps and restrictions</h3>
           {isLongOff ? (
             <details
               className="as-fold"

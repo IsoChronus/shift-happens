@@ -1,12 +1,14 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useState } from "react";
+import { flushSync } from "react-dom";
 import { DirtySwitchDialog } from "./RecordControls";
 import {
   useDraftSave,
   pendingDrafts,
   usePendingDrafts,
 } from "./hooks/useWindowDraft";
+import { emitAppEvent } from "./lib/appEvents";
 import { useAnnouncement } from "./lib/announce";
 
 /** Mounted while the window waits for an answer. */
@@ -23,8 +25,8 @@ function ClosePrompt({
   onDiscard: () => void;
   onCancel: () => void;
 }) {
-  const subject = usePendingDrafts(onSaved);
-  const draft = useDraftSave();
+  const subject = usePendingDrafts(onSaved, onCancel, "window");
+  const draft = useDraftSave("window");
   return subject ? (
     <DirtySwitchDialog
       subject={subject}
@@ -46,16 +48,33 @@ export function WindowCloseGuard() {
   const [error, setError] = useState("");
   // The close dialog reads its own error.
   useAnnouncement(prompting ? "" : error, "assertive");
+  const reportError = (message: string) => {
+    // Route into the shell's unified notice stack when the workspace is mounted;
+    // keep local fallback banner for pre-shell StartupGate / FirstLaunch screens.
+    if (document.querySelector(".app-shell")) {
+      setError("");
+      emitAppEvent("window-close-error", message);
+    } else {
+      setError(message);
+    }
+  };
+
   useEffect(() => {
     if (!isTauri()) return;
     const listener = getCurrentWindow().onCloseRequested((event) => {
-      if (!pendingDrafts()) return;
+      if (!pendingDrafts("window")) return;
       event.preventDefault();
-      setError("");
-      setPrompting(true);
+      // Restore restarts the process itself. Keep its progress or failure
+      // visible instead of covering it with a disabled discard prompt.
+      if (document.querySelector("dialog[open][data-restarting]")) return;
+      // Record the failure count before an in-flight write can settle.
+      flushSync(() => {
+        setError("");
+        setPrompting(true);
+      });
     });
     void listener.catch(() =>
-      setError(
+      reportError(
         "Window close protection is unavailable. Save edits before closing.",
       ),
     );
@@ -74,8 +93,8 @@ export function WindowCloseGuard() {
       await getCurrentWindow().destroy();
     } catch {
       setBusy(false);
-      setError(
-        pendingDrafts()
+      reportError(
+        pendingDrafts("window")
           ? "Could not close the window. Your edits are still open."
           : "Could not close the window. Try again.",
       );

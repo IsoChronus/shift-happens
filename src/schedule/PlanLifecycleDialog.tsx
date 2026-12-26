@@ -1,5 +1,12 @@
+import { useState } from "react";
+import { guardWrite, useDraftSubject } from "../hooks/useWindowDraft";
 import { Confirmation } from "../RecordControls";
-import { readCommandResult, type CommandResult } from "../lib/ipc";
+import { describeWarnings } from "../lib/errors";
+import {
+  CommandError,
+  readCommandResult,
+  type CommandResult,
+} from "../lib/ipc";
 import { displayLocalDate } from "../lib/localDate";
 import { plural } from "../lib/text";
 import {
@@ -10,6 +17,8 @@ import {
 import {
   archiveSchedule,
   deleteSchedule,
+  historyUnavailable,
+  needsScheduleReload,
   reopenSchedule,
   updateSchedule,
   type Schedule,
@@ -34,45 +43,63 @@ function deletionSubject(shiftCount: number) {
 export function PlanLifecycleDialog({
   lifecycle,
   planDetail,
-  hasDraftNotes,
   isCurrent,
   busy,
   runOperation,
   feedback,
   setFeedback,
   onClose,
+  onReload,
   onChanged,
   onDeleted,
 }: {
   lifecycle: Lifecycle;
   planDetail: string | undefined;
-  hasDraftNotes: boolean;
   isCurrent: boolean;
   busy: boolean;
   runOperation: RunOperation;
   feedback: Feedback | null;
   setFeedback: (feedback: Feedback | null) => void;
   onClose: () => void;
-  onChanged: () => void;
-  onDeleted: (schedule: Schedule) => void;
+  onReload?: (() => void) | undefined;
+  onChanged: (schedule: Schedule, historyUnavailable?: boolean) => void;
+  onDeleted: (schedule: Schedule, feedback: Feedback) => void;
 }) {
+  const [lifecycleError, setLifecycleError] = useState("");
+  const subject = "changes to " + lifecycle.schedule.name;
   async function confirmLifecycle() {
     const target = lifecycle.schedule;
+    setLifecycleError("");
     await runOperation(async (isActive) => {
       try {
         if (lifecycle.kind === "delete") {
-          const result = await deleteSchedule(target.id, target.revision, true);
+          const result = await guardWrite(subject, () =>
+            deleteSchedule(target.id, target.revision, true),
+          );
           if (!isActive()) return;
           readCommandResult(result);
           onClose();
-          onDeleted(target);
+          onDeleted(target, {
+            message: [
+              `Deleted ${target.name}.`,
+              result.status === "success" && describeWarnings(result.warnings),
+            ]
+              .filter(Boolean)
+              .join(" "),
+            stale: false,
+            failed: false,
+          });
           return;
         }
         if (lifecycle.kind !== "reopen") return;
-        const result = await reopenSchedule(target.id, target.revision);
+        const result = await guardWrite(
+          subject,
+          () => reopenSchedule(target.id, target.revision),
+          "page",
+          "saved",
+        );
         if (!isActive()) return;
-        readCommandResult(result);
-        onChanged();
+        onChanged(readCommandResult(result));
         setFeedback({
           message:
             result.status === "no_change"
@@ -80,9 +107,7 @@ export function PlanLifecycleDialog({
               : [
                   "Reopened as draft. Undo and redo start empty.",
                   result.status === "success"
-                    ? (result.warnings
-                        ?.map((warning) => warning.message)
-                        .join(" ") ?? "")
+                    ? describeWarnings(result.warnings)
                     : "",
                 ]
                   .filter(Boolean)
@@ -91,9 +116,14 @@ export function PlanLifecycleDialog({
           failed: false,
         });
       } catch (error) {
-        if (isActive()) {
+        if (!isActive()) return;
+        const stale =
+          error instanceof CommandError && needsScheduleReload(error.code);
+        if (stale) {
           onClose();
           setFeedback({ message: errorText(error), stale: true, failed: true });
+        } else {
+          setLifecycleError(errorText(error));
         }
       }
     });
@@ -106,9 +136,24 @@ export function PlanLifecycleDialog({
     await runOperation(async (isActive) => {
       setFeedback(null);
       try {
-        const result = await run();
+        const result = await guardWrite(subject, run, "page", "saved");
         if (!isActive()) return;
-        mutationFeedback(result, onChanged, setFeedback, message);
+        mutationFeedback(
+          result,
+          (saved) => {
+            if (lifecycle.kind === "details" && result.status === "no_change") {
+              onClose();
+              return;
+            }
+            onChanged(
+              saved,
+              result.status === "success" &&
+                historyUnavailable(result.warnings),
+            );
+          },
+          setFeedback,
+          message,
+        );
         if (
           lifecycle.kind !== "details" &&
           result.status !== "success" &&
@@ -125,6 +170,10 @@ export function PlanLifecycleDialog({
   }
 
   const schedule = lifecycle.schedule;
+  const drafts = useDraftSubject();
+  const discardWarning = drafts
+    ? ` Unsaved changes will be discarded (${drafts}).`
+    : "";
   const identityCard = (extra?: string) => (
     <div className="panel-quiet lifecycle-summary">
       <div className="lifecycle-summary-top">
@@ -157,25 +206,19 @@ export function PlanLifecycleDialog({
           busyLabel="Reopening…"
         >
           {identityCard()}
-          <p>
-            This final schedule will become an editable draft, and undo/redo
-            history will start empty.
-          </p>
-          <div className="notice notice-warn">
-            <p>
-              <strong>Amendment workflow:</strong> Reopening saves this final
-              roster. After making your edits, open{" "}
-              <strong>Changes since last final</strong> to see which shifts
-              changed.
-            </p>
-            <p>
-              If you recorded a publication, reopening clears its date but keeps
-              the roster staff received. Open{" "}
-              <strong>Changes since publication</strong> to copy shift updates
-              for only the affected staff. Then finalize again and record the
-              new publication date.
-            </p>
-          </div>
+          <ul className="compact-list">
+            <li>
+              Turns this final schedule back into an editable draft (Undo/Redo
+              starts empty).
+            </li>
+            <li>
+              Keeps a snapshot of the last final and published versions so you
+              can review what changed before finalizing again.
+            </li>
+          </ul>
+          {lifecycleError && (
+            <p className="notice notice-error">{lifecycleError}</p>
+          )}
         </Confirmation>
       )}
       {lifecycle.kind === "archive" && (
@@ -203,7 +246,7 @@ export function PlanLifecycleDialog({
             <p>
               Archiving cannot be undone.
               {isCurrent && " It also stops being the current schedule."}
-              {hasDraftNotes && " Unsaved shift notes will be discarded."}
+              {discardWarning}
             </p>
           </div>
         </Confirmation>
@@ -224,11 +267,14 @@ export function PlanLifecycleDialog({
               <strong>Permanent deletion:</strong>{" "}
               {deletionSubject(lifecycle.preview.assignment_count)} will be
               removed and cannot be recovered.
-              {hasDraftNotes && " Unsaved shift notes will be discarded."}
+              {discardWarning}
               {lifecycle.preview.is_current &&
                 " Your current schedule selection will also be cleared."}
             </p>
           </div>
+          {lifecycleError && (
+            <p className="notice notice-error">{lifecycleError}</p>
+          )}
         </Confirmation>
       )}
       {lifecycle.kind === "details" && (
@@ -239,6 +285,14 @@ export function PlanLifecycleDialog({
           isCurrent={isCurrent}
           busy={busy}
           onClose={onClose}
+          onReload={
+            onReload
+              ? () => {
+                  onClose();
+                  onReload();
+                }
+              : undefined
+          }
           onSave={(name, notes) => {
             const target = lifecycle.schedule;
             void mutatePlan(

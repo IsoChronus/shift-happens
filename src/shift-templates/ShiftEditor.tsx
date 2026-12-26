@@ -7,6 +7,7 @@ import {
   type RefObject,
 } from "react";
 import { Link } from "react-router";
+import { isSaveShortcut } from "../lib/dialogFocus";
 import {
   RecordFeedback,
   RecordNameField,
@@ -24,18 +25,11 @@ import { routeByKey } from "../lib/appManifest";
 import type { Feedback } from "../lib/recordFeedback";
 import { scrollIntoViewGently } from "../lib/reveal";
 import type { ShiftTemplate, ShiftTemplateData } from "../lib/shiftTemplates";
-import type { ShiftTimeCalculation } from "../lib/shiftTime";
 import { plural } from "../lib/text";
 import { TimeOfDayChoice } from "./TimeOfDayChoice";
-import {
-  crossesMidnight,
-  shiftSpan,
-  shiftTitle,
-  timesText,
-  type ShiftTimes,
-} from "./shiftDraft";
+import { crossesMidnight, timesText, type ShiftTimes } from "./shiftDraft";
 import type { ShiftUse } from "./shiftUsage";
-import { breakRule, paidText } from "./usePaidTime";
+import { breakRule, paidText, usePaidTime } from "./usePaidTime";
 
 const NIGHT_MISMATCH =
   "Time of day is Night, but “Count as a night shift” is off.";
@@ -47,33 +41,32 @@ const weeklyNeeds = (
 /** What the selected shift is used for, and what saving would change. */
 function ShiftSays({
   row,
+  title,
   data,
-  drawn,
   usable,
   dirty,
   blocked,
   use,
 }: {
   row: ShiftTemplate;
+  title: string;
   data: ShiftTemplateData;
-  drawn: ShiftTimes;
   usable: boolean;
   dirty: boolean;
   blocked: boolean;
   use: ShiftUse | null | undefined;
 }) {
-  const title = shiftTitle(row);
   if (row.archived_at !== null)
     return (
       <p>
         <b>{title}</b> is archived. It can&rsquo;t be changed or used again.
       </p>
     );
-  const moved = usable && timesText(drawn) !== timesText(row);
+  const moved = usable && timesText(data) !== timesText(row);
   const week = (count: number) => `${plural(count, "shift")} a week`;
   if (moved) {
     if (blocked) {
-      const overnight = crossesMidnight(drawn);
+      const overnight = crossesMidnight(data);
       return (
         <>
           <p>
@@ -96,7 +89,7 @@ function ShiftSays({
       <>
         <p>
           <b>
-            {title} changes from {timesText(row)} to {timesText(drawn)}.
+            {title} changes from {timesText(row)} to {timesText(data)}.
           </b>{" "}
           {use && use.perWeek > 0 && `${week(use.perWeek)} use it.`}
           {use === null && "Nothing uses it yet."}
@@ -138,15 +131,13 @@ function ShiftSays({
           is not used, so new drafts leave it out. Choose it in {weeklyNeeds} to
           use it.
         </>
-      ) : use.perWeek > 0 ? (
-        `is used by ${week(use.perWeek)}.`
-      ) : use.alternativesOnly ? (
+      ) : use.outsideWeek ? (
         <>
-          is only used in alternative plans, so new drafts leave it out. Choose
-          it in {weeklyNeeds} to use it.
+          is used in {use.outsideWeek}. To include it in a normal week, choose
+          it in {weeklyNeeds}.
         </>
       ) : (
-        "is only used on holidays."
+        `is used by ${week(use.perWeek)}.`
       )}
     </p>
   );
@@ -156,11 +147,11 @@ function ShiftSays({
  * everything else about the shift behind More. */
 export function ShiftEditor({
   row,
+  title,
   data,
-  drawn,
+  preview,
   dirty,
   use,
-  paid,
   busy,
   feedback,
   formRef,
@@ -176,13 +167,12 @@ export function ShiftEditor({
   onClose,
 }: {
   row: ShiftTemplate;
+  title: string;
   data: ShiftTemplateData;
-  /** The last whole times that could be used. */
-  drawn: ShiftTimes;
+  /** Includes any automatic name change when a shorthand time is saved. */
+  preview: ShiftTemplateData;
   dirty: boolean;
   use: ShiftUse | null | undefined;
-  /** Null when the times can't be used, but not while one is being typed. */
-  paid: ShiftTimeCalculation | null;
   busy: boolean;
   feedback: Feedback | null;
   formRef: RefObject<HTMLFormElement | null>;
@@ -206,9 +196,9 @@ export function ShiftEditor({
   const archived = row.archived_at !== null;
   const locked = busy || archived;
   // The weekly needs that use a shift count on the day it ends.
-  const blocked = (times: ShiftTimes) =>
-    !!use && crossesMidnight(times) !== crossesMidnight(row);
-  const canSave = !busy && shiftSpan(data) !== null && !blocked(data);
+  const paid = usePaidTime(data);
+  const blocked = !!use && crossesMidnight(data) !== crossesMidnight(row);
+  const canSave = !locked && paid !== null && !blocked;
   const nightMismatch = data.time_of_day === "night" && !data.is_night_shift;
   // Read aloud when an edit causes it, not each time a saved shift opens.
   useAnnouncement(
@@ -224,11 +214,7 @@ export function ShiftEditor({
 
   const saveKey = useEffectEvent((event: KeyboardEvent) => {
     if (
-      !(event.ctrlKey || event.metaKey) ||
-      event.altKey ||
-      event.shiftKey ||
-      event.key.toLowerCase() !== "s" ||
-      event.defaultPrevented ||
+      !isSaveShortcut(event) ||
       !dirty ||
       document.querySelector("dialog[open]") ||
       !formRef.current?.checkVisibility()
@@ -247,7 +233,7 @@ export function ShiftEditor({
     <form
       ref={formRef}
       className={`shift-editor${more ? " is-open" : ""}`}
-      aria-label={`Change ${shiftTitle(row)}`}
+      aria-label={`Change ${title}`}
       onSubmit={(event) => {
         event.preventDefault();
         onSettle();
@@ -273,14 +259,14 @@ export function ShiftEditor({
           onReload={onReload}
         />
         <div className="shift-dock-line">
-          <div className="shift-says" role="status">
+          <div className="shift-says">
             <ShiftSays
               row={row}
-              data={data}
-              drawn={drawn}
+              title={title}
+              data={preview}
               usable={paid !== null}
               dirty={dirty}
-              blocked={blocked(drawn)}
+              blocked={blocked}
               use={use}
             />
           </div>
@@ -292,7 +278,7 @@ export function ShiftEditor({
                 disabled={busy}
                 onClick={onPutBack}
               >
-                Put back
+                Discard
               </button>
               <button
                 type="submit"
@@ -314,33 +300,72 @@ export function ShiftEditor({
             className="shift-times"
             onBlur={onSettle}
             onKeyDown={(event) => {
-              if (event.key === "Enter") onSettle();
+              if (event.key === "Enter" && !event.nativeEvent.isComposing)
+                onSettle();
             }}
           >
             <legend className="visually-hidden">Times</legend>
-            <label>
-              Start
-              <TimeInput
-                value={data.start_time}
-                showPresets
-                onChange={(time, whole) =>
-                  onTimes({ start_time: time ?? "" }, whole)
-                }
-              />
-            </label>
-            <label>
-              End
-              <TimeInput
-                value={data.end_time}
-                start={data.start_time}
-                showPresets
-                onChange={(time, whole) =>
-                  onTimes({ end_time: time ?? "" }, whole)
-                }
-              />
-            </label>
+            <TimeInput
+              label="Start"
+              value={data.start_time}
+              showPresets
+              onChange={(time, whole) =>
+                onTimes({ start_time: time ?? "" }, whole)
+              }
+            />
+            <TimeInput
+              label="End"
+              value={data.end_time}
+              start={data.start_time}
+              showPresets
+              onChange={(time, whole) =>
+                onTimes({ end_time: time ?? "" }, whole)
+              }
+            />
           </fieldset>
           <span className="shift-paid">{paid && paidText(paid)}</span>
+        </div>
+        <fieldset disabled={locked} className="shift-core-fields">
+          <legend className="visually-hidden">Core shift details</legend>
+          <RecordNameField
+            value={data.name}
+            onChange={(name) => onChange({ name })}
+          />
+          <DisplayLabelField
+            value={data.display_label}
+            onChange={(display_label) => onChange({ display_label })}
+          />
+          <div className="field-group">
+            <span className="field-label">Time of day</span>
+            <TimeOfDayChoice
+              value={data.time_of_day}
+              disabled={locked}
+              onChange={(time_of_day) => onChange({ time_of_day })}
+            />
+          </div>
+          <ActiveStatusField
+            value={data.active_status}
+            onChange={(active_status) => onChange({ active_status })}
+          />
+        </fieldset>
+        {nightMismatch && (
+          <p className="notice notice-warn">
+            <span>
+              {NIGHT_MISMATCH}{" "}
+              <button
+                type="button"
+                className="btn-link"
+                onClick={() => {
+                  onChange({ is_night_shift: true });
+                  nightSwitch.current?.focus();
+                }}
+              >
+                Turn it on
+              </button>
+            </span>
+          </p>
+        )}
+        <div className="shift-dock-line">
           <button
             type="button"
             className="btn btn-quiet"
@@ -348,11 +373,11 @@ export function ShiftEditor({
             aria-controls={moreId}
             onClick={() => onMore(!more)}
           >
-            {more ? "Less" : "More"}
+            {more ? "Hide rules & notes" : "Rules & notes"}
           </button>
           <button
             type="button"
-            className="btn btn-quiet"
+            className="btn btn-quiet push"
             disabled={busy}
             onClick={onClose}
           >
@@ -362,33 +387,8 @@ export function ShiftEditor({
       </div>
       <div ref={moreRef} id={moreId} className="shift-more" hidden={!more}>
         <p className="fine-print">{breakRule}</p>
-        <fieldset disabled={locked} className="fields">
-          <legend className="visually-hidden">Name and status</legend>
-          <RecordNameField
-            value={data.name}
-            onChange={(name) => onChange({ name })}
-          />
-          <DisplayLabelField
-            value={data.display_label}
-            onChange={(display_label) => onChange({ display_label })}
-          />
-          <ActiveStatusField
-            value={data.active_status}
-            onChange={(active_status) => onChange({ active_status })}
-          />
-        </fieldset>
         <fieldset disabled={locked}>
-          <legend className="visually-hidden">Time of day and rest</legend>
-          <Row
-            title="Time of day"
-            help="Sets the shift’s group and color. A night shift always shows as Night."
-          >
-            <TimeOfDayChoice
-              value={data.time_of_day}
-              disabled={locked}
-              onChange={(time_of_day) => onChange({ time_of_day })}
-            />
-          </Row>
+          <legend className="visually-hidden">Classification and rest</legend>
           <Row
             title="Count as a night shift"
             help="Checks that staff can work nights, and counts toward each person’s share of nights."
@@ -403,24 +403,6 @@ export function ShiftEditor({
               onClick={() => onChange({ is_night_shift: !data.is_night_shift })}
             />
           </Row>
-          {nightMismatch && (
-            <p className="notice notice-warn">
-              <span>
-                {NIGHT_MISMATCH}{" "}
-                <button
-                  type="button"
-                  className="btn-link"
-                  onClick={() => {
-                    onChange({ is_night_shift: true });
-                    // This button goes away with the warning.
-                    nightSwitch.current?.focus();
-                  }}
-                >
-                  Turn it on
-                </button>
-              </span>
-            </p>
-          )}
           <Row
             title="Always rest after this shift"
             help="New drafts keep the minimum rest from Rules after it, even when the rest rule covers marked shifts only."

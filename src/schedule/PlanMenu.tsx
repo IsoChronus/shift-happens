@@ -1,26 +1,27 @@
 import { Popover } from "../Popover";
-import type { Schedule } from "../lib/schedules";
+import { MoreHorizontalIcon } from "../components/icons";
+import { canCopyWeek, type Schedule } from "../lib/schedules";
 
 /** Schedule-level actions grouped under the "⋯" menu. */
 export interface PlanMenuExtras {
   onPrint: () => void;
   onExport: () => void;
+  onPhone?: (() => void) | undefined;
   onFreeStaff?: (() => void) | undefined;
   onHoursBalance: () => void;
   onCompare: () => void;
   onCopyWeek: () => void;
 }
 
-/** Less frequent actions for the open plan. What it lists depends on the
- * plan's status: an archived plan shows its details, and Delete… when it
- * was never finalized. */
+/** Focused actions for the open schedule (cross-schedule creation lives in
+ * PlanPicker/All schedules; Free staff and Overtime live on the board chrome). */
 export function PlanMenu({
   schedule,
   isCurrent,
+  canToggleCurrent = true,
   canDelete,
   disabled,
   extras,
-  onGenerate,
   onRebuild,
   onSetCurrent,
   onClearCurrent,
@@ -32,6 +33,8 @@ export function PlanMenu({
 }: {
   schedule: Schedule;
   isCurrent: boolean;
+  /** False while dashboard current-schedule revision hasn't loaded yet. */
+  canToggleCurrent?: boolean | undefined;
   /** Only a never-finalized draft can be deleted. */
   canDelete: boolean;
   disabled: boolean;
@@ -51,12 +54,18 @@ export function PlanMenu({
   const item = (
     label: string,
     action: () => void,
-    options: { danger?: boolean; dialog?: boolean; keys?: string } = {},
+    options: {
+      danger?: boolean;
+      dialog?: boolean;
+      keys?: string;
+      disabled?: boolean;
+    } = {},
   ) => (
     <button
       type="button"
+      role="menuitem"
       className={options.danger ? "menu-item is-danger" : "menu-item"}
-      disabled={disabled}
+      disabled={disabled || options.disabled}
       aria-haspopup={options.dialog ? "dialog" : undefined}
       onClick={action}
     >
@@ -72,11 +81,7 @@ export function PlanMenu({
   );
   return (
     <Popover
-      label={
-        <>
-          ⋯<span className="visually-hidden">More schedule actions</span>
-        </>
-      }
+      label={<MoreHorizontalIcon />}
       ariaLabel="More schedule actions"
       title="More schedule actions"
       className="btn btn-sm"
@@ -91,33 +96,34 @@ export function PlanMenu({
             keys: "Ctrl+P",
           })}
           {item("Export to Excel or PDF…", extras.onExport, { dialog: true })}
+          {extras.onPhone &&
+            item("Phone calendar…", extras.onPhone, { dialog: true })}
           <hr className="menu-sep" />
         </>
       )}
-      {(draft || onGenerate || extras) && (
+      {(draft || (extras && canCopyWeek(schedule))) && (
         <>
-          <span className="menu-group-label">Create &amp; edit</span>
+          <span className="menu-group-label">Edit schedule</span>
           {draft && item("Add extra shift…", onAddShift, { dialog: true })}
-          {extras?.onFreeStaff &&
-            item("Free staff", extras.onFreeStaff, { keys: "F" })}
           {draft && item("Lock and rebuild…", onRebuild)}
-          {onGenerate && item("New schedule…", onGenerate)}
-          {extras && item("Copy a week…", extras.onCopyWeek, { dialog: true })}
+          {extras &&
+            canCopyWeek(schedule) &&
+            item("Copy a week…", extras.onCopyWeek, { dialog: true })}
           <hr className="menu-sep" />
         </>
       )}
       <span className="menu-group-label">Schedule</span>
       {!archived &&
         (isCurrent
-          ? item("Clear current", onClearCurrent)
-          : item("Set as current", onSetCurrent))}
+          ? item("Clear current", onClearCurrent, {
+              disabled: !canToggleCurrent,
+            })
+          : item("Set as current", onSetCurrent, {
+              disabled: !canToggleCurrent,
+            }))}
       {draft
         ? item("Rename and notes…", onDetails, { dialog: true })
         : item("Schedule details…", onDetails, { dialog: true })}
-      {extras &&
-        item("Overtime and hours balance…", extras.onHoursBalance, {
-          dialog: true,
-        })}
       {extras && item("Compare drafts…", extras.onCompare, { dialog: true })}
       {schedule.finalized_once && (
         <>

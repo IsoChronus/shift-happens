@@ -1,12 +1,14 @@
 import {
   type ActiveStatus,
   type RecordFilter,
+  isActive,
   revisionRequest,
   type SeededRecord,
 } from "./records";
 import { desktopInvoke, type Weekday } from "./ipc";
+import { parseLocalDate } from "./localDate";
 import type { EmployeeData } from "./employees";
-import { listCoverageTemplates } from "./positionsCoverage";
+import { coveragePlanLabels, listCoverageTemplates } from "./positionsCoverage";
 
 export type HolidayGroup = EmployeeData["holiday_group"];
 export type HolidaySet = "a" | "b" | "none";
@@ -29,6 +31,7 @@ export interface HolidayData {
 export interface Holiday extends HolidayData, SeededRecord {}
 export interface HolidayListEntry extends Holiday {
   readonly resolved_date: string | null;
+  readonly following_dates: readonly (string | null)[];
 }
 export interface DatePreview {
   readonly year: number;
@@ -73,11 +76,15 @@ export const holidayData = (row: Holiday): HolidayData => ({
   active_status: row.active_status,
   notes: row.notes,
 });
-/** Every holiday, with its date in `year`; screens filter the rows. */
-export const listHolidays = (year: number) =>
+/** The matrix includes two more years unless the calendar ends sooner. */
+export const followingHolidayYears = (year: number) => Math.min(2, 9999 - year);
+
+/** Dates use the scheduler's rules, including one-time holidays. */
+export const listHolidays = (year: number, followingYears = 0) =>
   desktopInvoke<readonly HolidayListEntry[]>("list_holidays", {
     request: {
       year,
+      following_years: followingYears,
       filter: "all" satisfies RecordFilter,
       holiday_set: null,
       coverage_behavior: null,
@@ -106,6 +113,20 @@ export const previewHolidayRotation = (year: number) =>
 export const readHolidayCollisions = (request: HolidayWindow) =>
   desktopInvoke<CollisionPreview>("read_holiday_collisions", { request });
 
+/** Prefer the date that stopped a build, then the first reported overlap. */
+export function holidaysPath(...dates: (string | undefined)[]) {
+  const date = dates.find((value) => value && parseLocalDate(value).ok);
+  return date ? `/holidays?date=${date}` : "/holidays";
+}
+
+// Number duplicates before filtering, including plans with no active items.
 // Saving rechecks that the chosen template still has active items.
-export const listHolidayCoverageTemplates = () =>
-  listCoverageTemplates("active", "holiday_custom", true);
+export async function listHolidayCoverageTemplates() {
+  const result = await listCoverageTemplates("all", "holiday_custom");
+  if (!("data" in result)) return result;
+  const labels = coveragePlanLabels(result.data);
+  const data = result.data
+    .filter((row) => isActive(row) && row.has_active_item)
+    .map((row) => ({ id: row.id, label: labels.get(row.id)! }));
+  return { ...result, data };
+}

@@ -23,12 +23,21 @@ export const everyone: PeopleFilters = {
 };
 
 export const isFiltered = (filters: PeopleFilters) =>
-  filters.status !== everyone.status ||
-  filters.type !== "all" ||
-  filters.holidayGroup !== "all" ||
-  filters.nights ||
-  filters.weekends ||
-  filters.entered;
+  activeFilterCount(filters, false) > 0;
+
+export function activeFilterCount(
+  filters: PeopleFilters,
+  activeOnly = false,
+): number {
+  let count = 0;
+  if (!activeOnly && filters.status !== everyone.status) count++;
+  if (filters.type !== "all") count++;
+  if (filters.holidayGroup !== "all") count++;
+  if (filters.nights) count++;
+  if (filters.weekends) count++;
+  if (filters.entered) count++;
+  return count;
+}
 
 const statusWords: Record<RecordFilter, string> = {
   current: "",

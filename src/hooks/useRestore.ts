@@ -1,13 +1,17 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useAnnouncement } from "../lib/announce";
+import { describeError } from "../lib/errors";
 import {
   applyDatabaseRestore,
+  beginBackupTask,
   chooseRestoreSource,
+  discardRestorePreview,
   stageDatabaseRestore,
   type RestorePreview,
 } from "../lib/backup";
 import { unreachableResult, type AppError } from "../lib/ipc";
 import { errorText } from "../lib/recordFeedback";
+import { useWriteGuard } from "./useWindowDraft";
 
 /** Choosing, checking and confirming a backup to restore. The backend checks a
  * copy first, and the next startup installs that copy. */
@@ -18,21 +22,40 @@ export function useRestore() {
   const [preview, setPreview] = useState<RestorePreview | null>(null);
   const [failure, setFailure] = useState<AppError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const active = useRef(false);
-  useAnnouncement(failure?.message, "assertive", failure);
+  useWriteGuard(
+    phase === "checking" || phase === "restoring" || phase === "restarting",
+    phase === "checking" ? "the backup check" : "the restore",
+    !!failure || !!notice,
+  );
+  const mounted = useRef(false);
+  const staged = useRef<string | null>(null);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (staged.current) discardRestorePreview(staged.current);
+      staged.current = null;
+    };
+  }, []);
+  useAnnouncement(failure && describeError(failure), "assertive", failure);
   useAnnouncement(notice);
   async function choose() {
-    if (active.current) return;
-    active.current = true;
+    const finish = beginBackupTask("checking");
+    if (!finish) return;
     setFailure(null);
     setNotice(null);
     try {
       const path = await chooseRestoreSource();
-      if (!path) return;
+      if (!path || !mounted.current) return;
       setPhase("checking");
       const result = await stageDatabaseRestore(path);
       switch (result.status) {
         case "requires_confirmation":
+          if (!mounted.current) {
+            discardRestorePreview(result.data.staged_id);
+            return;
+          }
+          staged.current = result.data.staged_id;
           setPreview(result.data);
           setPhase("confirm");
           return;
@@ -59,17 +82,21 @@ export function useRestore() {
       setNotice(errorText(error));
       setPhase("idle");
     } finally {
-      active.current = false;
+      finish();
     }
   }
   async function confirm() {
-    if (!preview || active.current) return;
-    active.current = true;
+    if (!preview || staged.current !== preview.staged_id) return;
+    const finish = beginBackupTask("restoring");
+    if (!finish) return;
+    staged.current = null;
     setPhase("restoring");
     try {
       const result = await applyDatabaseRestore(preview.staged_id);
       // Success keeps the restoring state; the backend restarts the app.
       if (result.status === "success") return;
+      // A busy backup can block apply before it consumes the preview.
+      if (result.status === "blocked") discardRestorePreview(preview.staged_id);
       setPreview(null);
       if ("error" in result) {
         setFailure(result.error);
@@ -83,16 +110,19 @@ export function useRestore() {
         setNotice(
           "Something unexpected happened while restoring. Nothing was changed.",
         );
-      setPhase("idle");
     } catch (error) {
+      discardRestorePreview(preview.staged_id);
       setPreview(null);
-      setPhase("idle");
       setNotice(errorText(error));
-    } finally {
-      active.current = false;
     }
+    // Both restart paths above keep the native lock until the process exits.
+    setPhase("idle");
+    finish();
   }
   function cancel() {
+    if (!staged.current) return;
+    discardRestorePreview(staged.current);
+    staged.current = null;
     setPreview(null);
     setPhase("idle");
   }

@@ -3,8 +3,9 @@ import { LoadError } from "../RecordControls";
 import { useAnnouncement } from "../lib/announce";
 import { useCommandQuery } from "../hooks/useCommandQuery";
 import { shiftsForRest, type AssignmentIndex } from "../lib/board";
+import { hoursChange } from "../lib/candidateRanking";
 import { formatHours } from "../lib/duration";
-import { editorFindingLabel } from "../lib/editorText";
+import { editorFindingLabel, sharedPayText } from "../lib/editorText";
 import { dayTitle } from "../lib/handoffWeeks";
 import { inclusiveEnd } from "../lib/localDate";
 import {
@@ -20,7 +21,7 @@ import {
   prepareRestCalculation,
   type SchedulingPolicy,
 } from "../lib/schedulingPolicy";
-import type { Assignment } from "../lib/schedules";
+import { needsScheduleReload, type Assignment } from "../lib/schedules";
 import { FindingDetails } from "./FindingDetails";
 
 export function CandidateRest({
@@ -108,7 +109,25 @@ function counterfactualHint(code: string): string | null {
  * the label says whose finding it is. */
 function findingLabel(finding: Finding, names?: ReadonlyMap<string, string>) {
   const id = finding.context.employee_id;
-  const name = typeof id === "string" && names?.get(id);
+  const name = typeof id === "string" ? names?.get(id) : undefined;
+  const shared = sharedPayText(finding, name);
+  if (shared) return shared;
+  // A trade can lower overtime while still leaving the person over the limit.
+  if (finding.code === "projected_overtime") {
+    const { before_paid_minutes, threshold_minutes, excess_minutes } =
+      finding.context;
+    if (
+      typeof before_paid_minutes === "number" &&
+      typeof threshold_minutes === "number" &&
+      typeof excess_minutes === "number"
+    ) {
+      const hours = hoursChange({
+        hoursBefore: Math.max(0, before_paid_minutes - threshold_minutes),
+        hoursAfter: excess_minutes,
+      });
+      return `${name ? `${name}’s weekly overtime` : "Weekly overtime"} ${hours}`;
+    }
+  }
   const label = editorFindingLabel(finding.code);
   if (!name) return label;
   return finding.code === "source_employee_minimum_shortfall_worsened"
@@ -174,7 +193,7 @@ export function Minimum({
           {name
             ? `Minimum target for ${name}`
             : source
-              ? "Previous employee target"
+              ? "Previous person’s target"
               : "Minimum target"}
         </span>
         <span
@@ -197,7 +216,7 @@ export function Minimum({
         {dayTitle(value.period_start)}
         {end ? ` – ${dayTitle(end)}` : ""}
         {value.complete
-          ? ` · Gap: ${amount(value.shortfall_before)} → ${amount(value.shortfall_after)}`
+          ? ` · Shortfall: ${amount(value.shortfall_before)} → ${amount(value.shortfall_after)}`
           : " · Partial period (not enforced)"}
       </p>
     </div>
@@ -207,10 +226,12 @@ export function Minimum({
 export function DeferredAnalysis({
   list,
   candidate,
+  disabled,
   onReload,
 }: {
   list: Candidates;
   candidate: Candidate;
+  disabled: boolean;
   onReload: () => void;
 }) {
   const { schedule_id, assignment_id, schedule_revision, assignment_revision } =
@@ -229,8 +250,17 @@ export function DeferredAnalysis({
   useAnnouncement(query.loading ? "Loading rule details…" : null);
   if (query.loading)
     return <p className="status-line">Loading rule details…</p>;
-  if (query.error)
-    return <LoadError message={query.error} onRetry={query.reload} />;
+  if (query.error) {
+    const outdated = needsScheduleReload(query.errorCode);
+    return (
+      <LoadError
+        message={query.error}
+        disabled={disabled}
+        retryLabel={outdated ? "Reload schedule" : undefined}
+        onRetry={outdated ? onReload : query.reload}
+      />
+    );
+  }
   const data = query.currentData;
   const full = data?.candidates[0];
   // PTO and restrictions can change independently of schedule revisions.
@@ -251,6 +281,8 @@ export function DeferredAnalysis({
     return (
       <LoadError
         message="The assignment or rules changed. Reload the schedule."
+        disabled={disabled}
+        retryLabel="Reload schedule"
         onRetry={onReload}
       />
     );
@@ -290,7 +322,7 @@ export function AnalysisDetails({ value }: { value: Analysis }) {
       <Minimum value={value.source_minimum} source />
       {value.source_paid_minutes !== null && (
         <p className="fine-print">
-          Previous employee after removal:{" "}
+          Previous person after removal:{" "}
           <strong>{formatHours(value.source_paid_minutes)}</strong> across{" "}
           {value.source_assignment_count}{" "}
           {value.source_assignment_count === 1 ? "shift" : "shifts"}.

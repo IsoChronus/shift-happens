@@ -1,5 +1,10 @@
+import { Link } from "react-router";
 import { Popover } from "../Popover";
-import { canDeleteSchedule, type Schedule } from "../lib/schedules";
+import {
+  canDeleteSchedule,
+  scheduleHref,
+  type Schedule,
+} from "../lib/schedules";
 import type { ScheduleActions } from "./scheduleActions";
 
 /** Everything that can be done to one schedule without opening it. */
@@ -8,6 +13,7 @@ export function ScheduleRowMenu({
   label,
   isCurrent,
   hasTwin,
+  inlineRecord = false,
   actions,
 }: {
   schedule: Schedule;
@@ -16,6 +22,8 @@ export function ScheduleRowMenu({
   isCurrent: boolean;
   /** Another active draft covers the same dates. */
   hasTwin: boolean;
+  /** True when "Record…" is already shown inline beside this menu. */
+  inlineRecord?: boolean;
   actions: ScheduleActions;
 }) {
   const archived = schedule.archived_at !== null;
@@ -46,6 +54,12 @@ export function ScheduleRowMenu({
       panelLabel={`Actions for ${label}`}
       panelClassName="menu"
     >
+      <p className="menu-group-label">Schedule</p>
+      {inlineRecord && (
+        <Link className="menu-item" to={scheduleHref(schedule.id)}>
+          Open schedule
+        </Link>
+      )}
       {!archived &&
         (isCurrent
           ? item("Clear current", () => actions.clearCurrent())
@@ -55,12 +69,27 @@ export function ScheduleRowMenu({
         () => actions.open("details", schedule),
         { dialog: true },
       )}
+      <Link
+        className="menu-item"
+        to={`${scheduleHref(schedule.id)}&open=print`}
+      >
+        Print &amp; export…
+      </Link>
+      {draft && (
+        <Link
+          className="menu-item"
+          to={`/?open=generate&id=${encodeURIComponent(schedule.id)}`}
+        >
+          Lock &amp; rebuild…
+        </Link>
+      )}
       {draft &&
         hasTwin &&
         item("Compare with the same dates…", () => actions.compare(schedule), {
           dialog: true,
         })}
       {unpublished &&
+        !inlineRecord &&
         item(
           "Record publication…",
           () => actions.changes(schedule, "published"),
@@ -73,6 +102,7 @@ export function ScheduleRowMenu({
       {schedule.finalized_once && (
         <>
           <hr className="menu-sep" />
+          <p className="menu-group-label">Changes</p>
           {!unpublished &&
             item(
               "Changes since publication…",
@@ -89,6 +119,7 @@ export function ScheduleRowMenu({
       {(!archived || canDelete) && (
         <>
           <hr className="menu-sep" />
+          <p className="menu-group-label">Manage</p>
           {!archived &&
             item("Archive…", () => actions.open("archive", schedule), {
               danger: true,

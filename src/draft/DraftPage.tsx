@@ -1,15 +1,25 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { flushSync } from "react-dom";
-import { Link, useSearchParams } from "react-router";
+import {
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { Link } from "react-router";
 import { BackIcon } from "../components/icons";
 import { LoadingLine } from "../components/LoadingLine";
-import { PeriodSwitch } from "../components/PeriodSwitch";
 import { useAsyncQuery, useCommandQuery } from "../hooks/useCommandQuery";
 import { useLocalToday } from "../hooks/useLocalToday";
 import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
-import { useWindowDraft } from "../hooks/useWindowDraft";
+import {
+  hasPendingLeave,
+  useWindowDraft,
+  useWriteGuard,
+} from "../hooks/useWindowDraft";
 import { announce, useAnnouncement } from "../lib/announce";
 import type { AssignmentIndex } from "../lib/board";
+import { hasPrimaryModifier, isTypingTarget } from "../lib/dialogFocus";
 import { formatHours } from "../lib/duration";
 import { listEmployees } from "../lib/employees";
 import {
@@ -20,13 +30,12 @@ import {
   type RebuildResult,
 } from "../lib/generation";
 import { getSettings, readCommandResult, type AppError } from "../lib/ipc";
-import { moveDate } from "../lib/localDate";
 import type { PeriodWeeks } from "../lib/periods";
 import { errorText } from "../lib/recordFeedback";
 import {
   deleteSchedule,
   getCurrentSchedule,
-  getSchedule,
+  planChoiceDetails,
   scheduleHref,
   setCurrentSchedule,
   updateSchedule,
@@ -36,28 +45,29 @@ import { policyFromSettings } from "../lib/schedulingPolicy";
 import { shortNames } from "../lib/shortNames";
 import { staffLabels } from "../lib/staffLabels";
 import { nameError, plural } from "../lib/text";
-import { Confirmation, LoadError, RecordNameField } from "../RecordControls";
+import { MenuChevron, Popover } from "../Popover";
+import { registerDraft } from "../typeIt/opener";
 import {
-  dayNumber,
+  Confirmation,
+  LoadError,
+  RecordFeedback,
+  RecordNameField,
+} from "../RecordControls";
+import {
   habitWeeks,
   openPeriods,
   ownName,
-  periodLabel,
   periodLabelWithYear,
   periodOf,
+  planLabel,
   startHref,
+  startReason,
   type Period,
 } from "../year/yearPlan";
 import { FatalDetails } from "./BuildNotes";
 import { DatesMenu } from "./DatesMenu";
 import { DraftBoard } from "./DraftBoard";
-import {
-  boardLength,
-  lengthOf,
-  nameFor,
-  startReason,
-  validPeriod,
-} from "./draftText";
+import { boardLength, nameFor, validPeriod } from "./draftText";
 import { computeDraftMetrics, type DraftSnapshot } from "./draftMetrics";
 import { LockPanel } from "./LockPanel";
 import {
@@ -70,13 +80,21 @@ import { useDraftPlan } from "./useDraftPlan";
 import { WhatGoesIn } from "./WhatGoesIn";
 
 const noSchedules: readonly Schedule[] = [];
+const noChangedIds: ReadonlySet<string> = new Set();
 
-/** The work in a draft that a new build or "Discard" would throw away. */
-function workIn(roster: AssignmentIndex | null): string | null {
-  const rows = roster?.rows ?? [];
-  const locked = rows.filter((row) => row.locked).length;
-  const byHand = rows.filter((r) => r.assignment_source === "manual").length;
-  const notes = rows.filter((row) => row.notes).length;
+/** Count setup shifts and the work that rebuilding or discarding would lose. */
+function draftSummary(roster: AssignmentIndex | null) {
+  if (!roster) return { planned: undefined, lost: null };
+  let planned = 0;
+  let locked = 0;
+  let byHand = 0;
+  let notes = 0;
+  for (const row of roster.rows) {
+    if (row.coverage_item_id !== null) planned++;
+    if (row.locked) locked++;
+    if (row.assignment_source === "manual") byHand++;
+    if (row.notes) notes++;
+  }
   const parts = [
     ...(locked ? [plural(locked, "locked shift")] : []),
     ...(byHand
@@ -84,13 +102,18 @@ function workIn(roster: AssignmentIndex | null): string | null {
       : []),
     ...(notes ? [plural(notes, "note")] : []),
   ];
-  if (parts.length === 0) return null;
+  if (parts.length === 0) return { planned, lost: null };
   const last = parts.pop()!;
   const all = parts.length ? `${parts.join(", ")} and ${last}` : last;
-  return `${all} ${locked + byHand + notes === 1 ? "is" : "are"} lost.`;
+  return {
+    planned,
+    lost: `${all} ${locked + byHand + notes === 1 ? "is" : "are"} lost.`,
+  };
 }
 
-type Asking = { kind: "discard" } | { kind: "rebuild"; period: Period };
+type Asking = { schedule: Schedule; lost: string } & (
+  { kind: "discard" } | { kind: "rebuild"; period: Period }
+);
 
 /** State of one draft. The page stays open when another draft is shown, and
  * that one starts with `none`. A new build sets it for the draft it opens.
@@ -129,15 +152,19 @@ function showOpenedLists(side: HTMLElement) {
  * can be left and found again.
  */
 export function DraftPage({
+  params,
   schedules,
+  schedulesLoading,
   error,
   onReload,
   onGenerated,
   onRebuilt,
   go,
 }: {
+  params: URLSearchParams;
   /** Null until they are read. */
   schedules: readonly Schedule[] | null;
+  schedulesLoading: boolean;
   /** Why the schedules could not be read. */
   error: string;
   onReload: () => void;
@@ -147,10 +174,8 @@ export function DraftPage({
   /** Leaves an address without asking about edits this page has handled. */
   go: (path: string, replace?: boolean) => Promise<void>;
 }) {
-  const [params] = useSearchParams();
   const today = useLocalToday();
   const titleRef = useRef<HTMLHeadingElement>(null);
-  const nameRef = useRef<HTMLDetailsElement>(null);
   const mounted = useRef(false);
   const working = useRef(false);
 
@@ -174,7 +199,12 @@ export function DraftPage({
       : waiting[0]
     )?.id ??
     null;
-  const plan = useDraftPlan(shownId, onRebuilt);
+  useEffect(() => registerDraft(shownId), [shownId]);
+  const plan = useDraftPlan(
+    shownId,
+    onRebuilt,
+    schedulesLoading ? null : schedules && !error ? list : undefined,
+  );
   const [built, setBuilt] = useState<GenerationResult | null>(null);
   const shownBuilt = built?.schedule.id === shownId ? built : null;
   const shown =
@@ -184,11 +214,13 @@ export function DraftPage({
     null;
   const closed = shown && (shown.status !== "draft" || shown.archived_at);
   // One that was final once is kept as a record, so nothing is left to decide.
-  const undecided = useIsUnkept(shownId) && !closed && !shown?.finalized_once;
+  const unkept = useIsUnkept(shownId);
+  const undecided = unkept && !closed && !shown?.finalized_once;
   const mode = shownId === null ? "setup" : undecided ? "fresh" : "ordinary";
 
   const settings = useCommandQuery("draft", getSettings);
-  const { workweekStart } = policyFromSettings(settings.data ?? []);
+  const policy = plan.detail?.policy ?? policyFromSettings(settings.data ?? []);
+  const { workweekStart } = policy;
   const settled = schedules !== null && (settings.data || settings.error);
   const others = useMemo(
     () => list.filter((s) => s.id !== shownId),
@@ -196,17 +228,12 @@ export function DraftPage({
   );
   const suggested = useMemo(() => {
     if (!settled) return null;
-    const last = Math.max(
-      dayNumber(today),
-      ...others.map((s) => dayNumber(s.end_date)),
-    );
-    const open = openPeriods(
+    const [open] = openPeriods(
       others,
       today,
       habitWeeks(others),
       workweekStart,
-      last + 8,
-    ).find((period) => !period.gap);
+    );
     return open ? { start: open.start, end: open.end } : null;
   }, [settled, others, today, workweekStart]);
   // The dates being built, before there is a draft for them.
@@ -252,41 +279,44 @@ export function DraftPage({
     shownId,
     [],
   );
+  const [removedSnapshot, setRemovedSnapshot] = useStateOf<{
+    snapshot: DraftSnapshot;
+    index: number;
+  } | null>(shownId, null);
   const [compareId, setCompareId] = useStateOf<string | null>(shownId, null);
-  const [compareBy, setCompareBy] = useState<
-    "balanced" | "coverage" | "overtime" | "fairness"
-  >("balanced");
-  const [restoreConfirm, setRestoreConfirm] = useState<DraftSnapshot | null>(
+  const [restoreConfirm, setRestoreConfirm] = useStateOf<DraftSnapshot | null>(
+    shownId,
     null,
   );
   const [sideTab, setSideTab] = useState<"locks" | "readiness">("locks");
+  // Pending lock clicks change neither staffing nor the comparison metrics.
+  const savedRoster = plan.detail?.roster;
   const liveMetrics = useMemo(
     () =>
-      plan.roster
+      savedRoster
         ? computeDraftMetrics(
-            plan.roster.rows,
+            savedRoster.rows,
             plan.detail?.policy,
-            plan.roster.employeesById,
+            savedRoster.employeesById,
           )
         : null,
-    [plan.roster, plan.detail?.policy],
+    [savedRoster, plan.detail?.policy],
   );
   const activeSnapshot = useMemo(
     () => snapshots.find((s) => s.id === compareId) ?? null,
     [snapshots, compareId],
   );
   const snapshotDiffIds = useMemo(() => {
-    if (!activeSnapshot || !plan.roster) return null;
+    if (!activeSnapshot || !savedRoster) return null;
     const diff = new Set<string>();
-    for (const row of plan.roster.rows) {
-      if (
-        activeSnapshot.assignmentsById.get(row.id) !== row.assigned_employee_id
-      ) {
+    for (const row of savedRoster.rows) {
+      const wanted = activeSnapshot.assignmentsById.get(row.id);
+      if (wanted !== undefined && wanted !== row.assigned_employee_id) {
         diff.add(row.id);
       }
     }
     return diff;
-  }, [activeSnapshot, plan.roster]);
+  }, [activeSnapshot, savedRoster]);
   const restoreStats = useMemo(() => {
     if (!restoreConfirm || !plan.roster) return null;
     let changed = 0;
@@ -302,66 +332,81 @@ export function DraftPage({
     }
     return { changed, lockedToUnlock };
   }, [restoreConfirm, plan.roster]);
-  function scoreScenario(m: {
-    openCount: number;
-    overtimeMinutes: number;
-    nightSpread: number;
-  }) {
-    const weights =
-      compareBy === "overtime"
-        ? { open: 10, ot: 4.5, spread: 4 }
-        : compareBy === "fairness"
-          ? { open: 10, ot: 2, spread: 12 }
-          : compareBy === "coverage"
-            ? { open: 18, ot: 1.5, spread: 3 }
-            : { open: 12, ot: 2.5, spread: 6 };
-    const penalty =
-      m.openCount * weights.open +
-      (m.overtimeMinutes / 60) * weights.ot +
-      m.nightSpread * weights.spread;
-    return Math.max(0, Math.round(100 - penalty));
-  }
-  const highlightedChanges = useMemo(() => {
-    if (!snapshotDiffIds || snapshotDiffIds.size === 0) return plan.changed;
-    const merged = new Set(plan.changed);
-    for (const id of snapshotDiffIds) merged.add(id);
-    return merged;
-  }, [plan.changed, snapshotDiffIds]);
+  // Show strictly snapshot diffs when comparing a snapshot, and rebuild changes on Live.
+  const highlightedChanges = activeSnapshot
+    ? (snapshotDiffIds ?? noChangedIds)
+    : plan.changed;
 
   function saveSnapshot() {
-    if (!plan.roster || snapshots.length >= 3) return;
+    if (!plan.roster || !liveMetrics || snapshots.length >= 3) return;
     const labels = ["Plan A", "Plan B", "Plan C"];
     const used = new Set(snapshots.map((s) => s.label));
     const label =
       labels.find((l) => !used.has(l)) ?? `Plan ${snapshots.length + 1}`;
-    const metrics = computeDraftMetrics(
-      plan.roster.rows,
-      plan.detail?.policy,
-      plan.roster.employeesById,
-    );
     const snap: DraftSnapshot = {
       id: `${Date.now()}-${snapshots.length}`,
       label,
-      ...metrics,
+      ...liveMetrics,
       assignmentsById: new Map(
         plan.roster.rows.map((r) => [r.id, r.assigned_employee_id]),
       ),
     };
+    setRemovedSnapshot(null);
     setSnapshots([...snapshots, snap]);
     setCompareId(snap.id);
   }
   function removeSnapshot(id: string) {
+    const index = snapshots.findIndex((s) => s.id === id);
+    if (index < 0) return;
+    const removed = snapshots[index]!;
     setSnapshots(snapshots.filter((s) => s.id !== id));
+    setRemovedSnapshot({ snapshot: removed, index });
     if (compareId === id) setCompareId(null);
+  }
+  function undoRemoveSnapshot() {
+    if (!removedSnapshot || snapshots.length >= 3) return;
+    const next = [...snapshots];
+    next.splice(
+      Math.min(removedSnapshot.index, next.length),
+      0,
+      removedSnapshot.snapshot,
+    );
+    setSnapshots(next);
+    setCompareId(removedSnapshot.snapshot.id);
+    setRemovedSnapshot(null);
   }
   // Each save changes the draft's revision, so the draft can't be removed or
   // replaced before the last one.
-  const held = doing !== null || plan.writing;
+  const held = doing !== null || plan.busy;
+  const canReloadNeighbors = !held && !schedulesLoading;
+  function reloadNeighbors() {
+    if (!canReloadNeighbors || !shownId || working.current || hasPendingLeave())
+      return;
+    // A resumed draft can otherwise move to a different waiting draft and
+    // lose its typed name and snapshots if this one leaves the list.
+    if (!params.has("id")) void go(`/?open=generate&id=${shownId}`, true);
+    onReload();
+    plan.reloadNeighbors();
+  }
+  const { planned, lost: workLost } = useMemo(
+    () => draftSummary(plan.roster),
+    [plan.roster],
+  );
   // A saved draft that can't be read may hold anything.
   const lost =
-    !plan.roster && shownId !== null && !shownBuilt
+    !plan.roster && shownId !== null
       ? "Anything changed in it is lost."
-      : workIn(plan.roster);
+      : [
+          workLost,
+          shown?.notes && "The schedule notes are lost.",
+          // Revisiting a draft can bring back warning decisions saved on
+          // the board. Neither the shifts nor the draft revision show them.
+          mode === "fresh" &&
+            !shownBuilt &&
+            "Any accepted warnings and their notes are lost.",
+        ]
+          .filter(Boolean)
+          .join(" ");
 
   async function work(
     kind: "build" | "keep" | "discard",
@@ -381,17 +426,23 @@ export function DraftPage({
       setDoing(null);
     }
   }
-  /** Deletes a draft nobody kept. The manager has agreed to that by now. */
-  async function remove(id: string) {
-    const { revision } = readCommandResult(await getSchedule(id));
-    readCommandResult(await deleteSchedule(id, revision, true));
+  /** Delete only the version reviewed before the prompt or the new build. */
+  async function remove({ id, revision }: Schedule) {
+    const result = await deleteSchedule(id, revision, true);
+    if (result.status === "stale_revision") {
+      setAsking(null);
+      plan.reload();
+      throw new Error(
+        "The draft changed after you reviewed it. Review the changes before discarding it.",
+      );
+    }
+    readCommandResult(result);
     setGone((now) => new Set(now).add(id));
   }
 
   /** Builds a draft for these dates, in place of an undecided one. */
-  function build(dates: Period) {
+  function build(dates: Period, old: Schedule | null = null) {
     void work("build", async () => {
-      const old = mode === "fresh" ? shownId : null;
       setTarget(dates);
       titleRef.current?.focus();
       try {
@@ -436,51 +487,64 @@ export function DraftPage({
         );
         if (mounted.current)
           await go(`/?open=generate&id=${result.schedule.id}`, true);
-        if (removed) forgetUnkept(old);
+        if (removed && old) forgetUnkept(old.id);
       } finally {
         setTarget(null);
       }
     });
   }
   function changeDates(dates: Period) {
-    if (working.current || plan.writing) return;
+    if (working.current || held) return;
     setFailure(null);
     if (mode === "setup") void go(startHref(dates), true);
-    else if (lost) setAsking({ kind: "rebuild", period: dates });
-    else build(dates);
+    else if (mode === "fresh" && shown) {
+      if (lost)
+        setAsking({ kind: "rebuild", period: dates, schedule: shown, lost });
+      else build(dates, shown);
+    }
   }
-  function discard() {
+  function discard(schedule: Schedule) {
     void work("discard", async () => {
-      if (!shown) return;
-      await remove(shown.id);
+      await remove(schedule);
       setBuilt(null);
       setCustomName(null);
       onReload();
       announce("Draft discarded.");
-      if (mounted.current) await go(startHref(periodOf(shown)), true);
-      forgetUnkept(shown.id);
+      if (mounted.current) await go(startHref(periodOf(schedule)), true);
+      forgetUnkept(schedule.id);
       setAsking(null);
     });
   }
   const savedName = shown?.name ?? "";
   const name = customName ?? savedName;
+  const nameChanged = name.trim() !== savedName;
+  const keepNameProblem = nameError(name, "Schedule name");
+  // Changing the dates carries the typed name into the replacement draft.
+  const discardLoss = nameChanged
+    ? [lost, "Your unsaved name change is lost."].filter(Boolean).join(" ")
+    : lost;
   function keep() {
     if (!shown) return;
-    const wrong = nameError(name, "Schedule name");
-    if (wrong) {
-      // The message takes room from the panel, so it has to be there first.
-      flushSync(() => setFailure(wrong));
-      if (nameRef.current) nameRef.current.open = true;
-      return nameRef.current?.querySelector("input")?.focus();
+    if (keepNameProblem) {
+      setFailure(keepNameProblem);
+      return;
     }
     void work("keep", async () => {
       const { id } = shown;
       try {
-        if (name.trim() !== savedName) {
-          const { revision, notes } = readCommandResult(await getSchedule(id));
-          readCommandResult(
-            await updateSchedule(id, revision, name.trim(), notes),
+        if (nameChanged) {
+          const result = await updateSchedule(
+            id,
+            shown.revision,
+            name.trim(),
+            shown.notes,
           );
+          if (result.status === "stale_revision") {
+            throw new Error(
+              "The draft changed. Check the saved name before trying again.",
+            );
+          }
+          readCommandResult(result);
         }
         if (makeCurrent) {
           const current = readCommandResult(await getCurrentSchedule());
@@ -501,16 +565,43 @@ export function DraftPage({
 
   // ---------- Around it ----------
   const building = doing === "build";
-  useWindowDraft(building, "the draft being built");
-  useWindowDraft(plan.saving, "the shifts you just locked");
-  useWindowDraft(
-    undecided && name.trim() !== savedName,
-    "the name of the new schedule",
+  useWriteGuard(doing !== null, "the draft", !!failure || !!leftBehind);
+  useWriteGuard(
+    plan.writing,
+    "changes to the draft shifts",
+    plan.feedback?.failed || plan.feedback?.needsAttention,
   );
+  useWindowDraft(unkept && nameChanged, "the name of the new schedule");
+  // The board stays editable on both tabs. Only failures have their own notice.
+  useAnnouncement(
+    plan.feedback?.failed ? null : plan.feedback?.message,
+    "polite",
+    plan.feedback,
+  );
+  const undoDraft = useEffectEvent((event: KeyboardEvent) => {
+    if (
+      held ||
+      closed ||
+      !plan.canUndo ||
+      event.defaultPrevented ||
+      event.repeat ||
+      event.isComposing ||
+      !hasPrimaryModifier(event) ||
+      event.shiftKey ||
+      event.key.toLowerCase() !== "z" ||
+      isTypingTarget(event.target)
+    )
+      return;
+    event.preventDefault();
+    plan.takeBack();
+  });
   useEffect(() => {
     mounted.current = true;
     titleRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => undoDraft(event);
+    window.addEventListener("keydown", onKeyDown);
     return () => {
+      window.removeEventListener("keydown", onKeyDown);
       mounted.current = false;
     };
   }, []);
@@ -523,18 +614,21 @@ export function DraftPage({
 
   // ---------- The board ----------
   const [chosenWeeks, setChosenWeeks] = useState<PeriodWeeks | null>(null);
-  const fits = period && boardLength(period, workweekStart);
+  const fits =
+    period && boardLength(period, workweekStart, policy.twoWeekAnchorDate);
   // A long draft is paged through, like the board on the Schedule page.
   const pages = mode === "ordinary" || fits === null;
   const weeks = (pages ? chosenWeeks : null) ?? fits ?? 4;
 
   const title = mode === "ordinary" ? "Lock and rebuild" : "New schedule";
   const ownWords = shown && ownName(shown);
+  const detail = useMemo(
+    () => shownId && planChoiceDetails(list).get(shownId),
+    [list, shownId],
+  );
+  const replaced =
+    asking && [planLabel(asking.schedule), detail].filter(Boolean).join(" · ");
   const wanted = ready?.planned_slot_count;
-  // Shifts added by hand are not part of the setup.
-  const planned = plan.detail?.roster.rows.filter(
-    (row) => row.coverage_item_id !== null,
-  ).length;
   const outOfStep =
     mode === "fresh" &&
     !building &&
@@ -543,7 +637,13 @@ export function DraftPage({
     wanted !== undefined &&
     wanted !== planned;
   // A setup problem the check found would only fail again.
-  const cannotBuild = !ready || check.loading;
+  const setupBlockedReason =
+    ready && ready.planned_slot_count === 0
+      ? "Add weekly coverage needs before building a draft."
+      : ready && ready.active_employee_count === 0
+        ? "Add at least one active person before building a draft."
+        : null;
+  const cannotBuild = !ready || check.loading || setupBlockedReason !== null;
 
   let main: ReactNode;
   if (building)
@@ -551,7 +651,13 @@ export function DraftPage({
       <LoadingLine text="Building and saving the draft… Keep this window open." />
     );
   else if (mode === "setup")
-    main = <EmptyBoard period={period} hasOthers={others.length > 0} />;
+    main = (
+      <EmptyBoard
+        period={period}
+        hasOthers={others.length > 0}
+        blockedReason={setupBlockedReason}
+      />
+    );
   else if (closed)
     main = (
       <div className="notice notice-warn">
@@ -568,13 +674,21 @@ export function DraftPage({
         schedule={plan.detail.schedule}
         others={others}
         roster={plan.roster}
+        warnings={
+          plan.reading ? undefined : (plan.rebuilt ?? shownBuilt)?.warnings
+        }
         policy={plan.detail.policy}
         weeks={weeks}
         onWeeks={pages ? setChosenWeeks : undefined}
         changed={highlightedChanges}
         today={today}
-        busy={doing !== null || plan.rebuilding}
+        busy={doing !== null || (plan.busy && !plan.saving)}
+        candidateRefresh={held ? null : plan.currentRefresh}
+        onReload={plan.reload}
+        besideFailed={!!plan.detail.besideError}
+        onReloadNeighbors={canReloadNeighbors ? reloadNeighbors : null}
         onToggle={plan.toggle}
+        fresh={mode === "fresh"}
       />
     );
   else if (plan.error)
@@ -601,6 +715,13 @@ export function DraftPage({
         message={`The schedules could not be loaded. ${error}`}
         onRetry={onReload}
       />
+    ) : settled ? (
+      <p>
+        No start date could be suggested.{" "}
+        <Link to={startHref({ start: today, end: today })}>
+          Choose dates starting today
+        </Link>
+      </p>
     ) : (
       <LoadingLine text="Finding the first open dates…" />
     );
@@ -609,7 +730,7 @@ export function DraftPage({
     <section
       className="page page-workspace draft-page"
       aria-labelledby="page-title"
-      aria-busy={building || plan.rebuilding}
+      aria-busy={doing !== null || plan.rebuilding}
     >
       <header className="draft-top">
         <Link
@@ -631,6 +752,7 @@ export function DraftPage({
             <p className="draft-which">
               <b className="display">{periodLabelWithYear(period)}</b>
               {ownWords && ` ${ownWords}`}
+              {detail && ` · ${detail}`}
             </p>
           )
         ) : (
@@ -644,22 +766,12 @@ export function DraftPage({
                 onPick={changeDates}
               />
             )}
-            {period && !(mode === "fresh" && pages) && (
-              <PeriodSwitch
-                label="Length of the schedule"
-                value={lengthOf(period)}
-                disabled={held}
-                onChange={(length) => {
-                  const last = moveDate(period.start, length * 7 - 1);
-                  if (last) changeDates({ start: period.start, end: last });
-                }}
-              />
-            )}
             {period && schedules && (
               <span className="muted draft-reason">
                 {startReason(period, others, today)}
               </span>
             )}
+            {detail && <span className="draft-which">{detail}</span>}
           </>
         )}
         <div className="draft-end">
@@ -668,6 +780,7 @@ export function DraftPage({
               type="button"
               className="btn btn-primary"
               aria-disabled={building || cannotBuild}
+              title={setupBlockedReason ?? undefined}
               onClick={() => {
                 if (period && !cannotBuild) build(period);
               }}
@@ -682,22 +795,74 @@ export function DraftPage({
                 aria-disabled={held || !shown}
                 onClick={() => {
                   if (held || !shown) return;
-                  if (lost) setAsking({ kind: "discard" });
-                  else discard();
+                  if (discardLoss)
+                    setAsking({
+                      kind: "discard",
+                      schedule: shown,
+                      lost: discardLoss,
+                    });
+                  else discard(shown);
                 }}
               >
                 {doing === "discard" ? "Discarding…" : "Discard"}
               </button>
-              <button
-                type="button"
+              <Popover
                 className="btn btn-primary"
-                aria-disabled={doing !== null || plan.busy || !shown}
-                onClick={() => {
-                  if (doing === null && !plan.busy) keep();
-                }}
+                align="right"
+                disabled={held || !shown}
+                panelLabel="Keep draft options"
+                panelClassName="draft-keep-popover"
+                label={
+                  <>
+                    {doing === "keep" ? "Keeping…" : "Keep this draft"}
+                    <MenuChevron />
+                  </>
+                }
               >
-                {doing === "keep" ? "Keeping…" : "Keep this draft"}
-              </button>
+                <div data-popover-keep-open className="draft-keep-fields">
+                  <RecordNameField
+                    label="Schedule name"
+                    disabled={doing !== null}
+                    value={name}
+                    onChange={(next) => {
+                      setFailure(null);
+                      setCustomName(next);
+                    }}
+                  />
+                  {keepNameProblem && (
+                    <p className="field-error">{keepNameProblem}</p>
+                  )}
+                  <div className="fluent-row">
+                    <div>
+                      <strong id="draft-current">
+                        Make this my current schedule
+                      </strong>
+                      <span className="fine-print">
+                        Opens it by default on the Schedule page.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={makeCurrent}
+                      disabled={doing !== null}
+                      aria-labelledby="draft-current"
+                      className="fluent-switch"
+                      onClick={() => setMakeCurrent(!makeCurrent)}
+                    />
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={held || !shown || Boolean(keepNameProblem)}
+                  onClick={() => {
+                    if (!held) keep();
+                  }}
+                >
+                  {doing === "keep" ? "Keeping…" : "Save & keep draft"}
+                </button>
+              </Popover>
             </>
           ) : (
             shownId && (
@@ -713,6 +878,33 @@ export function DraftPage({
         <FatalDetails error={failure} />
       )}
       {leftBehind && <Failure message={leftBehind} />}
+      {unkept && nameChanged && !undecided && (
+        <label className="notice notice-warn">
+          This schedule can no longer be renamed here. Copy your unsaved name
+          before leaving.
+          <input readOnly value={name} aria-label="Unsaved schedule name" />
+        </label>
+      )}
+      <RecordFeedback
+        feedback={plan.feedback}
+        busy={held}
+        onReload={plan.reload}
+        reloadLabel="Reload the draft"
+        errorsOnly
+      />
+      {plan.note && <p className="status-line">{plan.note}</p>}
+      {plan.detail && !closed && (error || plan.detail.besideError) && (
+        <LoadError
+          message={
+            error
+              ? `The list of schedules could not be refreshed. ${error}`
+              : `The schedules beside this draft could not be read. A short rest before or after it may not show. ${plan.detail.besideError}`
+          }
+          onRetry={reloadNeighbors}
+          retryLabel="Reload schedules"
+          disabled={!canReloadNeighbors}
+        />
+      )}
       {outOfStep && (
         <div className="notice notice-warn">
           <p>
@@ -766,27 +958,17 @@ export function DraftPage({
                 </button>
               </div>
             )}
-            {(mode === "setup" ||
-              mode === "ordinary" ||
-              building ||
-              sideTab === "readiness") && (
+            {(mode === "setup" || building || sideTab === "readiness") && (
               <div className="draft-in">
-                {mode === "ordinary" ? (
-                  <p>
-                    The shifts stay as they are. Only who works them changes,
-                    and everything is saved as you go.
-                  </p>
-                ) : (
-                  <WhatGoesIn
-                    ready={ready}
-                    names={names}
-                    error={check.stale ? null : (check.data?.error ?? null)}
-                    message={check.error}
-                    loading={!ready && check.loading}
-                    checking={check.loading}
-                    onRetry={check.reload}
-                  />
-                )}
+                <WhatGoesIn
+                  ready={ready}
+                  names={names}
+                  error={check.stale ? null : (check.data?.error ?? null)}
+                  message={check.error}
+                  loading={!ready && check.loading}
+                  checking={check.loading}
+                  onRetry={check.reload}
+                />
               </div>
             )}
             {shown &&
@@ -795,6 +977,7 @@ export function DraftPage({
                 <div className="draft-do">
                   <LockPanel
                     plan={plan}
+                    busy={held}
                     built={shownBuilt}
                     first={
                       mode === "fresh" &&
@@ -803,95 +986,56 @@ export function DraftPage({
                     }
                     today={today}
                     issuesHref={`${scheduleHref(shown.id)}&open=issues`}
-                    onOpenIssues={() => {
-                      if (shownId) forgetUnkept(shownId);
-                    }}
+                    ordinary={mode === "ordinary"}
                   />
-                  {mode === "fresh" && (
-                    <div className="draft-keep-box">
-                      <div className="fluent-row">
-                        <div>
-                          <strong id="draft-current">
-                            Make this my current schedule
-                          </strong>
-                          <span className="fine-print">
-                            Opens it by default on the Schedule page.
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={makeCurrent}
-                          aria-labelledby="draft-current"
-                          className="fluent-switch"
-                          onClick={() => setMakeCurrent(!makeCurrent)}
-                        />
-                      </div>
-                      <details ref={nameRef} className="draft-more draft-keep">
-                        <summary>Rename schedule ({name})</summary>
-                        <RecordNameField
-                          label="Schedule name"
-                          value={name}
-                          onChange={(next) => {
-                            setFailure(null);
-                            setCustomName(next);
-                          }}
-                        />
-                      </details>
-                    </div>
-                  )}
                 </div>
               )}
           </aside>
           <div className="draft-main">
             {shown && !building && !closed && liveMetrics && (
               <div
-                className="draft-studio-bar"
+                className={`draft-studio-bar${snapshots.length === 0 ? " is-slim" : ""}`}
                 role="region"
-                aria-label="Draft scenarios and live metrics"
+                aria-label="Draft metrics and session snapshots"
               >
-                <div className="draft-studio-group">
-                  <button
-                    type="button"
-                    className={`pill${compareId === null ? " is-selected" : ""}`}
-                    aria-pressed={compareId === null}
-                    onClick={() => setCompareId(null)}
-                  >
-                    Live ({scoreScenario(liveMetrics)}/100)
-                  </button>
-                  {snapshots.map((snap) => {
-                    const active = snap.id === compareId;
-                    return (
-                      <span key={snap.id} className="draft-snap-chip">
-                        <button
-                          type="button"
-                          className={`pill${active ? " is-selected" : ""}`}
-                          aria-pressed={active}
-                          onClick={() => setCompareId(active ? null : snap.id)}
-                        >
-                          {snap.label} ({scoreScenario(snap)}/100)
-                        </button>
-                        <button
-                          type="button"
-                          className="draft-snap-del"
-                          aria-label={`Remove ${snap.label}`}
-                          onClick={() => removeSnapshot(snap.id)}
-                        >
-                          ×
-                        </button>
-                      </span>
-                    );
-                  })}
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={snapshots.length >= 3 || plan.busy}
-                    onClick={saveSnapshot}
-                    title="Save a snapshot before rebuilding so you can compare and restore outcomes"
-                  >
-                    + Save snapshot ({snapshots.length}/3)
-                  </button>
-                </div>
+                {snapshots.length > 0 && (
+                  <div className="draft-studio-group">
+                    <button
+                      type="button"
+                      className={`pill${compareId === null ? " is-selected" : ""}`}
+                      aria-pressed={compareId === null}
+                      onClick={() => setCompareId(null)}
+                    >
+                      Live
+                    </button>
+                    {snapshots.map((snap) => {
+                      const active = snap.id === compareId;
+                      return (
+                        <span key={snap.id} className="draft-snap-chip">
+                          <button
+                            type="button"
+                            className={`pill${active ? " is-selected" : ""}`}
+                            aria-pressed={active}
+                            onClick={() =>
+                              setCompareId(active ? null : snap.id)
+                            }
+                          >
+                            {snap.label}
+                          </button>
+                          <button
+                            type="button"
+                            className="draft-snap-del"
+                            aria-label={`Remove ${snap.label}`}
+                            onClick={() => removeSnapshot(snap.id)}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      );
+                    })}
+                    <span className="fine-print">Session only</span>
+                  </div>
+                )}
 
                 <div className="draft-studio-metrics">
                   <span className="draft-metric-chip">
@@ -919,7 +1063,8 @@ export function DraftPage({
                     </b>
                   </span>
                   {activeSnapshot && snapshotDiffIds && (
-                    <span className="tag">
+                    <span className="tag tag-info">
+                      Comparing {activeSnapshot.label}:{" "}
                       {plural(
                         snapshotDiffIds.size,
                         "shift differs",
@@ -933,7 +1078,7 @@ export function DraftPage({
                       <button
                         type="button"
                         className="btn btn-sm btn-primary"
-                        disabled={plan.busy}
+                        disabled={held}
                         onClick={() => setRestoreConfirm(activeSnapshot)}
                       >
                         Restore {activeSnapshot.label}…
@@ -941,24 +1086,29 @@ export function DraftPage({
                     )}
                 </div>
 
-                <label className="draft-compare-by">
-                  <span>Compare scenarios by</span>
-                  <select
-                    aria-label="Compare scenarios by"
-                    value={compareBy}
-                    onChange={(e) =>
-                      setCompareBy(
-                        e.target.value as
-                          "balanced" | "coverage" | "overtime" | "fairness",
-                      )
-                    }
+                <div className="draft-studio-group">
+                  {removedSnapshot && snapshots.length < 3 && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-quiet"
+                      onClick={undoRemoveSnapshot}
+                    >
+                      Undo remove {removedSnapshot.snapshot.label}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={snapshots.length >= 3 || held}
+                    onClick={saveSnapshot}
+                    title="Save a session-only snapshot before rebuilding so you can compare and restore outcomes"
                   >
-                    <option value="balanced">Balanced</option>
-                    <option value="coverage">Fill gaps</option>
-                    <option value="overtime">Low overtime</option>
-                    <option value="fairness">Fair nights</option>
-                  </select>
-                </label>
+                    + Save snapshot
+                    {snapshots.length > 0
+                      ? ` (${snapshots.length}/3)`
+                      : " (session only)"}
+                  </button>
+                </div>
               </div>
             )}
             {main}
@@ -968,8 +1118,9 @@ export function DraftPage({
       {restoreConfirm && restoreStats && (
         <Confirmation
           title={`Restore ${restoreConfirm.label}?`}
+          danger={restoreStats.lockedToUnlock > 0}
           confirmLabel={`Restore ${restoreConfirm.label}`}
-          busy={plan.busy}
+          busy={held}
           onCancel={() => setRestoreConfirm(null)}
           onConfirm={() => {
             const snap = restoreConfirm;
@@ -987,8 +1138,9 @@ export function DraftPage({
             .
           </p>
           <p className="fine-print">
-            Rule warnings on restored shifts are acknowledged automatically;
-            shifts blocked by current staff rules are skipped.
+            Rule warnings on restored shifts are acknowledged automatically, and
+            shifts blocked by current staff rules are skipped. You can undo
+            right after with Ctrl+Z unless the undo limit is reached.
           </p>
         </Confirmation>
       )}
@@ -1007,16 +1159,16 @@ export function DraftPage({
           busyLabel="Discarding…"
           onCancel={() => setAsking(null)}
           onConfirm={() => {
-            if (asking.kind === "discard") return discard();
+            if (asking.kind === "discard") return discard(asking.schedule);
             setAsking(null);
-            build(asking.period);
+            build(asking.period, asking.schedule);
           }}
         >
           <p>
             {asking.kind === "discard"
-              ? `The draft for ${periodLabel(periodOf(shown))} is deleted.`
-              : `The new draft for ${periodLabel(asking.period)} replaces this one.`}{" "}
-            {lost} This cannot be undone.
+              ? `The draft for ${replaced} is deleted.`
+              : `The new draft for ${periodLabelWithYear(asking.period)} replaces the draft for ${replaced}.`}{" "}
+            {asking.lost} This cannot be undone.
           </p>
           {typeof failure === "string" && <Failure message={failure} />}
         </Confirmation>
@@ -1034,19 +1186,30 @@ function Failure({ message }: { message: string }) {
 function EmptyBoard({
   period,
   hasOthers,
+  blockedReason,
 }: {
   period: Period | null;
   hasOthers: boolean;
+  blockedReason: string | null;
 }) {
   return (
     <div className="draft-empty">
       <p>
-        <strong>Nothing is built yet.</strong>
+        <strong>
+          {blockedReason
+            ? "Setup needed before building."
+            : "Nothing is built yet."}
+        </strong>
       </p>
       <p>
-        {period && `The draft for ${periodLabel(period)} appears here. `}
-        It is saved while you decide
-        {hasOthers && ", and your other schedules stay as they are"}.
+        {blockedReason ?? (
+          <>
+            {period &&
+              `The draft for ${periodLabelWithYear(period)} appears here. `}
+            It is saved while you decide
+            {hasOthers && ", and your other schedules stay as they are"}.
+          </>
+        )}
       </p>
     </div>
   );

@@ -1,32 +1,36 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useFocusAfterRender } from "./hooks/useFocusAfterRender";
-import { useWindowDraft } from "./hooks/useWindowDraft";
+import { guardWrite } from "./hooks/useWindowDraft";
 import { useAnnouncement } from "./lib/announce";
 import type { AssignmentIndex } from "./lib/board";
 import { focusNearestHeading } from "./lib/focusNearestHeading";
 import { unreachableResult } from "./lib/ipc";
 import { errorText } from "./lib/recordFeedback";
-import type { Schedule } from "./lib/schedules";
+import {
+  historyUnavailable,
+  needsScheduleReload,
+  type Schedule,
+} from "./lib/schedules";
 import type { SchedulingPolicy } from "./lib/schedulingPolicy";
 import { plural } from "./lib/text";
 import { finalizeSchedule, type ValidationResult } from "./lib/validation";
 import { AcceptedNotes } from "./schedule/CauseParts";
-import { hasUsableNote } from "./schedule/causes";
-import { ReviewPage, type ReviewView } from "./schedule/ReviewPage";
+import {
+  ReviewPage,
+  type ReviewView,
+  type StagedChanges,
+} from "./schedule/ReviewPage";
 import type { Issues } from "./schedule/useIssues";
-import { usePinForNotes } from "./schedule/usePinForNotes";
 
 const freshView: ReviewView = {
   selected: null,
-  notes: new Map(),
   page: 0,
   opened: null,
 };
 
 /**
  * Finalizing one schedule: the button that starts it, the review that takes the
- * place of the board, and what came of it. Typed notes live here, so they last
- * while a shift is opened from the review.
+ * place of the board, and what came of it.
  */
 export function Finalization({
   schedule,
@@ -35,12 +39,14 @@ export function Finalization({
   policy,
   issues,
   unsavedNotes,
-  pinSchedule,
+  staged,
   isReviewing,
   onReview,
   onLeaveReview,
   disabled = false,
   onChanged,
+  onReload,
+  onReloadNeighbors,
   roster,
   onOpenAssignment,
   onQuickAssign,
@@ -55,17 +61,19 @@ export function Finalization({
   policy: SchedulingPolicy;
   issues: Issues;
   unsavedNotes: ReadonlyMap<string, string>;
-  pinSchedule: () => void;
+  staged: StagedChanges | null;
   isReviewing: boolean;
   onReview: () => void;
   onLeaveReview: () => void;
   disabled?: boolean;
   onChanged: (schedule: Schedule, historyUnavailable?: boolean) => void;
+  onReload: () => void;
+  onReloadNeighbors: (() => void) | null;
   roster: AssignmentIndex;
   onOpenAssignment: (id: string, isSwap?: boolean) => void;
   onQuickAssign?:
     ((assignmentId: string, employeeId: string) => void) | undefined;
-  onAddShift: () => void;
+  onAddShift: (date: string) => void;
   onOpenPrintPreview: () => void;
   resultBar?: ReactNode;
   children: (finalizeButton: ReactNode) => ReactNode;
@@ -90,14 +98,6 @@ export function Finalization({
   const focusAfterRender = useFocusAfterRender();
   const isDraft = schedule.status === "draft" && !schedule.archived_at;
   const { accepted } = issues.accepts;
-  // A note without its warning stays, in case the warning comes back. But the
-  // review no longer shows it, so there is nothing to warn about.
-  const hasNote = useMemo(
-    () => hasUsableNote(view.notes, issues.result, accepted),
-    [view.notes, issues.result, accepted],
-  );
-  useWindowDraft(isDraft && hasNote, `review notes for ${schedule.name}`);
-  usePinForNotes(isDraft && hasNote, pinSchedule);
 
   useEffect(
     () => () => {
@@ -105,11 +105,6 @@ export function Finalization({
     },
     [],
   );
-  useEffect(() => {
-    if (!celebrate) return;
-    const timer = window.setTimeout(() => setCelebrate(false), 3500);
-    return () => window.clearTimeout(timer);
-  }, [celebrate]);
 
   function fail(text: string) {
     setFailed(true);
@@ -129,11 +124,13 @@ export function Finalization({
     const { result, counts } = issues;
     if (
       inFlight.current ||
+      issues.accepts.isAccepting ||
       disabled ||
       !result?.complete ||
       result.truncated ||
       !counts ||
       counts.toFix + counts.toCheck + counts.open > 0 ||
+      staged ||
       (unsavedNotes.size && !discardNotes)
     )
       return;
@@ -149,15 +146,17 @@ export function Finalization({
     setMessage("");
     setFailed(false);
     try {
-      const result = await finalizeSchedule(
-        captured.id,
-        captured.revision,
-        ids,
+      const result = await guardWrite(
+        "finalizing " + captured.name,
+        () => finalizeSchedule(captured.id, captured.revision, ids),
+        "page",
+        "saved",
       );
       if (sequence.current !== serial) return;
       switch (result.status) {
         case "success": {
           const { schedule: final, validation } = result.data;
+          if (validation) issues.seed(validation, true);
           setView(freshView);
           setAgreedNotes(null);
           setMessage(
@@ -175,11 +174,7 @@ export function Finalization({
               openCount === 0 &&
               validation.complete,
           );
-          onChanged(
-            final,
-            result.warnings?.some((w) => w.code === "history_unavailable") ??
-              false,
-          );
+          onChanged(final, historyUnavailable(result.warnings));
           break;
         }
         case "no_change":
@@ -190,7 +185,14 @@ export function Finalization({
           if (result.data.validation) showChanges(result.data.validation);
           else fail("Something changed since the last check. Finalize again.");
           break;
+        case "stale_revision":
+        case "validation_error":
+        case "failure":
         case "blocked": {
+          if (needsScheduleReload(result.error.code)) {
+            onChanged(captured);
+            break;
+          }
           const found =
             result.error.code === "finalization_blocked" &&
             (result.error.context.diagnostics as ValidationResult | undefined);
@@ -198,14 +200,6 @@ export function Finalization({
           else fail(result.error.message);
           break;
         }
-        case "stale_revision":
-          fail(`${result.error.message} Reload this schedule, then try again.`);
-          onChanged(captured);
-          break;
-        case "validation_error":
-        case "failure":
-          fail(result.error.message);
-          break;
         case "canceled":
           break;
         case "requires_overwrite":
@@ -225,6 +219,14 @@ export function Finalization({
   }
 
   const showsReview = isReviewing && isDraft;
+  const [wasReviewing, setWasReviewing] = useState(showsReview);
+  if (showsReview !== wasReviewing) {
+    setWasReviewing(showsReview);
+    if (showsReview) {
+      setMessage("");
+      setFailed(false);
+    }
+  }
   const showsMessage =
     !!message && !showsReview && (failed || schedule.status === "final");
   useAnnouncement(
@@ -234,6 +236,7 @@ export function Finalization({
   function clearMessage() {
     setMessage("");
     setFailed(false);
+    setCelebrate(false);
   }
   function openReview() {
     clearMessage();
@@ -243,6 +246,8 @@ export function Finalization({
   if (showsReview)
     return (
       <ReviewPage
+        onReload={onReload}
+        onReloadNeighbors={onReloadNeighbors}
         schedule={schedule}
         schedules={schedules}
         planDetail={planDetail}
@@ -256,6 +261,7 @@ export function Finalization({
           setView(update);
         }}
         unsavedNotes={unsavedNotes}
+        staged={staged}
         discardNotes={discardNotes}
         onDiscardNotes={(on) => setAgreedNotes(on ? unsavedNotes : null)}
         busy={busy}
@@ -263,6 +269,7 @@ export function Finalization({
         message={failed ? message : ""}
         onFinalize={() => void submit()}
         onBack={() => {
+          clearMessage();
           focusAfterRender(() => button.current);
           onLeaveReview();
         }}
@@ -305,7 +312,7 @@ export function Finalization({
             className="btn btn-sm btn-quiet"
             onClick={(event) => {
               focusNearestHeading(event);
-              setMessage("");
+              clearMessage();
             }}
           >
             Dismiss

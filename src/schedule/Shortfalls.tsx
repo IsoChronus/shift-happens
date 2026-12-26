@@ -1,3 +1,4 @@
+import { groupBy } from "../lib/grouping";
 import { useMemo, useRef, useState } from "react";
 import { previousDate } from "../availability/intervalPreview";
 import { useCommandQuery } from "../hooks/useCommandQuery";
@@ -5,14 +6,19 @@ import { useAnnouncement } from "../lib/announce";
 import {
   assignmentsInRange,
   boardShiftClock,
+  positionTitleWithSlot,
   positionWithSlot,
 } from "../lib/board";
 import { formatHours } from "../lib/duration";
 import { desktopInvoke } from "../lib/ipc";
 import { displayLocalDate } from "../lib/localDate";
-import type { Assignment, Schedule } from "../lib/schedules";
+import {
+  needsScheduleReload,
+  type Assignment,
+  type Schedule,
+} from "../lib/schedules";
 import type { Finding, ValidationResult } from "../lib/validation";
-import { LoadError } from "../RecordControls";
+import { ReviewReadError } from "./CauseParts";
 
 interface Opening {
   employee_id: string;
@@ -38,6 +44,7 @@ export function Shortfalls({
   assignments,
   schedule,
   disabled,
+  onOutdated,
   onOpenAssignment,
   returnFocus,
 }: {
@@ -48,6 +55,7 @@ export function Shortfalls({
   schedule: Schedule | null;
   /** No shift can be opened right now. */
   disabled: boolean;
+  onOutdated: () => void;
   onOpenAssignment: (focus: string, id: string, employeeId: string) => void;
   returnFocus: string | null;
 }) {
@@ -130,6 +138,7 @@ export function Shortfalls({
   const query = useCommandQuery(request ? JSON.stringify(request) : null, () =>
     desktopInvoke<Page>("get_shortfall_matches", { request }),
   );
+  const outdated = needsScheduleReload(query.errorCode);
   const page = query.currentData;
   const partial = page && (offset > 0 || page.checked < page.total);
   function changePage(next: number, history: number[]) {
@@ -138,30 +147,28 @@ export function Shortfalls({
     // The pressed button is disabled until the page loads.
     pager.current?.focus({ preventScroll: true });
   }
-  const matches = new Map<string, Opening[]>();
-  for (const match of page?.matches ?? []) {
-    const list = matches.get(match.employee_id) ?? [];
-    list.push(match);
-    matches.set(match.employee_id, list);
-  }
+  const matches = groupBy(page?.matches ?? [], (match) => match.employee_id);
   let progress = "";
-  if (!editable) progress = "Open a draft to review possible assignments.";
+  if (!editable)
+    progress = schedule?.archived_at
+      ? "Archived schedules cannot be edited."
+      : "Reopen this schedule as a draft to assign open shifts.";
   else if (!openings.size)
     progress = locked
-      ? "All openings in this period are locked."
+      ? "All open shifts in this period are locked."
       : "No open shifts in this period.";
   else if (query.loading)
     progress = "Checking open shifts against assignment rules…";
   else if (page)
     progress =
       (partial
-        ? `Openings ${offset + 1}–${offset + page.checked} of ${page.total}. `
+        ? `Open shifts ${offset + 1}–${offset + page.checked} of ${page.total}. `
         : "") +
       (page.matches.length
         ? "Choose a match to review it before assigning. Each option is evaluated separately."
         : partial
           ? "No suitable matches on this page."
-          : "No suitable openings for this group.");
+          : "No suitable open shifts for this group.");
   const unchecked = !result.complete && !result.truncated;
   useAnnouncement(group && !unchecked ? progress : "");
   // A recheck stops at the same output limit, so show what was found.
@@ -190,6 +197,7 @@ export function Shortfalls({
         Minimum period
         <select
           value={key}
+          disabled={disabled || outdated}
           onChange={(e) => {
             setPageHistory([]);
             setSelection({ period: e.target.value, offset: 0, paged: false });
@@ -209,13 +217,19 @@ export function Shortfalls({
       </label>
       <p className="field-help">{progress}</p>
       {query.error && (
-        <LoadError message={query.error} onRetry={query.reload} />
+        <ReviewReadError
+          message={query.error}
+          outdated={outdated}
+          onOutdated={onOutdated}
+          onRetry={query.reload}
+          disabled={disabled}
+        />
       )}
       {(page ? partial : request && selection.paged) && (
         <div
           className="cluster"
           role="group"
-          aria-label="Pages of openings"
+          aria-label="Pages of open shifts"
           ref={pager}
           tabIndex={-1}
         >
@@ -242,6 +256,12 @@ export function Shortfalls({
           >
             ‹ Previous
           </button>
+          <span className="fine-print">
+            Page {pageHistory.length + 1}
+            {page && page.checked > 0
+              ? ` of ${Math.max(pageHistory.length + 1, Math.ceil(page.total / Math.max(1, page.checked)))}`
+              : ""}
+          </span>
           <button
             type="button"
             className="btn btn-sm"
@@ -281,9 +301,10 @@ export function Shortfalls({
           return (
             <li key={id} className="shortfall-card">
               <div className="shortfall-head">
-                <strong>{employeeNames.get(id) ?? "Unknown employee"}</strong>
+                <strong>{employeeNames.get(id) ?? "Unknown staff"}</strong>
                 <span className="tag tag-warn display">
-                  −{amount(shortfall)} ({amount(total)} / {amount(threshold)})
+                  Shortfall: {amount(shortfall)} ({amount(total)} /{" "}
+                  {amount(threshold)})
                 </span>
               </div>
               <div className="shortfall-track" aria-hidden="true">
@@ -312,7 +333,7 @@ export function Shortfalls({
                       if (!disabled) onOpenAssignment(focus, row.id, id);
                     }}
                   >
-                    <strong>
+                    <strong title={positionTitleWithSlot(row)}>
                       {positionWithSlot(row)} ·{" "}
                       {displayLocalDate(row.schedule_date)} ·{" "}
                       {boardShiftClock(row)}
@@ -345,8 +366,8 @@ export function Shortfalls({
                   }
                 >
                   {isExpanded
-                    ? "Show fewer openings"
-                    : `Show ${hiddenCount} more ${hiddenCount === 1 ? "opening" : "openings"}`}
+                    ? "Show fewer open shifts"
+                    : `Show ${hiddenCount} more ${hiddenCount === 1 ? "open shift" : "open shifts"}`}
                 </button>
               )}
             </li>

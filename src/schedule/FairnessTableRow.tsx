@@ -2,28 +2,25 @@ import { memo } from "react";
 import {
   boardShiftClock,
   positionLabel,
-  shortPositionCode,
+  positionTitle,
+  shiftKind,
 } from "../lib/board";
 import { formatHours, hoursText } from "../lib/duration";
 import { employmentLabels } from "../lib/employees";
 import {
-  isShortInPart,
+  formatShiftGoal,
   isUnderMinimum,
   minimumTitle,
-  preferredPct,
+  preferenceLabel,
   type FairnessColumn,
   type FairnessDay,
   type FairnessPerson,
 } from "../lib/fairnessTable";
 import { dayTitle } from "../lib/handoffWeeks";
 import type { Assignment } from "../lib/schedules";
-import { plural } from "../lib/text";
-import {
-  TIMES_OF_DAY,
-  timeOfDayClass,
-  timeOfDayOf,
-  timeOfDayTitle,
-} from "../lib/timeOfDay";
+import { capitalize, plural } from "../lib/text";
+import { TIMES_OF_DAY, timeOfDayClass, timeOfDayOf } from "../lib/timeOfDay";
+import type { ApprovedTimeOff } from "./useAvailabilityOverlay";
 
 export interface FairnessColumnStats {
   readonly weekends: { readonly max: number; readonly median: number };
@@ -33,19 +30,20 @@ export interface FairnessColumnStats {
 }
 
 function shiftText(a: Assignment) {
-  return `${timeOfDayTitle[timeOfDayOf(a)]} ${boardShiftClock(a)} ${shortPositionCode(a)}`;
+  return `${capitalize(shiftKind(a))} ${boardShiftClock(a)} ${positionLabel(a)}`;
 }
 
 function DayCell({
   day,
   shifts,
-  off,
+  timeOff,
 }: {
   day: FairnessDay;
   shifts: readonly Assignment[] | undefined;
-  off: boolean;
+  timeOff: ApprovedTimeOff | undefined;
 }) {
   const [first, second] = shifts ?? [];
+  const off = timeOff?.fullDay;
   const state = first
     ? shifts!.map(shiftText).join(", ")
     : !day.counted
@@ -53,6 +51,7 @@ function DayCell({
       : off
         ? "Off"
         : "No shift";
+  const title = `${dayTitle(day.date)} · ${state}`;
   return (
     <i
       className={[
@@ -67,7 +66,11 @@ function DayCell({
       ]
         .filter(Boolean)
         .join(" ")}
-      title={`${dayTitle(day.date)} · ${state}`}
+      title={
+        timeOff
+          ? `${title} · Approved time off · ${[...timeOff.hours].join(", ")}`
+          : title
+      }
     >
       {second && <s className={timeOfDayClass[timeOfDayOf(second)]} />}
     </i>
@@ -79,7 +82,9 @@ function stripLabel(person: FairnessPerson, daysOff: number) {
   for (const shifts of person.byDate.values())
     for (const a of shifts) counts[timeOfDayOf(a)]++;
   const parts = TIMES_OF_DAY.filter((t) => counts[t]).map((t) =>
-    plural(counts[t], `${t} shift`),
+    t === "night" && counts[t] !== (person.nights ?? 0)
+      ? `${plural(counts[t], "shift")} in the Night group`
+      : plural(counts[t], `${t} shift`),
   );
   if (daysOff) parts.push(plural(daysOff, "day") + " off");
   return parts.join(", ") || "No shifts";
@@ -141,8 +146,7 @@ export const FairnessTableRow = memo(function FairnessTableRow({
   person: FairnessPerson;
   /** The shown days in rows of seven. */
   weeks: readonly (readonly FairnessDay[])[];
-  /** Holds "employee|date" for approved time off. */
-  timeOff: ReadonlySet<string>;
+  timeOff: ReadonlyMap<string, ApprovedTimeOff> | undefined;
   column: FairnessColumn;
   columnStats: FairnessColumnStats;
   expanded: boolean;
@@ -151,12 +155,18 @@ export const FairnessTableRow = memo(function FairnessTableRow({
   onSelectShift?: ((shift: Assignment) => void) | undefined;
 }) {
   const { minimum } = person;
-  const isOff = (day: FairnessDay) =>
-    day.counted && timeOff.has(`${person.employeeId}|${day.date}`);
-  const daysOff = weeks
-    .flat()
-    .filter((d) => isOff(d) && !person.byDate.has(d.date)).length;
-  const low = isUnderMinimum(minimum) || isShortInPart(minimum);
+  let daysOff = 0;
+  if (timeOff) {
+    for (const week of weeks)
+      for (const day of week)
+        if (
+          day.counted &&
+          timeOff.get(day.date)?.fullDay &&
+          !person.byDate.has(day.date)
+        )
+          daysOff++;
+  }
+  const low = isUnderMinimum(minimum);
   const on = (c: FairnessColumn) => (column === c ? "is-on" : undefined);
 
   // Stephen Few bullet bar geometry using true per-workweek overtime
@@ -219,7 +229,7 @@ export const FairnessTableRow = memo(function FairnessTableRow({
                     key={day.date}
                     day={day}
                     shifts={person.byDate.get(day.date)}
-                    off={isOff(day)}
+                    timeOff={day.counted ? timeOff?.get(day.date) : undefined}
                   />
                 ))}
               </span>
@@ -260,13 +270,15 @@ export const FairnessTableRow = memo(function FairnessTableRow({
               className={overMinutes > 0 ? "is-ot" : low ? "is-low" : undefined}
               aria-hidden="true"
             >
-              {hoursText(person.minutes)}
               {goalMinutes > 0 ? (
-                <span className="fairness-goal-num">
-                  /{hoursText(goalMinutes)}
-                </span>
+                <>
+                  {hoursText(person.minutes)}
+                  <span className="fairness-goal-num">
+                    /{formatHours(goalMinutes)}
+                  </span>
+                </>
               ) : (
-                "h"
+                formatHours(person.minutes)
               )}
             </b>
             <span className="visually-hidden">
@@ -275,20 +287,24 @@ export const FairnessTableRow = memo(function FairnessTableRow({
                 ? ` Includes ${formatHours(overMinutes)} weekly overtime.`
                 : ""}
             </span>
-            {overMinutes > 0 ? (
-              <small className="is-ot" aria-hidden="true">
-                +{formatHours(overMinutes)} OT
-              </small>
-            ) : minimum && !minimum.hours ? (
-              <small aria-hidden="true">
-                {minimum.done}/{Math.round(minimum.goal * 10) / 10} shifts
-              </small>
-            ) : (
-              isShortInPart(minimum) && (
-                <small className="is-low" aria-hidden="true">
-                  {minimum!.short} {minimum!.weekly ? "wk" : "2-wk"} short
-                </small>
-              )
+            {(overMinutes > 0 || (minimum && (low || !minimum.hours))) && (
+              <span aria-hidden="true">
+                {overMinutes > 0 && (
+                  <small className="is-ot">
+                    +{formatHours(overMinutes)} OT
+                  </small>
+                )}
+                {minimum && !minimum.hours && (
+                  <small>
+                    {minimum.done}/{formatShiftGoal(minimum.goal)}
+                  </small>
+                )}
+                {minimum && low && (
+                  <small className="is-low">
+                    {minimum.short} {minimum.weekly ? "wk" : "2-wk"} short
+                  </small>
+                )}
+              </span>
             )}
           </div>
         </td>
@@ -321,14 +337,12 @@ export const FairnessTableRow = memo(function FairnessTableRow({
             <span
               title={`${person.preferred.matched} of ${plural(person.preferred.of, "shift")}`}
             >
-              {preferredPct(person.preferred)}%
+              {preferenceLabel(person)}
             </span>
           ) : (
-            <span className="fairness-none">
+            <span className="fairness-none" title={preferenceLabel(person)}>
               <span aria-hidden="true">–</span>
-              <span className="visually-hidden">
-                {person.shifts ? "No preferred time of day" : "No shifts"}
-              </span>
+              <span className="visually-hidden">{preferenceLabel(person)}</span>
             </span>
           )}
         </td>
@@ -357,11 +371,11 @@ export const FairnessTableRow = memo(function FairnessTableRow({
                 <ul className="fairness-detail-shifts">
                   {allShifts.map(({ day, a }) => (
                     <li key={a.id}>
-                      {onSelectShift ? (
+                      {day.inRange && onSelectShift ? (
                         <button
                           type="button"
                           className={`tod-chip fairness-shift-btn ${timeOfDayClass[timeOfDayOf(a)]}`}
-                          title={`Open ${positionLabel(a)} on ${dayTitle(day.date)}`}
+                          title={`Open ${positionTitle(a)} on ${dayTitle(day.date)}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             onSelectShift(a);
@@ -372,6 +386,11 @@ export const FairnessTableRow = memo(function FairnessTableRow({
                         </button>
                       ) : (
                         <span
+                          title={
+                            day.inRange
+                              ? positionTitle(a)
+                              : `${positionTitle(a)} from a neighboring schedule`
+                          }
                           className={`tod-chip ${timeOfDayClass[timeOfDayOf(a)]}`}
                         >
                           {dayTitle(day.date)} · {positionLabel(a)}{" "}

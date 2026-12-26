@@ -1,27 +1,27 @@
 import {
-  useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent,
-  type MouseEvent,
   type RefObject,
 } from "react";
 import { shortWeekdays, sundayFirst, weekdayLabels } from "../lib/calendar";
+import { positionName } from "../lib/board";
 import { hoursText } from "../lib/duration";
 import type { Weekday } from "../lib/ipc";
-import type { Position } from "../lib/positionsCoverage";
+import { isActive as isActivePosition } from "../lib/records";
 import { timeOfDayClass } from "../lib/timeOfDay";
 import {
+  cellHours,
   cellKey,
   cellTotal,
   hoursNote,
   mainLine,
   MAX_NEEDED,
-  positionCode,
-  shiftClock,
   shiftTimeOfDay,
   TYPING_GAP_MS,
   type Cell,
+  type CoveragePosition,
   type NeedLine,
   type ShiftsById,
 } from "./weeklyNeeds";
@@ -52,7 +52,7 @@ export function NeedsGrid({
   locked,
 }: {
   gridRef: RefObject<HTMLTableElement | null>;
-  positions: readonly Position[];
+  positions: readonly CoveragePosition[];
   /** The seven days, workweek-start first. */
   days: readonly DayTotals[];
   linesAt: (day: Weekday, positionId: string) => readonly NeedLine[];
@@ -71,11 +71,13 @@ export function NeedsGrid({
     from: readonly NeedLine[],
     typedAt?: number,
   ) => void;
-  onFillRow?: (
-    positionId: string,
-    fromDay: Weekday,
-    targetDays: readonly Weekday[],
-  ) => void;
+  onFillRow:
+    | ((
+        positionId: string,
+        fromDay: Weekday,
+        targetDays: readonly Weekday[],
+      ) => void)
+    | undefined;
   onOpen: (cell: Cell) => void;
   /** While a save runs, numbers can be read but not changed. */
   locked: boolean;
@@ -86,27 +88,34 @@ export function NeedsGrid({
     at: number;
     from: readonly NeedLine[];
   } | null>(null);
+  // Ctrl+S saves without moving focus. It also ends the current number.
+  useLayoutEffect(() => {
+    if (locked) typed.current = null;
+  }, [locked]);
   const [fillDrag, setFillDrag] = useState<{
+    pointerId: number;
     positionId: string;
     fromIdx: number;
     toIdx: number;
   } | null>(null);
-  const fillDragRef = useRef(fillDrag);
-  useEffect(() => {
-    fillDragRef.current = fillDrag;
-  }, [fillDrag]);
-
-  const isFillDragging = fillDrag !== null;
-  useEffect(() => {
-    if (!isFillDragging) return;
-    const finish = () => {
-      const cur = fillDragRef.current;
-      setFillDrag(null);
-      if (!cur || !onFillRow || cur.fromIdx === cur.toIdx) return;
+  useLayoutEffect(() => {
+    if (!fillDrag) return;
+    const cancel = () => setFillDrag(null);
+    const finish = (event: PointerEvent) => {
+      const cur = fillDrag;
+      if (event.pointerId !== cur.pointerId) return;
+      cancel();
+      if (
+        locked ||
+        event.type !== "pointerup" ||
+        !onFillRow ||
+        cur.fromIdx === cur.toIdx
+      )
+        return;
       const lo = Math.min(cur.fromIdx, cur.toIdx);
       const hi = Math.max(cur.fromIdx, cur.toIdx);
       const fromDay = days[cur.fromIdx]?.day;
-      if (!fromDay) return;
+      if (!fromDay || days[cur.fromIdx]?.missing) return;
       const targets = days
         .slice(lo, hi + 1)
         .filter((d) => !d.missing && d.day !== fromDay)
@@ -115,21 +124,22 @@ export function NeedsGrid({
     };
     window.addEventListener("pointerup", finish);
     window.addEventListener("pointercancel", finish);
+    window.addEventListener("blur", cancel);
     return () => {
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", finish);
+      window.removeEventListener("blur", cancel);
     };
-  }, [isFillDragging, days, onFillRow]);
+  }, [fillDrag, days, onFillRow, locked]);
 
   const open = days.filter((day) => !day.missing).map(({ day }) => day);
   const incomplete = days.some((day) => day.missing === "Not loaded");
   // Tab stops at one cell: the last one used, or else the first.
   const stop =
-    active && open.includes(active.day)
-      ? active
-      : positions[0] && open[0]
-        ? { positionId: positions[0].id, day: open[0] }
-        : null;
+    active ??
+    (positions[0] && open[0]
+      ? { positionId: positions[0].id, day: open[0] }
+      : null);
 
   function focusCell(cell: Cell) {
     gridRef.current
@@ -182,17 +192,20 @@ export function NeedsGrid({
         if (event.ctrlKey) return;
         const lines = linesAt(cell.day, cell.positionId);
         if (/^\d$/.test(event.key)) {
+          if (locked) return;
           const key = cellKey(cell);
           const now = event.timeStamp;
           const last = typed.current;
-          const goesOn =
-            last?.key === key &&
-            now - last.at < TYPING_GAP_MS &&
-            Number(last.text + event.key) <= MAX_NEEDED;
+          const goesOn = last?.key === key && now - last.at < TYPING_GAP_MS;
           const text = goesOn ? last.text + event.key : event.key;
+          // Match the shift picker. An extra digit must not replace 100 with 0.
+          if (Number(text) > MAX_NEEDED) {
+            event.preventDefault();
+            return;
+          }
           const from = goesOn ? last.from : lines;
           typed.current = { key, text, at: now, from };
-          if (!locked) onNumber(cell, Number(text), from, now);
+          onNumber(cell, Number(text), from, now);
         } else if (event.key === "+" || event.key === "=") step(cell, 1);
         else if (event.key === "-" || event.key === "_") step(cell, -1);
         else if (event.key === "Backspace" || event.key === "Delete") {
@@ -209,7 +222,7 @@ export function NeedsGrid({
       <div className="wn-grid-scroll">
         <table
           ref={gridRef}
-          className="wn-grid"
+          className={`wn-grid${fillDrag ? " is-filling" : ""}`}
           role="grid"
           aria-label="People needed in a normal week"
           // A number ends when its cell is left, also for the shift picker.
@@ -250,7 +263,9 @@ export function NeedsGrid({
                 (sum, { day }) => sum + cellTotal(linesAt(day, position.id)),
                 0,
               );
-              const code = positionCode(position);
+              const code = position.columnLabel;
+              const name = positionName(position);
+              const retired = !isActivePosition(position);
               return (
                 <tr key={position.id}>
                   <th
@@ -259,14 +274,12 @@ export function NeedsGrid({
                   >
                     <span className="wn-position">
                       <b
-                        title={position.name}
+                        title={position.optionLabel}
                         className={code.length > 4 ? "is-name" : undefined}
                       >
                         {code}
-                        {code !== position.name && (
-                          <span className="visually-hidden">
-                            , {position.name}
-                          </span>
+                        {!code.includes(name) && (
+                          <span className="visually-hidden">, {name}</span>
                         )}
                       </b>
                       <small>
@@ -294,9 +307,9 @@ export function NeedsGrid({
                       <td
                         key={day}
                         className={weekendClass(day)}
-                        onPointerEnter={() => {
+                        onPointerEnter={(event) => {
                           if (
-                            fillDrag &&
+                            fillDrag?.pointerId === event.pointerId &&
                             fillDrag.positionId === position.id &&
                             !missing
                           ) {
@@ -311,7 +324,7 @@ export function NeedsGrid({
                         ) : (
                           <NeedCell
                             id={cellKey(cell)}
-                            label={`${code}, ${weekdayLabels[day]}`}
+                            label={`${position.columnTitle}, ${weekdayLabels[day]}`}
                             lines={linesAt(day, position.id)}
                             before={savedTotal(cell)}
                             shifts={shifts}
@@ -322,6 +335,7 @@ export function NeedsGrid({
                               stop.positionId === position.id
                             }
                             locked={locked}
+                            retired={retired}
                             onFocus={() => {
                               if (!isActive) onActive(cell);
                             }}
@@ -337,9 +351,10 @@ export function NeedsGrid({
                               focusCell(cell);
                             }}
                             onStartFill={
-                              onFillRow && !locked
-                                ? () =>
+                              onFillRow && !locked && !retired
+                                ? (pointerId) =>
                                     setFillDrag({
+                                      pointerId,
                                       positionId: position.id,
                                       fromIdx: dayIdx,
                                       toIdx: dayIdx,
@@ -403,6 +418,7 @@ function NeedCell({
   isFillPreview,
   isStop,
   locked,
+  retired,
   onFocus,
   onKeyDown,
   onOpen,
@@ -418,28 +434,17 @@ function NeedCell({
   isFillPreview: boolean;
   isStop: boolean;
   locked: boolean;
+  retired: boolean;
   onFocus: () => void;
   onKeyDown: (event: KeyboardEvent) => void;
   onOpen: () => void;
   onStep: (by: number) => void;
-  onStartFill?: (() => void) | undefined;
+  onStartFill?: ((pointerId: number) => void) | undefined;
 }) {
-  // − and + appear under the pointer when a press picks the cell, so the
-  // second press of a double click can land on one.
-  const justPicked = useRef(false);
-  function press(event: MouseEvent, by: number) {
-    if (!justPicked.current || event.detail < 2) onStep(by);
-    else if (event.detail === 2) onOpen();
-  }
   const total = cellTotal(lines);
   const main = mainLine(lines);
   const tone = main && shiftTimeOfDay(shifts.get(main.shiftId));
-  const times = lines
-    .map((line) => {
-      const hours = shiftClock(shifts.get(line.shiftId));
-      return lines.length > 1 ? `${line.count} on ${hours}` : hours;
-    })
-    .join(", ");
+  const times = cellHours(lines, shifts);
   const className = [
     "wn-cell",
     tone && timeOfDayClass[tone],
@@ -450,20 +455,15 @@ function NeedCell({
     .filter(Boolean)
     .join(" ");
   return (
-    <div
-      className={className}
-      onMouseDownCapture={(event) => {
-        if (event.detail === 1) justPicked.current = !isActive;
-      }}
-    >
+    <div className={className} title={times ? `${label}: ${times}` : label}>
       {isActive && (
         <button
           type="button"
-          className="wn-step"
+          className="wn-step is-minus"
           tabIndex={-1}
           aria-label={`One less, ${label}`}
           aria-disabled={locked || total === 0}
-          onClick={(event) => press(event, -1)}
+          onClick={() => onStep(-1)}
         >
           −
         </button>
@@ -473,11 +473,12 @@ function NeedCell({
         className="wn-number"
         data-cell={id}
         tabIndex={isStop ? 0 : -1}
-        title={times || undefined}
+        aria-disabled={locked || retired}
         aria-label={[
           `${label}: ${total}`,
           times,
           before !== null && `not saved, was ${before}`,
+          retired && !locked && total > 0 && "Press Delete to clear.",
         ]
           .filter(Boolean)
           .join(", ")}
@@ -492,27 +493,19 @@ function NeedCell({
       >
         {total === 0 && !isActive ? "·" : total}
         {lines.length > 1 && (
-          <span className="wn-split-pips" aria-hidden="true">
-            {lines.map((line) => {
-              const lineTone = shiftTimeOfDay(shifts.get(line.shiftId));
-              return (
-                <i
-                  key={line.shiftId}
-                  className={lineTone ? timeOfDayClass[lineTone] : undefined}
-                />
-              );
-            })}
+          <span className="wn-split-badge" aria-hidden="true">
+            ×{lines.length}
           </span>
         )}
       </button>
-      {isActive && (
+      {isActive && !retired && (
         <button
           type="button"
-          className="wn-step"
+          className="wn-step is-plus"
           tabIndex={-1}
           aria-label={`One more, ${label}`}
           aria-disabled={locked || total >= MAX_NEEDED}
-          onClick={(event) => press(event, 1)}
+          onClick={() => onStep(1)}
         >
           +
         </button>
@@ -525,7 +518,11 @@ function NeedCell({
           onPointerDown={(e) => {
             e.preventDefault();
             e.stopPropagation();
-            onStartFill();
+            if (!e.isPrimary || e.button !== 0) return;
+            // Let the cells receive pointerenter on touch screens too.
+            if (e.currentTarget.hasPointerCapture(e.pointerId))
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            onStartFill(e.pointerId);
           }}
         />
       )}

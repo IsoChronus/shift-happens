@@ -1,3 +1,4 @@
+import { emitAppEvent } from "./appEvents";
 import { desktopInvoke } from "./ipc";
 import type { Assignment, Schedule } from "./schedules";
 export type EditorAction =
@@ -7,6 +8,11 @@ export type EditorAction =
   | { readonly kind: "lock" }
   | { readonly kind: "unlock" };
 export type Direction = "undo" | "redo";
+/** Swap previews describe each person's warnings before the pair has IDs. */
+export interface SwapWarning {
+  readonly employee_id: string;
+  readonly code: string;
+}
 export interface Finding {
   readonly code: string;
   readonly warning_id: string;
@@ -43,6 +49,8 @@ export interface Analysis {
   readonly source_assignment_count: number | null;
   readonly minimum: Projection | null;
   readonly source_minimum: Projection | null;
+  /** A rule that would currently prevent restoring the previous assignment. */
+  readonly undo_blocker?: string;
 }
 export interface Candidate extends Analysis {
   readonly employee_id: string;
@@ -60,8 +68,19 @@ export interface Candidates {
 }
 type EditorActionKind =
   EditorAction["kind"] | "swap" | "assign_pair" | "rebuild";
+/** The original name on an assignment, even when that side is undone. */
+export interface HistoryPerson {
+  readonly assigned_employee_id: string;
+  readonly employee_display_name_snapshot: string;
+  readonly employee_first_name_snapshot: string;
+  readonly employee_last_name_snapshot: string;
+}
+interface HistorySlot {
+  readonly assignment_id: string;
+}
 export interface Head {
   readonly entry_id: string;
+  readonly locking_ids: readonly string[];
   readonly assignment_id: string;
   readonly direction: Direction;
   readonly expected_assignment_revision: number;
@@ -69,17 +88,22 @@ export interface Head {
   readonly action: EditorActionKind;
   readonly secondary_assignment_id: string | null;
   readonly expected_secondary_assignment_revision: number | null;
-  readonly summary: string | null;
+  readonly summary:
+    string | readonly (string | HistoryPerson | HistorySlot)[] | null;
 }
-export interface HistoryState {
-  readonly undo: Head | null;
-  readonly redo: Head | null;
+export interface HistoryState<H extends Head = Head> {
+  readonly undo: H | null;
+  readonly redo: H | null;
   /** The retained starting state followed by each edit in order. */
   readonly step_ids: readonly string[];
   readonly undo_count: number;
   readonly redo_count: number;
   readonly unavailable: boolean;
 }
+/** Both shift and employee names have been resolved against the open plan. */
+export type BoardHistory = HistoryState<
+  Head & { readonly summary: string | null }
+>;
 export interface CallOffWindow {
   readonly employee_id: string;
   readonly start: string;
@@ -92,6 +116,8 @@ export interface ActionRequest {
   readonly expected_assignment_revision: number;
   readonly expected_schedule_revision: number;
   readonly action: EditorAction;
+  /** The other selected shifts when locking or unlocking a group. */
+  readonly other_lock_revisions?: Readonly<Record<string, number>>;
   readonly acknowledged_warning_ids: readonly string[] | null;
 }
 export interface SwapRequest {
@@ -117,10 +143,18 @@ export interface PairRequest {
   readonly second: PairLeg;
   readonly acknowledged_warning_ids: readonly string[] | null;
 }
-export interface ReplayRequest extends Omit<Head, "action" | "summary"> {
+export interface ReplayRequest extends Omit<
+  Head,
+  "action" | "summary" | "locking_ids"
+> {
   readonly schedule_id: string;
   readonly acknowledged_warning_ids: readonly string[] | null;
 }
+type LockUpdate = Pick<
+  Assignment,
+  "id" | "locked" | "manually_edited" | "revision" | "updated_at"
+>;
+
 export interface EditorOutcome {
   readonly schedule: Schedule;
   readonly assignment: Omit<Assignment, "operational_day_label">;
@@ -128,6 +162,7 @@ export interface EditorOutcome {
     Assignment,
     "operational_day_label"
   > | null;
+  readonly other_locks?: readonly LockUpdate[];
   readonly history: HistoryState;
   readonly analysis: Analysis;
   readonly action: EditorAction | null;
@@ -158,6 +193,32 @@ export interface EditorOutcome {
     } | null;
   } | null;
 }
+export type SavedRow = EditorOutcome["assignment"] | LockUpdate;
+
+/** The primary shift and every other change committed in the same revision. */
+export function savedRows(outcome: EditorOutcome): readonly SavedRow[] {
+  return [
+    outcome.assignment,
+    ...(outcome.secondary_assignment ? [outcome.secondary_assignment] : []),
+    ...(outcome.other_locks ?? []),
+    ...(outcome.replay?.rebuild?.other_assignments ?? []),
+  ];
+}
+
+/** A candidate read runs in its own transaction, possibly after a newer edit. */
+export function candidatesMatch(
+  data: Candidates,
+  schedule: Schedule | undefined,
+  shift: Assignment | null | undefined,
+) {
+  return (
+    data.schedule_id === schedule?.id &&
+    data.schedule_revision === schedule.revision &&
+    data.assignment_id === shift?.id &&
+    data.assignment_revision === shift.revision
+  );
+}
+
 export const getCandidates = (
   scheduleId: string,
   assignmentId: string,
@@ -168,6 +229,26 @@ export const getCandidates = (
       schedule_id: scheduleId,
       assignment_id: assignmentId,
       employee_id: employeeId,
+    },
+  });
+export const getOpenCandidates = (
+  schedule: Pick<Schedule, "id" | "revision">,
+  assignmentIds: readonly string[],
+) =>
+  desktopInvoke<readonly Candidates[]>("get_open_shift_candidates", {
+    request: {
+      schedule_id: schedule.id,
+      expected_revision: schedule.revision,
+      assignment_ids: assignmentIds,
+    },
+  });
+/** Shifts the current holder cannot take, keyed by the other assignment ID. */
+export const getSwapTargetBlockers = (read: Candidates) =>
+  desktopInvoke<Readonly<Record<string, string>>>("get_swap_target_blockers", {
+    request: {
+      schedule_id: read.schedule_id,
+      expected_revision: read.schedule_revision,
+      assignment_id: read.assignment_id,
     },
   });
 export const getHistory = (scheduleId: string) =>
@@ -188,10 +269,17 @@ export function savedKind({
   const head = replay.direction === "undo" ? history.redo : history.undo;
   return head?.entry_id === replay.entry_id ? head.action : undefined;
 }
+// Validation reads assignments for one schedule. A call-off also writes
+// availability shared by every schedule, so its callers omit this shortcut.
+function otherSchedules({ schedule: { id } }: Pick<EditorOutcome, "schedule">) {
+  return { findings: (scheduleId: string) => scheduleId !== id };
+}
 // Notes and locks do not affect staffing or rule inputs.
-function keepsFindings(outcome: EditorOutcome) {
+function unchangedByEdit(outcome: EditorOutcome) {
   const kind = savedKind(outcome);
-  return kind === "note" || kind === "lock" || kind === "unlock";
+  return kind === "note" || kind === "lock" || kind === "unlock"
+    ? { findings: true }
+    : otherSchedules(outcome);
 }
 
 export const restoreDraftSnapshot = (request: {
@@ -204,21 +292,33 @@ export const restoreDraftSnapshot = (request: {
     { request },
   );
 
-export const editAssignment = (request: ActionRequest) =>
-  desktopInvoke<EditorOutcome>(
+export async function editAssignment(request: ActionRequest) {
+  const result = await desktopInvoke<EditorOutcome>(
     "edit_schedule_assignment",
     { request },
-    keepsFindings,
+    request.call_off ? undefined : unchangedByEdit,
   );
+  if (request.action.kind === "assign" && "error" in result)
+    emitAppEvent("assignment-rejected", request.assignment_id);
+  return result;
+}
 export const swapAssignments = (request: SwapRequest) =>
-  desktopInvoke<EditorOutcome>("swap_schedule_assignments", { request });
+  desktopInvoke<EditorOutcome>(
+    "swap_schedule_assignments",
+    { request },
+    otherSchedules,
+  );
 export const assignPair = (request: PairRequest) =>
-  desktopInvoke<EditorOutcome>("edit_schedule_assignment_pair", { request });
+  desktopInvoke<EditorOutcome>(
+    "edit_schedule_assignment_pair",
+    { request },
+    request.call_off ? undefined : otherSchedules,
+  );
 export const replayAssignment = (request: ReplayRequest) =>
   desktopInvoke<EditorOutcome>(
     "replay_schedule_assignment",
     { request },
-    keepsFindings,
+    unchangedByEdit,
   );
 export interface AddShiftRequest {
   readonly schedule_id: string;
@@ -237,6 +337,7 @@ export interface RemovedShift {
   readonly schedule: Schedule;
   readonly assignment_id: string;
   readonly history: HistoryState;
+  readonly pay_warnings: readonly Finding[];
 }
 export const addShift = (request: AddShiftRequest) =>
   desktopInvoke<EditorOutcome>("add_schedule_shift", { request });
@@ -245,4 +346,5 @@ export const removeShift = (request: {
   readonly expected_schedule_revision: number;
   readonly assignment_id: string;
   readonly expected_assignment_revision: number;
+  readonly acknowledged_warning_ids: readonly string[];
 }) => desktopInvoke<RemovedShift>("remove_schedule_shift", { request });

@@ -1,44 +1,72 @@
 import { shortWeekdays } from "../lib/calendar";
-import { useCallback, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { CircadianDial, type DialSlice } from "../components/CircadianDial";
+import { useAsyncQuery } from "../hooks/useCommandQuery";
+import { LoadError } from "../RecordControls";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import {
   boardShiftClock,
   employeeLabel,
   isOpen,
+  positionDescription,
+  positionDescriptionWithSlot,
+  positionLabel,
+  positionTitle,
+  positionTitleWithSlot,
   positionWithSlot,
+  type NeighborIndex,
 } from "../lib/board";
-import { handoffTimeline } from "../lib/handoffTimeline";
+import { handoffTimeline, onDutyAt } from "../lib/handoffTimeline";
 import { dayTitle, handoffWeeks } from "../lib/handoffWeeks";
 import { moveDate } from "../lib/localDate";
-import { minutesClock } from "../lib/localTime";
+import {
+  clockWithDay as clock,
+  localMinutes,
+  minutesClock,
+} from "../lib/localTime";
 import { PERIOD_WEEKS, type PeriodWeeks } from "../lib/periods";
 import { HandoffWeeks } from "./HandoffWeeks";
 import { LockIcon, NoteIcon } from "./Magnet";
 import { OnDuty } from "./OnDuty";
+import { neighborRetry } from "./useNeighborShifts";
 import type { Assignment, Schedule } from "../lib/schedules";
 import { plural } from "../lib/text";
-import { timeOfDayClass, timeOfDayOf } from "../lib/timeOfDay";
-import type { AssignmentIssue } from "../lib/validation";
-
-const clock = (minutes: number) =>
-  minutesClock(minutes).replace(":", "") +
-  (minutes >= 2880 ? "⁺²" : minutes >= 1440 ? "⁺¹" : "");
+import {
+  timeOfDayClass,
+  timeOfDayCode,
+  timeOfDayCodeTitle,
+  timeOfDayOf,
+  timeOfDayTitle,
+} from "../lib/timeOfDay";
+import { adjacentCoverage, type AssignmentIssue } from "../lib/validation";
 
 function periods(start: number, end: number) {
   const result = [];
   for (let t = start; t < end;) {
     const hour = (t / 60) % 24;
-    const [label, until] =
+    const [time, until] =
       hour < 7
-        ? (["Night", 7] as const)
+        ? (["night", 7] as const)
         : hour < 15
-          ? (["Day", 15] as const)
+          ? (["day", 15] as const)
           : hour < 23
-            ? (["Evening", 23] as const)
-            : (["Night", 31] as const);
+            ? (["evening", 23] as const)
+            : (["night", 31] as const);
     const next = Math.min(end, t + (until - hour) * 60);
-    result.push({ label, t, next });
+    const short = next - t < 105;
+    result.push({
+      label: short ? timeOfDayCode[time] : timeOfDayTitle[time],
+      title: short ? timeOfDayCodeTitle[time] : timeOfDayTitle[time],
+      t,
+      next,
+    });
     t = next;
   }
   return result;
@@ -57,7 +85,8 @@ function handoffZones(bars: readonly { start: number; end: number }[]) {
     { key: string; start: number; end: number; label: string }
   >();
   for (const [i, shift] of shifts.entries()) {
-    for (const later of shifts.slice(i + 1)) {
+    for (let j = i + 1; j < shifts.length; j++) {
+      const later = shifts[j]!;
       if (later.start >= shift.end) break;
       if (later.start === shift.start) continue; // parallel slots, not a handoff
       const start = later.start;
@@ -76,9 +105,46 @@ function handoffZones(bars: readonly { start: number; end: number }[]) {
   return [...zones.values()];
 }
 
+/** Keep openings visible in the pill even when there are many names. */
+function transferGroup(rows: readonly Assignment[]) {
+  const shown: string[] = [];
+  const details: string[] = [];
+  const openings = new Map<string, number>();
+  let open = 0;
+  for (const row of rows) {
+    if (isOpen(row)) {
+      const shift = `${positionDescription(positionLabel(row), positionTitle(row))}, ${boardShiftClock(row)}`;
+      openings.set(shift, (openings.get(shift) ?? 0) + 1);
+      open++;
+    } else {
+      const name = employeeLabel(row);
+      if (shown.length < 2) shown.push(name);
+      details.push(
+        `${name} (${positionDescriptionWithSlot(row)}, ${boardShiftClock(row)})`,
+      );
+    }
+  }
+  for (const [shift, count] of openings)
+    details.push(`${plural(count, "open shift")} (${shift})`);
+  const more = rows.length - open - shown.length;
+  if (more) shown.push(`+${more} more`);
+  if (open) shown.push(open === 1 ? "Open" : `${open} open`);
+  return { text: shown.join(", "), details: details.join(", "), open };
+}
+
+interface DayGroup {
+  rows: Assignment[];
+  assigned: number;
+  problems: number;
+  error: boolean;
+}
+
 type HandoffProps = {
   /** Shifts of the schedules beside this one are shown, but cannot be opened. */
   scheduleId: string;
+  refresh: number | null;
+  onReloadNeighbors: (() => void) | null;
+  neighborWindows: NeighborIndex["neighborWindows"];
   positionRank: (id: string) => number;
   startDate: string;
   endDate: string;
@@ -86,7 +152,7 @@ type HandoffProps = {
   todayInRange: boolean;
   schedules: readonly Schedule[];
   clockMode: boolean;
-  onClockMode: (clock: boolean) => void;
+  onClockMode: (clock: boolean, cursorDate?: string) => void;
   /** One day is shown hour by hour and not the calendar. */
   dayOpen: boolean;
   onDayOpen: (open: boolean) => void;
@@ -102,18 +168,18 @@ type HandoffProps = {
   onNext: (() => void) | undefined;
 };
 
-export function DayHandoffView({
-  weeks,
-  firstDate,
-  lastDate,
-  ...props
-}: HandoffProps & {
-  /** How many weeks are shown, and their first and last dates. */
-  weeks?: PeriodWeeks;
-  firstDate?: string;
-  lastDate?: string;
-}) {
+export function DayHandoffView(
+  props: HandoffProps & {
+    /** How many weeks are shown, and their first and last dates. */
+    weeks?: PeriodWeeks;
+    firstDate?: string;
+    lastDate?: string;
+  },
+) {
   const {
+    weeks,
+    firstDate,
+    lastDate,
     days,
     date,
     assignments,
@@ -121,6 +187,7 @@ export function DayHandoffView({
     startDate,
     endDate,
     coverageNotice,
+    issues,
     clockMode,
     onClockMode,
     dayOpen,
@@ -131,8 +198,10 @@ export function DayHandoffView({
   const back = useRef<HTMLButtonElement>(null);
   const shell = useRef<HTMLDivElement>(null);
   const focusAfterRender = useFocusAfterRender();
-  // Shared clock cursor so switching between Hour by hour and On duty stays synchronized.
-  const [sharedMinute, setSharedMinute] = useState<number | null>(null);
+  // Minutes from the schedule day's midnight. A clock edit uses the calendar day.
+  const [sharedMinute, setSharedMinute] = useState<number | null>(() =>
+    clockMode ? localMinutes() : null,
+  );
 
   // The days are new objects whenever the chosen date moves. Dates that are
   // given stay the same, and so do all the drawn days.
@@ -161,6 +230,150 @@ export function DayHandoffView({
     const from = Math.max(0, Math.floor(index / 7) * 7);
     return days.slice(from, from + 7);
   }, [days, date]);
+
+  // Both views report the same totals by schedule day, including the
+  // night shifts that run into the following calendar date.
+  const shownDay = useRef<HTMLButtonElement>(null);
+  const byDate = useMemo(() => {
+    const groups = new Map<string, DayGroup>();
+    if (!inDay) return groups;
+    for (const assignment of assignments) {
+      const day = assignment.schedule_date;
+      let group = groups.get(day);
+      if (!group) {
+        group = { rows: [], assigned: 0, problems: 0, error: false };
+        groups.set(day, group);
+      }
+      group.rows.push(assignment);
+      const open = isOpen(assignment);
+      const issue = issues?.get(assignment.id);
+      if (!open) group.assigned++;
+      if (open || issue) group.problems++;
+      if (issue?.severity === "error") group.error = true;
+    }
+    return groups;
+  }, [inDay, assignments, issues]);
+  const dayStrip = inDay && (
+    <div
+      className="handoff-day-strip"
+      role="group"
+      aria-label={clockMode ? "Calendar day" : "Day"}
+    >
+      {weekDays.map((d) => {
+        const carryOut = clockMode && d.inRange && d.date > endDate;
+        const {
+          rows = [],
+          assigned = 0,
+          problems = 0,
+          error,
+        } = byDate.get(d.date) ?? {};
+        return (
+          <button
+            type="button"
+            key={d.date}
+            className="handoff-day-pill"
+            title={
+              carryOut
+                ? `${dayTitle(d.date)} · Shifts carried over from the last schedule day`
+                : `${dayTitle(d.date)} · ${assigned} of ${plural(rows.length, "shift")} filled${clockMode ? " for this schedule day" : ""}`
+            }
+            disabled={!d.inRange}
+            ref={date === d.date ? shownDay : undefined}
+            aria-pressed={date === d.date}
+            onClick={() => onDate(d.date)}
+          >
+            <strong>
+              {shortWeekdays[d.weekday]} {Number(d.date.slice(-2))}
+            </strong>
+            <span className="handoff-day-ratio">
+              {carryOut ? "Carryover" : `${assigned}/${rows.length}`}
+              {clockMode && !carryOut && (
+                <span className="visually-hidden">
+                  {" "}
+                  filled for this schedule day
+                </span>
+              )}
+              {!carryOut && problems > 0 && (
+                <b className={error ? "is-error" : "is-warn"}>
+                  <span aria-hidden="true">
+                    {" "}
+                    {error ? "!" : "▲"}
+                    {problems}
+                  </span>
+                  <span className="visually-hidden">
+                    , {plural(problems, "issue")}
+                    {error ? ", with errors" : ""}
+                  </span>
+                </b>
+              )}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+
+  // Follow a new selection once. Browsing the clock keeps its chosen time.
+  const focusKey = `${props.focusRequest}:${props.selectedId}`;
+  const [followed, setFollowed] = useState("");
+  const minute = (sharedMinute ?? 0) % 1440;
+  if (clockMode && focusKey !== followed) {
+    setFollowed(focusKey);
+    if (props.selectedId) {
+      const selected = assignments.find((a) => a.id === props.selectedId);
+      if (
+        selected &&
+        selected.actual_start_datetime.slice(0, 10) <= date &&
+        selected.actual_end_datetime > date + "T00:00:00"
+      ) {
+        const at = date + "T" + minutesClock(minute) + ":00";
+        const start = selected.actual_start_datetime;
+        if (!onDutyAt(selected, at)) {
+          setSharedMinute(
+            start.slice(0, 10) < date
+              ? 0
+              : Number(start.slice(11, 13)) * 60 + Number(start.slice(14, 16)),
+          );
+        }
+      }
+    }
+  }
+
+  function changeMode(toClock: boolean) {
+    if (toClock === clockMode) return;
+    onDayOpen(true);
+    if (toClock) {
+      if (sharedMinute === null) {
+        setSharedMinute(localMinutes());
+        setFollowed("");
+        onClockMode(true);
+      } else {
+        setFollowed(focusKey);
+        onClockMode(true, sharedMinute >= 1440 ? moveDate(date, 1) : date);
+      }
+      return;
+    }
+    // During a handoff, prefer the selected shift if it is still active.
+    // Otherwise keep a +1d choice or follow the only day covering this time.
+    const previous = moveDate(date, -1);
+    const at = date + "T" + minutesClock(minute) + ":00";
+    const selected =
+      props.selectedId &&
+      assignments.find((a) => a.id === props.selectedId && onDutyAt(a, at));
+    const covers = (day: string) =>
+      byDate.get(day)?.rows.some((a) => onDutyAt(a, at));
+    const usePrevious =
+      previous &&
+      previous >= startDate &&
+      previous <= endDate &&
+      (date > endDate ||
+        (selected
+          ? selected.schedule_date === previous
+          : (sharedMinute ?? 0) >= 1440 ||
+            (!covers(date) && covers(previous))));
+    onClockMode(false, usePrevious ? previous : date);
+    setSharedMinute(minute + (usePrevious ? 1440 : 0));
+  }
 
   const openDay = useCallback(
     (day: string) => {
@@ -200,20 +413,14 @@ export function DayHandoffView({
             <button
               type="button"
               aria-pressed={!clockMode}
-              onClick={() => {
-                onDayOpen(true);
-                onClockMode(false);
-              }}
+              onClick={() => changeMode(false)}
             >
               Hour by hour
             </button>
             <button
               type="button"
               aria-pressed={clockMode}
-              onClick={() => {
-                onDayOpen(true);
-                onClockMode(true);
-              }}
+              onClick={() => changeMode(true)}
             >
               On duty
             </button>
@@ -223,8 +430,8 @@ export function DayHandoffView({
       {/* Always mounted so prior-schedule choice persists, but queries only run when clockMode is active. */}
       <OnDuty
         {...props}
-        days={weekDays}
-        sharedMinute={sharedMinute}
+        dayStrip={dayStrip}
+        minute={minute}
         onSharedMinute={setSharedMinute}
       />
       {model && (
@@ -254,7 +461,9 @@ export function DayHandoffView({
       {inDay && !clockMode && (
         <OperationalDay
           {...props}
-          days={weekDays}
+          dayStrip={dayStrip}
+          shownDay={shownDay}
+          byDate={byDate}
           sharedMinute={sharedMinute}
           onSharedMinute={setSharedMinute}
         />
@@ -265,60 +474,39 @@ export function DayHandoffView({
 
 function OperationalDay({
   scheduleId,
+  schedules,
+  refresh,
+  onReloadNeighbors,
   positionRank,
-  days,
+  dayStrip,
+  shownDay,
+  byDate,
   date,
-  assignments,
   issues,
-  coverageNotice,
+  coverageNotice: currentNotice,
   selectedId,
-  onDate,
   onSelect,
   onNext,
   sharedMinute,
   onSharedMinute,
 }: HandoffProps & {
+  dayStrip: ReactNode;
+  shownDay: RefObject<HTMLButtonElement | null>;
+  byDate: ReadonlyMap<string, DayGroup>;
   sharedMinute: number | null;
   onSharedMinute: (minute: number | null) => void;
 }) {
   const fixed = (a: Assignment) => !onSelect || a.schedule_id !== scheduleId;
   const [hoverMinute, setHoverMinute] = useState<number | null>(null);
   const [scrubPinned, setScrubPinned] = useState(false);
+  const scrubber = useRef<HTMLInputElement>(null);
   const [showAllTransfers, setShowAllTransfers] = useState(false);
-  const [showDial, setShowDial] = useState(
-    () => typeof window !== "undefined" && window.innerWidth >= 1360,
-  );
+  const [showDial, setShowDial] = useState(false);
   const scrubMinute = hoverMinute ?? sharedMinute;
-  // The time from the slider, a preset or "Jump to gap". The pointer passes
-  // over the plot on its way to the shifts, so the plot gives this time back.
-  const shownDay = useRef<HTMLButtonElement>(null);
-
-  const byDate = useMemo(() => {
-    const groups = new Map<
-      string,
-      {
-        rows: Assignment[];
-        assigned: number;
-        problems: number;
-        error: boolean;
-      }
-    >();
-    for (const assignment of assignments) {
-      const day = assignment.schedule_date;
-      let group = groups.get(day);
-      if (!group) {
-        group = { rows: [], assigned: 0, problems: 0, error: false };
-        groups.set(day, group);
-      }
-      group.rows.push(assignment);
-      const open = isOpen(assignment);
-      const issue = issues?.get(assignment.id);
-      if (!open) group.assigned++;
-      if (open || issue) group.problems++;
-      if (issue?.severity === "error") group.error = true;
-    }
-    return groups;
-  }, [assignments, issues]);
+  // Include the chosen time on entry to each day, then keep the axis
+  // still while the slider moves. A hover only belongs to the old chart.
+  const [entry, setEntry] = useState({ date, minute: sharedMinute });
+  const entryMinute = entry.date === date ? entry.minute : sharedMinute;
 
   const model = useMemo(
     () =>
@@ -331,10 +519,62 @@ function OperationalDay({
           byDate.get(moveDate(date, -1))?.rows ?? [],
           byDate.get(moveDate(date, 1))?.rows ?? [],
         ],
+        entryMinute,
       ),
-    [date, byDate, positionRank, issues],
+    [date, byDate, positionRank, issues, entryMinute],
   );
+  const sources = useMemo(
+    () =>
+      model?.review.size ? schedules.filter((s) => model.review.has(s.id)) : [],
+    [model, schedules],
+  );
+  const adjacent = useAsyncQuery(
+    sources.length && refresh !== null
+      ? JSON.stringify([refresh, ...sources.map((s) => [s.id, s.revision])])
+      : null,
+    async () => {
+      const reports = await Promise.all(
+        sources.map((schedule) =>
+          adjacentCoverage(schedule, {
+            schedule,
+            rows: model!.review.get(schedule.id)!,
+          }),
+        ),
+      );
+      return {
+        blocked: new Set(
+          reports.flatMap((report) => [...report.blocked.keys()]),
+        ),
+        provisional: reports.some((report) => report.provisional),
+      };
+    },
+  );
+  const reviewed = adjacent.currentData;
+  const coverage = useMemo(
+    () =>
+      reviewed?.blocked.size ? model?.excludeBlocked(reviewed.blocked) : model,
+    [model, reviewed],
+  );
+  const coverageNotice =
+    currentNotice ??
+    (model?.review.size &&
+    (!reviewed || reviewed.provisional || model.review.size !== sources.length)
+      ? adjacent.loading
+        ? "Checking overlapping shifts on adjacent schedules…"
+        : "Coverage is provisional. Some overlapping shifts could not be checked."
+      : undefined);
   // Moving the playhead renders this view again, but the zones stay the same.
+  // Removing a shift can shorten this day's chart around a chosen time.
+  if (
+    entry.date !== date ||
+    (model &&
+      sharedMinute !== null &&
+      (sharedMinute < model.start || sharedMinute >= model.end))
+  ) {
+    setEntry({ date, minute: sharedMinute });
+    setHoverMinute(null);
+  }
+
   const zonesByLane = useMemo(
     () =>
       new Map(model?.lanes.map((lane) => [lane.id, handoffZones(lane.bars)])),
@@ -342,80 +582,102 @@ function OperationalDay({
   );
 
   const dialSlices = useMemo<readonly DialSlice[]>(() => {
-    if (!model) return [];
-    const seen = new Set<string>();
-    const list: DialSlice[] = [];
-    for (const lane of model.lanes) {
-      for (const bar of lane.bars) {
-        if (seen.has(bar.assignment.id)) continue;
-        seen.add(bar.assignment.id);
-        const a = bar.assignment;
-        list.push({
-          id: a.id,
-          label: isOpen(a) ? `Open ${positionWithSlot(a)}` : employeeLabel(a),
-          startMin: bar.start,
-          endMin: bar.end,
-          category: timeOfDayOf(a),
-          paidMinutes: a.shift_paid_minutes_snapshot,
-          selected: a.id === selectedId,
-          open: isOpen(a),
-          subtitle: positionWithSlot(a),
-        });
-      }
-    }
-    return list;
-  }, [model, selectedId]);
+    if (!showDial || !model) return [];
+    // Each interval belongs to exactly one position lane.
+    return model.lanes.flatMap(({ bars }) =>
+      bars.map(({ assignment, start, end }) => {
+        const open = isOpen(assignment);
+        const position = positionWithSlot(assignment);
+        const full = positionTitleWithSlot(assignment);
+        // The dial shows the label in its center. Keep the compact code there
+        // and expand it in the arc's tooltip without repeating the slot.
+        const subtitle = open
+          ? position === full
+            ? ""
+            : positionTitle(assignment)
+          : positionDescriptionWithSlot(assignment);
+        return {
+          id: assignment.id,
+          label: open ? `Open ${position}` : employeeLabel(assignment),
+          startMin: start,
+          endMin: end,
+          category: timeOfDayOf(assignment),
+          paidMinutes: assignment.shift_paid_minutes_snapshot,
+          selected: assignment.id === selectedId,
+          open,
+          ...(subtitle && { subtitle }),
+        };
+      }),
+    );
+  }, [model, selectedId, showDial]);
 
-  // Detect explicit Outgoing -> Incoming handoff transfers per position lane.
   const allTransfers = useMemo(() => {
-    if (!model) return [];
     const list: {
       key: string;
-      lane: string;
       at: number;
-      from: Assignment;
-      to: Assignment;
+      label: string;
+      summary: string;
+      open: boolean;
     }[] = [];
-    for (const lane of model.lanes) {
-      const sorted = [...lane.bars].sort((a, b) => a.start - b.start);
-      for (let i = 0; i < sorted.length; i++) {
-        const outBar = sorted[i]!;
-        for (let j = i + 1; j < sorted.length; j++) {
-          const inBar = sorted[j]!;
-          if (inBar.start === outBar.start) continue;
-          const gap = inBar.start - outBar.end;
-          if (gap >= -90 && gap <= 30) {
-            list.push({
-              key: `${outBar.assignment.id}->${inBar.assignment.id}`,
-              lane: lane.name,
-              at: inBar.start,
-              from: outBar.assignment,
-              to: inBar.assignment,
-            });
-            break;
-          }
+    for (const lane of model?.lanes ?? []) {
+      const groups = new Map<
+        number,
+        { from: Assignment[]; to: Assignment[] }
+      >();
+      // Bars already arrive in start order. Find the first later shift
+      // starting between 90 minutes before and 30 minutes after this end.
+      for (const [index, outgoing] of lane.bars.entries()) {
+        let first = index + 1;
+        let last = lane.bars.length;
+        while (first < last) {
+          const mid = Math.floor((first + last) / 2);
+          const at = lane.bars[mid]!.start;
+          if (at === outgoing.start || at < outgoing.end - 90) first = mid + 1;
+          else last = mid;
         }
+        const incoming = lane.bars[first];
+        if (!incoming || incoming.start > outgoing.end + 30) continue;
+        const group = groups.get(incoming.start);
+        if (group) group.from.push(outgoing.assignment);
+        else
+          groups.set(incoming.start, { from: [outgoing.assignment], to: [] });
+      }
+      // Collect all simultaneous arrivals once, even if many shifts leave.
+      if (!groups.size) continue;
+      for (const bar of lane.bars)
+        groups.get(bar.start)?.to.push(bar.assignment);
+      for (const [at, group] of groups) {
+        const from = transferGroup(group.from);
+        const to = transferGroup(group.to);
+        list.push({
+          key: `${lane.id}:${at}`,
+          at,
+          label: `${lane.name}: ${from.text} → ${to.text}`,
+          summary: `Jump to the ${clock(at)} handoff for ${lane.name} from ${from.details} to ${to.details}.`,
+          open: from.open + to.open > 0,
+        });
       }
     }
     return list.sort((a, b) => a.at - b.at);
   }, [model]);
   const transfers = showAllTransfers ? allTransfers : allTransfers.slice(0, 6);
 
-  if (!model)
+  if (!model || !coverage)
     return (
       <p className="notice notice-error">
         Unable to display the shift times for this day.
       </p>
     );
 
-  const { start, end, percent, midnightPct, segments, lanes } = model;
+  const { start, end, percent, midnightPct, lanes } = model;
+  const { segments } = coverage;
   const max = Math.max(1, ...segments.map((s) => s.required));
   const y = (count: number) => 94 - (count * 76) / max;
 
   // Clamp scrubber to the active operational day span when active.
   const activeScrub =
     scrubMinute !== null
-      ? Math.max(start, Math.min(end - 15, scrubMinute))
+      ? Math.max(start, Math.min(end - 1, scrubMinute))
       : null;
 
   const currentSegment =
@@ -426,6 +688,12 @@ function OperationalDay({
   function chooseMinute(minute: number | null) {
     setHoverMinute(null);
     onSharedMinute(minute);
+  }
+  function pointerMinute(plot: HTMLDivElement, x: number) {
+    const rect = plot.getBoundingClientRect();
+    if (rect.width <= 0) return null;
+    const raw = start + ((x - rect.left) / rect.width) * (end - start);
+    return Math.max(start, Math.min(end - 15, Math.round(raw / 15) * 15));
   }
   function showAllHours() {
     setScrubPinned(false);
@@ -450,7 +718,7 @@ function OperationalDay({
       ? lanes.flatMap((lane) =>
           lane.bars
             .filter((b) => b.start <= activeScrub && activeScrub < b.end)
-            .map((b) => ({ lane: lane.name, assignment: b.assignment })),
+            .map((b) => b.assignment),
         )
       : [];
 
@@ -526,49 +794,7 @@ function OperationalDay({
 
   return (
     <div className="handoff-unified">
-      {/* Compact Horizontal 7-Day Strip (reclaims 108px horizontal timeline width) */}
-      <div className="handoff-day-strip" role="group" aria-label="Day">
-        {days.map((d) => {
-          const {
-            rows = [],
-            assigned = 0,
-            problems = 0,
-            error,
-          } = byDate.get(d.date) ?? {};
-          return (
-            <button
-              type="button"
-              key={d.date}
-              className="handoff-day-pill"
-              title={`${dayTitle(d.date)} · ${assigned} of ${plural(rows.length, "shift")} filled`}
-              disabled={!d.inRange}
-              ref={date === d.date ? shownDay : undefined}
-              aria-pressed={date === d.date}
-              onClick={() => onDate(d.date)}
-            >
-              <strong>
-                {shortWeekdays[d.weekday]} {Number(d.date.slice(-2))}
-              </strong>
-              <span className="handoff-day-ratio">
-                {assigned}/{rows.length}
-                {problems > 0 && (
-                  <b className={error ? "is-error" : "is-warn"}>
-                    <span aria-hidden="true">
-                      {" "}
-                      {error ? "!" : "▲"}
-                      {problems}
-                    </span>
-                    <span className="visually-hidden">
-                      , {plural(problems, "issue")}
-                      {error ? ", with errors" : ""}
-                    </span>
-                  </b>
-                )}
-              </span>
-            </button>
-          );
-        })}
-      </div>
+      {dayStrip}
 
       <div className="handoff-main">
         {/* Live 24h Interactive Scrubber Header */}
@@ -589,7 +815,10 @@ function OperationalDay({
                     type="button"
                     className="pill is-selected"
                     title="Unpin time cursor so moving over the chart scrubs again"
-                    onClick={() => setScrubPinned(false)}
+                    onClick={() => {
+                      setScrubPinned(false);
+                      scrubber.current?.focus();
+                    }}
                   >
                     Pinned · Unpin
                   </button>
@@ -604,11 +833,12 @@ function OperationalDay({
 
           <div className="handoff-scrubber-controls">
             <input
+              ref={scrubber}
               type="range"
               className="handoff-scrubber-slider"
               min={start}
-              max={Math.max(start, end - 15)}
-              step={15}
+              max={end - 1}
+              step={1}
               value={
                 activeScrub ?? Math.min(end - 15, Math.max(start, 14 * 60 + 30))
               }
@@ -666,47 +896,59 @@ function OperationalDay({
         </header>
 
         {allTransfers.length > 0 && (
-          <div
-            className="handoff-transfers"
-            role="region"
-            aria-label="Shift handoff transfers"
-          >
-            <span className="handoff-transfers-label">Handoffs</span>
-            {transfers.map((tr) => (
-              <button
-                key={tr.key}
-                type="button"
-                className="pill handoff-transfer-pill"
-                aria-pressed={activeScrub === tr.at}
-                title={`Jump timeline to ${clock(tr.at)} handoff for ${tr.lane}`}
-                onClick={() => {
-                  chooseMinute(tr.at);
-                  setScrubPinned(true);
-                }}
-              >
-                <b>{clock(tr.at)}</b> {tr.lane}:{" "}
-                {isOpen(tr.from) ? "Open" : employeeLabel(tr.from)} →{" "}
-                {isOpen(tr.to) ? "Open" : employeeLabel(tr.to)}
-              </button>
-            ))}
-            {allTransfers.length > 6 && (
-              <button
-                type="button"
-                className="btn btn-sm btn-quiet"
-                onClick={() => setShowAllTransfers((v) => !v)}
-              >
-                {showAllTransfers
-                  ? "Show fewer"
-                  : `+${allTransfers.length - 6} more`}
-              </button>
-            )}
-          </div>
+          <details className="handoff-transfers-fold">
+            <summary>
+              Handoffs ({allTransfers.length})
+              {allTransfers.some((tr) => tr.open) && (
+                <span className="tag tag-warn">has open</span>
+              )}
+            </summary>
+            <div
+              className="handoff-transfers"
+              role="region"
+              aria-label="Shift handoff transfers"
+            >
+              {transfers.map((tr) => (
+                <button
+                  key={tr.key}
+                  type="button"
+                  className={`pill handoff-transfer-pill${tr.open ? " is-warn" : ""}`}
+                  aria-pressed={activeScrub === tr.at}
+                  aria-label={tr.summary}
+                  title={tr.summary}
+                  onClick={() => {
+                    chooseMinute(tr.at);
+                    setScrubPinned(true);
+                  }}
+                >
+                  <b>{clock(tr.at)}</b> <span>{tr.label}</span>
+                </button>
+              ))}
+              {allTransfers.length > 6 && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-quiet"
+                  onClick={() => setShowAllTransfers((v) => !v)}
+                >
+                  {showAllTransfers
+                    ? "Show fewer"
+                    : `+${allTransfers.length - 6} more`}
+                </button>
+              )}
+            </div>
+          </details>
         )}
 
         {coverageNotice && (
           <p className="notice notice-warn">{coverageNotice}</p>
         )}
-        {model.crossDayOverlap && (
+        {adjacent.error && (
+          <LoadError
+            message={adjacent.error}
+            {...neighborRetry(adjacent, onReloadNeighbors)}
+          />
+        )}
+        {(coverage.overlapsBefore || coverage.overlapsAfter) && (
           <p className="notice notice-warn">
             Someone has shifts on two days that overlap. While they overlap, the
             person counts on the earlier day only.
@@ -733,36 +975,20 @@ function OperationalDay({
                       style={{ cursor: "ew-resize" }}
                       onMouseMove={(e) => {
                         if (scrubPinned) return;
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        if (rect.width <= 0) return;
-                        const ratio = Math.max(
-                          0,
-                          Math.min(1, (e.clientX - rect.left) / rect.width),
+                        setHoverMinute(
+                          pointerMinute(e.currentTarget, e.clientX),
                         );
-                        const raw = start + ratio * (end - start);
-                        const snapped = Math.max(
-                          start,
-                          Math.min(end - 15, Math.round(raw / 15) * 15),
-                        );
-                        setHoverMinute(snapped);
                       }}
                       onMouseLeave={() => {
                         if (!scrubPinned) setHoverMinute(null);
                       }}
                       onClick={(e) => {
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        if (rect.width <= 0) return;
-                        const ratio = Math.max(
-                          0,
-                          Math.min(1, (e.clientX - rect.left) / rect.width),
+                        const snapped = pointerMinute(
+                          e.currentTarget,
+                          e.clientX,
                         );
-                        const raw = start + ratio * (end - start);
-                        const snapped = Math.max(
-                          start,
-                          Math.min(end - 15, Math.round(raw / 15) * 15),
-                        );
-                        setHoverMinute(null);
-                        onSharedMinute(snapped);
+                        if (snapped === null) return;
+                        chooseMinute(snapped);
                         setScrubPinned((p) => !p);
                       }}
                     >
@@ -828,7 +1054,7 @@ function OperationalDay({
                       {playhead}
                       {gapCallouts.map(({ s, center }) => {
                         const missing = s.gap!.shift;
-                        const label = `${clock(s.start)}–${clock(s.end)} · ${s.validCovered}/${s.required} · ${s.gap!.reason} · ${positionWithSlot(missing)}`;
+                        const label = `${clock(s.start)}–${clock(s.end)} · ${s.validCovered}/${s.required} · ${s.gap!.reason} · ${positionDescriptionWithSlot(missing)}`;
                         return (
                           <button
                             type="button"
@@ -857,24 +1083,28 @@ function OperationalDay({
                       {periods(start, end).map((b) => (
                         <span
                           key={b.t}
-                          title={b.label}
+                          title={b.title}
                           style={{
                             left: percent(b.t) + "%",
                             width: percent(b.next) - percent(b.t) + "%",
                           }}
                         >
-                          {b.next - b.t < 105 ? b.label[0] : b.label}
+                          {b.label}
                         </span>
                       ))}
-                      {ticks.map((t) => (
-                        <small
-                          key={t}
-                          style={{ left: percent(t) + "%" }}
-                          title={clock(t)}
-                        >
-                          {clock(t).slice(0, 2)}
-                        </small>
-                      ))}
+                      {ticks.map((t) => {
+                        const label = clock(t);
+                        return (
+                          <small
+                            key={t}
+                            style={{ left: percent(t) + "%" }}
+                            title={label}
+                          >
+                            {label.slice(0, 2)}
+                            {label.slice(4)}
+                          </small>
+                        );
+                      })}
                       {midnight}
                       {playhead}
                     </div>
@@ -884,7 +1114,9 @@ function OperationalDay({
                     const zones = zonesByLane.get(lane.id) ?? [];
                     return (
                       <div className="handoff-line" key={lane.id}>
-                        <strong>{lane.name}</strong>
+                        <strong title={positionTitle(lane.bars[0]!.assignment)}>
+                          {lane.name}
+                        </strong>
                         <div
                           className="handoff-lane"
                           style={{
@@ -921,6 +1153,7 @@ function OperationalDay({
                               end: barEnd,
                             }) => {
                               const issue = issues?.get(a.id);
+                              const position = positionLabel(a);
                               const name = isOpen(a)
                                 ? "Open"
                                 : employeeLabel(a);
@@ -929,7 +1162,7 @@ function OperationalDay({
                                 (barStart <= activeScrub &&
                                   activeScrub < barEnd);
                               const title = [
-                                positionWithSlot(a),
+                                positionDescriptionWithSlot(a),
                                 name,
                                 boardShiftClock(a),
                                 a.locked ? "Locked" : "",
@@ -945,7 +1178,7 @@ function OperationalDay({
                                   data-shift={a.id}
                                   className={[
                                     "handoff-bar",
-                                    `is-tod ${timeOfDayClass[timeOfDayOf(a)]}`,
+                                    timeOfDayClass[timeOfDayOf(a)],
                                     isOpen(a) ? "is-open" : "",
                                     issue?.severity ?? "",
                                     activeScrub !== null && !isAtPlayhead
@@ -974,6 +1207,11 @@ function OperationalDay({
                                         {issue.severity === "error"
                                           ? "! "
                                           : "▲ "}
+                                      </span>
+                                    )}
+                                    {position !== lane.name && (
+                                      <span className="sb-captured-code">
+                                        {position}
                                       </span>
                                     )}
                                     {name}
@@ -1012,9 +1250,9 @@ function OperationalDay({
                     : "All required hours covered. Band marks 0200–0600 low alertness."
                 }
                 onSelect={(id) => {
-                  const match = lanes
-                    .flatMap((l) => l.bars)
-                    .find((b) => b.assignment.id === id)?.assignment;
+                  const match = byDate
+                    .get(date)
+                    ?.rows.find((row) => row.id === id);
                   if (match && !fixed(match)) onSelect?.(match);
                 }}
               />
@@ -1031,17 +1269,18 @@ function OperationalDay({
             {activeAtScrub.length === 0 ? (
               <span className="muted">No shifts scheduled at this time.</span>
             ) : (
-              activeAtScrub.map(({ lane, assignment }) => {
+              activeAtScrub.map((assignment) => {
                 const open = isOpen(assignment);
                 return (
                   <button
                     key={assignment.id}
                     type="button"
                     className={`pill${open ? " is-warn" : ""}`}
+                    title={positionTitleWithSlot(assignment)}
                     disabled={fixed(assignment)}
                     onClick={() => onSelect?.(assignment)}
                   >
-                    <strong>{lane}</strong> ·{" "}
+                    <strong>{positionLabel(assignment)}</strong> ·{" "}
                     {open ? "Open" : employeeLabel(assignment)}
                   </button>
                 );
@@ -1060,7 +1299,10 @@ function OperationalDay({
               <button
                 type="button"
                 key={a.id}
-                title={issue?.messages.join(" · ")}
+                title={[
+                  positionTitleWithSlot(a),
+                  ...(issue?.messages ?? []),
+                ].join(" · ")}
                 className={`pill issue-jump ${issue?.severity === "error" ? "is-danger" : "is-warn"}`}
                 disabled={fixed(a)}
                 onClick={() => onSelect?.(a)}

@@ -3,6 +3,7 @@ import {
   useEffect,
   useMemo,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type MouseEvent,
@@ -13,6 +14,7 @@ import { useCommandQuery } from "../hooks/useCommandQuery";
 import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
 import {
   availabilityLabels,
+  type AffectedShift,
   entryData,
   entryTagClass,
   listAvailability,
@@ -24,13 +26,13 @@ import {
   type PtoEntry,
   type PtoStatus,
 } from "../lib/availabilityPto";
-import { desktopInvoke, readCommandResult } from "../lib/ipc";
-import { positionLabel } from "../lib/board";
+import { positionWithSlot } from "../lib/board";
 import type { Employee } from "../lib/employees";
+import { groupBy } from "../lib/grouping";
 import { displayFriendlyDate } from "../lib/localDate";
+import { displayShiftInterval } from "../lib/localDateTime";
 import { isActive } from "../lib/records";
 import { plural } from "../lib/text";
-import { rangeText } from "../inbox/words";
 import { useAnnouncement } from "../lib/announce";
 import {
   Confirmation,
@@ -39,6 +41,8 @@ import {
   RecordFeedback,
 } from "../RecordControls";
 import { EntryEditor } from "./EntryEditor";
+import { entryPeriod, ownTimeOffConflict } from "./intervalPreview";
+import { affectedSchedules, requestConflicts } from "./requestEffect";
 import { newEntry, useEntryEditor, usePtoDecision } from "./useEntryEditor";
 
 const availabilityFilterItems: readonly {
@@ -61,6 +65,8 @@ const pageSize = 50;
 
 export const EntryPanel = memo(function EntryPanel({
   kind,
+  todayDate,
+  activeOnly = false,
   newType,
   setNewType,
   employees,
@@ -69,6 +75,8 @@ export const EntryPanel = memo(function EntryPanel({
   dateRangeInvalid,
 }: {
   kind: "availability" | "pto";
+  todayDate: string;
+  activeOnly?: boolean;
   newType: AvailabilityType;
   setNewType: (value: AvailabilityType) => void;
   employees: readonly Employee[];
@@ -78,7 +86,12 @@ export const EntryPanel = memo(function EntryPanel({
 }) {
   const [type, setType] = useState<AvailabilityType | "">("");
   const [status, setStatus] = useState<PtoStatus | "">("");
-  const filterKey = JSON.stringify({ kind, filters, type, status });
+  const showEmployee = filters.employee_id === null;
+  const query = {
+    ...filters,
+    active_employees_only: activeOnly && showEmployee,
+  };
+  const filterKey = JSON.stringify({ kind, query, type, status });
   // Previous and Next keep the range they leave, so the pager, and focus on it,
   // stay in place while the next page loads.
   const [page, setPage] = useState({ filterKey, offset: 0, leaving: "" });
@@ -91,8 +104,8 @@ export const EntryPanel = memo(function EntryPanel({
     dateRangeInvalid ? null : JSON.stringify([filterKey, offset]),
     () =>
       kind === "availability"
-        ? listAvailability(filters, type || null, pageRequest)
-        : listPto(filters, status || null, pageRequest),
+        ? listAvailability(query, type || null, pageRequest)
+        : listPto(query, status || null, pageRequest),
   );
   // Archiving or editing the last matching row can empty the current page.
   if (offset && entries.currentData?.length === 0)
@@ -109,50 +122,47 @@ export const EntryPanel = memo(function EntryPanel({
   const [approveWarning, setApproveWarning] = useState<{
     row: PtoEntry;
     employeeName: string;
-    shifts: readonly {
-      id: string;
-      actual_start_datetime: string;
-      position_name_snapshot: string;
-      position_display_snapshot: string | null;
-      position_seed_key_snapshot: string | null;
-      coverage_required_count_snapshot: number;
-      coverage_slot_index_snapshot: number;
-    }[];
+    shifts: readonly AffectedShift[];
+    own: boolean;
   } | null>(null);
+  if (approveWarning && !entries.currentData?.includes(approveWarning.row))
+    setApproveWarning(null);
   const editor = useEntryEditor((entry) => {
     if (entry) setEdited(entry);
     entries.reload();
   });
-  const { draft, busy, feedback, setFeedback, setConfirmation } = editor;
+  const { draft, feedback, setFeedback, setConfirmation } = editor;
+  const busy = editor.busy || checkingApproveId !== null;
   const decision = usePtoDecision(editor.run, entries.reload);
+  // An impact read can finish after leaving the list or refreshing its rows.
+  // Only the list the manager acted on may proceed to approval.
+  const { search } = useLocation();
+  const listVersion = useRef(0);
+  useLayoutEffect(
+    () => () => {
+      listVersion.current++;
+    },
+    [entries.currentData, employees, search],
+  );
+  const checkingRef = useRef(false);
   async function approveWithCheck(row: PtoEntry, name: string) {
+    if (checkingRef.current) return;
+    checkingRef.current = true;
+    const version = listVersion.current;
     setCheckingApproveId(row.id);
     try {
-      const review = readCommandResult(
-        await desktopInvoke<{
-          shifts: {
-            id: string;
-            actual_start_datetime: string;
-            position_name_snapshot: string;
-            position_display_snapshot: string | null;
-            position_seed_key_snapshot: string | null;
-            coverage_required_count_snapshot: number;
-            coverage_slot_index_snapshot: number;
-          }[];
-        }>("get_pto_impact", {
-          request: { ...entryData(row), status: "approved", notes: null },
-          editedId: row.id,
-        }),
-      );
-      if (review.shifts.length > 0) {
-        setApproveWarning({ row, employeeName: name, shifts: review.shifts });
+      const { shifts, own } = await requestConflicts(row);
+      if (version !== listVersion.current) return;
+      if (shifts.length > 0 || own) {
+        setApproveWarning({ row, employeeName: name, shifts, own });
         return;
       }
       decision.decide(row, "approved", name, null);
     } catch {
       // If impact lookup fails, open the full review drawer so conflicts stay visible.
-      choose(row);
+      if (version === listVersion.current) choose(row);
     } finally {
+      checkingRef.current = false;
       setCheckingApproveId(null);
     }
   }
@@ -167,10 +177,10 @@ export const EntryPanel = memo(function EntryPanel({
   // A dialog opened over the editor, such as the Inbox, can link to this same
   // page. As on the timeline, the editor was for the view before the link, so
   // it closes, unless a save still has to show its result there.
-  const { search } = useLocation();
   const [lastSearch, setLastSearch] = useState(search);
   if (search !== lastSearch) {
     setLastSearch(search);
+    setApproveWarning(null);
     if (!busy) {
       if (draft) editor.close();
       setConfirmation(null);
@@ -179,25 +189,15 @@ export const EntryPanel = memo(function EntryPanel({
   // No success message: the Undo row says what was decided.
   useAnnouncement(
     lastDecision
-      ? `${lastDecision.action === "approved" ? "Approved" : "Denied"} time off for ${lastDecision.employeeName}.`
+      ? `${lastDecision.action === "approved" ? "Approved" : "Denied"} time off for ${lastDecision.employeeName}, ${entryPeriod(lastDecision.entry)}.`
       : "",
     "polite",
     lastDecision,
   );
   const titleId = useId();
   const heading = useRef<HTMLHeadingElement>(null);
-  const dialogOpen = !!draft || !!editor.confirmation;
+  const dialogOpen = !!draft || !!editor.confirmation || !!approveWarning;
   const wasOpen = useRef(false);
-  useEffect(() => {
-    // An archived or filtered-out row can no longer receive dialog focus.
-    if (
-      wasOpen.current &&
-      !dialogOpen &&
-      document.activeElement === document.body
-    )
-      heading.current?.focus();
-    wasOpen.current = dialogOpen;
-  }, [dialogOpen]);
   const tableBody = useRef<HTMLTableSectionElement>(null);
   const pressed = useRef<{
     button: HTMLButtonElement;
@@ -209,8 +209,17 @@ export const EntryPanel = memo(function EntryPanel({
   // of the row now there if a filter hides the decided one. A second Enter on
   // Edit can't decide another request or undo this one.
   useEffect(() => {
+    const closed = wasOpen.current && !dialogOpen;
+    wasOpen.current = dialogOpen;
     const press = pressed.current;
-    if (!press || busy || entries.loading) return;
+    if (!press) {
+      // An archived or filtered-out row can no longer receive dialog focus.
+      if (closed && document.activeElement === document.body)
+        heading.current?.focus({ preventScroll: true });
+      return;
+    }
+    // An approval warning can still be canceled or lead to a write.
+    if (dialogOpen || busy || entries.loading) return;
     pressed.current = null;
     if (document.activeElement !== document.body) return;
     if (press.button.isConnected || feedback?.failed) {
@@ -227,7 +236,7 @@ export const EntryPanel = memo(function EntryPanel({
     const edit =
       shown?.[index]?.querySelector<HTMLElement>("[data-edit-entry]");
     (edit ?? heading.current)?.focus();
-  }, [busy, entries.loading, entries.data, lastDecision, feedback]);
+  }, [dialogOpen, busy, entries.loading, entries.data, lastDecision, feedback]);
   /** `index` is the row's position, or -1 from the Undo bar. */
   function rememberPress(
     e: MouseEvent<HTMLButtonElement>,
@@ -242,15 +251,19 @@ export const EntryPanel = memo(function EntryPanel({
   const title = kind === "availability" ? "Availability" : "Time off";
   const noun = kind === "availability" ? "availability" : "time off";
 
-  const names = useMemo(
-    () => new Map(employees.map((e) => [e.id, e.display_name])),
+  const employeesById = useMemo(
+    () => new Map(employees.map((e) => [e.id, e])),
     [employees],
   );
-  const employeeName = (id: string) => names.get(id) ?? "Employee unavailable";
 
   function choose(row: Entry | null) {
     const defaultType = type || newType;
     if (type && type !== newType) setNewType(type);
+    // Never seed a new entry with a multi-week browse filter range.
+    const defaultDate =
+      filters.start_date && filters.start_date === filters.end_date
+        ? filters.start_date
+        : todayDate;
     editor.open(
       row,
       row
@@ -259,13 +272,12 @@ export const EntryPanel = memo(function EntryPanel({
             kind,
             defaultType,
             defaultEmployeeId,
-            filters.start_date ?? "",
-            filters.end_date ?? filters.start_date ?? "",
+            defaultDate,
+            defaultDate,
           ),
     );
   }
 
-  const showEmployee = filters.employee_id === null;
   const rows = entries.data?.slice(0, pageSize) ?? null;
   const hasNext = (entries.data?.length ?? 0) > pageSize;
   const pageRange =
@@ -414,10 +426,7 @@ export const EntryPanel = memo(function EntryPanel({
           <span>
             {lastDecision.action === "approved" ? "Approved" : "Denied"} time
             off for <strong>{lastDecision.employeeName}</strong> (
-            {rangeText(
-              lastDecision.entry.start_date,
-              lastDecision.entry.end_date,
-            )}
+            {entryPeriod(lastDecision.entry)}
             ).
           </span>
           <div className="cluster" style={{ gap: 6 }}>
@@ -483,7 +492,9 @@ export const EntryPanel = memo(function EntryPanel({
             <tbody ref={tableBody}>
               {rows.map((row, index) => {
                 const selected = draft?.row?.id === row.id;
-                const name = employeeName(row.employee_id);
+                const employee = employeesById.get(row.employee_id);
+                const name = employee?.display_name ?? "Employee unavailable";
+                const about = `${name}, ${entryPeriod(row)}`;
                 const label =
                   "entry_type" in row
                     ? availabilityLabels[row.entry_type]
@@ -496,7 +507,9 @@ export const EntryPanel = memo(function EntryPanel({
                 const canQuickTriage =
                   !("entry_type" in row) &&
                   row.status === "requested" &&
-                  isActive(row);
+                  isActive(row) &&
+                  employee !== undefined &&
+                  isActive(employee);
                 const recordDimmed = !isActive(row);
                 return (
                   <tr
@@ -563,7 +576,7 @@ export const EntryPanel = memo(function EntryPanel({
                           <button
                             className="btn btn-sm btn-primary"
                             type="button"
-                            disabled={busy || checkingApproveId !== null}
+                            disabled={busy}
                             onClick={(e) => {
                               rememberPress(e, row.id, index);
                               void approveWithCheck(row, name);
@@ -574,7 +587,7 @@ export const EntryPanel = memo(function EntryPanel({
                               : "Approve"}
                             <span className="visually-hidden">
                               {" "}
-                              time off for {name}
+                              time off for {about}
                             </span>
                           </button>
                           <button
@@ -589,7 +602,7 @@ export const EntryPanel = memo(function EntryPanel({
                             Deny
                             <span className="visually-hidden">
                               {" "}
-                              time off for {name}
+                              time off for {about}
                             </span>
                           </button>
                         </>
@@ -604,18 +617,21 @@ export const EntryPanel = memo(function EntryPanel({
                         {row.archived_at ? "View" : "Edit"}
                         <span className="visually-hidden">
                           {" "}
-                          {label} entry for {name},{" "}
-                          {rangeText(row.start_date, row.end_date)}
+                          {label} entry for {about}
                         </span>
                       </button>
                       {!row.archived_at && (
                         <button
-                          className="btn btn-sm btn-quiet"
+                          className="btn btn-sm btn-danger"
                           type="button"
                           disabled={busy}
                           onClick={() => setConfirmation(row)}
                         >
                           Archive
+                          <span className="visually-hidden">
+                            {" "}
+                            {label} entry for {about}
+                          </span>
                         </button>
                       )}
                     </td>
@@ -630,7 +646,11 @@ export const EntryPanel = memo(function EntryPanel({
       <EntryEditor editor={editor} employees={employees} />
       {approveWarning && (
         <Confirmation
-          title={`Approve time off with ${plural(approveWarning.shifts.length, "scheduled shift")}?`}
+          title={
+            approveWarning.shifts.length
+              ? `Approve time off with ${plural(approveWarning.shifts.length, "scheduled shift")}?`
+              : "Approve overlapping time off?"
+          }
           confirmLabel="Approve anyway"
           busyLabel="Approving…"
           busy={busy}
@@ -642,23 +662,37 @@ export const EntryPanel = memo(function EntryPanel({
           onCancel={() => setApproveWarning(null)}
         >
           <p>
-            <strong>{approveWarning.employeeName}</strong> is currently
-            scheduled on{" "}
-            {plural(approveWarning.shifts.length, "overlapping shift")}:{" "}
-            {approveWarning.shifts
-              .slice(0, 4)
-              .map(
-                (s) =>
-                  `${displayFriendlyDate(s.actual_start_datetime.slice(0, 10))} (${positionLabel(s)})`,
-              )
-              .join(", ")}
-            {approveWarning.shifts.length > 4
-              ? ` and ${approveWarning.shifts.length - 4} more`
-              : ""}
-            . You will need to cover those shifts on the board.
+            <strong>{approveWarning.employeeName}</strong> requested time off
+            for {entryPeriod(approveWarning.row)}.
           </p>
+          {approveWarning.own && <p>{ownTimeOffConflict}</p>}
+          {approveWarning.shifts.length > 0 && (
+            <ShiftWarning shifts={approveWarning.shifts} />
+          )}
         </Confirmation>
       )}
     </section>
   );
 });
+
+function ShiftWarning({ shifts }: { shifts: readonly AffectedShift[] }) {
+  const groups = groupBy(
+    shifts,
+    (s) => `${displayShiftInterval(s)} (${positionWithSlot(s)})`,
+  );
+  const shown = [...groups].slice(0, 4);
+  const more =
+    shifts.length - shown.reduce((n, [, rows]) => n + rows.length, 0);
+  return (
+    <p>
+      You will need to cover {plural(shifts.length, "overlapping shift")}
+      {affectedSchedules(shifts)} on the board.{" "}
+      {shown
+        .map(([text, rows]) =>
+          rows.length > 1 ? `${text} ×${rows.length}` : text,
+        )
+        .join(", ")}
+      {more ? ` and ${more} more` : ""}.
+    </p>
+  );
+}

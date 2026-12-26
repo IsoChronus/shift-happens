@@ -48,10 +48,13 @@ export function ActiveStatusField({
 export function DisplayLabelField({
   value,
   onChange,
+  placeholder,
 }: {
   value: string | null;
   onChange: (label: string | null) => void;
+  placeholder?: string;
 }) {
+  const errorId = useId();
   const count = Array.from(value?.trim() ?? "").length;
   const tooLong = count > 120;
   useAnnouncement(
@@ -68,9 +71,12 @@ export function DisplayLabelField({
         )}
       </span>
       <input
+        autoComplete="off"
         maxLength={240}
         value={value ?? ""}
+        placeholder={placeholder}
         aria-invalid={tooLong || undefined}
+        aria-describedby={tooLong ? errorId : undefined}
         ref={(input) =>
           input?.setCustomValidity(
             tooLong ? "Use at most 120 characters for the display label." : "",
@@ -79,7 +85,7 @@ export function DisplayLabelField({
         onChange={(event) => onChange(event.target.value || null)}
       />
       {tooLong && (
-        <span className="field-error">
+        <span id={errorId} className="field-error">
           Use at most 120 characters for the display label.
         </span>
       )}
@@ -87,27 +93,31 @@ export function DisplayLabelField({
   );
 }
 
-/** A fieldset legend or an enclosing label supplies the visible title. */
+/** A fieldset legend or an enclosing label supplies the visible title unless
+ * `label` is passed explicitly. */
 export function NotesInput({
   value,
   onChange,
   disabled,
   rows = 3,
-  label = "Notes",
+  label,
 }: {
   value: string | null;
   onChange: (text: string) => void;
   disabled?: boolean;
   rows?: number;
-  label?: string;
+  label?: string | undefined;
 }) {
+  const errorId = useId();
   const error = notesError(value);
+  const count = Array.from(value?.trim() ?? "").length;
   useAnnouncement(error);
   return (
     <>
       <textarea
         aria-label={label}
         aria-invalid={error ? true : undefined}
+        aria-describedby={error ? errorId : undefined}
         rows={rows}
         maxLength={8000}
         ref={(input) => input?.setCustomValidity(error)}
@@ -115,7 +125,16 @@ export function NotesInput({
         disabled={disabled}
         onChange={(event) => onChange(event.target.value)}
       />
-      {error && <span className="field-error">{error}</span>}
+      {count >= 3500 && (
+        <span className={error ? "field-count is-error" : "field-count"}>
+          {count}/4,000
+        </span>
+      )}
+      {error && (
+        <span id={errorId} className="field-error">
+          {error}
+        </span>
+      )}
     </>
   );
 }
@@ -158,12 +177,16 @@ export function StatusAndNotesFields({
 const QUICK_TIMES = ["0700", "1500", "1900", "2300"] as const;
 
 export function TimeInput({
+  label,
   value,
   start,
   describedBy,
   showPresets = false,
   onChange,
 }: {
+  /** When supplied, renders an explicit `<label htmlFor>` so quick-preset
+   * buttons sit outside the `<label>` element in valid HTML. */
+  label?: string | undefined;
   value: string | null;
   /** End times may roll into tomorrow but may not equal the start. */
   start?: string | null;
@@ -174,6 +197,8 @@ export function TimeInput({
    * is 0900 already, but may become 0930. */
   onChange: (time: string | null, whole: boolean) => void;
 }) {
+  const inputId = useId();
+  const errorId = useId();
   const [raw, setRaw] = useState(value ?? "");
   const [prevValue, setPrevValue] = useState(value);
   const [touched, setTouched] = useState(false);
@@ -197,53 +222,86 @@ export function TimeInput({
     : invalidText
       ? "Enter a 24h time like 0700, 1930, or 7:30p."
       : "";
-  useAnnouncement(touched ? error : "");
+  // Show `sameAsStart` immediately even if the user edited Start after End.
+  const showError = Boolean(error && (touched || sameAsStart));
+  useAnnouncement(showError ? error : "");
+
+  const described =
+    [describedBy, showError ? errorId : undefined].filter(Boolean).join(" ") ||
+    undefined;
+
+  const input = (
+    <input
+      id={label ? inputId : undefined}
+      type="text"
+      inputMode="text"
+      autoComplete="off"
+      spellCheck={false}
+      required
+      placeholder="HHMM (e.g. 0700)"
+      className="time-input-field"
+      aria-describedby={described}
+      aria-invalid={showError ? true : undefined}
+      value={raw}
+      ref={(el) => el?.setCustomValidity(error)}
+      onChange={(event) => {
+        const next = event.target.value;
+        setRaw(next);
+        onChange(parseFlexibleTime(next), !/^\s*\d{1,3}\s*$/.test(next));
+      }}
+      onBlur={() => {
+        setTouched(true);
+        // Forms store unparsed text as null or "", so it stays with its
+        // error. A caller that kept its time instead gets that time back.
+        setRaw(parsed || value || raw);
+      }}
+    />
+  );
+
+  const presets = showPresets && (
+    <span className="time-presets" role="group" aria-label="Quick times">
+      {QUICK_TIMES.map((preset) => (
+        <button
+          key={preset}
+          type="button"
+          aria-pressed={parsed === preset}
+          className={
+            parsed === preset ? "time-preset is-active" : "time-preset"
+          }
+          onClick={() => {
+            setRaw(preset);
+            setTouched(true);
+            onChange(preset, true);
+          }}
+        >
+          {preset}
+        </button>
+      ))}
+    </span>
+  );
+
+  const errorNode = showError && (
+    <span id={errorId} className="field-error">
+      {error}
+    </span>
+  );
+
+  if (label) {
+    return (
+      <div className="field-group time-input-wrap">
+        <label htmlFor={inputId}>{label}</label>
+        {input}
+        {presets}
+        {errorNode}
+      </div>
+    );
+  }
 
   return (
     <span className="time-input-wrap">
-      <input
-        type="text"
-        inputMode="numeric"
-        required
-        placeholder="HHMM (e.g. 0700)"
-        className="time-input-field"
-        aria-describedby={describedBy}
-        aria-invalid={touched && error ? true : undefined}
-        value={raw}
-        ref={(input) => input?.setCustomValidity(error)}
-        onChange={(event) => {
-          const next = event.target.value;
-          setRaw(next);
-          onChange(parseFlexibleTime(next), !/^\s*\d{1,3}\s*$/.test(next));
-        }}
-        onBlur={() => {
-          setTouched(true);
-          // Forms store unparsed text as null or "", so it stays with its
-          // error. A caller that kept its time instead gets that time back.
-          setRaw(parsed || value || raw);
-        }}
-      />
-      {showPresets && (
-        <span className="time-presets">
-          {QUICK_TIMES.map((preset) => (
-            <button
-              key={preset}
-              type="button"
-              className={
-                parsed === preset ? "time-preset is-active" : "time-preset"
-              }
-              onClick={() => {
-                setRaw(preset);
-                setTouched(true);
-                onChange(preset, true);
-              }}
-            >
-              {preset}
-            </button>
-          ))}
-        </span>
-      )}
-      {touched && error && <span className="field-error">{error}</span>}
+      {input}
+      {presets}
+      {errorNode}
     </span>
   );
 }

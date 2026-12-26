@@ -1,16 +1,20 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { withAnswers } from "../availability/timeOffBars";
 import {
-  useCallback,
-  useEffect,
-  useEffectEvent,
-  useRef,
-  useState,
-} from "react";
-import { lastTouchedDate } from "../availability/intervalPreview";
-import { onAppEvent } from "../lib/appEvents";
+  approvedWindows,
+  requestBounds,
+} from "../availability/intervalPreview";
+import { useRecordChanges } from "../hooks/useOtherScreenChanges";
 import type { AttentionSummary } from "../lib/attentionSignals";
-import { listPto, type PtoData, type PtoEntry } from "../lib/availabilityPto";
-import { desktopInvoke, readCommandResult } from "../lib/ipc";
-import type { AffectedShift } from "./requestText";
+import {
+  affectedShifts,
+  listPto,
+  type AffectedShift,
+  type PtoEntry,
+} from "../lib/availabilityPto";
+import { readCommandResult } from "../lib/ipc";
+import { changesOnlyAvailability } from "../lib/operations";
+import { coworkersSentence } from "./requestText";
 import type { RequestRow } from "./useRequestDecisions";
 
 /** Each waiting request needs its own check, so only the first ones get one. */
@@ -27,173 +31,213 @@ const requestKey = (entry: PtoEntry) =>
     entry.end_time,
   ].join("|");
 
-export async function affectedShifts(entry: PtoEntry) {
-  const request: PtoData = {
-    employee_id: entry.employee_id,
-    start_date: entry.start_date,
-    end_date: entry.end_date,
-    is_full_day: entry.is_full_day,
-    start_time: entry.start_time,
-    end_time: entry.end_time,
-    status: "requested",
-    notes: null,
-    active_status: entry.active_status,
-  };
-  const review = await desktopInvoke<{ shifts: readonly AffectedShift[] }>(
-    "get_pto_impact",
-    // Leaves out the replacement analysis, which this page doesn't show.
-    { request, editedId: entry.id, countOnly: true },
-  );
-  return readCommandResult(review).shifts;
-}
-
 export interface RequestCheck {
   /** Null when the read failed. */
   readonly shifts: readonly AffectedShift[] | null;
-  /** Approved time off around the listed requests, or null when it failed. */
+  /** The Inbox shares this summary between the list and the decision pane. */
+  readonly coworkers: string | null;
+}
+
+export function needsInboxCheck(check: RequestCheck | "skipped" | undefined) {
+  return (
+    check === "skipped" || check?.shifts === null || check?.coworkers === null
+  );
+}
+
+interface CheckRead {
+  readonly shifts: RequestCheck["shifts"];
   readonly approved: readonly PtoEntry[] | null;
 }
 
-/** For each request in `rows` that waits or was approved here, the shifts it
- * falls on and the time off already approved around it. */
+async function approvedDuring(entries: readonly PtoEntry[]) {
+  return listPto(
+    {
+      omit_notes: true,
+      employee_id: null,
+      filter: "active",
+      ...requestBounds(entries, false),
+    },
+    "approved",
+  )
+    .then(readCommandResult)
+    .catch(() => null);
+}
+
+type ShiftReads = Map<string, Promise<RequestCheck["shifts"]>>;
+
+function shiftsFor(entry: PtoEntry, reads: ShiftReads) {
+  const key = requestKey(entry);
+  const known = reads.get(key);
+  if (known) return known;
+  const read = affectedShifts(entry).catch(() => {
+    reads.delete(key);
+    return null;
+  });
+  reads.set(key, read);
+  return read;
+}
+
+/** Time off already loads surrounding entries. Only the Inbox needs a
+ * separate read for approved leave. Own decisions are merged below. */
 export function useRequestChecks(
-  summary: AttentionSummary,
   rows: readonly RequestRow[],
+  inbox?: AttentionSummary,
+  paused = false,
 ) {
-  const [checks, setChecks] = useState<ReadonlyMap<string, RequestCheck>>(
+  const hasInbox = Boolean(inbox);
+  // A null result queues an explicit check, including beyond CHECK_LIMIT.
+  const [checks, setChecks] = useState<ReadonlyMap<string, CheckRead | null>>(
     new Map(),
   );
-  // A decision on one request leaves the others' shifts unchanged.
-  const shiftReads = useRef(
-    new Map<string, Promise<readonly AffectedShift[] | null>>(),
-  );
+  const shiftReads = useRef<ShiftReads>(new Map());
+  const recheck = useCallback(() => {
+    // Invalidate both completed results and any requests still in flight.
+    shiftReads.current = new Map();
+    setChecks(new Map());
+  }, []);
 
-  // A change that began before this page opened can still move shifts.
-  useEffect(
-    () =>
-      onAppEvent("operation", ({ command, changesRecords, status }) => {
-        if (
-          changesRecords &&
-          status === "success" &&
-          command !== "update_pto_entry"
-        )
-          shiftReads.current.clear();
-      }),
-    [],
-  );
+  // A calendar move can only save after finding no shifts at the destination.
+  // Reuse that check unless a refresh intervened or the saved window differs.
+  function beginMoveCheck(destination: PtoEntry) {
+    const reads = shiftReads.current;
+    const key = requestKey(destination);
+    return (saved: PtoEntry) => {
+      if (hasInbox || reads !== shiftReads.current || requestKey(saved) !== key)
+        return;
+      const shifts: readonly AffectedShift[] = [];
+      reads.set(key, Promise.resolve(shifts));
+      setChecks((current) =>
+        new Map(current).set(key, { shifts, approved: null }),
+      );
+    };
+  }
 
-  /** Approved past the limit, or before the check was done. They have left the
-   * summary, but their shifts still have to be moved. */
-  const approvedUnchecked = useEffectEvent(() =>
-    rows.flatMap(({ entry, status }) =>
-      status === "approved" && !checks.get(requestKey(entry))?.shifts
-        ? [entry]
-        : [],
-    ),
-  );
+  useRecordChanges((command, fromElsewhere) => {
+    // This screen already has its own PTO decisions. A change that
+    // started elsewhere can also change the approved coworkers.
+    if (command === "update_roster_publication") return;
+    // Time off refreshes the surrounding entries itself. Neither a local
+    // availability edit nor a PTO decision changes the assigned shifts.
+    if (
+      !fromElsewhere &&
+      (command === "update_pto_entry" ||
+        (!hasInbox && changesOnlyAvailability(command)))
+    )
+      return;
+    recheck();
+  });
 
-  // Depend on the whole summary: after a failed read it can hold the same
-  // requests as before, and they still need checking again.
-  useEffect(() => {
-    const waiting = summary.pendingPto.map(({ entry }) => entry);
-    const approvedHere = approvedUnchecked();
-    const entries = [...waiting, ...approvedHere];
-    if (!entries.length) return;
-    let canceled = false;
-
-    function shiftsFor(entry: PtoEntry) {
-      const reads = shiftReads.current;
+  const { unread, skipped, failures } = useMemo(() => {
+    const unread: PtoEntry[] = [];
+    const skipped = new Set<string>();
+    const failures: string[] = [];
+    let waiting = 0;
+    for (const { entry, status } of rows) {
+      if (status === "denied") continue;
       const key = requestKey(entry);
-      const known = reads.get(key);
-      if (known) return known;
-      const read = affectedShifts(entry).catch(() => {
-        // The next refresh tries again.
-        reads.delete(key);
-        return null;
-      });
-      reads.set(key, read);
-      return read;
+      const check = checks.get(key);
+      // A request approved past the limit still needs its shifts moved.
+      // Explicit checks (`check === null`) and completed checks stay unskipped on both surfaces.
+      if (
+        status === "requested" &&
+        ++waiting > CHECK_LIMIT &&
+        check === undefined
+      ) {
+        skipped.add(entry.id);
+        continue;
+      }
+      if (!check) unread.push(entry);
+      else if (!check.shifts || (hasInbox && !check.approved))
+        failures.push(key);
     }
+    return { unread, skipped, failures };
+  }, [rows, hasInbox, checks]);
 
+  useEffect(() => {
+    if (paused || !unread.length) return;
+    let canceled = false;
+    const reads = shiftReads.current;
     async function load() {
-      const last = entries.map(lastTouchedDate);
-      const checked = [...waiting.slice(0, CHECK_LIMIT), ...approvedHere];
       const [approved, shifts] = await Promise.all([
-        listPto(
-          {
-            omit_notes: true,
-            employee_id: null,
-            filter: "active",
-            start_date: entries.reduce(
-              (first, { start_date }) =>
-                start_date < first ? start_date : first,
-              entries[0]!.start_date,
-            ),
-            end_date: last.reduce((a, b) => (a > b ? a : b)),
-          },
-          "approved",
-        )
-          .then(readCommandResult)
-          .catch(() => null),
-        Promise.all(checked.map(shiftsFor)),
+        hasInbox ? approvedDuring(unread) : null,
+        Promise.all(unread.map((entry) => shiftsFor(entry, reads))),
       ]);
-      if (canceled) return;
-      // A request decided here leaves the summary but stays on the page, so
-      // what is known about it stays too.
+      if (canceled || reads !== shiftReads.current) return;
       setChecks((current) => {
         const next = new Map(current);
-        checked.forEach((entry, i) =>
+        unread.forEach((entry, i) =>
           next.set(requestKey(entry), { shifts: shifts[i]!, approved }),
         );
         return next;
       });
     }
-
     void load();
     return () => {
       canceled = true;
     };
-  }, [summary]);
+  }, [unread, hasInbox, paused]);
 
-  /** Undefined while the check runs. */
+  // The card and decision preview must see the same approvals, even
+  // before a refresh finishes. Merge each shared read only once.
+  const current = useMemo(() => {
+    // The pending list can be much longer than any one approval read.
+    // Keep an Undo or denial newer than the read from counting as leave.
+    const overrides = new Map<string, number>();
+    const approvals: PtoEntry[] = [];
+    if (inbox) {
+      for (const { entry } of rows) {
+        if (entry.status === "approved") approvals.push(entry);
+        else overrides.set(entry.id, entry.revision);
+      }
+    }
+    const merged = new Map<
+      readonly PtoEntry[],
+      ReturnType<typeof approvedWindows<PtoEntry>>
+    >();
+    const result = new Map<string, RequestCheck>();
+    for (const { entry, status } of rows) {
+      const key = requestKey(entry);
+      const check = checks.get(key);
+      if (!check) continue;
+      const { shifts, approved } = check;
+      let coworkers = null;
+      if (inbox && approved && status !== "denied") {
+        let windows = merged.get(approved);
+        if (!windows) {
+          windows = approvedWindows(
+            withAnswers(
+              approved.filter((p) => (overrides.get(p.id) ?? 0) < p.revision),
+              approvals,
+            ),
+            (id) => inbox.staff.has(id),
+          );
+          merged.set(approved, windows);
+        }
+        coworkers = coworkersSentence(entry, windows, inbox.staff);
+      }
+      result.set(key, { shifts, coworkers });
+    }
+    return result;
+  }, [checks, rows, inbox]);
+
   const checkFor = useCallback(
     (entry: PtoEntry): RequestCheck | "skipped" | undefined =>
-      checks.get(requestKey(entry)) ??
-      (summary.pendingPto.findIndex((item) => item.entry.id === entry.id) >=
-      CHECK_LIMIT
-        ? "skipped"
-        : undefined),
-    [checks, summary],
+      skipped.has(entry.id) ? "skipped" : current.get(requestKey(entry)),
+    [current, skipped],
   );
-  /** Check a single request past CHECK_LIMIT on demand. */
-  const checkNow = useCallback((entry: PtoEntry) => {
-    const key = requestKey(entry);
-    const pending = affectedShifts(entry).catch(() => null);
-    shiftReads.current.set(key, pending);
-    void Promise.all([
-      pending,
-      listPto(
-        {
-          omit_notes: true,
-          employee_id: null,
-          filter: "active",
-          start_date: entry.start_date,
-          end_date: lastTouchedDate(entry),
-        },
-        "approved",
-      )
-        .then(readCommandResult)
-        .catch(() => null),
-    ]).then(([shifts, approved]) => {
-      setChecks((current) => {
-        const next = new Map(current);
-        next.set(key, { shifts, approved });
-        return next;
-      });
+  function queue(keys: readonly string[]) {
+    setChecks((current) => {
+      const next = new Map(current);
+      for (const key of keys) next.set(key, null);
+      return next;
     });
-  }, []);
-
-  /** Reads the affected shifts again on the next refresh. */
-  const recheck = useCallback(() => shiftReads.current.clear(), []);
-  return { checkFor, checkNow, recheck };
+  }
+  return {
+    checkFor,
+    beginMoveCheck,
+    checkNow: (entry: PtoEntry) => queue([requestKey(entry)]),
+    recheck,
+    failed: failures.length > 0,
+    retryFailed: () => queue(failures),
+  };
 }

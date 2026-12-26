@@ -1,11 +1,32 @@
-import { type RecordMetadata } from "./records";
+import { groupBy } from "./grouping";
+import { compareMetadataInstants, type RecordMetadata } from "./records";
+import { daysBetween, moveDate, windowDate } from "./localDate";
 import { formatLocalTimestamp } from "./fileDetails";
-import { desktopInvoke } from "./ipc";
+import {
+  desktopInvoke,
+  type AppError,
+  type ErrorCode,
+  type SettingView,
+} from "./ipc";
+import { ownName, planLabel } from "../year/yearPlan";
 import type { DayType } from "./positionsCoverage";
 import type { TimeOfDay } from "./employees";
 import type { CoverageBehavior, HolidaySet } from "./holidays";
+import { forgetScheduleChanges } from "./recentChanges";
 
 type ScheduleStatus = "draft" | "final";
+
+/** Retrying with the same schedule revision or shift cannot recover these. */
+export function needsScheduleReload(code: ErrorCode | undefined) {
+  return (
+    code === "stale_revision" ||
+    code === "history_stale" ||
+    code === "schedule_read_only" ||
+    code === "record_archived" ||
+    code === "not_found"
+  );
+}
+
 export type ScheduleFilter =
   | "non_archived"
   | "draft"
@@ -23,6 +44,34 @@ export interface Schedule extends RecordMetadata {
   /** Set by finalization and kept after reopening. */
   readonly finalized_once: boolean;
   readonly published_on: string | null;
+  readonly has_published_roster: boolean;
+}
+
+export function canCopyWeek(schedule: Schedule) {
+  return moveDate(schedule.end_date, -6) >= schedule.start_date;
+}
+
+/** Null turns reminders off. A lead of zero means the start date itself. */
+export function publicationLead(settings: readonly SettingView[]) {
+  const lead = settings.find((s) => s.key === "publication_lead_days")?.value;
+  return lead?.kind === "integer" ? lead.value : null;
+}
+
+/** Both the Inbox and Due soon include late drafts until their last day. */
+export function draftDeadlines(
+  schedules: readonly Schedule[],
+  lead: number,
+  today: string,
+) {
+  const through = windowDate(today, 7);
+  const deadlines = new Map<string, string>();
+  for (const plan of schedules) {
+    if (plan.archived_at || plan.status !== "draft" || plan.end_date < today)
+      continue;
+    const deadline = moveDate(plan.start_date, -lead);
+    if (deadline && deadline <= through) deadlines.set(plan.id, deadline);
+  }
+  return deadlines;
 }
 
 /** Opens one schedule in the Schedule workspace. */
@@ -42,25 +91,27 @@ export type PlanChoice = Pick<
 /** Same-name drafts and finals may cover identical dates. Keep ordinary
  * choices short, and distinguish copies even if created in the same second. */
 export function planChoiceDetails(plans: readonly PlanChoice[]) {
-  const groups = new Map<string, PlanChoice[]>();
-  for (const plan of plans) {
-    const key = JSON.stringify([
-      plan.name.normalize("NFC").replace(/\s+/gu, " "),
-      plan.status,
-      plan.start_date,
-      plan.end_date,
-      Boolean(plan.archived_at),
-    ]);
-    const group = groups.get(key);
-    if (group) group.push(plan);
-    else groups.set(key, [plan]);
-  }
+  const groups = groupBy(
+    plans,
+    ({ name, status, start_date, end_date, archived_at }) =>
+      JSON.stringify([
+        ownName({
+          name: name.normalize("NFC").replace(/\s+/gu, " "),
+          start_date,
+          end_date,
+        }),
+        status,
+        start_date,
+        end_date,
+        Boolean(archived_at),
+      ]),
+  );
   const details = new Map<string, string>();
   for (const group of groups.values()) {
     if (group.length < 2) continue;
     group.sort(
       (a, b) =>
-        Date.parse(a.created_at) - Date.parse(b.created_at) ||
+        compareMetadataInstants(a.created_at, b.created_at) ||
         a.id.localeCompare(b.id),
     );
     group.forEach((plan, i) => {
@@ -71,6 +122,13 @@ export function planChoiceDetails(plans: readonly PlanChoice[]) {
     });
   }
   return details;
+}
+
+/** A destination in a list that can contain both drafts and finals. */
+export function planChoiceLabel(plan: Schedule, detail: string | undefined) {
+  return [planLabel(plan), plan.status === "draft" ? "Draft" : "Final", detail]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 export type CurrentSchedule =
@@ -133,6 +191,8 @@ export interface Assignment {
   /** Manager-facing disambiguation only. Never saved as a snapshot. */
   readonly roster_label?: string;
   readonly staff_copy_label?: string;
+  /** Only present when another position shares the same short code. */
+  readonly roster_position_label?: string;
   readonly locked: boolean;
   readonly open_shift: boolean;
   readonly manually_edited: boolean;
@@ -154,6 +214,34 @@ export const listAssignments = (
   desktopInvoke<readonly Assignment[]>("list_schedule_assignments", {
     request: { id, carry_in_date, expected_revision },
   });
+/** Only the operational dates needed by a partial view, at the listed revision. */
+export const listAssignmentsBetween = (
+  plan: Schedule,
+  first: string,
+  last: string,
+) =>
+  desktopInvoke<readonly Assignment[]>("list_schedule_assignments", {
+    request: {
+      id: plan.id,
+      date_range: [first, last],
+      expected_revision: plan.revision,
+    },
+  });
+/** Read a schedule's distinct operational dates in one request, in board order. */
+export function listAssignmentsOn(plan: Schedule, dates: readonly string[]) {
+  const first = dates[0];
+  const last = dates.at(-1);
+  if (
+    first &&
+    last &&
+    daysBetween(first, last) + 1 === dates.length &&
+    dates.every((date, i) => !i || dates[i - 1]! < date)
+  )
+    return listAssignmentsBetween(plan, first, last);
+  return desktopInvoke<readonly Assignment[]>("list_schedule_assignments", {
+    request: { id: plan.id, dates, expected_revision: plan.revision },
+  });
+}
 export const listEmployeeAssignments = (plan: Schedule, employeeId: string) =>
   desktopInvoke<readonly Assignment[]>("list_schedule_assignments", {
     request: {
@@ -188,14 +276,37 @@ export const clearCurrentSchedule = (expectedSettingRevision: number) =>
   desktopInvoke<CurrentSchedule>("clear_current_schedule", {
     request: { expected_setting_revision: expectedSettingRevision },
   });
+export function historyUnavailable(warnings?: readonly AppError[]) {
+  return (
+    warnings?.some((warning) => warning.code === "history_unavailable") ?? false
+  );
+}
+
 export const updateSchedule = (
   id: string,
   expectedRevision: number,
   name: string,
   notes: string | null,
 ) =>
-  desktopInvoke<Schedule>("update_schedule", {
-    request: { id, expected_revision: expectedRevision, name, notes },
+  desktopInvoke<Schedule>(
+    "update_schedule",
+    { request: { id, expected_revision: expectedRevision, name, notes } },
+    // Only the name and notes can change. Neither is a validation input.
+    () => ({ findings: true }),
+  );
+/** Publication dates can change without a new schedule revision. Check both. */
+export const updateRosterPublication = (
+  schedule: Schedule,
+  expectedDate: string | null,
+  publishedOn: string | null,
+) =>
+  desktopInvoke<string | null>("update_roster_publication", {
+    request: {
+      schedule_id: schedule.id,
+      expected_revision: schedule.revision,
+      expected_date: expectedDate,
+      published_on: publishedOn,
+    },
   });
 export const reopenSchedule = (id: string, expectedRevision: number) =>
   desktopInvoke<Schedule>("reopen_schedule", {
@@ -220,35 +331,51 @@ export interface ScheduleDeletion {
   /** True only after a committed deletion that cleared the current selection. */
   readonly cleared_current: boolean;
 }
+// Back and Forward can revisit a draft from before it was discarded or
+// replaced. Remember only successful deletions in this window's lifetime.
+const deletedSchedules = new Set<string>();
+export const wasScheduleDeleted = (id: string) => deletedSchedules.has(id);
+
 /** Call with `confirmed: false` first for the preview, then `true` to delete.
  * A blocked result carries "Schedules that were finalized are kept as records.
  * Archive it instead." */
-export const deleteSchedule = (
+export const deleteSchedule = async (
   id: string,
   expectedRevision: number,
   confirmed: boolean,
-) =>
-  desktopInvoke<ScheduleDeletion>("delete_schedule", {
+) => {
+  const result = await desktopInvoke<ScheduleDeletion>("delete_schedule", {
     request: { id, expected_revision: expectedRevision, confirmed },
   });
+  if (confirmed && result.status === "success") {
+    deletedSchedules.add(id);
+    forgetScheduleChanges(id);
+  }
+  return result;
+};
 
 interface ScheduleSummary {
   readonly schedule: Schedule;
-  readonly open_shift_count: number;
+  readonly open_shift_count: number | null;
 }
 export interface DashboardData {
   readonly archived_count: number | null;
   readonly employee_minutes: Readonly<Record<string, number>> | null;
+  /** Occupied operational dates, with time shared between shifts paid once. */
+  readonly employee_days?: Readonly<
+    Record<
+      string,
+      Readonly<Record<string, readonly [minutes: number, shifts: number]>>
+    >
+  >;
   readonly current: CurrentSchedule;
   readonly shown: ScheduleSummary | null;
   readonly recent: readonly ScheduleSummary[];
   readonly older: readonly Schedule[];
 }
-export const getScheduleDashboard = (
-  includeOlder = false,
-  includeEmployeeMinutes = false,
-) =>
+export const getScheduleDashboard = (view: "workspace" | "staff") =>
   desktopInvoke<DashboardData>("get_schedule_dashboard", {
-    includeOlder,
-    includeEmployeeMinutes,
+    includeOlder: view === "workspace",
+    includeEmployeeMinutes: view === "staff",
+    includeOpenCounts: view === "workspace",
   });

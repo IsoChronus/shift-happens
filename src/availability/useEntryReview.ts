@@ -3,12 +3,13 @@ import { useMemo, useState } from "react";
 import { useCommandQuery } from "../hooks/useCommandQuery";
 import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
 import { desktopInvoke } from "../lib/ipc";
-import { listPto, type EntryDraft, type PtoData } from "../lib/availabilityPto";
 import {
-  planChoiceDetails,
-  type Assignment,
-  type PlanChoice,
-} from "../lib/schedules";
+  listPto,
+  type AffectedShift,
+  type EntryDraft,
+  type PtoData,
+} from "../lib/availabilityPto";
+import { planChoiceDetails, type PlanChoice } from "../lib/schedules";
 import {
   addLocalDays,
   formatLocalDate,
@@ -18,21 +19,9 @@ import {
 } from "../lib/localDate";
 
 import { ownName, periodLabelWithYear, periodOf } from "../year/yearPlan";
-import { lastTouchedDate } from "./intervalPreview";
+import { lastTouchedDate, type ApprovalOverlap } from "./intervalPreview";
 
-interface Impact extends Pick<
-  Assignment,
-  | "position_seed_key_snapshot"
-  | "position_name_snapshot"
-  | "position_display_snapshot"
-  | "coverage_required_count_snapshot"
-  | "coverage_slot_index_snapshot"
-> {
-  schedule_id: string;
-  id: string;
-  actual_start_datetime: string;
-  actual_end_datetime: string;
-  locked: boolean;
+interface Impact extends AffectedShift {
   replacements: {
     count: number;
     shared: number;
@@ -48,7 +37,7 @@ interface ImpactReview {
 export function useImpact(
   data: EntryDraft,
   canReview: boolean,
-  coworkerCount: number | undefined,
+  overlap: ApprovalOverlap | undefined,
   editedId: string | null,
 ) {
   const pto =
@@ -104,14 +93,12 @@ export function useImpact(
     }
     return labels;
   }, [plans]);
-  // Reuse the timeline count when possible. Otherwise load just the
+  // Reuse the timeline overlap when possible. Otherwise load just the
   // dates touched by the draft, including the last overnight spill.
   const start = request?.start_date ?? null;
   const end = request ? lastTouchedDate(request) : null;
   const approved = useCommandQuery(
-    request && coworkerCount === undefined
-      ? JSON.stringify([start, end])
-      : null,
+    request && !overlap ? JSON.stringify([start, end]) : null,
     () =>
       listPto(
         {
@@ -132,13 +119,12 @@ export function useImpact(
   // An unfinished form has nothing to check. Its required fields hold the save.
   const waiting =
     request?.status === "approved" &&
-    (query.currentData === null ||
-      (coworkerCount === undefined && approved.currentData === null));
+    (query.currentData === null || (!overlap && approved.currentData === null));
   return {
     query,
     labels,
     approved,
-    coworkerCount,
+    overlap,
     visible: !!request,
     /** An approval can't be saved until its impact is known. */
     waiting,

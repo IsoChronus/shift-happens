@@ -1,10 +1,15 @@
-import { employeeLabel, isOpen, type AssignmentIndex } from "../lib/board";
+import {
+  assignmentsInRange,
+  employeeLabel,
+  isOpen,
+  type AssignmentIndex,
+} from "../lib/board";
 import { localToday, moveDate } from "../lib/localDate";
 import {
   formatLocalDateTime,
   fromNativeDateTimeInput,
 } from "../lib/localDateTime";
-import { minutesClock } from "../lib/localTime";
+import { localMinutes, minutesClock } from "../lib/localTime";
 import type { Assignment } from "../lib/schedules";
 
 export type AbsencePreset = "shift" | "day" | "three_days" | "custom";
@@ -25,7 +30,7 @@ export interface Absence {
 
 /** Now as the database writes civil times. */
 export function localNow(clock = new Date()): string {
-  return `${localToday(clock)}T${minutesClock(clock.getHours() * 60 + clock.getMinutes())}:00`;
+  return `${localToday(clock)}T${minutesClock(localMinutes(clock))}:00`;
 }
 
 const byStart = (a: Assignment, b: Assignment) =>
@@ -39,6 +44,9 @@ export function personName(
   const [shift] = byPerson.get(id) ?? [];
   const onShifts = shift && employeeLabel(shift);
   const name = employeeNames.get(id) ?? onShifts ?? "This employee";
+  // The board already adds the full name to a shared display name.
+  const captured = shift?.employee_display_name_snapshot;
+  if (captured && onShifts === `${captured} · ${name}`) return onShifts;
   return onShifts && onShifts !== name ? `${name} · ${onShifts}` : name;
 }
 
@@ -63,13 +71,21 @@ export function absenceWindow({
  * hours, so a shift that starts after midnight counts on that day. Whole days
  * take the shifts that start in them, not the end of the night before.
  */
+export function duringAbsence(absence: Absence) {
+  const window = absenceWindow(absence);
+  const wholeDays = absence.preset === "day" || absence.preset === "three_days";
+  return (shift: Assignment) =>
+    !!window &&
+    shift.actual_start_datetime < window.end &&
+    (wholeDays
+      ? shift.actual_start_datetime >= window.start
+      : shift.actual_end_datetime > window.start);
+}
+
 export function affectedShifts(
   absence: Absence,
   { byPerson, get }: Pick<AssignmentIndex, "byPerson" | "get">,
 ): readonly Assignment[] {
-  const window = absenceWindow(absence);
-  if (!window) return [];
-  const wholeDays = absence.preset === "day" || absence.preset === "three_days";
   const shifts = new Map<string, Assignment>();
   for (const shift of byPerson.get(absence.person) ?? [])
     shifts.set(shift.id, shift);
@@ -77,15 +93,7 @@ export function affectedShifts(
     const shift = get(id);
     if (shift) shifts.set(id, shift);
   }
-  return [...shifts.values()]
-    .filter(
-      (a) =>
-        a.actual_start_datetime < window.end &&
-        (wholeDays
-          ? a.actual_start_datetime >= window.start
-          : a.actual_end_datetime > window.start),
-    )
-    .sort(byStart);
+  return [...shifts.values()].filter(duringAbsence(absence)).sort(byStart);
 }
 
 function presetTimes(preset: AbsencePreset, shift: Assignment) {
@@ -259,8 +267,8 @@ export function nextWorkingDays(
     groups.push({
       date: last,
       running: false,
-      shifts: rows
-        .filter((row) => row.schedule_date === last && !isOpen(row))
+      shifts: assignmentsInRange(rows, last, last)
+        .filter((row) => !isOpen(row))
         .sort(byStart),
     });
   return groups;

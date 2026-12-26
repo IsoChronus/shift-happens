@@ -3,9 +3,15 @@ import {
   useEffect,
   useEffectEvent,
   useMemo,
+  useRef,
   useState,
 } from "react";
-import { readCommandResult, type CommandResult } from "../lib/ipc";
+import {
+  CommandError,
+  readCommandResult,
+  type CommandResult,
+  type ErrorCode,
+} from "../lib/ipc";
 import { errorText } from "../lib/recordFeedback";
 
 /** Decode a single desktop result before exposing it to a screen. */
@@ -36,6 +42,7 @@ export function useAsyncQuery<T>(
     dataKey: string | null;
     data: T | null;
     error: string;
+    errorCode?: ErrorCode | undefined;
   } | null>(null);
   // Re-enabling a suspended read must wait for its own response, even when
   // a previous request used the same key (for example, PTO impact review).
@@ -43,22 +50,25 @@ export function useAsyncQuery<T>(
     () => (key === null ? null : { key, version, delayMs }),
     [key, version, delayMs],
   );
+  const active = useRef<{ token: object } | null>(null);
   const read = useEffectEvent(load);
   useEffect(() => {
     if (token === null) return;
-    let canceled = false;
+    const request = { token };
+    active.current = request;
     const start = async () => {
       try {
         const data = await read();
-        if (!canceled)
+        if (active.current === request)
           setResult({ token, dataKey: token.key, data, error: "" });
       } catch (error) {
-        if (!canceled)
+        if (active.current === request)
           setResult((previous) => ({
             token,
             dataKey: previous?.dataKey ?? null,
             data: previous?.data ?? null,
             error: errorText(error),
+            errorCode: error instanceof CommandError ? error.code : undefined,
           }));
       }
     };
@@ -67,20 +77,33 @@ export function useAsyncQuery<T>(
     if (timer === undefined) void start();
     return () => {
       window.clearTimeout(timer);
-      canceled = true;
+      active.current = null;
     };
   }, [token]);
   const reload = useCallback(() => setVersion((v) => v + 1), []);
   const settled = result !== null && result.token === token;
+  // A save can return the normalized record. Only replace the successful
+  // read it was based on, never a later reload or a different record.
+  const accept = useCallback(
+    (data: T) => {
+      if (!settled || result.error || active.current?.token !== token) return;
+      setResult((previous) =>
+        previous === result ? { ...result, data } : previous,
+      );
+    },
+    [result, settled, token],
+  );
   return {
     /** Last successful read, including while refreshing or after failure. */
     data: result?.data ?? null,
     /** Only the successful response for this request. Use for decisions and previews. */
     currentData: settled && !result.error ? result.data : null,
     error: settled ? result.error : "",
+    errorCode: settled ? result.errorCode : undefined,
     loading: token !== null && !settled,
     /** True while `data` belongs to an earlier key, such as another filter. */
     stale: result !== null && result.data !== null && result.dataKey !== key,
     reload,
+    accept,
   };
 }

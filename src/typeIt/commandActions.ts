@@ -9,12 +9,10 @@ export interface CommandActions {
   readonly onOpenHelp: (topic?: string) => void;
   readonly onOpenTheme: () => void;
   readonly onOpenShortcuts: () => void;
-  readonly onCycleRail: () => void;
-  readonly onToggleCircadianAuto: () => void;
-  readonly circadianAuto: boolean;
+  readonly onToggleRail: () => void;
   readonly onSelectTheme: (theme: ThemePreference) => void;
   readonly currentTheme: ThemePreference;
 }
 
-/** Lets the command bar over the schedule list the same actions as the global Spotlight bar. */
+/** Lets the command bar over the schedule list the same actions as the global Command palette. */
 export const CommandActionsContext = createContext<CommandActions | null>(null);

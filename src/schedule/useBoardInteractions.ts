@@ -11,6 +11,8 @@ import {
 } from "react";
 import type { Assignment, Schedule } from "../lib/schedules";
 import type { AssignmentIndex } from "../lib/board";
+import { announce } from "../lib/announce";
+import { firstEscape, hasPrimaryModifier } from "../lib/dialogFocus";
 import type { Candidate, Candidates } from "../lib/scheduleEditor";
 import { useAssignmentCandidates } from "./useAssignmentCandidates";
 import type { BoardView } from "./useBoardPreferences";
@@ -25,8 +27,10 @@ export function useBoardInteractions({
   candidateRefresh,
   reviewedCandidates,
   readOnly,
+  canMove = !readOnly,
   disabledRef,
   onSelect,
+  onMultiToggle,
   onQuickOpen,
   onQuickLockToggle,
   onSwapShifts,
@@ -38,9 +42,11 @@ export function useBoardInteractions({
   candidateRefresh: number | null;
   reviewedCandidates: () => Candidates | null;
   readOnly: boolean;
+  canMove?: boolean;
   /** Read when an event fires, so a save changes no card. */
   disabledRef: RefObject<boolean>;
   onSelect: ShiftAction | undefined;
+  onMultiToggle?: ((shift: Assignment, range: boolean) => void) | undefined;
   onQuickOpen: ShiftAction | undefined;
   onQuickLockToggle: ShiftAction | undefined;
   onSwapShifts: ((first: Assignment, second: Assignment) => void) | undefined;
@@ -55,52 +61,33 @@ export function useBoardInteractions({
     dragOverCell.current = cell;
     cell?.setAttribute("data-drag-over", "");
   }, []);
-  const hoverColumn = useRef<HTMLTableCellElement[]>([]);
-  function highlightColumn(cell: HTMLTableCellElement | null) {
-    if (cell?.hasAttribute("data-hover-col")) return;
-    // React rewrites class names, so a class added here could disappear.
-    for (const old of hoverColumn.current)
-      old.removeAttribute("data-hover-col");
-    hoverColumn.current = [];
-    if (!cell) return;
-    // The week bands and the coverage footer are not highlighted.
-    for (const row of cell
-      .closest("table")
-      ?.querySelectorAll<HTMLTableRowElement>(".board-day-row, tbody tr") ??
-      []) {
-      const match = row.cells[cell.cellIndex];
-      if (!match) continue;
-      match.setAttribute("data-hover-col", "");
-      hoverColumn.current.push(match);
-    }
-  }
   const [swapSelection, setKeyboardSwapSource] = useState<Assignment | null>(
     null,
   );
 
   const source =
-    swapSelection && !readOnly ? roster.get(swapSelection.id) : null;
+    swapSelection && onSwapShifts ? roster.get(swapSelection.id) : null;
   const keyboardSwapSource =
     source && !source.locked && source.revision === swapSelection?.revision
       ? source
       : null;
+  // Never restore a pending swap after returning from another tool.
+  if (swapSelection && !keyboardSwapSource) setKeyboardSwapSource(null);
 
   const cancelButton = useRef<HTMLButtonElement>(null);
   const cancelSwap = useCallback(() => {
     setKeyboardSwapSource(null);
+    announce("Swap canceled.");
     // Removing the focused banner button would strand focus on the body.
     if (
       cancelButton.current &&
       document.activeElement === cancelButton.current
     ) {
       const board = boardRef.current;
-      // Pattern has no card tab stop, so go to its selected day.
       const stop = board?.querySelector<HTMLElement>(
-        'button[data-board-key][tabindex="0"]:enabled, .mw-day-tile[aria-pressed="true"]',
+        'button[data-board-key][tabindex="0"]:enabled',
       );
-      (
-        stop ?? board?.querySelector<HTMLElement>(".board-wrap, .sb-wrap")
-      )?.focus();
+      (stop ?? board?.querySelector<HTMLElement>(".sb-wrap"))?.focus();
     }
   }, [boardRef]);
 
@@ -112,8 +99,7 @@ export function useBoardInteractions({
       // An Escape that already closed something (the card hover details, or
       // a selection) stops there; the next one cancels the swap.
       if (
-        event.key !== "Escape" ||
-        event.defaultPrevented ||
+        !firstEscape(event) ||
         document.querySelector("dialog[open], :popover-open")
       )
         return;
@@ -130,7 +116,7 @@ export function useBoardInteractions({
     schedule,
     !readOnly && view === "employees" ? draggingShift : null,
     candidateRefresh,
-    reviewedCandidates,
+    { reviewed: reviewedCandidates },
   );
   const dragCandidates = useMemo(() => {
     if (!data) return null;
@@ -144,9 +130,19 @@ export function useBoardInteractions({
     (a: Assignment) => {
       if (disabledRef.current) return;
       if (keyboardSwapSource) {
+        if (keyboardSwapSource.id === a.id) {
+          setKeyboardSwapSource(null);
+          announce("Swap canceled.");
+          return;
+        }
+        if (a.locked) {
+          announce(
+            "Cannot swap with a locked shift. Unlock it first or press Escape to cancel.",
+          );
+          return;
+        }
         setKeyboardSwapSource(null);
-        if (keyboardSwapSource.id === a.id) return;
-        if (!a.locked && onSwapShifts) {
+        if (onSwapShifts) {
           onSwapShifts(keyboardSwapSource, a);
           return;
         }
@@ -158,14 +154,32 @@ export function useBoardInteractions({
 
   const handleCardKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLButtonElement>, a: Assignment) => {
-      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.defaultPrevented || e.nativeEvent.isComposing || e.altKey) return;
+      if (
+        hasPrimaryModifier(e) &&
+        !e.shiftKey &&
+        (e.key === " " || e.code === "Space")
+      ) {
+        if (!disabledRef.current && canMove && onMultiToggle) {
+          e.preventDefault();
+          onMultiToggle(a, false);
+        }
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.shiftKey) return;
       const key = e.key.toLowerCase();
-      if (e.repeat && ["r", "l", "o", "s"].includes(key)) return;
-      if (!readOnly && !disabledRef.current) {
+      if (e.repeat && ["r", "l", "o", "s", "x"].includes(key)) return;
+      if (!disabledRef.current) {
         if (key === "r") {
           e.preventDefault();
           setKeyboardSwapSource(null);
           onSelect?.(a);
+          return;
+        }
+        if (readOnly || !canMove) return;
+        if (key === "x" && onMultiToggle) {
+          e.preventDefault();
+          onMultiToggle(a, false);
           return;
         }
         if (key === "l" && onQuickLockToggle) {
@@ -180,8 +194,14 @@ export function useBoardInteractions({
           onQuickOpen(a);
           return;
         }
-        if (key === "s" && !a.locked && onSwapShifts) {
+        if (key === "s" && onSwapShifts) {
           e.preventDefault();
+          if (a.locked) {
+            announce(
+              "Locked shifts cannot be swapped. Press L to unlock first.",
+            );
+            return;
+          }
           if (keyboardSwapSource) handleCardClick(a);
           else setKeyboardSwapSource(a);
         }
@@ -191,8 +211,10 @@ export function useBoardInteractions({
       handleCardClick,
       keyboardSwapSource,
       readOnly,
+      canMove,
       disabledRef,
       onSelect,
+      onMultiToggle,
       onQuickLockToggle,
       onQuickOpen,
       onSwapShifts,
@@ -211,7 +233,7 @@ export function useBoardInteractions({
     dragRowTop.current = null;
     if (!row?.isConnected || top === null) return;
     const moved = Math.round(row.getBoundingClientRect().top - top);
-    if (moved) row.closest(".board-wrap, .sb-wrap")?.scrollBy(0, moved);
+    if (moved) row.closest(".sb-wrap")?.scrollBy(0, moved);
   }, [draggingShift]);
   const startCardDrag = useCallback(
     (shift: Assignment) => {
@@ -262,6 +284,5 @@ export function useBoardInteractions({
     dragOverTarget,
     leaveTarget,
     dropOnCard,
-    highlightColumn,
   };
 }

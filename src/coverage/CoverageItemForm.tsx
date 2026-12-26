@@ -1,24 +1,24 @@
 import { isActive, statusSuffix, type RecordStatus } from "../lib/records";
-import { SortOrderField } from "./SortOrderField";
 import {
   StatusAndNotesFields,
   DisplayLabelField,
 } from "../components/RecordFields";
 import { useGuardedDraft, type DraftSwitch } from "../hooks/useDraftSwitch";
-import { useId, useRef } from "react";
+import { useId } from "react";
 import { RecordStatusTag } from "../components/RecordStatusTag";
-import { useRevealOnMount } from "../lib/reveal";
-import type { ShiftTemplate } from "../lib/shiftTemplates";
+import { useAnnouncement } from "../lib/announce";
+import { formatHours } from "../lib/duration";
 import {
+  actualPreview,
   dayLabels,
   isOvernightShift,
   type CoverageItem,
   type CoverageItemData,
   type CoverageTemplate,
-  type Position,
 } from "../lib/positionsCoverage";
-import { IntervalPreview } from "./IntervalPreview";
+import { previewShiftTime } from "../lib/shiftTime";
 import { timingFor, timings } from "./timings";
+import type { CoveragePosition, CoverageShift } from "./weeklyNeeds";
 
 // The template, position and shift lists keep the saved and the chosen
 // record, marked once no longer active, so each always shows what Save
@@ -35,10 +35,13 @@ function listed<T extends RecordStatus & { id: string }>(
 
 export function CoverageItemForm({
   template,
+  planLabels,
   positions,
   templates,
   shifts,
   row,
+  activeItems,
+  lastRequired,
   edits,
   initial,
   busy,
@@ -47,10 +50,13 @@ export function CoverageItemForm({
 }: {
   /** The template whose items are being edited. */
   template: CoverageTemplate;
-  positions: readonly Position[];
+  planLabels: ReadonlyMap<string, string>;
+  positions: readonly CoveragePosition[];
   templates: readonly CoverageTemplate[];
-  shifts: readonly ShiftTemplate[];
+  shifts: readonly CoverageShift[];
   row: CoverageItem | null;
+  activeItems: readonly CoverageItem[] | null;
+  lastRequired: boolean;
   edits: DraftSwitch;
   initial: CoverageItemData;
   busy: boolean;
@@ -59,26 +65,60 @@ export function CoverageItemForm({
 }) {
   const [data, setData] = useGuardedDraft(initial, edits);
   const templateHelp = useId();
+  const problemId = useId();
   const archived = row !== null && row.archived_at !== null;
   const chosenTemplate = templates.find(
     (t) => t.id === data.coverage_template_id,
   );
+  const planOption = (t: CoverageTemplate) =>
+    `${planLabels.get(t.id)}, ${dayLabels[t.day_type]}${statusSuffix(t)}`;
+  const position = positions.find((p) => p.id === data.shift_position_id);
   const shift = shifts.find((s) => s.id === data.shift_template_id);
   const timingValue = `${data.actual_start_day_offset},${data.actual_end_day_offset}`;
   const validTiming = (t: (typeof timings)[number]) =>
     !shift || isOvernightShift(shift) === (t.start !== t.end);
+  function saveProblem() {
+    const samePlan = data.coverage_template_id === template.id;
+    if (lastRequired && (!samePlan || data.active_status === "inactive"))
+      return "Add another active item before moving or deactivating the last item in a default plan.";
+    if (data.active_status === "inactive") return "";
+    if (!chosenTemplate || !isActive(chosenTemplate))
+      return "Move this item to an active plan or reactivate its plan first.";
+    if (!position || !isActive(position)) return "Choose an active position.";
+    if (!shift || !isActive(shift)) return "Choose an active shift.";
+    if (!timings.some((t) => t.value === timingValue && validTiming(t)))
+      return "Choose a timing that matches this shift.";
+    if (
+      samePlan &&
+      activeItems?.some(
+        (item) =>
+          item.id !== row?.id &&
+          item.shift_position_id === position.id &&
+          item.shift_template_id === shift.id &&
+          item.actual_start_day_offset === data.actual_start_day_offset &&
+          item.actual_end_day_offset === data.actual_end_day_offset,
+      )
+    )
+      return "An active item already uses this position, shift and timing. Edit its required staff count to add people.";
+    return "";
+  }
+  const problem = archived ? "" : saveProblem();
+  const cannotSave = busy || archived || !activeItems || !!problem;
+  useAnnouncement(problem);
   // A cleared field is not a number: + starts it at 1 and − waits.
   const canDecrease = data.required_count > 1;
   const canIncrease = !(data.required_count >= 100);
-  const root = useRef<HTMLFormElement>(null);
-  useRevealOnMount(root);
+  const shiftPreview = shift
+    ? previewShiftTime(shift.start_time, shift.end_time)
+    : null;
+  const intervalSummary = shift
+    ? `Works ${actualPreview(chosenTemplate?.day_type ?? template.day_type, data, shift)}${shiftPreview?.ok ? ` · ${formatHours(shiftPreview.value.elapsed_minutes)} elapsed (${formatHours(shiftPreview.value.paid_minutes)} paid)` : ""}`
+    : "";
   return (
     <form
-      ref={root}
-      className="panel pc-form"
       onSubmit={(e) => {
         e.preventDefault();
-        onSave(data);
+        if (!cannotSave) onSave(data);
       }}
     >
       <div className="detail-header">
@@ -100,6 +140,7 @@ export function CoverageItemForm({
             <select
               required
               value={data.shift_position_id}
+              title={position?.optionLabel}
               onChange={(e) =>
                 setData((d) => ({ ...d, shift_position_id: e.target.value }))
               }
@@ -109,9 +150,8 @@ export function CoverageItemForm({
                 initial.shift_position_id,
                 data.shift_position_id,
               ).map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                  {statusSuffix(p)}
+                <option key={p.id} value={p.id} title={p.optionLabel}>
+                  {p.optionLabel}
                 </option>
               ))}
             </select>
@@ -121,6 +161,7 @@ export function CoverageItemForm({
             <select
               required
               value={data.shift_template_id}
+              title={shift?.optionLabel}
               onChange={(e) => {
                 const next = shifts.find((s) => s.id === e.target.value);
                 if (!next) return;
@@ -140,9 +181,8 @@ export function CoverageItemForm({
                 initial.shift_template_id,
                 data.shift_template_id,
               ).map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name}, {s.start_time}–{s.end_time}
-                  {statusSuffix(s)}
+                <option key={s.id} value={s.id} title={s.optionLabel}>
+                  {s.optionLabel}
                 </option>
               ))}
             </select>
@@ -237,19 +277,13 @@ export function CoverageItemForm({
           </div>
         </div>
 
-        <IntervalPreview
-          shiftId={data.shift_template_id}
-          startOffset={data.actual_start_day_offset}
-          endOffset={data.actual_end_day_offset}
-          dayType={chosenTemplate?.day_type ?? template.day_type}
-          busy={busy}
-        />
+        {intervalSummary && (
+          <p className="panel-quiet pc-sync-preview display">
+            {intervalSummary}
+          </p>
+        )}
 
         <div className="fields rule-top">
-          <SortOrderField
-            value={data.sort_order}
-            onChange={(sort_order) => setData((d) => ({ ...d, sort_order }))}
-          />
           <DisplayLabelField
             value={data.display_label}
             onChange={(label) =>
@@ -274,6 +308,7 @@ export function CoverageItemForm({
                   required
                   aria-describedby={templateHelp}
                   value={data.coverage_template_id}
+                  title={chosenTemplate && planOption(chosenTemplate)}
                   onChange={(e) =>
                     setData((d) => ({
                       ...d,
@@ -286,9 +321,8 @@ export function CoverageItemForm({
                     initial.coverage_template_id,
                     data.coverage_template_id,
                   ).map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name}, {dayLabels[t.day_type]}
-                      {statusSuffix(t)}
+                    <option key={t.id} value={t.id} title={planOption(t)}>
+                      {planOption(t)}
                     </option>
                   ))}
                 </select>
@@ -300,20 +334,30 @@ export function CoverageItemForm({
           </details>
         )}
       </fieldset>
-      <div className="form-actions">
-        {!archived && (
-          <button type="submit" className="btn btn-primary" disabled={busy}>
-            {busy ? "Saving…" : "Save coverage item"}
-          </button>
-        )}
+      {problem && (
+        <p id={problemId} className="notice notice-warn">
+          {problem}
+        </p>
+      )}
+      <div className="dialog-actions">
         <button
           type="button"
-          className="btn btn-quiet"
+          className="btn"
           disabled={busy}
           onClick={onCancel}
         >
           {archived ? "Close" : "Cancel"}
         </button>
+        {!archived && (
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={cannotSave}
+            aria-describedby={problem ? problemId : undefined}
+          >
+            {busy ? "Saving…" : "Save coverage item"}
+          </button>
+        )}
       </div>
     </form>
   );

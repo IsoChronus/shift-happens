@@ -1,6 +1,7 @@
 import type { CSSProperties } from "react";
 import { hoursText } from "../lib/duration";
 import { plural } from "../lib/text";
+import { shortRestCount, type Rest } from "./effects";
 
 const HOURS = 9;
 
@@ -19,8 +20,8 @@ export function LimitChart({
   limit,
   onPick,
 }: {
-  /** Every rest the rule applies to, in minutes. */
-  rests: readonly number[];
+  /** Every rest the rule applies to, shortest first. */
+  rests: readonly Rest[];
   /** The rule, in minutes. */
   limit: number;
   onPick: (minutes: number) => void;
@@ -28,9 +29,10 @@ export function LimitChart({
   const first = firstHour(limit / 60);
   const columns = Array.from({ length: HOURS }, (_, i) => {
     const minutes = (first + i) * 60;
-    return { minutes, count: rests.filter((rest) => rest < minutes).length };
+    return { minutes, count: shortRestCount(rests, minutes) };
   });
-  const most = Math.max(1, ...columns.map(({ count }) => count));
+  const most = Math.max(0, ...columns.map(({ count }) => count));
+  if (most === 0) return null;
   return (
     <figure className="rules-chart">
       <figcaption>Rests shorter than each number of hours</figcaption>

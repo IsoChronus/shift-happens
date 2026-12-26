@@ -43,11 +43,12 @@ export function useAssignFocus({
   /** What the last edit changed stays outlined. */
   changed: ReadonlySet<string> | undefined;
 }) {
-  const isHardToFill =
-    !!ranked && ranked.filter((person) => person.tone === "ready").length <= 1;
+  // Ready people always come first in the direct ranking.
+  const isHardToFill = ranked && ranked[1]?.tone !== "ready";
   const moves = useTwoPersonMoves(
-    row && isHardToFill ? row : null,
+    row && !isSwapping && isHardToFill ? row : null,
     candidateRead,
+    ranked,
     roster,
     policy,
   );

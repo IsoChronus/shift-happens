@@ -1,9 +1,31 @@
 import { useLayoutEffect, useRef, useState } from "react";
+import { useAnnouncement } from "../lib/announce";
+import { beginBackupTask } from "../lib/backup";
+import { describeError, describeWarnings } from "../lib/errors";
 import { unreachableResult, type CommandResult } from "../lib/ipc";
+import { guardWrite } from "./useWindowDraft";
 
-type Operation = "Backup" | "Export";
+type Operation = "Backup" | "Export" | "Calendar export";
+
+/** The native picker has focus while busy. Read the result shown by the
+ * Backup page or Inbox, including where to find any recovery files. */
+export function useBackupAnnouncements({
+  file,
+  notice,
+  failure,
+  warnings,
+}: Pick<
+  ReturnType<typeof useFileSave>,
+  "file" | "notice" | "failure" | "warnings"
+>) {
+  useAnnouncement(file ? "Backup saved and verified." : null, "polite", file);
+  useAnnouncement(notice);
+  useAnnouncement(failure && describeError(failure), "assertive", failure);
+  useAnnouncement(describeWarnings(warnings));
+}
+
 type WriteFile<T> = (
-  path: string | null,
+  path: string,
   token: string | null,
 ) => Promise<CommandResult<T>>;
 type Destination = Extract<
@@ -19,7 +41,11 @@ function saveNotice<T>(operation: Operation, result: SaveResult<T> | null) {
   if (!result) return null;
   switch (result.status) {
     case "success":
-      return operation === "Export" ? "Export saved and verified." : null;
+      return operation === "Export"
+        ? "Export saved and verified."
+        : operation === "Calendar export"
+          ? "Calendar file saved."
+          : null;
     case "canceled":
       return `${operation} canceled. No file was written.`;
     case "unavailable":
@@ -57,9 +83,14 @@ export function useFileSave<T>(operation: Operation) {
 
   async function run(
     write: WriteFile<T>,
-    destination: (() => Promise<string | null>) | Destination | null,
+    destination: (() => Promise<string | null>) | Destination,
   ) {
     if (active.current) return;
+    let finishBackup;
+    if (operation === "Backup") {
+      finishBackup = beginBackupTask("backup");
+      if (!finishBackup) return;
+    }
     active.current = true;
     const serial = generation.current;
     setBusy(true);
@@ -69,10 +100,18 @@ export function useFileSave<T>(operation: Operation) {
       const choosing = typeof destination === "function";
       const path = choosing
         ? await destination()
-        : (destination?.destination_path ?? null);
-      const token = choosing ? null : (destination?.overwrite_token ?? null);
+        : destination.destination_path;
+      const token = choosing ? null : destination.overwrite_token;
       if (serial !== generation.current) return;
-      const outcome = await write(path, token);
+      if (path === null) {
+        setResult({ status: "canceled" });
+        return "canceled" as const;
+      }
+      const outcome = await guardWrite(
+        `the ${operation.toLowerCase()}`,
+        () => write(path, token),
+        operation === "Backup" ? "window" : "page",
+      );
       if (serial !== generation.current) return;
       setResult(
         outcome.status === "requires_overwrite"
@@ -84,26 +123,24 @@ export function useFileSave<T>(operation: Operation) {
       if (serial !== generation.current) return;
       setResult({
         status: "unavailable",
-        message:
-          destination === null
-            ? "Backup canceled. No backup attempt started."
-            : `Shift Happens didn't get a response from the ${operation.toLowerCase()}. Check the destination folder before trying again.`,
+        message: `Shift Happens didn't get a response from the ${operation.toLowerCase()}. Check the destination folder before trying again.`,
       });
+      return "unavailable" as const;
     } finally {
       active.current = false;
       if (serial === generation.current) setBusy(false);
+      finishBackup?.();
     }
   }
 
   function cancel() {
     if (active.current || !confirmation) return;
-    // Backups report cancellation through the desktop. Exports cancel locally.
-    if (operation === "Backup") void run(confirmation.write, null);
-    else setResult({ status: "canceled" });
+    setResult({ status: "canceled" });
   }
 
   return {
     busy,
+    canceled: result?.status === "canceled",
     notice: saveNotice(operation, result),
     file: result?.status === "success" ? result.data : null,
     warnings: result?.status === "success" ? (result.warnings ?? []) : [],

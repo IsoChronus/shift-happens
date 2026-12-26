@@ -7,19 +7,14 @@ import {
   localDateOrdinal,
   parseLocalDate,
 } from "../lib/localDate";
-import { PERIOD_WEEKS, type PeriodWeeks } from "../lib/periods";
-import type { Schedule } from "../lib/schedules";
-import { plural } from "../lib/text";
 import {
-  dayNumber,
-  overlapWords,
-  periodLabel,
-  periodLabelWithYear,
-  periodOf,
-  type Period,
-} from "../year/yearPlan";
-
-export const MOST_DAYS = 370;
+  MAX_SCHEDULE_DAYS,
+  PERIOD_WEEKS,
+  type PeriodWeeks,
+} from "../lib/periods";
+import { plural } from "../lib/text";
+import { boardWeekStart } from "../schedule/boardWeeks";
+import { periodLabelWithYear, type Period } from "../year/yearPlan";
 
 /** Zero when either date is not a date or the end comes first. */
 function daysIn({ start, end }: Period): number {
@@ -34,24 +29,30 @@ function daysIn({ start, end }: Period): number {
 
 export const validPeriod = (period: Period) => {
   const days = daysIn(period);
-  return days >= 1 && days <= MOST_DAYS;
+  return days >= 1 && days <= MAX_SCHEDULE_DAYS;
 };
 
 /** The length on the switch, or null for any other range. */
-export const lengthOf = (period: Period): PeriodWeeks | null =>
-  PERIOD_WEEKS.find((weeks) => weeks * 7 === daysIn(period)) ?? null;
+export function lengthOf(period: Period): PeriodWeeks | null {
+  const days = daysIn(period);
+  return PERIOD_WEEKS.find((weeks) => weeks * 7 === days) ?? null;
+}
 
 /** The shortest board that holds the whole range, or null past six weeks. */
 export function boardLength(
   period: Period,
   weekStart: Weekday,
+  payPeriodStart: string | null,
 ): PeriodWeeks | null {
   const start = parseLocalDate(period.start);
-  if (!start.ok) return null;
-  const weeks = Math.ceil(
-    (weekdayOffset(start.value, weekStart) + daysIn(period)) / 7,
+  const days = daysIn(period);
+  if (!start.ok || !days) return null;
+  return (
+    PERIOD_WEEKS.find((length) => {
+      const first = boardWeekStart(length, weekStart, payPeriodStart);
+      return weekdayOffset(start.value, first) + days <= length * 7;
+    }) ?? null
   );
-  return PERIOD_WEEKS.find((length) => length >= weeks) ?? null;
 }
 
 /** "May 2027" for a whole month, otherwise the dates. */
@@ -63,32 +64,6 @@ export function nameFor(period: Period): string {
     range.value.end_date === period.end
     ? `${MONTH_NAMES[Number(month.slice(5)) - 1]} ${month.slice(0, 4)}`
     : periodLabelWithYear(period);
-}
-
-/** Why these dates, or what to know about them, in a few words. */
-export function startReason(
-  period: Period,
-  others: readonly Schedule[],
-  today: string,
-): string {
-  const overlap = overlapWords(
-    { id: "", start_date: period.start, end_date: period.end },
-    others,
-  );
-  if (overlap) return overlap;
-  if (period.end < today) return "These dates have passed";
-  if (period.start < today) return "Starts before today";
-  const active = others.filter((s) => !s.archived_at);
-  const [last] = active
-    .filter((s) => s.end_date < period.start)
-    .sort((a, b) => b.end_date.localeCompare(a.end_date));
-  if (!last) return active.length ? "" : "Your first schedule";
-  const gap = dayNumber(period.start) - dayNumber(last.end_date) - 1;
-  if (gap > 0)
-    return `Leaves ${plural(gap, "day")} open after ${periodLabel(periodOf(last))}`;
-  return active.some((s) => s.start_date > period.end)
-    ? `Starts the day after ${periodLabel(periodOf(last))}`
-    : "Starts the day after your last schedule";
 }
 
 // ---------- What goes in ----------
@@ -116,8 +91,8 @@ export function shiftsAWeek(weeks: GenerationReadiness["weeks"]) {
   return low === high ? `${low} a week` : `${low} to ${high} a week`;
 }
 
-/** The weekly minimums beside the hours the shifts of a week hold. Without a
- * whole workweek there is nothing to compare: the minimum is cut off anyway. */
+/** Two-week minimums are averaged here. Only Review can compare actual
+ * shortfalls against the hours in each complete period. */
 export function minimumsAgainstHours(ready: GenerationReadiness) {
   const { paid_minutes, employee_count, shift_minimum_employee_count } =
     ready.weekly_minimums;
@@ -130,15 +105,14 @@ export function minimumsAgainstHours(ready: GenerationReadiness) {
     shift_minimum_employee_count > 0
       ? `. ${plural(shift_minimum_employee_count, "person has", "people have")} a minimum in shifts, not counted here`
       : "";
-  const short = low < paid_minutes;
   const holds =
     low === high
-      ? `The shifts hold ${formatHours(low)}`
-      : `The shifts hold ${hoursText(low)} to ${formatHours(high)}`;
+      ? `The shifts provide ${formatHours(low)} per full workweek`
+      : `The shifts provide ${hoursText(low)} to ${formatHours(high)} per full workweek`;
   return {
-    short,
-    title: `Minimums need ${formatHours(paid_minutes)} a week`,
-    detail: `${holds}${short ? ", so expect some short weeks" : ""}${inShifts}`,
+    belowAverage: low < paid_minutes,
+    title: `Minimums average ${formatHours(paid_minutes)} a week`,
+    detail: `${holds}${inShifts}`,
   };
 }
 
@@ -152,10 +126,9 @@ export function requestsElsewhere(waiting: TimeOffSummary): string | null {
   const month = Number(start_date.slice(5, 7)) - 1;
   const oneMonth = start_date.slice(0, 7) === end_date.slice(0, 7);
   const [from, to] = [start_date.slice(0, 4), end_date.slice(0, 4)];
-  const year = (of: string) => (from === to ? "" : ` ${of}`);
   const when = oneMonth
-    ? `for ${MONTH_NAMES[month]}`
-    : `between ${monthOf(start_date)}${year(from)} and ${monthOf(end_date)}${year(to)}`;
+    ? `for ${MONTH_NAMES[month]} ${from}`
+    : `between ${monthOf(start_date)} ${from} and ${monthOf(end_date)} ${to}`;
   return entry_count === 1
     ? `The request waiting is ${when}`
     : `The ${entry_count} requests waiting are all ${when}`;

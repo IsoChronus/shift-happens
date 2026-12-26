@@ -1,6 +1,7 @@
 import {
   Fragment,
   useEffect,
+  useEffectEvent,
   useMemo,
   useRef,
   useState,
@@ -10,42 +11,50 @@ import {
 } from "react";
 import { Link } from "react-router";
 import { DirtyBar } from "./components/DirtyBar";
+import { useCommandQuery } from "./hooks/useCommandQuery";
 import { useFocusAfterRender } from "./hooks/useFocusAfterRender";
 import { useLocalToday } from "./hooks/useLocalToday";
+import { useWriteGuard } from "./hooks/useWindowDraft";
 import { useAnnouncement } from "./lib/announce";
-import { emitAppEvent } from "./lib/appEvents";
 import { sundayFirst, weekdayLabels, weekdayOffset } from "./lib/calendar";
+import { listEmployees } from "./lib/employees";
 import { describeWarnings } from "./lib/errors";
 import {
   updateManagerSetting,
   type SettingValue,
   type SettingView,
 } from "./lib/ipc";
-import { localWeekday, parseLocalDate } from "./lib/localDate";
 import {
+  daysBetween,
+  displayFriendlyDate,
+  localWeekday,
+  parseLocalDate,
+} from "./lib/localDate";
+import {
+  CHANGES_DISCARDED,
   errorText,
   mutationFeedback,
   type Feedback,
 } from "./lib/recordFeedback";
+import { publicationLead } from "./lib/schedules";
 import { policyFromSettings } from "./lib/schedulingPolicy";
 import { plural } from "./lib/text";
 import { Confirmation } from "./RecordControls";
 import {
   allRests,
   allRuns,
-  nextToPublish,
+  longRunCount,
+  publicationPreview,
   payPeriodLine,
   restLine,
   runLine,
-  tooLong,
-  tooShort,
+  shortRestCount,
   weekLine,
   type PeriodCheck,
 } from "./rules/effects";
 import {
   hoursWords,
   limits,
-  openRules,
   parseRule,
   PARTIAL_DATE,
   REMINDERS_OFF,
@@ -68,16 +77,13 @@ import {
 } from "./rules/RuleEffects";
 import { EffectPanel } from "./rules/EffectPanel";
 import { Stepper } from "./rules/Stepper";
-import { useCurrentRoster, type Roster } from "./rules/useCurrentRoster";
-import { usePeriodCheck } from "./rules/usePeriodCheck";
-import { publishWords, type Reminder } from "./year/yearPlan";
+import type { Roster, useCurrentRoster } from "./rules/useCurrentRoster";
+import { PERIOD, WEEK, type usePeriodCheck } from "./rules/usePeriodCheck";
 
 const REST = "minimum_rest_minutes_between_shifts";
 const REST_AFTER = "quick_turnaround_rule_enabled";
 const DAYS = "max_consecutive_workdays";
 const PUBLISH = "publication_lead_days";
-const WEEK = "workweek_start_weekday";
-const PERIOD = "two_week_period_anchor_date";
 type NumberRule = keyof typeof limits;
 
 /** Rules that share one panel. */
@@ -123,24 +129,58 @@ async function saveRule(
   return outcome;
 }
 
+function useWorkloadPreview(
+  roster: Roster | null,
+  everyShift: boolean,
+  minimumRestMinutes: number,
+  maxConsecutiveWorkdays: number,
+) {
+  const counted = useMemo(
+    () =>
+      roster && {
+        rests: allRests(roster.people),
+        runs: allRuns(roster.people, roster.schedule),
+      },
+    [roster],
+  );
+  const restsAfter = (every: boolean) =>
+    counted?.rests[every ? "every" : "marked"] ?? [];
+  const rests = restsAfter(everyShift);
+  const restNote = useMemo(
+    () => (roster ? restLine(rests, minimumRestMinutes, roster) : ""),
+    [rests, roster, minimumRestMinutes],
+  );
+  const daysNote = useMemo(
+    () =>
+      counted && roster
+        ? runLine(counted.runs, maxConsecutiveWorkdays, roster)
+        : "",
+    [counted, roster, maxConsecutiveWorkdays],
+  );
+  return { counted, restsAfter, rests, restNote, daysNote };
+}
+
 function RuleRow({
+  label,
   selected,
   onSelect,
   children,
 }: {
+  label: string;
   selected: boolean;
   onSelect: () => void;
   children: ReactNode;
 }) {
   return (
-    <div
+    <section
       className="rules-row"
+      aria-label={label}
       data-selected={selected || undefined}
       onFocus={onSelect}
-      onPointerDown={onSelect}
+      onClick={onSelect}
     >
       {children}
-    </div>
+    </section>
   );
 }
 
@@ -150,6 +190,9 @@ export function RulesPage({
   loaded,
   rows,
   drafts,
+  open,
+  current,
+  hours,
   onDrafts,
   onSaved,
   onReload,
@@ -159,14 +202,16 @@ export function RulesPage({
   loaded: readonly SettingView[];
   rows: RuleRows;
   drafts: RuleDrafts;
+  open: readonly RuleKey[];
+  current: ReturnType<typeof useCurrentRoster>;
+  hours: ReturnType<typeof usePeriodCheck>;
   onDrafts: Dispatch<SetStateAction<RuleDrafts>>;
-  onSaved: (key: RuleKey, row: SettingView) => void;
+  onSaved: (changes: RuleRows) => void;
   onReload: () => void;
   heading: "h1" | "h2";
   headingId: string | undefined;
 }) {
   const today = useLocalToday();
-  const current = useCurrentRoster();
   const [group, setGroup] = useState<Group>("rest");
   /** Rules whose mistake is shown: after leaving the field, or on Save. */
   const [shown, setShown] = useState<ReadonlySet<RuleKey>>(new Set());
@@ -187,6 +232,19 @@ export function RulesPage({
   const [dateField, setDateField] = useState(0);
   const inFlight = useRef(false);
   const focusAfterRender = useFocusAfterRender();
+  useWriteGuard(saving, "scheduling rules", outcome?.failed);
+
+  // Load active staff counts only when confirming removal/change of pay-period start.
+  const activeStaff = useCommandQuery(
+    confirming ? "rules-active-staff" : null,
+    () => listEmployees("active", null, "", { omit_notes: true }),
+  );
+  const twoWeekStaffCount = useMemo(() => {
+    if (!activeStaff.data) return null;
+    return activeStaff.data.filter(
+      (e) => e.minimum_period === "two_week" || e.maximum_period === "two_week",
+    ).length;
+  }, [activeStaff.data]);
 
   // ---------- The rules, saved and as they now stand ----------
 
@@ -194,12 +252,6 @@ export function RulesPage({
   const text = (key: RuleKey) =>
     drafts.get(key)?.text ?? ruleText(key, savedValue(key));
   const parse = (key: RuleKey) => parseRule(key, text(key));
-  const open = openRules(rows, drafts);
-  const hasUnsaved = open.length > 0;
-  useEffect(() => {
-    emitAppEvent("setup-dirty", { key: "rules", dirty: hasUnsaved });
-    return () => emitAppEvent("setup-dirty", { key: "rules", dirty: false });
-  }, [hasUnsaved]);
   const invalid = open.filter((key) => !parse(key).ok);
   const conflicts = open.filter(
     (key) => drafts.get(key)!.revision !== rows.get(key)!.revision,
@@ -212,72 +264,81 @@ export function RulesPage({
 
   // ---------- What they do to the current schedule ----------
 
-  const roster = current.error ? null : (current.data?.roster ?? null);
-  const everyShift = policy.quickTurnaroundRuleEnabled;
-  const counted = useMemo(
-    () =>
-      roster && {
-        rests: {
-          every: allRests(roster.people, true),
-          marked: allRests(roster.people, false),
-        },
-        runs: allRuns(roster.people, roster.schedule),
-      },
-    [roster],
+  const roster = current.currentData?.roster ?? null;
+  // Reopening Rules retries a missing neighbor or a failed read. Refreshing
+  // the roster already invalidates both hours checks.
+  const retryFailed = useEffectEvent(() => {
+    if (
+      current.error ||
+      roster?.before === "failed" ||
+      roster?.after === "failed"
+    ) {
+      current.reload();
+      return;
+    }
+    hours.retryFailed();
+  });
+  useEffect(() => {
+    retryFailed();
+  }, []);
+  const {
+    quickTurnaroundRuleEnabled: everyShift,
+    minimumRestMinutes,
+    maxConsecutiveWorkdays,
+  } = policy;
+  const { counted, restsAfter, rests, restNote, daysNote } = useWorkloadPreview(
+    roster,
+    everyShift,
+    minimumRestMinutes,
+    maxConsecutiveWorkdays,
   );
-  const restsAfter = (every: boolean) =>
-    counted?.rests[every ? "every" : "marked"] ?? [];
-  const rests = restsAfter(everyShift);
 
-  const hours = usePeriodCheck(
-    roster?.schedule ?? null,
-    `${rows.get(WEEK)?.revision}:${rows.get(PERIOD)?.revision}`,
-    ([WEEK, PERIOD] as const).filter(changed).map((key) => {
-      const parsed = parse(key);
-      return { key, value: parsed.ok ? parsed.value : null };
-    }),
-  );
   const hoursLine = (line: (check: PeriodCheck, roster: Roster) => string) =>
     !roster
       ? ""
-      : hours.changed.currentData
-        ? line(hours.changed.currentData, roster)
-        : hours.changed.error
-          ? "Hours in the current schedule could not be checked."
-          : "Checking hours…";
+      : hours.hasInvalidPeriodRule
+        ? "Fix the pay-period date to preview hours."
+        : hours.changed.currentData
+          ? line(hours.changed.currentData, roster)
+          : hours.changed.error
+            ? "Hours in the current schedule could not be checked."
+            : "Checking hours…";
 
-  const leadValue = drafted.find(({ key }) => key === PUBLISH)?.value;
-  const lead = leadValue?.kind === "integer" ? leadValue.value : null;
-  const reminder: Reminder =
-    lead === null ? { kind: "off" } : { kind: "on", lead };
-  const schedules = current.data?.schedules;
-  const next = schedules && nextToPublish(schedules, today);
-  const nextWords = next && publishWords(next.start, reminder, today);
+  const lead = publicationLead(drafted);
+  const schedules = current.currentData?.schedules;
+  // Like the Inbox, keep overdue drafts through their last day.
+  const upcoming = useMemo(
+    () =>
+      schedules
+        ?.filter((s) => !s.archived_at && s.end_date >= today)
+        .sort((a, b) => a.start_date.localeCompare(b.start_date)),
+    [schedules, today],
+  );
+  const publication = upcoming && publicationPreview(upcoming, today, lead);
+  const next = publication?.next;
 
   function effectLine(key: RuleKey): string {
     if (key === PUBLISH)
       return lead === null
         ? "No reminders."
-        : next && nextWords
-          ? `${next.name.charAt(0).toUpperCase()}${next.name.slice(1)}: ${nextWords.head.charAt(0).toLowerCase()}${nextWords.head.slice(1)}.`
+        : next
+          ? `${next.name.charAt(0).toUpperCase()}${next.name.slice(1)}: ${next.head.charAt(0).toLowerCase()}${next.head.slice(1)}.`
           : "";
     if (!roster || !counted)
       return current.loading ? "Counting the current schedule…" : "";
     switch (key) {
       case REST:
-        return restLine(rests, policy.minimumRestMinutes, roster);
+        return restNote;
       case REST_AFTER: {
         const total = counted.rests.every.length;
         if (total === 0)
           return `There are no rests to check in ${roster.dates}.`;
         if (!everyShift)
-          return `${rests.length} of ${plural(total, "rest")} in ${roster.dates} ${total === 1 ? "is" : "are"} checked: those after a shift with “Always rest after this shift” on in Shifts.`;
-        return total === 1
-          ? `The only rest in ${roster.dates} is checked.`
-          : `All ${total} rests in ${roster.dates} are checked.`;
+          return `The rule checks ${rests.length} of ${plural(total, "rest")} in ${roster.dates}. These follow shifts marked “Always rest after this shift” in Shifts.`;
+        return `The rule checks ${plural(total, "rest")} in ${roster.dates}.`;
       }
       case DAYS:
-        return runLine(counted.runs, policy.maxConsecutiveWorkdays, roster);
+        return daysNote;
       case WEEK:
         return hoursLine((check, by) => weekLine(check, policy, by));
       case PERIOD:
@@ -370,10 +431,7 @@ export function RulesPage({
     setFailures(new Map());
     setLastEdit(null);
     setDateField((count) => count + 1);
-    setOutcome({
-      text: "Every rule is back to what was saved.",
-      failed: false,
-    });
+    setOutcome({ text: CHANGES_DISCARDED, failed: false });
   }
 
   function answerConflict(key: RuleKey, keep: boolean) {
@@ -421,6 +479,7 @@ export function RulesPage({
     inFlight.current = true;
     setSaving(true);
     setOutcome(null);
+    const changes = new Map<RuleKey, SettingView>();
     const failed = new Map<RuleKey, string>();
     const notes: string[] = [];
     let outdated = false;
@@ -429,8 +488,7 @@ export function RulesPage({
       if (!parsed.ok) continue;
       const result = await saveRule(key, parsed.value, rows.get(key)!.revision);
       if (result.row) {
-        onSaved(key, result.row);
-        onDrafts((previous) => without(previous, key));
+        changes.set(key, result.row);
         if (result.notes) notes.push(result.notes);
       } else {
         const stale = result.failure?.stale === true;
@@ -444,12 +502,22 @@ export function RulesPage({
         );
       }
     }
+    // Recheck the schedule once with all successful changes, including
+    // partial saves. Keep failed rules open for correction.
+    if (changes.size) {
+      onSaved(changes);
+      onDrafts((previous) => {
+        const remaining = new Map(previous);
+        for (const key of changes.keys()) remaining.delete(key);
+        return remaining;
+      });
+    }
     inFlight.current = false;
     setSaving(false);
     setConfirming(false);
     setFailures(failed);
     setLastEdit(null);
-    const saved = open.length - failed.size;
+    const saved = changes.size;
     const [firstFailed] = failed.keys();
     if (!firstFailed)
       return setOutcome({
@@ -473,7 +541,8 @@ export function RulesPage({
 
   // ---------- What a screen reader hears ----------
 
-  const line = lastEdit && !invalid.includes(lastEdit) && effectLine(lastEdit);
+  const line =
+    lastEdit && !invalid.includes(lastEdit) ? effectLine(lastEdit) : null;
   useAnnouncement(line && !line.endsWith("…") ? line : null);
   useAnnouncement(
     outcome && [outcome.text, ...failures.values()].join(" "),
@@ -499,7 +568,12 @@ export function RulesPage({
     return `Changed in another place while you edited. It is now ${ruleWords(key, savedValue(key))}.`;
   }
 
-  // A pay period is two whole work weeks, so it starts with one.
+  const samePeriods =
+    savedPolicy.twoWeekAnchorDate !== null &&
+    policy.twoWeekAnchorDate !== null &&
+    daysBetween(savedPolicy.twoWeekAnchorDate, policy.twoWeekAnchorDate) %
+      14 ===
+      0;
   const periodStart =
     policy.twoWeekAnchorDate === null
       ? null
@@ -517,7 +591,11 @@ export function RulesPage({
   const note = (key: RuleKey) => {
     const parsed = parse(key);
     const wrong = !parsed.ok && shown.has(key);
-    const words = parsed.ok ? effectLine(key) : parsed.message;
+    const words = !parsed.ok
+      ? parsed.message
+      : key === lastEdit && line !== null
+        ? line
+        : effectLine(key);
     return (
       <>
         <p id={noteId(key)} className={wrong ? "field-error" : "rules-effect"}>
@@ -530,6 +608,7 @@ export function RulesPage({
               <button
                 id={`${controlId(key)}-keep`}
                 type="button"
+                disabled={saving}
                 className="btn btn-sm"
                 onClick={() => answerConflict(key, true)}
               >
@@ -538,6 +617,7 @@ export function RulesPage({
               <button
                 type="button"
                 className="btn btn-sm"
+                disabled={saving}
                 onClick={() => answerConflict(key, false)}
               >
                 Use {ruleWords(key, savedValue(key))}
@@ -555,6 +635,7 @@ export function RulesPage({
   };
   const control = (key: RuleKey) => ({
     id: controlId(key),
+    disabled: saving,
     "aria-describedby": noteId(key),
     "aria-label": ruleNames[key],
   });
@@ -566,15 +647,17 @@ export function RulesPage({
     disabled = false,
   ) => {
     const value = disabled ? Number(lastLead) : numberOf(key);
-    const one = value === (key === REST ? 60 : 1);
+    const unit = key === REST ? 60 : 1;
+    const one = value === unit;
+    const [min, max] = limits[key];
     return (
       <Stepper
         id={controlId(key)}
         label={label}
         text={disabled ? lastLead : text(key)}
         unit={key === REST ? (one ? "hour" : "hours") : one ? "day" : "days"}
-        value={value}
-        range={limits[key]}
+        value={value === null ? null : value / unit}
+        range={[min / unit, max / unit]}
         spoken={
           value === null
             ? ""
@@ -585,7 +668,7 @@ export function RulesPage({
         less={less}
         more={more}
         invalid={!parse(key).ok && shown.has(key)}
-        disabled={disabled}
+        disabled={disabled || saving}
         describedBy={noteId(key)}
         onText={(typed) => edit(key, typed, false)}
         onStep={(direction) => step(key, direction)}
@@ -594,17 +677,18 @@ export function RulesPage({
     );
   };
 
-  const groups: readonly (readonly [Group, ReactNode])[] = [
+  const groups: readonly (readonly [Group, string, ReactNode])[] = [
     [
       "rest",
+      "Minimum rest between shifts",
       <>
         <p className="rules-sentence">
           Everyone gets at least{" "}
           {stepper(
             REST,
             "Hours of rest between two shifts",
-            "One hour less rest",
-            "One hour more rest",
+            "Decrease rest to the previous whole hour",
+            "Increase rest to the next whole hour",
           )}{" "}
           between two shifts.
         </p>
@@ -626,6 +710,7 @@ export function RulesPage({
     ],
     [
       "days",
+      "Maximum consecutive workdays",
       <>
         <p className="rules-sentence">
           Nobody works more than{" "}
@@ -642,6 +727,7 @@ export function RulesPage({
     ],
     [
       "publish",
+      "Publication reminder lead time",
       <>
         <p className="rules-sentence">
           Publish each schedule{" "}
@@ -657,6 +743,7 @@ export function RulesPage({
         <label className="rules-check">
           <input
             type="checkbox"
+            disabled={saving}
             checked={text(PUBLISH) !== REMINDERS_OFF}
             onChange={(event) => remind(event.target.checked)}
           />
@@ -667,6 +754,7 @@ export function RulesPage({
     ],
     [
       "week",
+      "Workweek start day",
       <>
         <p className="rules-sentence">
           The work week starts on{" "}
@@ -688,6 +776,7 @@ export function RulesPage({
     ],
     [
       "period",
+      "Two-week pay period start date",
       <>
         <p className="rules-sentence">
           Pay periods are two weeks, counted from{" "}
@@ -719,21 +808,28 @@ export function RulesPage({
   ];
 
   function effect() {
-    if (group === "publish" && schedules)
+    if (group === "publish" && publication)
       return (
         <PublishEffect
-          schedules={schedules}
-          reminder={reminder}
+          preview={publication}
           savedLead={numberSaved(PUBLISH)}
           changed={changed(PUBLISH)}
           today={today}
         />
       );
     if (!roster || !counted) {
-      if (group === "period" && policy.twoWeekAnchorDate) {
+      if (
+        group === "period" &&
+        policy.twoWeekAnchorDate &&
+        !current.loading &&
+        !current.error
+      ) {
         return (
           <EffectPanel title="Two-week pay period calendar">
-            <TwoWeekBoundaryPreview anchorDate={policy.twoWeekAnchorDate} />
+            <TwoWeekBoundaryPreview
+              anchorDate={policy.twoWeekAnchorDate}
+              referenceDate={today}
+            />
             <p className="fine-print">
               No current schedule yet. Once you create one, two-week hour checks
               will appear here.
@@ -745,6 +841,7 @@ export function RulesPage({
         <NoEffect
           error={current.error}
           loading={current.loading}
+          hasSchedules={schedules ? schedules.length > 0 : undefined}
           retry={current.reload}
         />
       );
@@ -758,7 +855,7 @@ export function RulesPage({
             roster={roster}
             rests={rests}
             savedRests={restsAfter(savedPolicy.quickTurnaroundRuleEnabled)}
-            limit={policy.minimumRestMinutes}
+            limit={minimumRestMinutes}
             savedLimit={savedPolicy.minimumRestMinutes}
             savedRule={`${hoursWords(savedPolicy.minimumRestMinutes)} after ${ruleWords(REST_AFTER, savedValue(REST_AFTER))}`}
             changed={changed(REST) || changed(REST_AFTER)}
@@ -776,7 +873,7 @@ export function RulesPage({
           <RunsEffect
             roster={roster}
             runs={counted.runs}
-            limit={policy.maxConsecutiveWorkdays}
+            limit={maxConsecutiveWorkdays}
             savedLimit={savedPolicy.maxConsecutiveWorkdays}
             onPick={(days) =>
               edit(DAYS, ruleText(DAYS, { kind: "integer", value: days }), true)
@@ -797,8 +894,13 @@ export function RulesPage({
             }}
             saved={hours.saved.currentData}
             policy={policy}
-            savedRule={ruleWords(key, savedValue(key))}
+            savedRule={
+              key === PERIOD && !savedPolicy.twoWeekAnchorDate
+                ? null
+                : ruleWords(key, savedValue(key))
+            }
             changed={changed(key)}
+            invalid={hours.hasInvalidPeriodRule}
           />
         );
       }
@@ -819,29 +921,24 @@ export function RulesPage({
     const after = ruleWords(key, parsed.value);
     let impact: string | undefined;
     if ((key === REST || key === REST_AFTER) && counted) {
-      const beforeShort = tooShort(
-        counted.rests[
-          savedPolicy.quickTurnaroundRuleEnabled ? "every" : "marked"
-        ],
+      const beforeShort = shortRestCount(
+        restsAfter(savedPolicy.quickTurnaroundRuleEnabled),
         savedPolicy.minimumRestMinutes,
-      ).length;
-      const afterShort = tooShort(rests, policy.minimumRestMinutes).length;
+      );
+      const afterShort = shortRestCount(rests, minimumRestMinutes);
       impact =
         beforeShort === afterShort
-          ? `${afterShort} short rests (no change)`
+          ? `${plural(afterShort, "short rest")} (no change)`
           : `Short rests: ${beforeShort} → ${afterShort}`;
     } else if (key === DAYS && counted) {
-      const beforeLong = tooLong(
+      const beforeLong = longRunCount(
         counted.runs,
         savedPolicy.maxConsecutiveWorkdays,
-      ).length;
-      const afterLong = tooLong(
-        counted.runs,
-        policy.maxConsecutiveWorkdays,
-      ).length;
+      );
+      const afterLong = longRunCount(counted.runs, maxConsecutiveWorkdays);
       impact =
         beforeLong === afterLong
-          ? `${afterLong} long stretches (no change)`
+          ? `${plural(afterLong, "long stretch", "long stretches")} (no change)`
           : `Long stretches: ${beforeLong} → ${afterLong}`;
     }
     bundleDiffs.push({ key, label: ruleNames[key], before, after, impact });
@@ -878,7 +975,7 @@ export function RulesPage({
         Change a rule to see what it does to the current schedule. Nothing is
         saved until you press Save.
       </p>
-      {policy.twoWeekAnchorDate === null && (
+      {policy.twoWeekAnchorDate === null && group !== "period" && (
         <div className="notice notice-warn rules-top-anchor-warn">
           <p style={{ margin: 0 }}>
             <strong>Two-week pay-period anchor date is not set.</strong> Staff
@@ -897,39 +994,12 @@ export function RulesPage({
           </button>
         </div>
       )}
-      {bundleDiffs.length > 0 && (
-        <section
-          className="rules-bundle-diff"
-          aria-label="Combined unsaved rule changes"
-        >
-          <div className="rules-bundle-head">
-            <strong>
-              Combined impact ({plural(bundleDiffs.length, "rule")} pending)
-            </strong>
-            <span className="fine-print">
-              Previewed against current schedule
-            </span>
-          </div>
-          <ul className="rules-bundle-list">
-            {bundleDiffs.map((item) => (
-              <li key={item.key}>
-                <span className="rules-bundle-name">{item.label}</span>
-                <span className="rules-bundle-change">
-                  {item.before} → <strong>{item.after}</strong>
-                </span>
-                {item.impact && (
-                  <span className="tag tag-warn">{item.impact}</span>
-                )}
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
       <div className="rules-body">
-        {groups.flatMap(([key, content]) => {
+        {groups.flatMap(([key, label, content]) => {
           const row = (
             <RuleRow
               key={key}
+              label={label}
               selected={key === group}
               onSelect={() => setGroup(key)}
             >
@@ -941,6 +1011,36 @@ export function RulesPage({
             : [row];
         })}
         <div className="rules-fixed">
+          {bundleDiffs.length > 0 && (
+            <section
+              className="rules-bundle-diff"
+              aria-label="Combined unsaved rule changes"
+            >
+              <div className="rules-bundle-head">
+                <strong>
+                  Pending changes ({plural(bundleDiffs.length, "rule")})
+                </strong>
+                {roster && (
+                  <span className="fine-print">
+                    Previewed against current schedule
+                  </span>
+                )}
+              </div>
+              <ul className="rules-bundle-list">
+                {bundleDiffs.map((item) => (
+                  <li key={item.key}>
+                    <span className="rules-bundle-name">{item.label}</span>
+                    <span className="rules-bundle-change">
+                      {item.before} → <strong>{item.after}</strong>
+                    </span>
+                    {item.impact && (
+                      <span className="tag tag-warn">{item.impact}</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
           <h2>Set by the app</h2>
           <p>
             Overtime starts after{" "}
@@ -959,25 +1059,52 @@ export function RulesPage({
               ? "Remove the pay-period start?"
               : "Change the pay-period start?"
           }
-          confirmLabel="Save changes"
+          confirmLabel={
+            policy.twoWeekAnchorDate === null
+              ? "Remove pay-period start"
+              : "Save changes"
+          }
+          danger={policy.twoWeekAnchorDate === null}
           busyLabel="Saving…"
           busy={saving}
           onConfirm={() => void save(true)}
           onCancel={() => setConfirming(false)}
         >
+          <p>
+            {ruleWords(PERIOD, savedValue(PERIOD))} →{" "}
+            {policy.twoWeekAnchorDate
+              ? displayFriendlyDate(policy.twoWeekAnchorDate)
+              : "not set"}
+          </p>
           {policy.twoWeekAnchorDate === null ? (
+            <>
+              {twoWeekStaffCount !== null && twoWeekStaffCount > 0 && (
+                <p className="notice notice-warn">
+                  <strong>
+                    {plural(twoWeekStaffCount, "active employee")}
+                  </strong>{" "}
+                  currently use a two-week minimum or maximum (in addition to
+                  any staff with 2-week set schedules).
+                </p>
+              )}
+              <p>
+                Without this date, two-week limits and minimums are not checked,
+                and you can&rsquo;t generate or import a schedule while any
+                active employee has a two-week rule or set schedule. Weekly
+                overtime still follows the start of the work week.
+              </p>
+            </>
+          ) : samePeriods ? (
             <p>
-              Without this date, two-week limits and minimums are not checked,
-              and you can&rsquo;t generate or import a schedule while any active
-              employee has a two-week rule or set schedule. Weekly overtime
-              still follows the start of the work week.
+              Both dates start a pay period on the same two-week calendar. This
+              date change leaves the boundaries for two-week limits, minimums
+              and set schedules unchanged.
             </p>
           ) : (
             <p>
               Changing this date moves the boundaries for two-week limits and
-              minimums. Weekly overtime still follows the start of the work
-              week. Update it only to match a permanent change in your
-              hospital&rsquo;s pay calendar.
+              minimums. It can also switch weeks 1 and 2 of set schedules.
+              Weekly overtime still follows the start of the work week.
             </p>
           )}
         </Confirmation>

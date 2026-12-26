@@ -1,21 +1,34 @@
-import { useMemo, useRef, useState, type ComponentProps } from "react";
+import {
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+} from "react";
 import { Link } from "react-router";
 import { SearchIcon } from "../components/icons";
-import { useAsyncQuery } from "../hooks/useCommandQuery";
+import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
+import { useAnnouncement } from "../lib/announce";
 import {
   assignmentsInRange,
   boardShiftClock,
   dateSpanLabel,
   isOpen,
+  positionTitleWithSlot,
   positionWithSlot,
   type AssignmentIndex,
 } from "../lib/board";
-import { rankCandidates, whyNot } from "../lib/candidateRanking";
+import {
+  noFreeCandidates,
+  rankCandidates,
+  whyNot,
+} from "../lib/candidateRanking";
+import { firstEscape } from "../lib/dialogFocus";
+import { openReasons, type GenerationWarning } from "../lib/generation";
 import { dayTitle } from "../lib/handoffWeeks";
-import { readCommandResult } from "../lib/ipc";
 import type { PeriodWeeks } from "../lib/periods";
-import { listPositions } from "../lib/positionsCoverage";
-import { getCandidates } from "../lib/scheduleEditor";
+import { peopleCount, plural } from "../lib/text";
+import { useAssignmentCandidates } from "../schedule/useAssignmentCandidates";
 import { scheduleHref, type Assignment, type Schedule } from "../lib/schedules";
 import {
   computeStaffWindowMetrics,
@@ -30,40 +43,48 @@ import {
   turnedPage,
 } from "../schedule/boardWeeks";
 import { useAvailabilityOverlay } from "../schedule/useAvailabilityOverlay";
-import { useBesideRows } from "../schedule/useBesideRows";
 import { useBoardKeys } from "../schedule/useBoardKeys";
 import { useBoardRows } from "../schedule/useBoardRows";
-import { useNeighborShifts } from "../schedule/useNeighborShifts";
+import {
+  neighborRetry,
+  useNeighborShifts,
+} from "../schedule/useNeighborShifts";
 import { useStableHandler } from "../schedule/useStableHandler";
 import { TimeLegend, WeekGrid, type BoardActions } from "../schedule/WeekGrid";
 import { WeekStrip } from "../schedule/WeekStrip";
-import { forgetUnkept } from "./unkeptDrafts";
+import { KEEP_DRAFT } from "./unkeptDrafts";
 
 const noMoves: ComponentProps<typeof WeekGrid>["moves"] = [];
 const noIds: ReadonlySet<string> = new Set();
 const nothing = () => undefined;
 
 /**
- * The real board with one thing to do on it: a click on a shift locks or
- * unlocks it. Everything else about a shift is changed on the Schedule page,
- * after the draft is kept.
+ * An assigned shift toggles its lock. An open shift shows build notes
+ * and current cover options, with a separate lock button.
  */
 export function DraftBoard({
   schedule,
   others,
   roster,
+  warnings,
   policy,
   weeks,
   onWeeks,
   changed,
   today,
   busy,
+  candidateRefresh,
+  onReload,
+  besideFailed,
+  onReloadNeighbors,
   onToggle,
+  fresh = false,
 }: {
   schedule: Schedule;
   /** The schedules beside a short draft complete the weeks of a long view. */
   others: readonly Schedule[];
   roster: AssignmentIndex;
+  warnings: readonly GenerationWarning[] | undefined;
   policy: SchedulingPolicy;
   weeks: PeriodWeeks;
   /** Set when the board pages through the weeks instead of showing all. */
@@ -73,11 +94,25 @@ export function DraftBoard({
   today: string;
   /** Clicks do nothing while a draft is built. */
   busy: boolean;
+  /** Pause checks even when more lock clicks can still be queued. */
+  candidateRefresh: number | null;
+  onReload: () => void;
+  besideFailed: boolean;
+  onReloadNeighbors: (() => void) | null;
   onToggle: (shift: Assignment) => void;
+  /** True when the draft has not been kept yet. */
+  fresh?: boolean;
 }) {
   const wrapRef = useRef<HTMLDivElement>(null);
+  const inspection = useRef<HTMLElement>(null);
+  const focusAfterRender = useFocusAfterRender();
   const { start_date: start, end_date: end } = schedule;
   const [anchor, setAnchor] = useState(start);
+  const [openCollapsed, setOpenCollapsed] = useState(false);
+  const toggleOpenCollapsed = useCallback(
+    () => setOpenCollapsed((value) => !value),
+    [],
+  );
   const [pickedId, setPickedId] = useState<string | null>(null);
   const [inspectedOpenId, setInspectedOpenId] = useState<string | null>(null);
   const inspectedOpen = useMemo(() => {
@@ -86,12 +121,19 @@ export function DraftBoard({
     return found && isOpen(found) ? found : null;
   }, [inspectedOpenId, roster]);
 
-  const openCheck = useAsyncQuery(
-    inspectedOpen
-      ? `draft-open:${schedule.id}:${schedule.revision}:${inspectedOpen.id}`
-      : null,
-    async () =>
-      readCommandResult(await getCandidates(schedule.id, inspectedOpen!.id)),
+  const autoReasons = useMemo(
+    () =>
+      inspectedOpen
+        ? openReasons(inspectedOpen, warnings).map(
+            ({ label, count }) => `${label} (${peopleCount(count)})`,
+          )
+        : [],
+    [inspectedOpen, warnings],
+  );
+  const openCheck = useAssignmentCandidates(
+    schedule,
+    inspectedOpen,
+    candidateRefresh,
   );
   const openExplainer = useMemo(() => {
     if (!inspectedOpen || !openCheck.data) return null;
@@ -101,19 +143,29 @@ export function DraftBoard({
       roster,
       policy,
     );
-    const readyCount = ranked.filter((c) => c.tone === "ready").length;
-    const cautionCount = ranked.filter((c) => c.tone === "caution").length;
+    let readyCount = 0;
+    let cautionCount = 0;
     const reasonTotals = new Map<string, number>();
     for (const c of ranked) {
-      if (c.tone === "ready") continue;
+      if (c.tone === "ready") {
+        readyCount++;
+        continue;
+      }
+      if (c.tone === "caution") cautionCount++;
       const reason = c.reasons[0]?.tag ?? whyNot(c);
       reasonTotals.set(reason, (reasonTotals.get(reason) ?? 0) + 1);
     }
     const topReasons = [...reasonTotals.entries()]
       .sort((a, b) => b[1] - a[1])
       .slice(0, 4);
-    const sampleBlocked = ranked.slice(0, 4);
-    return { readyCount, cautionCount, topReasons, sampleBlocked };
+    const summary =
+      [
+        readyCount > 0 && `${readyCount} without warnings`,
+        cautionCount > 0 && `${cautionCount} with warnings`,
+      ]
+        .filter(Boolean)
+        .join(", ") || noFreeCandidates(ranked);
+    return { summary, topReasons, sample: ranked.slice(0, 4) };
   }, [inspectedOpen, openCheck.data, roster, policy]);
   const neighbors = useMemo(
     () => neighboringSchedules(others, schedule),
@@ -140,7 +192,12 @@ export function DraftBoard({
       neighbors,
     ],
   );
-  const nearby = useNeighborShifts(shown?.weeks, neighbors);
+  const nearby = useNeighborShifts(
+    shown?.weeks,
+    neighbors,
+    roster,
+    busy ? null : besideFailed,
+  );
   const days = useMemo(() => shown?.days ?? [], [shown]);
   const dates = useMemo(
     () => days.filter((day) => day.inRange).map((day) => day.date),
@@ -151,13 +208,6 @@ export function DraftBoard({
     [days],
   );
   const overlay = useAvailabilityOverlay(true, overlayDates);
-  const positions = useAsyncQuery("positions", async () =>
-    readCommandResult(await listPositions()),
-  );
-  const positionRank = useMemo(() => {
-    const order = new Map(positions.data?.map((p, i) => [p.id, i]));
-    return (id: string) => order.get(id) ?? Number.MAX_SAFE_INTEGER;
-  }, [positions.data]);
   // The strip counts every week, the bottom row the ones in view.
   const coverage = useMemo(
     () =>
@@ -175,21 +225,23 @@ export function DraftBoard({
         dates,
         roster.employeesById,
         policy,
-        start,
-        end,
       ),
-    [roster, dates, policy, start, end],
+    [roster, dates, policy],
   );
   const focus = useMemo<BoardFocus | null>(
     () => (changed.size ? { source: "draft", changed } : null),
     [changed],
   );
-  const { rows, filterText, setFilter } = useBoardRows({
+  const { rows, beside, filterText, setFilter } = useBoardRows({
     view: "employees",
-    positionRank,
     roster,
-    firstVisible: dates[0] ?? start,
-    lastVisible: dates.at(-1) ?? end,
+    neighbors: {
+      assignments: nearby.assignments,
+      first: days[0]?.date,
+      last: days.at(-1)?.date,
+    },
+    firstVisible: dates[0],
+    lastVisible: dates.at(-1),
     selectedId: "",
     sourceKey: null,
     targetKey: undefined,
@@ -201,28 +253,14 @@ export function DraftBoard({
     keepOrder: true,
     keepOpenRow: false,
   });
-  // The approved look leaves the row for open shifts out when there are none.
-  const ownRows = useMemo(
-    () =>
-      roster.openRows.length === 0 ? rows.filter((row) => !row.open) : rows,
-    [rows, roster.openRows.length],
-  );
-  const { rows: shownRows, beside } = useBesideRows(
-    ownRows,
-    nearby.assignments,
-    "employees",
-    days[0]?.date,
-    days.at(-1)?.date,
-    filterText.trim() !== "",
-  );
   const keyboard = useBoardKeys(
     wrapRef,
-    shownRows,
+    rows,
     coverage,
     false,
     true,
     shown?.from ?? 0,
-    `${days[0]?.date ?? ""}|${days.length}`,
+    `${days[0]?.date ?? ""}|${days.length}|${openCollapsed}`,
     (step) => {
       const first = shown && turnedPage(shown, step);
       if (first) setAnchor(first);
@@ -231,7 +269,9 @@ export function DraftBoard({
   const toggle = useStableHandler((shift: Assignment) => {
     if (busy) return;
     if (isOpen(shift)) {
-      setInspectedOpenId((now) => (now === shift.id ? null : shift.id));
+      const showing = inspectedOpenId === shift.id;
+      setInspectedOpenId(showing ? null : shift.id);
+      if (!showing) focusAfterRender(() => inspection.current);
       return;
     }
     onToggle(shift);
@@ -250,18 +290,23 @@ export function DraftBoard({
     () => (pickedId === null ? null : new Set([pickedId])),
     [pickedId],
   );
+  useAnnouncement(
+    inspectedOpen
+      ? `Open shift: ${positionWithSlot(inspectedOpen)}, ${dayTitle(inspectedOpen.schedule_date)} ${boardShiftClock(inspectedOpen)}. ${openExplainer ? openExplainer.summary : ""}`
+      : null,
+    "polite",
+    inspectedOpen?.id,
+  );
   const span = dateSpanLabel(dates[0] ?? start, dates.at(-1) ?? end);
   return (
-    <div className="board is-week-board has-grid draft-board">
+    <div className="board has-grid draft-board">
       {onWeeks && shown && (
         <WeekStrip
           weeks={shown.weeks}
           endDate={end}
           coverage={coverage}
-          coverageNotice={undefined}
-          neighbors={
-            nearby.ready ? "ready" : nearby.error ? "failed" : "loading"
-          }
+          coverageChecked={false}
+          neighbors={nearby}
           length={weeks}
           onLength={onWeeks}
           onWeek={(first) => {
@@ -271,10 +316,10 @@ export function DraftBoard({
           }}
         />
       )}
-      {nearby.error && (
+      {nearby.error && !besideFailed && (
         <LoadError
           message={`The weeks beside this schedule could not be loaded. ${nearby.error}`}
-          onRetry={nearby.reload}
+          {...neighborRetry(nearby, onReloadNeighbors)}
         />
       )}
       {overlay.error && (
@@ -284,36 +329,56 @@ export function DraftBoard({
         />
       )}
       {inspectedOpen && (
-        <div className="draft-conflict-bar" role="status">
+        <div
+          className="draft-conflict-bar prewrap"
+          role="region"
+          aria-label="Open shift cover details"
+        >
           <div className="draft-conflict-head">
             <div>
-              <strong>
-                Why {positionWithSlot(inspectedOpen)} (
+              <strong ref={inspection} tabIndex={-1}>
+                Open shift ·{" "}
+                <span title={positionTitleWithSlot(inspectedOpen)}>
+                  {positionWithSlot(inspectedOpen)}
+                </span>
+                {" · "}
                 {dayTitle(inspectedOpen.schedule_date)}{" "}
-                {boardShiftClock(inspectedOpen)}) is open
+                {boardShiftClock(inspectedOpen)}
               </strong>
-              {openCheck.loading && (
-                <span className="muted"> — Checking staff rules…</span>
-              )}
-              {openExplainer && (
+              {inspectedOpen.locked && (
                 <span className="fine-print">
                   {" "}
-                  ·{" "}
-                  {openExplainer.readyCount > 0
-                    ? `${openExplainer.readyCount} clean staff free now`
-                    : openExplainer.cautionCount > 0
-                      ? `0 clean, ${openExplainer.cautionCount} available with a warning`
-                      : "All active staff are blocked or already working"}
+                  Locked open. Unlock it to check manual cover.
                 </span>
+              )}
+              {openCheck.error && (
+                <LoadError
+                  message={openCheck.error}
+                  retryLabel={
+                    openCheck.outdated ? "Reload the draft" : undefined
+                  }
+                  disabled={candidateRefresh === null}
+                  onRetry={openCheck.outdated ? onReload : openCheck.reload}
+                />
+              )}
+              {openCheck.loading && (
+                <span className="muted"> · Checking manual cover…</span>
               )}
             </div>
             <div className="cluster">
               <Link
                 className="btn btn-sm btn-primary"
                 to={`${scheduleHref(schedule.id)}&assignment=${encodeURIComponent(inspectedOpen.id)}`}
-                onClick={() => forgetUnkept(schedule.id)}
+                state={KEEP_DRAFT}
               >
-                Open to fill / swap →
+                {fresh
+                  ? inspectedOpen.locked
+                    ? "Keep draft & view shift"
+                    : "Keep draft & open shift"
+                  : inspectedOpen.locked
+                    ? "View on board"
+                    : "Open to assign"}{" "}
+                →
               </Link>
               <button
                 type="button"
@@ -328,30 +393,55 @@ export function DraftBoard({
               <button
                 type="button"
                 className="btn btn-sm btn-quiet"
-                onClick={() => setInspectedOpenId(null)}
+                onClick={() => {
+                  setInspectedOpenId(null);
+                  focusAfterRender(
+                    () =>
+                      wrapRef.current?.querySelector<HTMLButtonElement>(
+                        `button[data-assignment-id="${CSS.escape(inspectedOpen.id)}"]`,
+                      ) ?? wrapRef.current,
+                  );
+                }}
               >
                 Close
               </button>
             </div>
           </div>
-          {openExplainer && openExplainer.topReasons.length > 0 && (
+          {autoReasons.length > 0 && (
+            <div>
+              <b>Why auto-scheduling left it open</b>
+              {" · "}
+              {autoReasons.slice(0, 3).join(" · ")}
+              {autoReasons.length > 3 && (
+                <details key={inspectedOpen.id}>
+                  <summary>
+                    {plural(autoReasons.length - 3, "more reason")}
+                  </summary>
+                  {autoReasons.slice(3).join(" · ")}
+                </details>
+              )}
+            </div>
+          )}
+          {openExplainer && (
             <div className="draft-conflict-tags">
+              <b>Manual cover now</b>
+              <span>{openExplainer.summary}</span>
               {openExplainer.topReasons.map(([reason, count]) => (
-                <span key={reason} className="tag tag-warn">
+                <span key={reason} className="tag tag-warn prewrap">
                   {reason} ({count})
                 </span>
               ))}
             </div>
           )}
-          {openExplainer && openExplainer.sampleBlocked.length > 0 && (
+          {openExplainer && openExplainer.sample.length > 0 && (
             <ul className="draft-conflict-list">
-              {openExplainer.sampleBlocked.map((c) => (
+              {openExplainer.sample.map((c) => (
                 <li key={c.employeeId}>
-                  <b>{c.name}</b>:{" "}
+                  <b>{c.name}</b>{" "}
                   {c.tone === "ready"
-                    ? `Clean (${c.summary})`
+                    ? `can be assigned manually · ${c.summary}`
                     : c.tone === "caution"
-                      ? `Warning — ${c.summary}`
+                      ? `has a warning · ${c.summary}`
                       : whyNot(c)}
                 </li>
               ))}
@@ -363,7 +453,7 @@ export function DraftBoard({
         wrapRef={wrapRef}
         keyboard={keyboard}
         label="Draft"
-        caption={`Draft for ${span}. ${roster.rows.filter(isOpen).length} open. Click an assigned shift to lock or unlock it, or click an open shift to inspect why it stayed open.`}
+        caption={`Draft for ${span}. ${roster.openRows.length} open. Select an assigned shift to lock or unlock it. Select an open shift to review cover options.`}
         corner={
           <label className="sb-find">
             <SearchIcon />
@@ -374,7 +464,7 @@ export function DraftBoard({
               aria-label="Find staff"
               onChange={(e) => setFilter(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key !== "Escape" || !filterText) return;
+                if (!firstEscape(e.nativeEvent) || !filterText) return;
                 e.preventDefault();
                 setFilter("");
               }}
@@ -386,10 +476,13 @@ export function DraftBoard({
         days={days}
         weeks={weeks}
         totalColumns
-        horizon={`${weeks}w`}
+        assignments={roster.rows}
+        adjacent={nearby.assignments}
         view="employees"
         today={today}
-        rows={shownRows}
+        rows={rows}
+        openCollapsed={openCollapsed}
+        onToggleOpenCollapsed={toggleOpenCollapsed}
         beside={beside}
         outsideText={nearby.outsideText}
         coverage={coverage}
@@ -406,7 +499,7 @@ export function DraftBoard({
         bands={false}
         pickedId={pickedId}
         litEmployees={lit}
-        selectedId=""
+        selectedId={inspectedOpen?.id ?? ""}
         multiSelectedIds={noIds}
         dragging={null}
         dropStatuses={null}

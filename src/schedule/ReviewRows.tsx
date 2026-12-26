@@ -1,11 +1,40 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { shiftClock, positionLabel, type AssignmentIndex } from "../lib/board";
-import { rankCandidates } from "../lib/candidateRanking";
+import {
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
+import {
+  useFocusAfterRender,
+  useFocusOnRemoval,
+} from "../hooks/useFocusAfterRender";
+import { REVIEW_PAGE_SIZE, useReviewPages } from "../hooks/useReviewPages";
+import {
+  boardShiftClock,
+  positionLabel,
+  positionDescriptionWithSlot,
+  positionTitleWithSlot,
+  slotLabel,
+  type AssignmentIndex,
+} from "../lib/board";
+import { noFreeCandidates, rankCandidates } from "../lib/candidateRanking";
 import { dayTitle } from "../lib/handoffWeeks";
-import { readCommandResult } from "../lib/ipc";
-import { getCandidates, type Candidate } from "../lib/scheduleEditor";
-import type { Assignment, Schedule } from "../lib/schedules";
-import type { SchedulingPolicy } from "../lib/schedulingPolicy";
+import {
+  candidatesMatch,
+  getOpenCandidates,
+  type Candidates,
+} from "../lib/scheduleEditor";
+import {
+  needsScheduleReload,
+  type Assignment,
+  type Schedule,
+} from "../lib/schedules";
+import {
+  createRestLookup,
+  type SchedulingPolicy,
+} from "../lib/schedulingPolicy";
 import { timeOfDayClass, timeOfDayOf } from "../lib/timeOfDay";
 import type { Finding } from "../lib/validation";
 import {
@@ -14,6 +43,7 @@ import {
   type Cause,
   type CauseNames,
 } from "./causes";
+import { useRejectedAssignment } from "./useAssignmentCandidates";
 
 const SHORT_LIST = 8;
 const NAMED = 3;
@@ -25,195 +55,408 @@ export type OpenShift = (
   isSwap?: boolean,
 ) => void;
 
-/** The findings of a cause that are listed: the first few until all are asked
- * for, or until the one whose shift was opened from here is further down. */
+/** Keep the eight-shift preview. Returning from a shift opens its page. */
 function useShortList({ findings }: Cause, opened: string | null) {
-  const [showsAll, setShowsAll] = useState(
-    () => findings.findIndex((f) => f.id === opened) >= SHORT_LIST,
+  const [page, setPage] = useState(() => {
+    const index = opened ? findings.findIndex((f) => f.id === opened) : -1;
+    return index < SHORT_LIST ? null : Math.floor(index / REVIEW_PAGE_SIZE);
+  });
+  const expanded = page !== null;
+  const rows = useMemo(
+    () => (expanded ? findings : findings.slice(0, SHORT_LIST)),
+    [expanded, findings],
   );
+  const pages = useReviewPages(rows, page ?? 0, setPage, "shifts");
+  const focusAfterRender = useFocusAfterRender();
   return {
-    visible: showsAll ? findings : findings.slice(0, SHORT_LIST),
+    visible: pages.visible,
+    top: pages.top,
+    bottom: pages.bottom,
     total: findings.length,
-    showsAll,
-    toggle: () => setShowsAll(!showsAll),
+    expanded,
+    toggle: () => {
+      if (!expanded && findings.length > REVIEW_PAGE_SIZE)
+        focusAfterRender(() => pages.firstPager.current);
+      setPage(expanded ? null : 0);
+    },
   };
 }
 
-/** One line for each shift of a cause: its card, what is known, what to do. */
-function ShiftRows({
-  list: { visible, total, showsAll, toggle },
-  names,
-  describe,
-  action,
-  disabled,
-  onOpen,
-}: {
-  list: ReturnType<typeof useShortList>;
+type QuickAssign = (assignmentId: string, employeeId: string) => void;
+
+interface RowActions {
   names: CauseNames;
-  describe: (
-    finding: Finding,
-    row: Assignment | undefined,
-  ) => { title: string; text: ReactNode };
-  /** Null when there is nothing to do from here but look. */
-  action: (row: Assignment) => { label: string; isSwap?: boolean };
   disabled: boolean;
   onOpen: OpenShift;
+  onQuickAssign?: QuickAssign | undefined;
+  onRetryCandidate?: ((assignmentId: string) => void) | undefined;
+  mode: "preference" | "open" | "cover";
+}
+
+const shiftTitle = (row: Assignment) =>
+  `${positionDescriptionWithSlot(row)}, ${dayTitle(row.schedule_date)} ${boardShiftClock(row)}`;
+
+/** A page of fresh suggestions should only update the rows it answers. */
+const ShiftRow = memo(function ShiftRow({
+  finding,
+  names,
+  disabled,
+  onOpen,
+  onQuickAssign,
+  onRetryCandidate,
+  mode,
+  candidates,
+}: RowActions & {
+  finding: Finding;
+  candidates: CoverEntry | undefined;
+}) {
+  const row = names.shift(finding.assignment_id);
+  const choose = useRef<HTMLButtonElement>(null);
+  const day = row?.schedule_date ?? finding.operational_date;
+  const preference = mode === "preference";
+  const wants = preference && preferredTime(finding);
+  const isSwap = preference && !!row?.assigned_employee_id && !row.locked;
+  const label = isSwap
+    ? "Find a swap"
+    : preference || row?.locked
+      ? "Open shift"
+      : "Choose someone";
+  const title = preference
+    ? [
+        finding.employee_id && names.full(finding.employee_id),
+        day && dayTitle(day),
+      ]
+        .filter(Boolean)
+        .join(", ")
+    : row
+      ? dayTitle(row.schedule_date)
+      : findingText(finding, names);
+  return (
+    <li>
+      {row && (
+        <span
+          className={`tod-card ${timeOfDayClass[timeOfDayOf(row)]}${row.assigned_employee_id ? "" : " is-open"}`}
+          title={positionTitleWithSlot(row)}
+        >
+          <b>{positionLabel(row)}</b>
+          <small>{boardShiftClock(row)}</small>
+        </span>
+      )}
+      <p>
+        <b>
+          {row
+            ? slotLabel(
+                title,
+                row.coverage_slot_index_snapshot,
+                row.coverage_required_count_snapshot,
+              )
+            : title}
+        </b>
+        <small>
+          {preference
+            ? wants
+              ? `Prefers ${wants}`
+              : findingText(finding, names)
+            : mode === "open"
+              ? "Open shift"
+              : row && (
+                  <WhoCanWork
+                    row={row}
+                    choose={choose}
+                    candidates={candidates}
+                    names={names}
+                    disabled={disabled}
+                    onQuickAssign={onQuickAssign}
+                    onRetry={onRetryCandidate}
+                  />
+                )}
+        </small>
+      </p>
+      {row && (
+        <button
+          ref={choose}
+          type="button"
+          className="btn btn-sm"
+          data-finding-id={finding.id}
+          aria-label={`${label}, ${shiftTitle(row)}`}
+          aria-disabled={disabled || undefined}
+          onClick={() => {
+            if (!disabled) onOpen(finding.id, row.id, isSwap);
+          }}
+        >
+          {label}
+        </button>
+      )}
+    </li>
+  );
+});
+
+function findingsLabel(total: number) {
+  return total > REVIEW_PAGE_SIZE
+    ? `Browse all ${total} shifts`
+    : `Show all ${total} shifts`;
+}
+
+function ShiftRows({
+  list: { visible, top, bottom, total, expanded, toggle },
+  candidates,
+  ...actions
+}: RowActions & {
+  list: ReturnType<typeof useShortList>;
+  candidates?: ReadonlyMap<string, CoverEntry> | null;
 }) {
   return (
     <>
+      {top}
       <ul className="review-rows">
-        {visible.map((f) => {
-          const row = names.shift(f.assignment_id);
-          const { title, text } = describe(f, row);
-          const act = row && action(row);
-          return (
-            <li key={f.id}>
-              {row && (
-                <span
-                  className={`tod-card ${timeOfDayClass[timeOfDayOf(row)]}${row.assigned_employee_id ? "" : " is-open"}`}
-                >
-                  <b>{positionLabel(row)}</b>
-                  <small>{shiftClock(row)}</small>
-                </span>
-              )}
-              <p>
-                <b>{title}</b>
-                <small>{text}</small>
-              </p>
-              {row && act && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  data-finding-id={f.id}
-                  aria-label={`${act.label}, ${positionLabel(row)} ${dayTitle(row.schedule_date)}`}
-                  aria-disabled={disabled || undefined}
-                  onClick={() => {
-                    if (!disabled) onOpen(f.id, row.id, act.isSwap);
-                  }}
-                >
-                  {act.label}
-                </button>
-              )}
-            </li>
-          );
-        })}
+        {visible.map((finding) => (
+          <ShiftRow
+            key={finding.id}
+            {...actions}
+            finding={finding}
+            candidates={
+              finding.assignment_id
+                ? candidates?.get(finding.assignment_id)
+                : undefined
+            }
+          />
+        ))}
       </ul>
+      {bottom}
       {total > SHORT_LIST && (
         <button
           type="button"
           className="btn-link"
-          aria-expanded={showsAll}
+          aria-expanded={expanded}
           onClick={toggle}
         >
-          {showsAll ? "Show fewer" : `Show all ${total} shifts`}
+          {expanded ? "Show fewer" : findingsLabel(total)}
         </button>
       )}
     </>
   );
 }
 
-/** Loads who can work each open shift in bounded parallel batches (up to 4 at once). */
-function useCandidates(rows: readonly Assignment[], schedule: Schedule) {
-  const [found, setFound] = useState<
-    ReadonlyMap<string, readonly Candidate[] | null>
-  >(new Map());
-  const keyOf = (row: Assignment) =>
-    `${row.id}:${row.revision}:${schedule.revision}`;
-  const pending = rows
-    .filter((row) => !row.locked && !found.has(keyOf(row)))
-    .slice(0, 4);
-  const pendingKey = pending.map((r) => keyOf(r)).join("|");
-  const scheduleId = schedule.id;
-  useEffect(() => {
-    if (!pending.length) return;
-    let isCurrent = true;
-    const targets = pending.map((row) => ({ id: row.id, key: keyOf(row) }));
-    void Promise.all(
-      targets.map(async ({ id, key }) => {
-        try {
-          const result = await getCandidates(scheduleId, id);
-          return [key, readCommandResult(result).candidates] as const;
-        } catch {
-          return [key, null] as const;
-        }
-      }),
-    ).then((entries) => {
-      if (!isCurrent) return;
-      setFound((current) => {
-        const next = new Map(current);
-        for (const [key, value] of entries) next.set(key, value);
-        return next;
-      });
-    });
-    return () => {
-      isCurrent = false;
+// Retain only what each row displays, not a full roster of rule evidence
+// and rest calculations for every open shift.
+function coverSummary(
+  read: Candidates | undefined,
+  row: Assignment,
+  {
+    schedule,
+    roster,
+    policy,
+    lookup,
+  }: {
+    schedule: Schedule;
+    roster: AssignmentIndex;
+    policy: SchedulingPolicy;
+    lookup: ReturnType<typeof createRestLookup>;
+  },
+) {
+  try {
+    if (!read || !candidatesMatch(read, schedule, row)) return null;
+    const ranked = rankCandidates(read.candidates, row, roster, policy, lookup);
+    const ready = ranked.filter((c) => c.tone === "ready");
+    const closest = ranked.find((c) => c.tone === "caution");
+    return {
+      count: ready.length,
+      ids: ready.slice(0, NAMED).map((c) => c.employeeId),
+      unavailable: !ready.length && !closest ? noFreeCandidates(ranked) : null,
+      closest: closest && {
+        employeeId: closest.employeeId,
+        text: closest.reasons[0]?.text ?? closest.summary,
+      },
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingKey, scheduleId]);
-  return (row: Assignment) => found.get(keyOf(row));
+  } catch {
+    return null;
+  }
+}
+type CoverSummary = ReturnType<typeof coverSummary>;
+type CoverEntry =
+  | { readonly kind: "ok"; readonly summary: CoverSummary }
+  | { readonly kind: "error"; readonly message: string };
+
+/** Read up to 1,000 shift/employee pairs per request, or one shift
+ * for a larger roster. A roster or policy refresh also
+ * invalidates suggestions when the schedule revision did not change. */
+function useCandidates(
+  rows: readonly Assignment[],
+  schedule: Schedule,
+  roster: AssignmentIndex,
+  policy: SchedulingPolicy,
+  onOutdated: () => void,
+) {
+  const inputs = useMemo(
+    () => ({
+      schedule,
+      roster,
+      policy,
+      lookup: createRestLookup(roster, policy),
+    }),
+    [schedule, roster, policy],
+  );
+  const [found, setFound] = useState<{
+    inputs: typeof inputs;
+    results: ReadonlyMap<string, CoverEntry>;
+  } | null>(null);
+  const results = found?.inputs === inputs ? found.results : null;
+  function retry(id: string) {
+    setFound((current) => {
+      if (current?.inputs !== inputs || !current.results.has(id))
+        return current;
+      const remaining = new Map(current.results);
+      remaining.delete(id);
+      return { inputs, results: remaining };
+    });
+  }
+  useRejectedAssignment(retry);
+  useEffect(() => {
+    if (schedule.status !== "draft" || schedule.archived_at) return;
+    const limit = Math.max(
+      1,
+      Math.floor(1000 / Math.max(1, roster.employeesById.size)),
+    );
+    const pending: Assignment[] = [];
+    for (const row of rows) {
+      if (!row.locked && !results?.has(row.id)) pending.push(row);
+      if (pending.length === limit) break;
+    }
+    if (!pending.length) return;
+    let canceled = false;
+    async function readPage(page: readonly Assignment[]): Promise<void> {
+      const result = await getOpenCandidates(
+        schedule,
+        page.map((row) => row.id),
+      ).catch(() => null);
+      if (canceled) return;
+      if (result && "error" in result) {
+        const { code } = result.error;
+        if (needsScheduleReload(code)) {
+          // All suggestions and decisions rely on the same obsolete revision.
+          onOutdated();
+          return;
+        }
+        // A wide range can exceed the rule expansion budget even though its
+        // individual shifts fit. Leave the rest for the next page.
+        if (
+          page.length > 1 &&
+          (code === "candidate_input_limit_exceeded" ||
+            code === "editor_output_limit_exceeded")
+        ) {
+          return readPage(page.slice(0, Math.ceil(page.length / 2)));
+        }
+      }
+      const failed = !result || result.status !== "success";
+      const errorMessage =
+        result && "error" in result
+          ? result.error.message
+          : "Could not check who can work this shift.";
+      const lists = new Map(
+        result?.status === "success"
+          ? result.data.map((data) => [data.assignment_id, data])
+          : [],
+      );
+      const entries: (readonly [string, CoverEntry])[] = page.map((row) => [
+        row.id,
+        failed
+          ? { kind: "error", message: errorMessage }
+          : {
+              kind: "ok",
+              summary: coverSummary(lists.get(row.id), row, inputs),
+            },
+      ]);
+      // A rejection may have removed another shift while this page loaded.
+      setFound((current) => {
+        const next = new Map(
+          current?.inputs === inputs ? current.results : null,
+        );
+        for (const [id, entry] of entries) next.set(id, entry);
+        return { inputs, results: next };
+      });
+    }
+    void readPage(pending);
+    return () => {
+      canceled = true;
+    };
+  }, [inputs, rows, results, schedule, roster, onOutdated]);
+  return { results, retry };
 }
 
 /** Who can work an open shift, with 1-click inline Quick-Assign pills for ready candidates. */
 function WhoCanWork({
   row,
+  choose,
   candidates,
   names,
-  roster,
-  policy,
   disabled,
   onQuickAssign,
+  onRetry,
 }: {
   row: Assignment;
-  candidates: readonly Candidate[] | null | undefined;
+  choose: RefObject<HTMLButtonElement | null>;
+  candidates: CoverEntry | undefined;
   names: CauseNames;
-  roster: AssignmentIndex;
-  policy: SchedulingPolicy;
   disabled: boolean;
-  onQuickAssign?:
-    ((assignmentId: string, employeeId: string) => void) | undefined;
+  onQuickAssign?: QuickAssign | undefined;
+  onRetry?: ((assignmentId: string) => void) | undefined;
 }) {
-  // Each answer that arrives draws the whole list again. Rank it only once.
-  const ranked = useMemo(
-    () => candidates && rankCandidates(candidates, row, roster, policy),
-    [candidates, row, roster, policy],
-  );
+  const candidateButton = useFocusOnRemoval(choose);
   if (row.locked) return "Locked. Unlock it to choose someone.";
-  if (ranked === undefined) return "Checking who can work it…";
-  if (ranked === null) return "Open the shift to see who can work it.";
-  const ready = ranked.filter((c) => c.tone === "ready");
-  if (ready.length) {
-    const more = ready.length - NAMED;
+  if (candidates === undefined) return "Checking who can work it…";
+  if (candidates.kind === "error")
+    return (
+      <span className="cluster" style={{ gap: 6 }}>
+        <span>{candidates.message}</span>
+        {onRetry && (
+          <button
+            type="button"
+            className="btn-link"
+            disabled={disabled}
+            onClick={() => onRetry(row.id)}
+          >
+            Retry
+          </button>
+        )}
+      </span>
+    );
+  const summary = candidates.summary;
+  if (summary === null) return "Open the shift to see who can work it.";
+  const { ids, count, closest } = summary;
+  if (count) {
+    const more = count - NAMED;
     if (onQuickAssign) {
       return (
         <span className="review-quick-assigns">
-          {ready.slice(0, NAMED).map((c) => (
-            <button
-              key={c.employeeId}
-              type="button"
-              className="pill"
-              aria-disabled={disabled || undefined}
-              title={`Assign ${names.full(c.employeeId)} to ${positionLabel(row)}`}
-              onClick={() => {
-                if (!disabled) onQuickAssign(row.id, c.employeeId);
-              }}
-            >
-              Assign {names.short(c.employeeId)}
-            </button>
-          ))}
+          {ids.map((id) => {
+            const action = `Assign ${names.full(id)} to ${shiftTitle(row)}`;
+            return (
+              <button
+                key={id}
+                ref={candidateButton}
+                type="button"
+                className="pill"
+                aria-disabled={disabled || undefined}
+                title={action}
+                aria-label={action}
+                onClick={() => {
+                  if (!disabled) onQuickAssign(row.id, id);
+                }}
+              >
+                Assign {names.short(id)}
+              </button>
+            );
+          })}
           {more > 0 && <span className="fine-print">+{more} more ready</span>}
         </span>
       );
     }
-    const first = ready
-      .slice(0, NAMED)
-      .map((c) => names.short(c.employeeId))
-      .join(", ");
+    const first = ids.map((id) => names.short(id)).join(", ");
     return more > 0 ? `${first} and ${more} more ready` : `${first} ready`;
   }
-  const closest = ranked.find((c) => c.tone === "caution");
-  return closest
-    ? `No one ready. Closest: ${names.short(closest.employeeId)}, ${closest.reasons[0]?.text ?? closest.summary}`
-    : "No one can work this shift.";
+  if (closest)
+    return `No one ready. Closest: ${names.short(closest.employeeId)}, ${closest.text}`;
+  return summary.unavailable;
 }
 
 /** Open shifts, each with the people who could take it. */
@@ -225,6 +468,7 @@ export function OpenRows({
   policy,
   opened,
   disabled,
+  onOutdated,
   onOpen,
   onQuickAssign,
 }: {
@@ -235,15 +479,22 @@ export function OpenRows({
   policy: SchedulingPolicy;
   opened: string | null;
   disabled: boolean;
+  onOutdated: () => void;
   onOpen: OpenShift;
-  onQuickAssign?:
-    ((assignmentId: string, employeeId: string) => void) | undefined;
+  onQuickAssign?: QuickAssign | undefined;
 }) {
   const list = useShortList(cause, opened);
   // Each answer checks everyone, so only the listed shifts are asked about.
-  const candidatesFor = useCandidates(
-    list.visible.flatMap((f) => names.shift(f.assignment_id) ?? []),
+  const rows = useMemo(
+    () => list.visible.flatMap((f) => names.shift(f.assignment_id) ?? []),
+    [list.visible, names],
+  );
+  const { results: candidates, retry } = useCandidates(
+    rows,
     schedule,
+    roster,
+    policy,
+    onOutdated,
   );
   return (
     <ShiftRows
@@ -251,23 +502,12 @@ export function OpenRows({
       names={names}
       disabled={disabled}
       onOpen={onOpen}
-      describe={(finding, row) => ({
-        title: row ? dayTitle(row.schedule_date) : findingText(finding, names),
-        text: row && (
-          <WhoCanWork
-            row={row}
-            candidates={candidatesFor(row)}
-            names={names}
-            roster={roster}
-            policy={policy}
-            disabled={disabled}
-            onQuickAssign={onQuickAssign}
-          />
-        ),
-      })}
-      action={(row) => ({
-        label: row.locked ? "Open shift" : "Choose someone",
-      })}
+      onQuickAssign={onQuickAssign}
+      onRetryCandidate={retry}
+      mode={
+        schedule.status === "draft" && !schedule.archived_at ? "cover" : "open"
+      }
+      candidates={candidates}
     />
   );
 }
@@ -293,24 +533,7 @@ export function PreferenceRows({
       names={names}
       disabled={disabled}
       onOpen={onOpen}
-      describe={(finding, row) => {
-        const wants = preferredTime(finding);
-        const day = row?.schedule_date ?? finding.operational_date;
-        return {
-          title: [
-            finding.employee_id && names.full(finding.employee_id),
-            day && dayTitle(day),
-          ]
-            .filter(Boolean)
-            .join(", "),
-          text: wants ? `Prefers ${wants}` : findingText(finding, names),
-        };
-      }}
-      action={(row) =>
-        row.locked || !row.assigned_employee_id
-          ? { label: "Open shift" }
-          : { label: "Find a swap", isSwap: true }
-      }
+      mode="preference"
     />
   );
 }

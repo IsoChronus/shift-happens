@@ -8,9 +8,10 @@ import {
   useState,
 } from "react";
 import { announce } from "../lib/announce";
-import { readCommandResult } from "../lib/ipc";
+import { CommandError, readCommandResult } from "../lib/ipc";
 import { errorText } from "../lib/recordFeedback";
-import { plural } from "../lib/text";
+import { needsScheduleReload } from "../lib/schedules";
+import { normalizedNote, notesError, plural } from "../lib/text";
 import {
   byFinding,
   countFindings,
@@ -19,11 +20,19 @@ import {
   saveAcceptedFindings,
   settledFindings,
   validateSchedule,
+  warningCount,
   type AcceptedFinding,
   type AcceptedFindings,
-  type Finding,
   type ValidationResult,
 } from "../lib/validation";
+import {
+  causeKey,
+  groupCauses,
+  noteKeyFor,
+  reopenedNote,
+  type Cause,
+} from "./causes";
+import { useStableHandler } from "./useStableHandler";
 
 /** Plans larger than this are checked only on request. */
 const AUTO_CHECK_LIMIT = 5000;
@@ -31,20 +40,6 @@ const AUTO_CHECK_LIMIT = 5000;
 export type IssuesStatus = "idle" | "checking" | "done" | "failed";
 
 const noneAccepted: AcceptedFindings = new Map();
-
-/** Accepting a schedule's warnings, the same from the panel and the review. */
-export interface AcceptWarnings {
-  readonly accepted: AcceptedFindings;
-  /** The last accept, undo or load failed. */
-  readonly acceptError: string;
-  readonly isAccepting: boolean;
-  /** Both resolve to whether they were saved. */
-  readonly accept: (
-    findings: readonly Finding[],
-    note: string,
-  ) => Promise<boolean>;
-  readonly undoAccept: (findings: readonly Finding[]) => Promise<boolean>;
-}
 
 /**
  * The plan's validation findings under current rules. Checking never changes
@@ -54,15 +49,27 @@ export interface AcceptWarnings {
  */
 export function useIssues(
   scheduleId: string,
-  ready: boolean,
+  revision: number | null,
+  showCauses: boolean,
   rowCount: number,
   /** The plan is read again, and its check follows by itself. */
   isReloading: boolean,
 ) {
+  const ready = revision !== null;
+  const latestRevision = useStableHandler(() => revision);
+  // Issues and Review edit the same warning notes, even while either view
+  // is closed or validation is refreshing.
+  const [typedNotes, setTypedNotes] = useState<ReadonlyMap<string, string>>(
+    () => new Map(),
+  );
   const [result, setResult] = useState<ValidationResult | null>(null);
   const [checkedAt, setCheckedAt] = useState<Date | null>(null);
   const [running, setRunning] = useState(false);
-  const [error, setError] = useState("");
+  const [failure, setFailure] = useState<{
+    message: string;
+    outdated: boolean;
+  } | null>(null);
+  const error = failure?.message ?? "";
   const request = useRef(0);
   const timer = useRef(0);
   const checkedOnce = useRef(false);
@@ -73,9 +80,23 @@ export function useIssues(
   /** Counts saved changes, so an older list never replaces a newer one. */
   const acceptChanges = useRef(0);
   const accepting = useRef(false);
+  const outdated = useCallback(() => {
+    request.current += 1;
+    window.clearTimeout(timer.current);
+    setResult(null);
+    setRunning(false);
+    setCheckedAt(null);
+    setAcceptError("");
+    setFailure({
+      message: "The schedule changed. Reload it before reviewing the shifts.",
+      outdated: true,
+    });
+  }, []);
   function run() {
+    if (!ready || failure?.outdated) return;
     setRunning(true);
-    setError("");
+    setFailure(null);
+    setAcceptError("");
     setResult(null);
     return check();
   }
@@ -105,13 +126,46 @@ export function useIssues(
         readAccepted(),
       ]);
       if (request.current === serial) {
+        // Local notes and locks may advance the revision without changing
+        // the findings. Never pair another revision's shifts with this board.
+        const latest = latestRevision();
+        const checked = value.schedule_revision;
+        if (
+          checked === null ||
+          (latest !== null && checked > latest) ||
+          (revision !== null && checked < revision)
+        ) {
+          outdated();
+          return;
+        }
         if (acceptChanges.current === changes) showAccepted(rows);
         setResult(value);
         setCheckedAt(new Date());
+        // Prune draft notes whose underlying warnings no longer exist so fixed
+        // warnings cannot trigger phantom unsaved-changes leave guards.
+        setTypedNotes((current) => {
+          if (!current.size) return current;
+          const activeAccepted =
+            typeof rows === "string" ? accepted : byFinding(rows);
+          const openKeys = new Set(
+            groupCauses(value, activeAccepted)
+              .filter((cause) => cause.state === "open")
+              .map((cause) => cause.noteKey),
+          );
+          let pruned = false;
+          const next = new Map<string, string>();
+          for (const [key, note] of current) {
+            if (openKeys.has(key)) next.set(key, note);
+            else pruned = true;
+          }
+          return pruned ? next : current;
+        });
         return value;
       }
     } catch (e) {
-      if (request.current === serial) setError(errorText(e));
+      if (request.current !== serial) return;
+      if (e instanceof CommandError && needsScheduleReload(e.code)) outdated();
+      else setFailure({ message: errorText(e), outdated: false });
     } finally {
       if (request.current === serial) setRunning(false);
     }
@@ -131,13 +185,13 @@ export function useIssues(
     setRunning(false);
     setResult(null);
     setCheckedAt(null);
-    setError("");
+    setFailure(null);
+    setAcceptError("");
   }
-  // A saved change anywhere can change findings: the shown result is dropped
-  // at once and checked again after changes settle.
+  // Drop affected findings immediately and check again once edits settle.
   useEffect(() => {
     const unsubscribe = onAppEvent("data-changed", ({ keepFindings }) => {
-      if (keepFindings) return;
+      if (keepFindings(scheduleId)) return;
       clear();
       timer.current = window.setTimeout(rerun, 500);
     });
@@ -147,7 +201,7 @@ export function useIssues(
       window.clearTimeout(timer.current);
       request.current += 1;
     };
-  }, []);
+  }, [scheduleId]);
   // Ordinary saves are debounced above. An explicit reload after a stale
   // revision must check the newly loaded rows even without a local save.
   const firstCheck = useEffectEvent(() => {
@@ -187,48 +241,87 @@ export function useIssues(
         announce(done);
         return true;
       } catch (e) {
-        setAcceptError(errorText(e));
+        if (e instanceof CommandError && needsScheduleReload(e.code))
+          outdated();
+        else setAcceptError(errorText(e));
         return false;
       } finally {
         accepting.current = false;
         setIsAccepting(false);
       }
     },
-    [],
+    [outdated],
   );
-  const accept = useCallback(
-    (findings: readonly Finding[], note: string) =>
-      change(
-        async () => {
-          const rows = readCommandResult(
-            await saveAcceptedFindings(
-              scheduleId,
-              findings,
-              note.trim() || null,
-            ),
-          );
-          return (current) => new Map([...current, ...byFinding(rows)]);
-        },
-        `Accepted ${plural(findings.length, "warning")}.`,
-      ),
-    [change, scheduleId],
-  );
-  const undoAccept = useCallback(
-    (findings: readonly Finding[]) =>
-      change(
-        async () => {
-          const ids = findings.map(({ id }) => id);
-          readCommandResult(await removeAcceptedFindings(scheduleId, ids));
-          return (current) => {
-            const next = new Map(current);
-            for (const id of ids) next.delete(id);
-            return next;
-          };
-        },
-        `${plural(findings.length, "warning")} open again.`,
-      ),
-    [change, scheduleId],
-  );
+  function keepNote(cause: Cause, note: string | null, mergeWith?: Cause) {
+    const key = mergeWith
+      ? noteKeyFor([...cause.findings, ...mergeWith.findings])
+      : cause.noteKey;
+    setTypedNotes((current) => {
+      const next = new Map(current);
+      if (mergeWith) next.delete(mergeWith.noteKey);
+      if (note === null) next.delete(key);
+      else next.set(key, note);
+      return next;
+    });
+  }
+  async function accept(groups: readonly { cause: Cause; note: string }[]) {
+    // Never send a partial batch if even one note needs editing.
+    if (revision === null || groups.some(({ note }) => notesError(note)))
+      return false;
+    const decisions = groups.map(({ cause, note }) => ({
+      findings: cause.findings,
+      note,
+    }));
+    const saved = await change(
+      async () => {
+        const rows = readCommandResult(
+          await saveAcceptedFindings(scheduleId, revision, decisions),
+        );
+        return (current) => new Map([...current, ...byFinding(rows)]);
+      },
+      `Accepted ${plural(warningCount(decisions), "warning")}.`,
+    );
+    if (saved)
+      setTypedNotes((current) => {
+        if (!current.size) return current;
+        const next = new Map(current);
+        for (const { cause } of groups) next.delete(cause.noteKey);
+        return next;
+      });
+    return saved;
+  }
+  async function undoAccept(cause: Cause) {
+    if (revision === null) return false;
+    const ids = cause.findings.map(({ id }) => id);
+    const saved = await change(
+      async () => {
+        readCommandResult(
+          await removeAcceptedFindings(scheduleId, revision, ids),
+        );
+        return (current) => {
+          const next = new Map(current);
+          for (const id of ids) next.delete(id);
+          return next;
+        };
+      },
+      `${plural(ids.length, "warning")} open again.`,
+    );
+    if (saved) {
+      // Reopening combines the accepted findings with any still-open part
+      // of the same cause. Carry both notes to that exact union.
+      const open = causes.find(
+        (other) =>
+          other.state === "open" && causeKey(other.id) === causeKey(cause.id),
+      );
+      keepNote(
+        cause,
+        reopenedNote(cause, accepted, open && typedNotes.get(open.noteKey)) ||
+          null,
+        open,
+      );
+    }
+    return saved;
+  }
   const shown = result?.schedule_id === scheduleId ? result : null;
   const settled = useMemo(
     () => settledFindings(shown, accepted),
@@ -238,10 +331,23 @@ export function useIssues(
     () => (shown ? countFindings(shown, settled) : null),
     [shown, settled],
   );
-  const accepts = useMemo<AcceptWarnings>(
-    () => ({ accepted, acceptError, isAccepting, accept, undoAccept }),
-    [accepted, acceptError, isAccepting, accept, undoAccept],
+  const needsCauses = showCauses || typedNotes.size > 0;
+  const causes = useMemo(
+    () => (shown && needsCauses ? groupCauses(shown, accepted) : []),
+    [shown, accepted, needsCauses],
   );
+  // A hidden note survives in case its warning comes back. Until a check
+  // finishes every typed note counts toward the unsaved-change warning.
+  const hasText = (note: string | undefined) =>
+    !!note && !!normalizedNote(note);
+  const hasNote =
+    typedNotes.size > 0 &&
+    (shown
+      ? causes.some(
+          (cause) =>
+            cause.state === "open" && hasText(typedNotes.get(cause.noteKey)),
+        )
+      : [...typedNotes.values()].some(hasText));
   const status: IssuesStatus = running
     ? "checking"
     : error
@@ -257,22 +363,41 @@ export function useIssues(
     settled,
     /** What is left to do. Null until a check has finished. */
     counts,
-    accepts,
+    accepts: { accepted, acceptError, isAccepting, accept, undoAccept },
+    causes,
+    typedNotes,
+    keepNote,
+    hasNote,
     checkedAt,
     status,
     error,
+    outdated: failure?.outdated ?? false,
+    markOutdated: outdated,
     run,
     reset() {
       checkedOnce.current = false;
       clear();
     },
     /** Shows a result that was checked elsewhere, for example by Finalize. */
-    seed: (value: ValidationResult) => {
+    seed: (value: ValidationResult, finalized = false) => {
       if (value.schedule_id !== scheduleId) return;
+      if (finalized) {
+        // Finalization keeps only acknowledgements for current warnings.
+        const ids = new Set(
+          value.findings
+            .filter((f) => f.severity === "warning")
+            .map((f) => f.id),
+        );
+        setAccepted(
+          (current) => new Map([...current].filter(([id]) => ids.has(id))),
+        );
+        setTypedNotes(new Map());
+        setAcceptError("");
+      }
       window.clearTimeout(timer.current);
       request.current += 1;
       setRunning(false);
-      setError("");
+      setFailure(null);
       setResult(value);
       setCheckedAt(new Date());
     },

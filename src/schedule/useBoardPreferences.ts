@@ -113,6 +113,7 @@ export function useBoardPreferences(opensShift: boolean) {
     () => ({
       view,
       setView,
+      showView,
       showShifts,
       horizon,
       setHorizon,
@@ -140,6 +141,7 @@ export function useBoardPreferences(opensShift: boolean) {
     [
       view,
       setView,
+      showView,
       showShifts,
       horizon,
       setHorizon,

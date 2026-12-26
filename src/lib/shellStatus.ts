@@ -1,69 +1,41 @@
 import { useSyncExternalStore } from "react";
+import { createSubscribers } from "./appEvents";
 
-export interface ShellContextInfo {
+interface ShellContextInfo {
   readonly label: string;
   readonly detail?: string | undefined;
   readonly badge?: string | undefined;
   readonly tone?: "neutral" | "ok" | "warn" | "danger" | undefined;
 }
 
-export interface ShellToastInfo {
-  readonly text: string;
-  readonly tone?: "ok" | "info" | "warn" | "error" | undefined;
-}
+let context: ShellContextInfo | null = null;
+const contextUpdates = createSubscribers();
 
-interface ShellStatusState {
-  readonly context: ShellContextInfo | null;
-  readonly toast: ShellToastInfo | null;
-  readonly setupAlert: boolean;
-}
-
-let state: ShellStatusState = {
-  context: null,
-  toast: null,
-  setupAlert: false,
-};
-
-const listeners = new Set<() => void>();
-
-function emit() {
-  for (const listener of listeners) listener();
-}
-
-export function setShellContext(context: ShellContextInfo | null) {
-  const prev = state.context;
+export function setShellContext(next: ShellContextInfo | null) {
   if (
-    prev?.label === context?.label &&
-    prev?.detail === context?.detail &&
-    prev?.badge === context?.badge &&
-    prev?.tone === context?.tone
-  ) {
+    context?.label === next?.label &&
+    context?.detail === next?.detail &&
+    context?.badge === next?.badge &&
+    context?.tone === next?.tone
+  )
     return;
-  }
-  state = { ...state, context };
-  emit();
+  context = next;
+  contextUpdates.notify();
 }
 
-export function setShellToast(toast: ShellToastInfo | null) {
-  if (state.toast?.text === toast?.text && state.toast?.tone === toast?.tone) {
-    return;
-  }
-  state = { ...state, toast };
-  emit();
+export function useShellContext() {
+  return useSyncExternalStore(contextUpdates.subscribe, () => context);
 }
 
-export function setShellSetupAlert(setupAlert: boolean) {
-  if (state.setupAlert === setupAlert) return;
-  state = { ...state, setupAlert };
-  emit();
+let setupAlert = false;
+const setupUpdates = createSubscribers();
+
+export function setShellSetupAlert(next: boolean) {
+  if (setupAlert === next) return;
+  setupAlert = next;
+  setupUpdates.notify();
 }
 
-export function useShellStatus(): ShellStatusState {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => state,
-  );
+export function useShellSetupAlert() {
+  return useSyncExternalStore(setupUpdates.subscribe, () => setupAlert);
 }

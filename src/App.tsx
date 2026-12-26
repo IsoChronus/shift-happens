@@ -20,30 +20,23 @@ import {
 } from "react-router";
 import { AppRail } from "./AppRail";
 import { onAppEvent } from "./lib/appEvents";
-import { readPreference, writePreference } from "./lib/preferences";
-import { isTypingTarget } from "./lib/dialogFocus";
+import { isShortcutsKey, isTypingTarget } from "./lib/dialogFocus";
 import { errorText } from "./lib/recordFeedback";
 import { useAnnouncement } from "./lib/announce";
 import { focusNearestHeading } from "./lib/focusNearestHeading";
 import { HelpContent, HelpQuickReference } from "./HelpContent";
 import {
   applyTheme,
-  CIRCADIAN_AUTO_KEY,
-  circadianThemeForNow,
   followTheme,
-  PENDING_FIRST_LAUNCH_THEME_KEY,
   rememberTheme,
   rememberedTheme,
-  startingTheme,
-  useCircadianSchedule,
 } from "./lib/theme";
 import {
   getThemeDefinition,
-  isThemePreference,
+  normalizeThemePreference,
   type ThemePreference,
 } from "./lib/themes";
 import { Backup } from "./Backup";
-import { ScheduleWorkspace } from "./schedule/ScheduleWorkspace";
 import { WelcomeModal } from "./WelcomeModal";
 import { CommandPalette } from "./CommandPalette";
 import {
@@ -52,25 +45,31 @@ import {
 } from "./typeIt/commandActions";
 import { openTypeIt } from "./typeIt/opener";
 import { InboxPage } from "./InboxPage";
+import { CloseIcon } from "./components/icons";
 import { LoadingLine } from "./components/LoadingLine";
 import { ModalDialog } from "./components/ModalDialog";
-import { ShortcutHud } from "./components/ShortcutHud";
-import { StatusRail } from "./components/StatusRail";
 import { ThemeDialog } from "./components/ThemeDialog";
-import { cycleRailMode, useRailMode } from "./lib/layout";
-import { setShellToast } from "./lib/shellStatus";
+import { toggleRailMode, useRailMode } from "./lib/layout";
 import {
   EMPTY_ATTENTION,
   loadAttentionSummary,
+  refreshBackupStatus,
+  refreshDraftDeadlines,
+  refreshPublications,
+  refreshRequests,
   type AttentionSummary,
 } from "./lib/attentionSignals";
 import { useFocusAfterRender } from "./hooks/useFocusAfterRender";
 import { useLocalToday } from "./hooks/useLocalToday";
+import { beginWrite, useWriteGuard } from "./hooks/useWindowDraft";
+import { loadSetupStatus } from "./lib/setup";
+import { useShellContext } from "./lib/shellStatus";
 import {
   getSettings,
   readCommandResult,
   updateManagerSetting,
   type SettingValue,
+  type SettingView,
 } from "./lib/ipc";
 import {
   legacyRoutes,
@@ -79,7 +78,11 @@ import {
   type ManagerRoute,
 } from "./lib/appManifest";
 import { SetupLayout } from "./setup/SetupLayout";
-import type { RestoreOutcome, StartupReport } from "./lib/startup";
+import {
+  startupWarnings,
+  type RestoreOutcome,
+  type StartupReport,
+} from "./lib/startup";
 
 function restoreNotice(outcome: RestoreOutcome | null) {
   if (!outcome) return "";
@@ -89,7 +92,50 @@ function restoreNotice(outcome: RestoreOutcome | null) {
     : `Restored from ${file}. See the Backup page for details.`;
 }
 
-// Keep the schedule and startup recovery path immediately available.
+// These edits can change shift details in the Inbox, but leave the count,
+// setup checklist and backup status shown on other pages unchanged.
+const scheduleOnlyEdits = new Set([
+  "update_schedule",
+  "edit_schedule_assignment",
+  "edit_schedule_assignment_pair",
+  "swap_schedule_assignments",
+  "replay_schedule_assignment",
+  "restore_draft_snapshot",
+  "rebuild_schedule",
+  "add_schedule_shift",
+  "remove_schedule_shift",
+  "save_accepted_findings",
+  "remove_accepted_findings",
+  "set_current_schedule",
+  "clear_current_schedule",
+  "remove_import_name",
+]);
+
+// After the first schedule, the shell no longer displays setup readiness.
+// These edits don't change requests, publication reminders or backup status.
+function changesSetupOnly(command: string) {
+  return (
+    command.endsWith("_restriction") ||
+    command.endsWith("_availability_entry") ||
+    command.endsWith("_shift_template") ||
+    command.endsWith("_shift_position") ||
+    command.endsWith("_coverage_item") ||
+    command.endsWith("_coverage_template") ||
+    command.endsWith("_holiday") ||
+    command === "create_availability_series" ||
+    command === "reset_employment_defaults" ||
+    command === "update_date_coverage" ||
+    command === "swap_position_order" ||
+    command === "update_set_schedule"
+  );
+}
+
+// Launch opens the Inbox. Load the editor when its route is requested.
+const ScheduleWorkspace = lazy(() =>
+  import("./schedule/ScheduleWorkspace").then((module) => ({
+    default: module.ScheduleWorkspace,
+  })),
+);
 const AllSchedules = lazy(() =>
   import("./AllSchedules").then((module) => ({ default: module.AllSchedules })),
 );
@@ -159,103 +205,240 @@ function LegacyRedirect({ path }: { path: (typeof legacyRoutes)[number] }) {
   return <Navigate replace to={query ? `/?${query}` : "/"} />;
 }
 
+/** Redirects legacy `/settings` URLs to `/rules` or `/appearance`. */
+function LegacySettingsRedirect() {
+  const { search } = useLocation();
+  const params = new URLSearchParams(search);
+  const tab = params.get("tab");
+  if (tab === "appearance" || tab === "welcome") {
+    const section = tab === "welcome" ? "welcome" : params.get("section");
+    const target = section
+      ? `/appearance?section=${encodeURIComponent(section)}`
+      : "/appearance";
+    return <Navigate replace to={target} />;
+  }
+  return <Navigate replace to="/rules" />;
+}
+
 function preferenceWriter(key: "theme_preference" | "welcome_completed") {
-  let revision: number | undefined;
+  let confirmed: SettingView | undefined;
+  let uncertain = false;
   let sequence = 0;
   let pending = Promise.resolve();
-  async function refreshRevision() {
+  async function refresh() {
     const settings = readCommandResult(await getSettings());
     const current = settings.find((setting) => setting.key === key);
     if (!current) throw new Error("This preference could not be loaded.");
-    return current.revision;
+    return current;
   }
   return {
-    initialize(initial: number) {
-      if (sequence) return false;
-      revision = initial;
-      return true;
+    initialize(initial: SettingView) {
+      if (confirmed) return false;
+      confirmed = initial;
+      // Keep a fallback for a pending write without replacing the user's choice.
+      return sequence === 0;
     },
     save(
       value: SettingValue,
       saved: () => void,
-      failed: (error: unknown) => void,
+      failed: (error: unknown, previous: SettingView | undefined) => void,
     ) {
       const ticket = ++sequence;
-      pending = pending
-        .then(async () => {
-          if (ticket !== sequence) return;
-          let result = await updateManagerSetting(
-            key,
-            value,
-            revision ?? (await refreshRevision()),
-          );
-          if (result.status === "stale_revision" && ticket === sequence) {
-            result = await updateManagerSetting(
+      const finish = beginWrite(
+        key === "theme_preference" ? "the theme" : "the welcome preference",
+        "window",
+      );
+      pending = pending.then(async () => {
+        let completed = false;
+        try {
+          let retried = false;
+          while (ticket === sequence) {
+            if (!confirmed || uncertain) {
+              confirmed = await refresh();
+              uncertain = false;
+              if (ticket !== sequence) return;
+            }
+            if (
+              confirmed.value?.kind === value.kind &&
+              confirmed.value.value === value.value
+            )
+              break;
+            // A lost reply could hide a commit, even for a superseded choice.
+            uncertain = true;
+            const result = await updateManagerSetting(
               key,
               value,
-              await refreshRevision(),
+              confirmed.revision,
             );
+            if (result.status === "stale_revision" && !retried) {
+              retried = true;
+              continue;
+            }
+            confirmed = readCommandResult(result);
+            uncertain = false;
+            break;
           }
-          revision = readCommandResult(result).revision;
           if (ticket === sequence) saved();
-        })
-        .catch((error: unknown) => {
-          if (ticket === sequence) failed(error);
-        });
+          completed = true;
+        } catch (error) {
+          if (ticket === sequence) failed(error, confirmed);
+        } finally {
+          // A newer selection owns both the guard and any failure notice.
+          finish(completed || ticket !== sequence);
+        }
+      });
     },
   };
 }
 
-export function App({ startup }: { startup: StartupReport }) {
+function welcomeDone(setting: SettingView | undefined) {
+  return setting?.value?.kind === "boolean" ? setting.value.value : null;
+}
+
+function shellNotice(content: ReactNode, dismiss: () => void, error = false) {
+  if (!content) return null;
+  return (
+    <div
+      className={`notice ${error ? "notice-error" : "notice-info"} is-dismissible`}
+    >
+      <p className="prewrap">{content}</p>
+      <button
+        className="btn btn-sm btn-quiet"
+        type="button"
+        onClick={(event) => {
+          focusNearestHeading(event);
+          dismiss();
+        }}
+      >
+        Dismiss
+      </button>
+    </div>
+  );
+}
+
+function preferenceError(
+  message: string,
+  clear: (value: string) => void,
+  destination = "/appearance",
+) {
+  return shellNotice(
+    message && (
+      <>
+        {message} <Link to={destination}>Review appearance</Link>
+      </>
+    ),
+    () => clear(""),
+    true,
+  );
+}
+
+export function App({
+  startup,
+  firstTheme,
+}: {
+  startup: StartupReport;
+  firstTheme: ThemePreference | null;
+}) {
   const main = useRef<HTMLElement>(null);
   const screenOpened = useRef(0);
   const { pathname, search } = useLocation();
   const navigate = useNavigate();
   const railMode = useRailMode();
-  const circadianSchedule = useCircadianSchedule();
+  const shellContext = useShellContext();
 
+  // Dismissing the read error still lets Appearance recover the preferences.
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [themeError, setThemeError] = useState("");
-  const [theme, setTheme] = useState<ThemePreference>(() => startingTheme());
+  const [windowCloseError, setWindowCloseError] = useState("");
+  // Carry the creation guard through the settings read until the theme
+  // writer takes over. Ordinary launches have no pending choice.
+  const [readingFirstTheme, setReadingFirstTheme] = useState(!!firstTheme);
+  useWriteGuard(
+    readingFirstTheme,
+    "the new workspace",
+    loadError !== null || !!themeError,
+    "window",
+  );
+  const [theme, setTheme] = useState<ThemePreference>(
+    () => firstTheme ?? rememberedTheme(),
+  );
   const [themeWriter] = useState(() => preferenceWriter("theme_preference"));
-  const [welcomeCompleted, setWelcomeCompleted] = useState<boolean>(true);
+  const [welcomeCompleted, setWelcomeCompleted] = useState<boolean | null>(
+    null,
+  );
+  const [welcomeError, setWelcomeError] = useState("");
   const [welcomeWriter] = useState(() => preferenceWriter("welcome_completed"));
-  const [welcomeOpen, setWelcomeOpen] = useState(false);
-  const [welcomeInitialStep, setWelcomeInitialStep] = useState(1);
-  const [helpOpen, setHelpOpen] = useState(false);
-  const [helpTopic, setHelpTopic] = useState<string | null>(null);
-  const [themeOpen, setThemeOpen] = useState(false);
-  const welcomeAutoChecked = useRef(false);
+  const [panel, setPanel] = useState<"welcome" | "theme" | null>(null);
+  const [help, setHelp] = useState<{
+    topic: string | null;
+    section?: "start" | "how" | "labels" | "keys" | "privacy" | undefined;
+    request: number;
+  } | null>(null);
 
-  const [operationNotice, setOperationNotice] = useState(() =>
-    restoreNotice(startup.restore),
-  );
-  const [themeToast, setThemeToast] = useState("");
-  const [shortcutsOpen, setShortcutsOpen] = useState(false);
-  const [circadianAuto, setCircadianAuto] = useState(
-    () => readPreference(CIRCADIAN_AUTO_KEY) === "true",
-  );
+  const [startupDismissed, setStartupDismissed] = useState(false);
+  const backupPage = pathname === routeByKey.backup.path;
+  const startupNotice = useMemo(() => {
+    if (startupDismissed) return "";
+    // Backup always shows the detailed outcome, even after dismissal.
+    return [
+      backupPage ? "" : restoreNotice(startup.restore),
+      ...startupWarnings(startup.warnings, startup.restore),
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }, [startup, startupDismissed, backupPage]);
+  const [operationNotice, setOperationNotice] = useState<{
+    message: string;
+    /** Present for stopped backups, even if there was no recorded attempt. */
+    backupFailureId?: string | null;
+    backupWarnings?: string | null;
+  } | null>(null);
+  const backupProblem = operationNotice?.backupFailureId !== undefined;
+  const [toast, setToast] = useState("");
+  const [toastHeld, setToastHeld] = useState(false);
   const [cmdkOpen, setCmdkOpen] = useState(false);
   const [attention, setAttention] = useState<AttentionSummary>(EMPTY_ATTENTION);
   const [attentionLoading, setAttentionLoading] = useState(false);
   const today = useLocalToday();
-  const attentionRequest = useRef(0);
+  const attentionRequest = useRef<Promise<AttentionSummary> | null>(null);
   const latestAttention = useRef(EMPTY_ATTENTION);
-  const attentionTimer = useRef(0);
+  const attentionTimer = useRef<{ id: number; requestsOnly: boolean } | null>(
+    null,
+  );
 
-  const loadAttention = useCallback(() => {
-    window.clearTimeout(attentionTimer.current);
-    const request = ++attentionRequest.current;
-    void loadAttentionSummary(today, latestAttention.current)
-      .then((next) => {
-        if (request !== attentionRequest.current) return;
-        latestAttention.current = next;
-        setAttention(next);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (request === attentionRequest.current) setAttentionLoading(false);
-      });
-  }, [today]);
+  useEffect(() => onAppEvent("window-close-error", setWindowCloseError), []);
+
+  const loadAttention = useCallback(
+    (refresh?: (current: AttentionSummary) => Promise<AttentionSummary>) => {
+      const previous = latestAttention.current;
+      // A partial refresh must not drop a pending refresh for other records.
+      const request =
+        refresh &&
+        !attentionRequest.current &&
+        !attentionTimer.current &&
+        previous !== EMPTY_ATTENTION &&
+        !previous.incomplete
+          ? refresh(previous)
+          : loadAttentionSummary(today, previous);
+      window.clearTimeout(attentionTimer.current?.id);
+      attentionTimer.current = null;
+      attentionRequest.current = request;
+      void request
+        .then((next) => {
+          if (request !== attentionRequest.current) return;
+          latestAttention.current = next;
+          setAttention(next);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (request === attentionRequest.current) {
+            attentionRequest.current = null;
+            setAttentionLoading(false);
+          }
+        });
+    },
+    [today],
+  );
 
   const refreshAttention = useCallback(() => {
     setAttentionLoading(true);
@@ -268,35 +451,134 @@ export function App({ startup }: { startup: StartupReport }) {
       beforeInbox.current = pathname + search;
   }, [pathname, search]);
 
+  const inInbox = useEffectEvent(() => pathname === routeByKey.inbox.path);
+  const guideDay = panel === "welcome" || help ? today : null;
+  const [guideRevision, setGuideRevision] = useState(0);
+  const refreshOpenGuide = useEffectEvent(() => {
+    if (guideDay) setGuideRevision((revision) => revision + 1);
+  });
+
   useEffect(() => {
-    loadAttention();
+    // InboxPage already refreshes on entry and whenever the day changes.
+    if (!inInbox()) loadAttention();
     const unsubscribe = onAppEvent(
       "operation",
-      ({ command, changesRecords, status }) => {
-        if (
-          (changesRecords && status === "success") ||
-          command === "create_manual_backup"
-        ) {
-          window.clearTimeout(attentionTimer.current);
-          attentionTimer.current = window.setTimeout(loadAttention, 220);
+      ({
+        command,
+        id,
+        keepStaffNames,
+        changesRecords,
+        changesAvailability,
+        changesBackupHistory,
+        status,
+      }) => {
+        if (changesBackupHistory) {
+          loadAttention(refreshBackupStatus);
+          return;
         }
+        if (!changesRecords || status !== "success") return;
+        if (command === "update_roster_publication") {
+          loadAttention((previous) => refreshPublications(previous, today));
+          return;
+        }
+        const current = latestAttention.current;
+        if (
+          !current.setup &&
+          (!scheduleOnlyEdits.has(command) || changesAvailability) &&
+          id !== "publication_lead_days"
+        )
+          refreshOpenGuide();
+        if (!inInbox() && !current.incomplete && current !== EMPTY_ATTENTION) {
+          if (scheduleOnlyEdits.has(command)) return;
+          if (!current.setup && !attentionRequest.current) {
+            if (changesSetupOnly(command)) return;
+            if (keepStaffNames) return;
+          }
+          if (command === "update_manager_setting" && !current.setup) {
+            if (id === "publication_lead_days")
+              loadAttention((previous) =>
+                refreshDraftDeadlines(previous, today),
+              );
+            return;
+          }
+        }
+        const pending = attentionTimer.current;
+        window.clearTimeout(pending?.id);
+        const requestsOnly =
+          command.endsWith("_pto_entry") &&
+          !current.setup &&
+          (!pending || pending.requestsOnly);
+        const timerId = window.setTimeout(() => {
+          attentionTimer.current = null;
+          loadAttention(requestsOnly ? refreshRequests : undefined);
+        }, 220);
+        attentionTimer.current = { id: timerId, requestsOnly };
       },
     );
     return () => {
-      window.clearTimeout(attentionTimer.current);
+      window.clearTimeout(attentionTimer.current?.id);
+      attentionTimer.current = null;
       unsubscribe();
     };
-  }, [loadAttention]);
+  }, [loadAttention, today]);
 
-  const handleCycleRail = useCallback(() => {
-    const next = cycleRailMode();
-    const names = {
-      icon: "Compact navigation rail",
-      expanded: "Wide navigation rail",
-      auto: "Auto-hide navigation rail (hover left edge to reveal)",
-    };
-    setThemeToast(names[next]);
+  const focusAfterRender = useFocusAfterRender();
+  const handleToggleRail = useCallback(() => {
+    const next = toggleRailMode();
+    setToast(next === "expanded" ? "Sidebar expanded" : "Sidebar collapsed");
   }, []);
+
+  const loadPreferences = useCallback(
+    (settings: readonly SettingView[], opening = false) => {
+      const themeSetting = settings.find((s) => s.key === "theme_preference");
+      const welcomeSetting = settings.find(
+        (s) => s.key === "welcome_completed",
+      );
+      if (!themeSetting || !welcomeSetting) {
+        setLoadError("Could not load workspace preferences.");
+        return;
+      }
+      setLoadError(null);
+      if (themeWriter.initialize(themeSetting)) {
+        if (firstTheme) {
+          themeWriter.save(
+            { kind: "string", value: firstTheme },
+            () => rememberTheme(firstTheme),
+            (error) =>
+              setThemeError(`Could not save this theme. ${errorText(error)}`),
+          );
+        } else if (themeSetting.value?.kind === "string") {
+          const normalized = normalizeThemePreference(themeSetting.value.value);
+          if (normalized) {
+            setTheme(normalized);
+            rememberTheme(normalized);
+          }
+        }
+      }
+      const done = welcomeDone(welcomeSetting);
+      // Do not block new users with a second onboarding modal right after
+      // FirstLaunch; mark welcome completed silently on brand-new workspaces
+      // while still respecting explicit "Show on next startup" toggles.
+      if (welcomeWriter.initialize(welcomeSetting) && opening) {
+        if (firstTheme && done === false) {
+          setWelcomeCompleted(true);
+          welcomeWriter.save(
+            { kind: "boolean", value: true },
+            () => {},
+            () => {},
+          );
+        } else if (
+          !firstTheme &&
+          done === false &&
+          !document.querySelector("dialog:modal")
+        ) {
+          setPanel("welcome");
+        }
+      }
+      setWelcomeCompleted((current) => current ?? done);
+    },
+    [firstTheme, themeWriter, welcomeWriter],
+  );
 
   useEffect(() => {
     let canceled = false;
@@ -304,91 +586,32 @@ export function App({ startup }: { startup: StartupReport }) {
       .then(readCommandResult)
       .then((settings) => {
         if (canceled) return;
-        setThemeError("");
-        const themeSetting = settings.find(
-          (setting) => setting.key === "theme_preference",
-        );
-        if (themeSetting && themeWriter.initialize(themeSetting.revision)) {
-          // Persist any theme chosen on FirstLaunch before SQLite existed so
-          // the seeded "dark" default does not overwrite the user's pick.
-          const pendingFirstLaunch = readPreference(
-            PENDING_FIRST_LAUNCH_THEME_KEY,
-          );
-          if (pendingFirstLaunch && isThemePreference(pendingFirstLaunch)) {
-            writePreference(PENDING_FIRST_LAUNCH_THEME_KEY, "");
-            if (readPreference(CIRCADIAN_AUTO_KEY) !== "true") {
-              setTheme(pendingFirstLaunch);
-              applyTheme(pendingFirstLaunch);
-            }
-            rememberTheme(pendingFirstLaunch);
-            themeWriter.save(
-              { kind: "string", value: pendingFirstLaunch },
-              () => setThemeError(""),
-              () => {},
-            );
-          } else if (
-            themeSetting.value?.kind === "string" &&
-            isThemePreference(themeSetting.value.value)
-          ) {
-            if (readPreference(CIRCADIAN_AUTO_KEY) !== "true")
-              setTheme(themeSetting.value.value);
-            rememberTheme(themeSetting.value.value);
-          }
-        }
-        const welcomeSetting = settings.find(
-          (setting) => setting.key === "welcome_completed",
-        );
-        if (
-          welcomeSetting &&
-          welcomeWriter.initialize(welcomeSetting.revision)
-        ) {
-          const done =
-            welcomeSetting.value?.kind === "boolean"
-              ? welcomeSetting.value.value
-              : true;
-          setWelcomeCompleted(done);
-          if (!welcomeAutoChecked.current) {
-            welcomeAutoChecked.current = true;
-            const fromFirstLaunch =
-              readPreference("shifthappens.skipInitialWelcome") === "true";
-            if (fromFirstLaunch) {
-              writePreference("shifthappens.skipInitialWelcome", "false");
-              if (!done) {
-                // Theme was already picked on FirstLaunch, so start the tour on Step 2.
-                setWelcomeInitialStep(2);
-                setWelcomeOpen(true);
-              }
-            } else if (!done) {
-              setWelcomeInitialStep(1);
-              setWelcomeOpen(true);
-            }
-          }
-        }
+        loadPreferences(settings, true);
+        setReadingFirstTheme(false);
       })
       .catch((error: unknown) => {
-        if (!canceled)
-          setThemeError(`Could not load preferences. ${errorText(error)}`);
+        if (canceled) return;
+        setLoadError(`Could not load preferences. ${errorText(error)}`);
+        setReadingFirstTheme(false);
       });
     return () => {
       canceled = true;
     };
-  }, [themeWriter, welcomeWriter]);
+  }, [firstTheme, loadPreferences]);
 
   useEffect(() => followTheme(theme), [theme]);
 
   const selectTheme = useCallback(
     (next: ThemePreference) => {
-      setCircadianAuto(false);
-      writePreference(CIRCADIAN_AUTO_KEY, "false");
       setTheme(next);
       applyTheme(next);
-      setThemeToast("");
+      setToast("");
       themeWriter.save(
         { kind: "string", value: next },
         () => {
           rememberTheme(next);
           setThemeError("");
-          setThemeToast(`${getThemeDefinition(next).name} theme saved`);
+          setToast(`${getThemeDefinition(next).name} theme saved`);
         },
         (error) =>
           setThemeError(`Could not save this theme. ${errorText(error)}`),
@@ -397,62 +620,36 @@ export function App({ startup }: { startup: StartupReport }) {
     [themeWriter],
   );
 
-  const setCircadianMode = useCallback(
-    (next: boolean) => {
-      if (next === circadianAuto) return;
-      setCircadianAuto(next);
-      writePreference(CIRCADIAN_AUTO_KEY, String(next));
-      const target = next
-        ? circadianThemeForNow(circadianSchedule)
-        : rememberedTheme();
-      setTheme(target);
-      applyTheme(target);
-      const fmt = (h: number) => `${String(h).padStart(2, "0")}:00`;
-      setThemeToast(
-        next
-          ? `Auto shift lighting active (${fmt(circadianSchedule.dayHour)} Day · ${fmt(circadianSchedule.duskHour)} Dusk · ${fmt(circadianSchedule.nightHour)} Night)`
-          : "Auto shift lighting off",
-      );
-    },
-    [circadianAuto, circadianSchedule],
-  );
-
-  const toggleCircadianAuto = useCallback(() => {
-    setCircadianMode(!circadianAuto);
-  }, [circadianAuto, setCircadianMode]);
-
   useEffect(() => {
-    if (!circadianAuto) return;
-    const sync = () => setTheme(circadianThemeForNow(circadianSchedule));
-    sync();
-    const timer = window.setInterval(sync, 5 * 60 * 1000);
-    return () => window.clearInterval(timer);
-  }, [circadianAuto, circadianSchedule]);
-
-  useEffect(() => {
-    if (!themeToast) {
-      setShellToast(null);
-      return;
-    }
-    setShellToast({ text: themeToast, tone: "ok" });
-    const timer = window.setTimeout(() => setThemeToast(""), 3200);
+    if (!toast || toastHeld) return;
+    const timer = window.setTimeout(() => setToast(""), 4200);
     return () => window.clearTimeout(timer);
-  }, [themeToast]);
+  }, [toast, toastHeld]);
 
-  useAnnouncement(themeToast);
+  useAnnouncement(toast);
+  useAnnouncement(loadError, "assertive");
   useAnnouncement(themeError, "assertive");
-  useAnnouncement(operationNotice);
+  useAnnouncement(welcomeError, "assertive");
+  useAnnouncement(windowCloseError, "assertive");
+  useAnnouncement(startupNotice);
+  useAnnouncement(
+    operationNotice?.message,
+    backupProblem ? "assertive" : "polite",
+    operationNotice,
+  );
 
   const persistWelcomeCompleted = useCallback(
     (completed: boolean) => {
       setWelcomeCompleted(completed);
       welcomeWriter.save(
         { kind: "boolean", value: completed },
-        () => {},
-        (error) =>
-          setOperationNotice(
+        () => setWelcomeError(""),
+        (error, previous) => {
+          setWelcomeCompleted(welcomeDone(previous));
+          setWelcomeError(
             `Could not save the welcome preference. ${errorText(error)}`,
-          ),
+          );
+        },
       );
     },
     [welcomeWriter],
@@ -460,7 +657,7 @@ export function App({ startup }: { startup: StartupReport }) {
 
   const handleCloseWelcome = useCallback(
     (markCompleted: boolean) => {
-      setWelcomeOpen(false);
+      setPanel(null);
       if (markCompleted && !welcomeCompleted) {
         void persistWelcomeCompleted(true);
       }
@@ -468,7 +665,8 @@ export function App({ startup }: { startup: StartupReport }) {
     [persistWelcomeCompleted, welcomeCompleted],
   );
 
-  useEffect(() => {
+  const committedScreen = useEffectEvent(() => pathname);
+  useLayoutEffect(() => {
     return onAppEvent(
       "operation",
       ({ command, id, origin, started, status, message }) => {
@@ -477,20 +675,43 @@ export function App({ startup }: { startup: StartupReport }) {
           (id === "theme_preference" || id === "welcome_completed")
         )
           return;
-        const screen = (hash: string) => hash.split("?")[0];
-        if (
-          screen(origin) === screen(window.location.hash) &&
-          (started >= screenOpened.current ||
-            command === "create_manual_backup")
-        )
+        const screen = (hash: string) => hash.slice(1).split("?")[0] || "/";
+        const current = committedScreen();
+        const settled = current === screen(window.location.hash);
+        const backup = command === "create_manual_backup";
+        const local =
+          settled &&
+          screen(origin) === current &&
+          started >= screenOpened.current;
+        const inHistory =
+          backup &&
+          settled &&
+          current === routeByKey.backup.path &&
+          status === "success" &&
+          !message;
+        if (local || inHistory) {
+          if (backup)
+            setOperationNotice((previous) =>
+              previous?.backupFailureId !== undefined ||
+              previous?.backupWarnings === null
+                ? null
+                : previous,
+            );
           return;
+        }
+        function report(text: string) {
+          if (!backup) setOperationNotice({ message: text });
+          else if (status === "success")
+            setOperationNotice({ message: text, backupWarnings: message });
+          else setOperationNotice({ message: text, backupFailureId: id });
+        }
         if (command === "stage_database_restore") {
           if (status === "requires_confirmation")
-            setOperationNotice(
+            report(
               "The backup you were checking can be restored. Choose it again on the Backup page.",
             );
           else if (status !== "canceled")
-            setOperationNotice(
+            report(
               `The backup check you started earlier failed.${message ? ` ${message}` : ""}`,
             );
           return;
@@ -498,13 +719,15 @@ export function App({ startup }: { startup: StartupReport }) {
         const exporting = command.startsWith("export_");
         const subject = exporting
           ? "An export"
-          : command === "create_manual_backup"
+          : backup
             ? "A backup"
             : "A change";
         if (status === "success")
-          setOperationNotice(`${subject} you started earlier was saved.`);
+          report(
+            `${subject} you started earlier was saved.${message ? ` ${message}` : ""}`,
+          );
         else if (status === "requires_overwrite")
-          setOperationNotice(
+          report(
             `${subject} you started earlier stopped because the file you chose already exists. No file was written. ${exporting ? "Export the schedule" : "Start the backup"} again to replace the file or choose another name.`,
           );
         else if (
@@ -513,57 +736,75 @@ export function App({ startup }: { startup: StartupReport }) {
           status === "validation_error" ||
           status === "stale_revision"
         )
-          setOperationNotice(
+          report(
             `${subject} you started earlier wasn't saved.${message ? ` ${message}` : ""}`,
           );
       },
     );
   }, []);
 
+  // Track when the active screen changed (ignoring in-page query filters).
+  useLayoutEffect(() => {
+    screenOpened.current = performance.now();
+  }, [pathname]);
+
+  // Keep native window title in sync with route + open schedule/mode context.
   useLayoutEffect(() => {
     const route = managerRoutes.find((item) => item.path === pathname);
     const legacy = legacyRoutes.some((path) => path === pathname);
-    let label: string =
-      route?.label ?? (legacy ? "Schedule" : "Page not found");
-    if (pathname === routeByKey.settings.path) {
-      const tab = new URLSearchParams(search).get("tab");
-      label = tab === "appearance" ? "Appearance" : "Rules";
-    }
-    document.title = `${label} · Shift Happens`;
+    const routeLabel = route?.label ?? (legacy ? "Schedule" : "Page not found");
+    const prefix =
+      pathname === routeByKey.schedule.path && shellContext?.label
+        ? shellContext.detail
+          ? `${shellContext.label} (${shellContext.detail})`
+          : shellContext.label
+        : routeLabel;
+    document.title = `${prefix} · Shift Happens`;
+  }, [pathname, shellContext]);
+
+  // Reset main scroll and focus only when switching top-level screens, not on
+  // in-page filter or deep-link query adjustments.
+  useLayoutEffect(() => {
     main.current?.focus({ preventScroll: true });
     if (main.current) main.current.scrollTop = 0;
-    screenOpened.current = performance.now();
-  }, [pathname, search]);
+  }, [pathname]);
 
-  const openHelp = useCallback((topic?: string) => {
-    setHelpTopic(typeof topic === "string" && topic ? topic : null);
-    setHelpOpen(true);
-  }, []);
+  const openHelp = useCallback(
+    (
+      topic?: string,
+      section?: "start" | "how" | "labels" | "keys" | "privacy",
+    ) => {
+      setCmdkOpen(false);
+      const guide = typeof topic === "string" ? topic : null;
+      setHelp((previous) =>
+        previous && !guide && !section
+          ? previous
+          : {
+              topic: guide,
+              section,
+              request: (previous?.request ?? 0) + 1,
+            },
+      );
+    },
+    [],
+  );
+  const openShortcuts = useCallback(
+    () => openHelp(undefined, "keys"),
+    [openHelp],
+  );
   const closeCommandPalette = useCallback(() => setCmdkOpen(false), []);
-  const openWelcome = useCallback(() => {
-    setHelpOpen(false);
+  const showPanel = useCallback((next: typeof panel) => {
     setCmdkOpen(false);
-    setWelcomeInitialStep(1);
-    setWelcomeOpen(true);
+    setHelp(null);
+    setPanel(next);
   }, []);
-  const openTheme = useCallback(() => {
-    setCmdkOpen(false);
-    setThemeOpen(true);
-  }, []);
-  const openShortcuts = useCallback(() => {
-    setCmdkOpen(false);
-    setShortcutsOpen(true);
-  }, []);
+  const openWelcome = useCallback(() => showPanel("welcome"), [showPanel]);
+  const openTheme = useCallback(() => showPanel("theme"), [showPanel]);
 
-  const focusAfterRender = useFocusAfterRender();
   const closeShellDialogs = useCallback(() => {
-    setHelpOpen(false);
-    setThemeOpen(false);
-    setShortcutsOpen(false);
-    setCmdkOpen(false);
-    setWelcomeOpen(false);
+    showPanel(null);
     focusAfterRender(() => main.current, true);
-  }, [focusAfterRender]);
+  }, [focusAfterRender, showPanel]);
 
   const commandActions = useMemo<CommandActions>(
     () => ({
@@ -572,9 +813,7 @@ export function App({ startup }: { startup: StartupReport }) {
       onOpenHelp: openHelp,
       onOpenTheme: openTheme,
       onOpenShortcuts: openShortcuts,
-      onCycleRail: handleCycleRail,
-      onToggleCircadianAuto: toggleCircadianAuto,
-      circadianAuto,
+      onToggleRail: handleToggleRail,
       onSelectTheme: selectTheme,
       currentTheme: theme,
     }),
@@ -584,9 +823,7 @@ export function App({ startup }: { startup: StartupReport }) {
       openHelp,
       openTheme,
       openShortcuts,
-      handleCycleRail,
-      toggleCircadianAuto,
-      circadianAuto,
+      handleToggleRail,
       selectTheme,
       theme,
     ],
@@ -598,61 +835,77 @@ export function App({ startup }: { startup: StartupReport }) {
   );
 
   const openQuickJump = useCallback(() => {
+    if (document.querySelector("dialog:modal")) return;
     if (!openTypeIt()) setCmdkOpen(true);
   }, []);
 
   const onGlobalKeydown = useEffectEvent((event: KeyboardEvent) => {
-    if (event.defaultPrevented) return;
-    if (event.key === "F1") {
+    if (event.defaultPrevented || event.isComposing) return;
+    // Focus often moves to a new action after Enter, e.g. Deny → Undo.
+    // Native button activation and form submission both need a fresh press.
+    if (
+      event.key === "Enter" &&
+      event.repeat &&
+      (event.target instanceof HTMLButtonElement ||
+        (event.target instanceof HTMLInputElement && event.target.form))
+    ) {
       event.preventDefault();
-      openHelp();
       return;
     }
+
+    const modalOpen = Boolean(document.querySelector("dialog:modal"));
+
+    // Explicit Alt+ArrowLeft / Alt+ArrowRight history navigation.
     if (
-      event.key === "?" &&
+      event.altKey &&
       !event.ctrlKey &&
       !event.metaKey &&
-      !event.altKey
+      !event.shiftKey &&
+      (event.key === "ArrowLeft" || event.key === "ArrowRight")
     ) {
-      if (shortcutsOpen) {
-        const target = event.target;
-        const inEmptySearch =
-          target instanceof HTMLInputElement && target.value.trim() === "";
-        const inInput =
-          target instanceof HTMLInputElement ||
-          target instanceof HTMLTextAreaElement;
-        if (!inInput || inEmptySearch) {
-          event.preventDefault();
-          setShortcutsOpen(false);
-        }
-        return;
-      }
-      if (!isTypingTarget(event.target)) {
-        event.preventDefault();
-        setShortcutsOpen(true);
+      if (modalOpen || isTypingTarget(event.target)) return;
+      event.preventDefault();
+      if (!event.repeat) {
+        void navigate(event.key === "ArrowLeft" ? -1 : 1);
       }
       return;
     }
-    if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+
+    if (event.key === "F1") {
+      event.preventDefault();
+      if (modalOpen) return;
+      if (!event.repeat) openHelp();
+      return;
+    }
+    if (isShortcutsKey(event)) {
+      if (!modalOpen && !isTypingTarget(event.target)) {
+        event.preventDefault();
+        if (!event.repeat) openShortcuts();
+      }
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
       const key = event.key.toLowerCase();
       if (key === "k") {
         event.preventDefault();
-        if (!openTypeIt()) setCmdkOpen((open) => !open);
-      } else if (key === "i") {
-        if (
-          isTypingTarget(event.target) ||
-          (event.target instanceof Element &&
-            event.target.closest("dialog[open]"))
-        )
+        if (event.repeat) return;
+        if (cmdkOpen) {
+          setCmdkOpen(false);
           return;
+        }
+        if (modalOpen) return;
+        if (!openTypeIt()) setCmdkOpen(true);
+      } else if (key === "i") {
+        if (modalOpen || isTypingTarget(event.target)) return;
         event.preventDefault();
+        if (event.repeat) return;
         if (pathname === routeByKey.inbox.path)
           void navigate(beforeInbox.current);
         else openInbox();
       } else if (key === "b") {
-        if (isTypingTarget(event.target)) return;
+        if (modalOpen || isTypingTarget(event.target)) return;
         event.preventDefault();
-        handleCycleRail();
+        if (!event.repeat) handleToggleRail();
       }
     }
   });
@@ -660,6 +913,23 @@ export function App({ startup }: { startup: StartupReport }) {
     window.addEventListener("keydown", onGlobalKeydown);
     return () => window.removeEventListener("keydown", onGlobalKeydown);
   }, []);
+
+  const setupScreen = (page: ReactNode) => <SetupLayout>{page}</SetupLayout>;
+  const knownSetup =
+    attention.incomplete || attentionLoading ? null : attention.setup;
+  const setup = useMemo(() => {
+    if (!guideDay) return null;
+    let request: ReturnType<typeof loadSetupStatus> | undefined;
+    return {
+      key: guideDay + ":" + guideRevision,
+      items: knownSetup,
+      load: () =>
+        (request ??= loadSetupStatus(guideDay).catch((error: unknown) => {
+          request = undefined;
+          throw error;
+        })),
+    };
+  }, [guideDay, guideRevision, knownSetup]);
 
   const screens: Record<ManagerRoute["key"], ReactNode> = {
     schedule: (
@@ -677,71 +947,79 @@ export function App({ startup }: { startup: StartupReport }) {
     schedules: <AllSchedules />,
     employees: <Employees />,
     availability_pto: <AvailabilityPto />,
-    shift_templates: (
-      <SetupLayout>
-        <ShiftTemplates />
-      </SetupLayout>
-    ),
-    positions_coverage: (
-      <SetupLayout>
-        <PositionsCoverage />
-      </SetupLayout>
-    ),
-    holidays: (
-      <SetupLayout>
-        <Holidays />
-      </SetupLayout>
-    ),
+    shift_templates: setupScreen(<ShiftTemplates />),
+    positions_coverage: setupScreen(<PositionsCoverage />),
+    holidays: setupScreen(<Holidays />),
     backup: (
-      <SetupLayout>
-        <Backup startup={startup} />
-      </SetupLayout>
+      <Backup
+        startup={startup}
+        reportedFailureId={operationNotice?.backupFailureId ?? null}
+        reportedWarnings={operationNotice?.backupWarnings ?? null}
+      />
     ),
-    settings: (
-      <SetupLayout>
-        <Settings
-          theme={theme}
-          circadianAuto={circadianAuto}
-          onToggleCircadianAuto={toggleCircadianAuto}
-          onSelectTheme={selectTheme}
-          welcomeCompleted={welcomeCompleted}
-          onToggleWelcomeOnStartup={(showOnStartup) =>
-            void persistWelcomeCompleted(!showOnStartup)
-          }
-          onOpenWelcome={openWelcome}
-        />
-      </SetupLayout>
+    settings: setupScreen(
+      <Settings
+        mode="rules"
+        theme={theme}
+        recoverPreferences={loadError === null ? null : loadPreferences}
+        onSelectTheme={selectTheme}
+        welcomeCompleted={welcomeCompleted}
+        onToggleWelcomeOnStartup={(showOnStartup) =>
+          void persistWelcomeCompleted(!showOnStartup)
+        }
+        onOpenWelcome={openWelcome}
+      />,
     ),
-    about: (
-      <SetupLayout>
-        <About startup={startup} />
-      </SetupLayout>
+    appearance: (
+      <Settings
+        mode="appearance"
+        theme={theme}
+        recoverPreferences={loadError === null ? null : loadPreferences}
+        onSelectTheme={selectTheme}
+        welcomeCompleted={welcomeCompleted}
+        onToggleWelcomeOnStartup={(showOnStartup) =>
+          void persistWelcomeCompleted(!showOnStartup)
+        }
+        onOpenWelcome={openWelcome}
+      />
     ),
+    about: <About startup={startup} showWarnings={!startupNotice} />,
   };
+
+  const hasNotices = Boolean(
+    loadError ||
+    (themeError && panel !== "theme" && panel !== "welcome") ||
+    welcomeError ||
+    windowCloseError ||
+    startupNotice ||
+    operationNotice,
+  );
 
   return (
     <>
-      <div className={`app-shell is-rail is-rail-${railMode}`}>
-        <button
-          type="button"
+      <div className={`app-shell is-rail-${railMode}`}>
+        <a
+          href="#main-content"
           className="skip-link"
-          onClick={() => main.current?.focus()}
+          onClick={(event) => {
+            event.preventDefault();
+            main.current?.focus();
+          }}
         >
           Skip to main content
-        </button>
+        </a>
 
         <div className="app-shell-body">
           <AppRail
             railMode={railMode}
-            onCycleRail={handleCycleRail}
+            onToggleRail={handleToggleRail}
             openQuickJump={openQuickJump}
             attention={attention}
-            openHelp={openHelp}
+            openHelp={() => openHelp()}
             openShortcuts={openShortcuts}
             openWelcome={openWelcome}
             openTheme={openTheme}
             theme={theme}
-            circadianAuto={circadianAuto}
           />
 
           <main
@@ -750,43 +1028,6 @@ export function App({ startup }: { startup: StartupReport }) {
             tabIndex={-1}
             className="main-content"
           >
-            {(themeError || operationNotice) && (
-              <div className="shell-notices">
-                {themeError && (
-                  <div className="notice notice-error is-dismissible">
-                    <p>
-                      {themeError}{" "}
-                      <Link to="/settings?tab=appearance">Review settings</Link>
-                    </p>
-                    <button
-                      className="btn btn-sm btn-quiet"
-                      type="button"
-                      onClick={(event) => {
-                        focusNearestHeading(event);
-                        setThemeError("");
-                      }}
-                    >
-                      Dismiss
-                    </button>
-                  </div>
-                )}
-                {operationNotice && (
-                  <div className="notice notice-info is-dismissible">
-                    <p>{operationNotice}</p>
-                    <button
-                      className="btn btn-sm btn-quiet"
-                      type="button"
-                      onClick={(event) => {
-                        focusNearestHeading(event);
-                        setOperationNotice("");
-                      }}
-                    >
-                      Dismiss
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
             <Routes>
               {managerRoutes.map((route) => (
                 <Route
@@ -806,6 +1047,7 @@ export function App({ startup }: { startup: StartupReport }) {
                   }
                 />
               ))}
+              <Route path="/settings" element={<LegacySettingsRedirect />} />
               {legacyRoutes.map((path) => (
                 <Route
                   key={path}
@@ -818,52 +1060,87 @@ export function App({ startup }: { startup: StartupReport }) {
           </main>
         </div>
 
-        <StatusRail
-          attention={attention}
-          theme={theme}
-          circadianAuto={circadianAuto}
-        />
+        {hasNotices && (
+          <div className="shell-notices" aria-label="Notifications">
+            {preferenceError(loadError ?? "", setLoadError)}
+            {panel !== "theme" &&
+              panel !== "welcome" &&
+              preferenceError(themeError, setThemeError)}
+            {preferenceError(
+              welcomeError,
+              setWelcomeError,
+              "/appearance?section=welcome",
+            )}
+            {shellNotice(windowCloseError, () => setWindowCloseError(""), true)}
+            {shellNotice(startupNotice, () => setStartupDismissed(true))}
+            {shellNotice(
+              operationNotice?.message,
+              () => setOperationNotice(null),
+              backupProblem,
+            )}
+          </div>
+        )}
+
+        {toast && (
+          <div
+            className="shell-toast"
+            onMouseEnter={() => setToastHeld(true)}
+            onMouseLeave={() => setToastHeld(false)}
+            onFocus={() => setToastHeld(true)}
+            onBlur={() => setToastHeld(false)}
+          >
+            <span>{toast}</span>
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet shell-toast-close"
+              aria-label="Dismiss notification"
+              onClick={() => {
+                setToastHeld(false);
+                setToast("");
+              }}
+            >
+              <CloseIcon />
+            </button>
+          </div>
+        )}
       </div>
 
-      <WelcomeModal
-        open={welcomeOpen}
-        initialStep={welcomeInitialStep}
-        theme={theme}
-        circadianAuto={circadianAuto}
-        onToggleCircadianAuto={setCircadianMode}
-        onSelectTheme={selectTheme}
-        onNavigate={closeShellDialogs}
-        onClose={handleCloseWelcome}
-      />
+      {panel === "welcome" && setup && (
+        <WelcomeModal
+          setup={{ ...setup, active: !help && !cmdkOpen }}
+          theme={theme}
+          themeError={themeError}
+          onSelectTheme={selectTheme}
+          onNavigate={closeShellDialogs}
+          onClose={handleCloseWelcome}
+        />
+      )}
 
-      <CommandPalette
-        open={cmdkOpen}
-        onClose={closeCommandPalette}
-        actions={commandActions}
-      />
+      {cmdkOpen && (
+        <CommandPalette
+          onClose={closeCommandPalette}
+          actions={commandActions}
+        />
+      )}
 
-      <ThemeDialog
-        open={themeOpen}
-        onClose={() => setThemeOpen(false)}
-        theme={theme}
-        circadianAuto={circadianAuto}
-        onToggleCircadianAuto={toggleCircadianAuto}
-        selectTheme={selectTheme}
-        onCustomizeHours={() => {
-          setThemeOpen(false);
-          void navigate("/settings?tab=appearance");
-        }}
-      />
+      {panel === "theme" && (
+        <ThemeDialog
+          onClose={() => setPanel(null)}
+          theme={theme}
+          error={themeError}
+          selectTheme={selectTheme}
+          onOpenAppearance={() => {
+            showPanel(null);
+            focusAfterRender(() => main.current);
+            void navigate(routeByKey.appearance.path);
+          }}
+        />
+      )}
 
-      {shortcutsOpen && <ShortcutHud onClose={() => setShortcutsOpen(false)} />}
-
-      {helpOpen && (
+      {help && setup && (
         <ModalDialog
           busy={false}
-          onClose={() => {
-            setHelpOpen(false);
-            setHelpTopic(null);
-          }}
+          onClose={() => setHelp(null)}
           className="help-dialog"
           aria-labelledby="help-title"
         >
@@ -886,18 +1163,20 @@ export function App({ startup }: { startup: StartupReport }) {
               </button>
               <button
                 type="button"
-                className="btn btn-sm"
-                onClick={() => {
-                  setHelpOpen(false);
-                  setHelpTopic(null);
-                }}
+                className="btn btn-sm btn-quiet modal-close-btn"
+                aria-label="Close help (Esc)"
+                title="Close (Esc)"
+                onClick={() => setHelp(null)}
               >
-                Close
+                <CloseIcon />
               </button>
             </div>
           </header>
           <HelpContent
-            initialTopic={helpTopic}
+            initialTopic={help.topic}
+            initialSection={help.section}
+            request={help.request}
+            setup={{ ...setup, active: !cmdkOpen }}
             onNavigate={closeShellDialogs}
           />
           <HelpQuickReference />

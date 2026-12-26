@@ -4,23 +4,23 @@ import { PeopleTabs } from "../components/PeopleTabs";
 import { useCommandQuery } from "../hooks/useCommandQuery";
 import { useLocalToday } from "../hooks/useLocalToday";
 import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
+import { pendingDrafts, useDraftSave } from "../hooks/useWindowDraft";
 import { useAnnouncement } from "../lib/announce";
 import { listEmployees, type Employee } from "../lib/employees";
-import { moveDate, parseLocalDate } from "../lib/localDate";
+import { parseLocalDate, windowDate } from "../lib/localDate";
 import type { PeriodWeeks } from "../lib/periods";
 import { isActive } from "../lib/records";
 import { staffLabels, staffSearchIndex } from "../lib/staffLabels";
 import { Popover } from "../Popover";
-import { LoadError } from "../RecordControls";
+import {
+  DirtySwitchDialog,
+  DraftNavigationGuard,
+  LoadError,
+} from "../RecordControls";
 import { EntryList, type ListChoices } from "./EntryList";
 import type { CalendarTarget } from "./TimeOffCalendar";
 import { TimeOffView } from "./TimeOffView";
-import {
-  daysFrom,
-  introText,
-  scheduleByDate,
-  weekWindow,
-} from "./timeOffWeeks";
+import { calendarOrder, daysFrom, introText, weekWindow } from "./timeOffWeeks";
 import { useHome } from "./useTimeOffData";
 
 type RowFilter = "all" | "night" | "weekend";
@@ -61,6 +61,20 @@ export function AvailabilityPto() {
   } = useHome(today);
 
   const [mode, setMode] = useState<"calendar" | "list">("calendar");
+  const [pendingMode, setPendingMode] = useState<"calendar" | "list" | null>(
+    null,
+  );
+  // Switching views unmounts the writer without changing the route.
+  const { saving } = useDraftSave();
+  function requestMode(next: "calendar" | "list") {
+    if (next === mode || saving) return;
+    if (pendingDrafts()) {
+      setPendingMode(next);
+      return;
+    }
+    if (next === "list") setLink(null);
+    setMode(next);
+  }
   // Null follows the schedule the manager is working on.
   const [date, setDate] = useState<string | null>(null);
   const [weeks, setWeeks] = useState<PeriodWeeks | null>(null);
@@ -74,27 +88,56 @@ export function AvailabilityPto() {
     type: "available",
   });
 
-  // The Inbox links to a request's first day. The page may already be open.
+  // Existing entries and a proposed date range both open at their first day.
   const linkedStart = searchParams.get("start");
-  const [followedStart, setFollowedStart] = useState<string | null>(null);
-  if (linkedStart !== followedStart) {
-    setFollowedStart(linkedStart);
+  const linkedEnd = searchParams.get("end");
+  const linkedSearch =
+    linkedStart === null && linkedEnd === null ? null : searchParams.toString();
+  const [followedSearch, setFollowedSearch] = useState<string | null>(null);
+  if (linkedSearch !== followedSearch) {
+    setFollowedSearch(linkedSearch);
     if (linkedStart !== null && parseLocalDate(linkedStart).ok) {
+      const requestId = searchParams.get("request");
       setMode("calendar");
       setDate(linkedStart);
       setStaffSearch("");
       setRowFilter("all");
-      setLink(employeeId ? { employeeId, date: linkedStart } : null);
-    }
-  }
+      setLink(
+        employeeId
+          ? {
+              employeeId,
+              date: linkedStart,
+              requestId,
+              endDate:
+                requestId === null &&
+                linkedEnd !== null &&
+                linkedEnd >= linkedStart &&
+                parseLocalDate(linkedEnd).ok
+                  ? linkedEnd
+                  : null,
+            }
+          : null,
+      );
+    } else if (linkedSearch !== null) setLink(null);
+  } else if (link && link.employeeId !== employeeId) setLink(null);
   // Removed once read, so the same link works again and the address doesn't
   // bring back an old date.
   useEffect(() => {
-    if (linkedStart === null) return;
+    if (linkedStart === null && linkedEnd === null) return;
     const next = new URLSearchParams(searchParams);
     next.delete("start");
+    next.delete("end");
+    next.delete("request");
     setSearchParams(next, { replace: true });
-  }, [linkedStart, searchParams, setSearchParams]);
+  }, [linkedStart, linkedEnd, searchParams, setSearchParams]);
+
+  const clearPrefill = useCallback(() => {
+    setLink((current) => (current?.endDate ? null : current));
+  }, []);
+  function goTo(date: string | null) {
+    clearPrefill();
+    setDate(date);
+  }
 
   const list = useMemo(
     () => (employees.data ? staffLabels(employees.data).employees() : null),
@@ -138,23 +181,14 @@ export function AvailabilityPto() {
     () => (view ? daysFrom(view.start, view.weeks * 7) : []),
     [view],
   );
+  const ordered = useMemo(
+    () => (home ? calendarOrder(schedules, home.schedule?.id) : schedules),
+    [home, schedules],
+  );
   const intro = useMemo(
     () =>
-      home
-        ? introText(
-            home,
-            days,
-            schedulesKnown
-              ? scheduleByDate(
-                  days.map((day) => day.date),
-                  schedules,
-                  home.schedule,
-                )
-              : null,
-            today,
-          )
-        : "",
-    [home, days, schedules, schedulesKnown, today],
+      home ? introText(home, days, schedulesKnown ? ordered : null, today) : "",
+    [home, days, ordered, schedulesKnown, today],
   );
   const first = days[0]?.date ?? "";
   const last = days.at(-1)?.date ?? "";
@@ -167,8 +201,9 @@ export function AvailabilityPto() {
   const resetRows = useCallback(() => {
     setStaffSearch("");
     setRowFilter("all");
-  }, []);
-  const filtered = rowFilter !== "all" || !activeOnly;
+  }, [setStaffSearch, setRowFilter]);
+  const filterCount = (rowFilter !== "all" ? 1 : 0) + (!activeOnly ? 1 : 0);
+  const filtered = filterCount > 0;
   const nobody = list?.length === 0;
 
   return (
@@ -176,7 +211,44 @@ export function AvailabilityPto() {
       className={`page time-off${mode === "calendar" ? " is-calendar" : ""}`}
       aria-labelledby="page-title"
     >
-      <PeopleTabs />
+      {/* Saving a series closes the drawer before navigation can resume. */}
+      <DraftNavigationGuard guardSearch />
+      {pendingMode && (
+        <DirtySwitchDialog
+          subject={pendingDrafts() || "time off edits"}
+          busy={saving}
+          onCancel={() => setPendingMode(null)}
+          onDiscard={() => {
+            const next = pendingMode;
+            setPendingMode(null);
+            if (next === "list") setLink(null);
+            setMode(next);
+          }}
+        />
+      )}
+      <div className="off-top-bar">
+        <PeopleTabs />
+        {!nobody && (
+          <div className="segmented" role="group" aria-label="View">
+            <button
+              type="button"
+              aria-pressed={mode === "calendar"}
+              disabled={saving}
+              onClick={() => requestMode("calendar")}
+            >
+              Calendar
+            </button>
+            <button
+              type="button"
+              aria-pressed={mode === "list"}
+              disabled={saving}
+              onClick={() => requestMode("list")}
+            >
+              List
+            </button>
+          </div>
+        )}
+      </div>
       <header className="view-head">
         <div>
           <h1 id="page-title" ref={heading} tabIndex={-1}>
@@ -195,7 +267,7 @@ export function AvailabilityPto() {
                   type="button"
                   className="off-back"
                   onClick={() => {
-                    setDate(null);
+                    goTo(null);
                     heading.current?.focus();
                   }}
                 >
@@ -220,12 +292,15 @@ export function AvailabilityPto() {
                     heading.current?.focus();
                   }}
                 >
-                  {chosen.display_name} ✕
+                  <span className="off-chosen-name">{chosen.display_name}</span>
+                  <span className="off-chosen-x" aria-hidden="true">
+                    ✕
+                  </span>
                 </button>
               )}
-              <GoToDate onGo={setDate} />
+              <GoToDate onGo={goTo} />
               <Popover
-                label={filtered ? "Filter, on" : "Filter"}
+                label={filtered ? `Filter (${filterCount})` : "Filter"}
                 className={`btn${filtered ? " is-on" : ""}`}
                 panelLabel="Which people to show"
                 panelClassName="off-filter"
@@ -247,35 +322,13 @@ export function AvailabilityPto() {
                 <label>
                   <input
                     type="checkbox"
-                    checked={!activeOnly}
-                    onChange={(event) => setActiveOnly(!event.target.checked)}
+                    checked={activeOnly}
+                    onChange={(event) => setActiveOnly(event.target.checked)}
                   />
-                  Also people who are not active
+                  Active staff only
                 </label>
               </Popover>
             </>
-          )}
-          {!nobody && (
-            <div className="segmented" role="group" aria-label="View">
-              <button
-                type="button"
-                aria-pressed={mode === "calendar"}
-                onClick={() => setMode("calendar")}
-              >
-                Calendar
-              </button>
-              <button
-                type="button"
-                aria-pressed={mode === "list"}
-                onClick={() => {
-                  // The calendar does not go back to an old link afterwards.
-                  setLink(null);
-                  setMode("list");
-                }}
-              >
-                List
-              </button>
-            </div>
           )}
         </div>
       </header>
@@ -306,6 +359,8 @@ export function AvailabilityPto() {
         !nobody &&
         (mode === "list" ? (
           <EntryList
+            todayDate={today}
+            saving={saving}
             employees={list}
             chosen={chosen}
             employeeId={employeeId}
@@ -324,28 +379,33 @@ export function AvailabilityPto() {
             <TimeOffView
               today={today}
               home={home}
-              schedules={schedules}
+              schedules={ordered}
               schedulesKnown={schedulesKnown}
+              reloadSchedules={reload}
               view={view}
               staff={list}
               visible={rows}
               highlightedId={chosen?.id ?? null}
               link={link}
+              onClearPrefill={clearPrefill}
               search={staffSearch}
               onSearch={setStaffSearch}
-              onWeeks={setWeeks}
+              onWeeks={(count) => {
+                clearPrefill();
+                setWeeks(count);
+              }}
               onWeek={(start) => {
                 // A tile of a long view opens that one week.
                 if (view.weeks > 2) setWeeks(1);
-                setDate(start);
+                goTo(start);
               }}
               onPage={(direction) =>
-                setDate(
-                  moveDate(date ?? home.opensOn, direction * view.step * 7) ||
-                    date,
+                goTo(
+                  windowDate(date ?? home.opensOn, direction * view.step * 7),
                 )
               }
               onShow={(employee, start) => {
+                clearPrefill();
                 if (!rows.some((e) => e.id === employee)) resetRows();
                 if (start) setDate(start);
               }}
@@ -360,26 +420,33 @@ export function AvailabilityPto() {
   );
 }
 
-/** Years outside this range are a year still being typed. */
-const EARLIEST = "2000-01-01";
-const LATEST = "2100-12-31";
-
 function GoToDate({ onGo }: { onGo: (date: string) => void }) {
   const [typed, setTyped] = useState("");
+  // Native date inputs report partial years such as 0002 while typing 2027.
+  // Jump immediately for common years, and accept any complete date on commit.
+  function commit() {
+    if (parseLocalDate(typed).ok) onGo(typed);
+  }
   return (
     <label className="off-go">
       Go to
       <input
         type="date"
-        min={EARLIEST}
-        max={LATEST}
+        min="0001-01-01"
+        max="9999-12-31"
         value={typed}
         onChange={(event) => {
           const { value } = event.target;
           setTyped(value);
-          if (value >= EARLIEST && value <= LATEST) onGo(value);
+          if (value >= "2000-01-01" && value <= "2100-12-31") onGo(value);
         }}
-        onBlur={() => setTyped("")}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") commit();
+        }}
+        onBlur={() => {
+          commit();
+          setTyped("");
+        }}
       />
     </label>
   );

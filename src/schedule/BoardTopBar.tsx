@@ -2,11 +2,10 @@ import type { MouseEvent, ReactNode, Ref } from "react";
 import { MenuChevron, Popover } from "../Popover";
 import { PhoneIcon, RedoIcon, UndoIcon } from "../components/icons";
 import { displayLocalDate } from "../lib/localDate";
-import type { HistoryState } from "../lib/scheduleEditor";
+import type { BoardHistory } from "../lib/scheduleEditor";
 import type { Schedule } from "../lib/schedules";
 import { plural } from "../lib/text";
 import type { FindingCounts, ValidationResult } from "../lib/validation";
-import { historySummary } from "./editSentence";
 import { PlanPicker } from "./PlanPicker";
 import { PlanTags } from "./PlanTags";
 import type { BoardView } from "./useBoardPreferences";
@@ -53,13 +52,13 @@ export function HistoryList({
   recentLog,
   onOpenTimeline,
 }: {
-  history: HistoryState;
+  history: BoardHistory;
   recentLog: readonly { action: string; time: string }[];
   onOpenTimeline?: (() => void) | undefined;
 }) {
   return (
     <>
-      <div className="cluster" style={{ justifyContent: "space-between" }}>
+      <div className="cluster-between">
         <strong>Undo and redo</strong>
         <span className="fine-print">
           {history.undo_count} undo · {history.redo_count} redo
@@ -68,13 +67,13 @@ export function HistoryList({
       <ul className="ws-history-list">
         {history.undo?.summary && (
           <li className="ws-history-item is-next">
-            <span>Next undo: {historySummary(history.undo.summary)}</span>
+            <span>Next undo: {history.undo.summary}</span>
             <kbd>Ctrl+Z</kbd>
           </li>
         )}
         {history.redo?.summary && (
           <li className="ws-history-item">
-            <span>Next redo: {historySummary(history.redo.summary)}</span>
+            <span>Next redo: {history.redo.summary}</span>
             <kbd>Ctrl+Y</kbd>
           </li>
         )}
@@ -140,7 +139,7 @@ export function BoardTopBar({
   kind: "current" | "most_recent" | null;
   onSwitch: () => void;
   onGenerate: () => void;
-  onImport: () => void;
+  onImport: (() => void) | undefined;
   view: { value: BoardView; onChange: (next: BoardView) => void } | undefined;
   /** Dedicated View popover button (keeps view toggles separate from lifecycle menu). */
   viewMenu?: ReactNode | undefined;
@@ -167,7 +166,7 @@ export function BoardTopBar({
           onSwitch={onSwitch}
           onGenerate={onGenerate}
           onImport={onImport}
-          triggerClassName="btn ws-top-picker"
+          triggerClassName="btn btn-sm ws-top-picker"
           triggerTitle={[plan.name, detail, dates].filter(Boolean).join(" · ")}
           triggerLabel={
             <>
@@ -183,14 +182,10 @@ export function BoardTopBar({
             </>
           }
         />
-        <span className="ws-top-dates fine-print" title={dates}>
-          {dates}
-        </span>
         <span className="ws-top-tags">
           {kind === "most_recent" && <span className="tag">Most recent</span>}
           <PlanTags schedule={plan} current={false} />
         </span>
-        {detail && <span className="ws-top-detail fine-print">{detail}</span>}
         {view && (
           <WorkspaceViewSwitcher view={view.value} onChange={view.onChange} />
         )}
@@ -205,10 +200,11 @@ export function BoardTopBar({
         {callOff && (
           <button
             type="button"
-            className="btn ws-top-calloff"
+            className="btn btn-sm ws-top-calloff"
             title="Someone cannot come in: find who can take the shift"
             data-call-off=""
             aria-pressed={callOff.open}
+            disabled={status.disabled}
             onClick={callOff.onClick}
           >
             <PhoneIcon />
@@ -226,6 +222,7 @@ export function BoardTopBar({
             className="btn btn-sm"
             title="Board display, overlays, and filters"
             panelLabel="Board view options"
+            panelRole="dialog"
             panelClassName="menu ws-view-popover"
           >
             <div data-popover-keep-open="true">{viewMenu}</div>
@@ -245,7 +242,7 @@ function HistoryButtons({
   redo,
   onOpenTimeline,
 }: {
-  state: HistoryState;
+  state: BoardHistory;
   recentLog: readonly { action: string; time: string }[];
   disabled: boolean;
   undo: () => void;
@@ -253,10 +250,10 @@ function HistoryButtons({
   onOpenTimeline?: (() => void) | undefined;
 }) {
   const undoTitle = state.undo?.summary
-    ? `Undo: ${historySummary(state.undo.summary)} (Ctrl+Z)`
+    ? `Undo: ${state.undo.summary} (Ctrl+Z)`
     : "Nothing to undo (Ctrl+Z)";
   const redoTitle = state.redo?.summary
-    ? `Redo: ${historySummary(state.redo.summary)} (Ctrl+Y)`
+    ? `Redo: ${state.redo.summary} (Ctrl+Y)`
     : "Nothing to redo (Ctrl+Y)";
   const undoOff = disabled || !state.undo;
   const redoOff = disabled || !state.redo;
@@ -264,7 +261,7 @@ function HistoryButtons({
     <div className="ws-top-history" role="group" aria-label="Edit history">
       <button
         type="button"
-        className="btn btn-quiet"
+        className="btn btn-sm btn-quiet"
         aria-disabled={undoOff || undefined}
         aria-label={undoTitle}
         aria-keyshortcuts="Control+Z"
@@ -277,7 +274,7 @@ function HistoryButtons({
       </button>
       <button
         type="button"
-        className="btn btn-quiet"
+        className="btn btn-sm btn-quiet"
         aria-disabled={redoOff || undefined}
         aria-label={redoTitle}
         aria-keyshortcuts="Control+Y Control+Shift+Z"
@@ -290,10 +287,11 @@ function HistoryButtons({
       </button>
       <Popover
         label={<MenuChevron />}
-        className="btn btn-quiet ws-top-history-list"
+        className="btn btn-sm btn-quiet ws-top-history-list"
         ariaLabel="Recent edits and timeline"
         title="Recent edits and edit timeline"
         panelLabel="Recent edits"
+        panelRole="dialog"
         panelClassName="ws-history-popover"
       >
         <HistoryList
@@ -355,12 +353,12 @@ function StatusButton({
         const more = partial ? "+" : "";
         text =
           errors > 0
-            ? `${errors} to fix${others > 0 ? `, ${others}${more} to check` : more}`
-            : `${others}${more} to check`;
-        title = `${errors > 0 ? `${plural(errors, "problem")} must be fixed before finalizing. ` : ""}Open the issues.`;
+            ? `${errors} fix${others > 0 ? `, ${others}${more} warn` : more}`
+            : `${others}${more} ${others === 1 ? "warning" : "warnings"}`;
+        title = `${errors > 0 ? `${plural(errors, "blocker")} must be fixed before finalizing. ` : ""}Open schedule check.`;
       } else {
-        text = partial ? "Not fully checked" : "Nothing to check";
-        title = "Open the issues";
+        text = partial ? "Partial check" : "Checks OK";
+        title = "Open schedule check";
       }
       if (partial) title = `Not everything could be checked. ${title}`;
       break;

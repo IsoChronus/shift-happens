@@ -11,6 +11,7 @@ import {
   absenceFrom,
   absenceWindow,
   affectedShifts,
+  duringAbsence,
   enterCallOff,
   localNow,
   movedTo,
@@ -22,7 +23,7 @@ import { AbsenceControls } from "../callOff/AbsenceControls";
 import { CallList } from "../callOff/CallList";
 import {
   callsStillNeeded,
-  forgetCalls,
+  loadContacts,
   rememberCalls,
   rememberedCalls,
   withReply,
@@ -35,6 +36,7 @@ import { TimeOffLink } from "../callOff/TimeOffLink";
 import { WhoIsOut } from "../callOff/WhoIsOut";
 import { BackIcon } from "../components/icons";
 import { LoadingLine } from "../components/LoadingLine";
+import { useAsyncQuery } from "../hooks/useCommandQuery";
 import { useLocalToday } from "../hooks/useLocalToday";
 import { useAnnouncement } from "../lib/announce";
 import {
@@ -42,25 +44,24 @@ import {
   boardShiftClock,
   employeeLabel,
   positionLabel,
+  positionWithSlot,
   type AssignmentIndex,
 } from "../lib/board";
-import { rankCandidates } from "../lib/candidateRanking";
-import { dayTitle } from "../lib/handoffWeeks";
-import { moveDate } from "../lib/localDate";
-import type {
-  Candidates,
-  EditorAction,
-  CallOffWindow,
-} from "../lib/scheduleEditor";
+import { rankCandidates, shownWarningIds } from "../lib/candidateRanking";
+import { groupBy } from "../lib/grouping";
+import { clockAt, dayTitle } from "../lib/handoffWeeks";
+import { moveDate, windowDate } from "../lib/localDate";
+import type { EditorAction, CallOffWindow } from "../lib/scheduleEditor";
 import type { SchedulingPolicy } from "../lib/schedulingPolicy";
 import type { Assignment, Schedule } from "../lib/schedules";
 import { shortNames } from "../lib/shortNames";
 import { neighboringSchedules, type StripWeek } from "./boardWeeks";
 import { useAssignmentCandidates } from "./useAssignmentCandidates";
-import { useNeighborShifts } from "./useNeighborShifts";
+import { neighborRetry, useNeighborShifts } from "./useNeighborShifts";
 import { useTwoPersonMoves, type TwoPersonMove } from "./useTwoPersonMoves";
 
 const noReplies: ReadonlyMap<string, Reply> = new Map();
+const openPositions = new Intl.ListFormat("en", { type: "conjunction" });
 
 /**
  * Someone cannot come in. It takes the place of the board: the day without
@@ -68,6 +69,8 @@ const noReplies: ReadonlyMap<string, Reply> = new Map();
  */
 export function CallOff({
   candidateRefresh,
+  onReloadNeighbors,
+  besideFailed,
   initialShift,
   expectedEmployee,
   roster,
@@ -83,6 +86,8 @@ export function CallOff({
   onReopen,
 }: {
   candidateRefresh: number | null;
+  onReloadNeighbors: (() => void) | null;
+  besideFailed: boolean;
   /** Empty when the call-off does not start from a shift. */
   initialShift: string;
   expectedEmployee: string | null;
@@ -132,28 +137,39 @@ export function CallOff({
   const [savedCalls, setCalls] = useState(
     () => rememberedCalls(schedule.id).calls,
   );
-  // 5-Minute Emergency Console state: 2-tab Rescue Picker + optional auto-sick PTO recording.
   const [rescueTab, setRescueTab] = useState<"direct" | "domino">("direct");
   const [recordSickPto, setRecordSickPto] = useState(false);
   // A shift that someone has taken, in whatever way, loses its record.
   const calls = callsStillNeeded(savedCalls, roster);
   if (calls !== savedCalls) setCalls(calls);
 
-  const affected = useMemo(
-    () => (absence ? affectedShifts(absence, roster) : []),
-    [absence, roster],
-  );
   const person = absence?.person ?? "";
+  const canRecord = roster.employeesById.has(person);
+  const recording = canRecord && recordSickPto;
+  // The day presets normally cover starts only. An approval blocks every
+  // overlap with the same civil times, including a prior night's shift.
+  const coverage = useMemo(
+    () =>
+      recording &&
+      (absence?.preset === "day" || absence?.preset === "three_days")
+        ? { ...absence, preset: "custom" as const }
+        : absence,
+    [absence, recording],
+  );
+  const affected = useMemo(
+    () => (coverage ? affectedShifts(coverage, roster) : []),
+    [coverage, roster],
+  );
   const target =
     affected.find((a) => a.id === absence?.shiftId) ??
     affected.find((a) => needsCover(a, person)) ??
     affected[0];
-  const covered = target !== undefined && !needsCover(target, person);
+  const assigned = target !== undefined && !needsCover(target, person);
   const upNext = affected.find((a) => a !== target && needsCover(a, person));
   const isOver = !affected.some((a) => needsCover(a, person));
   useEffect(
-    () => rememberCalls(schedule.id, isOver ? null : absence, calls),
-    [schedule.id, isOver, absence, calls],
+    () => rememberCalls(schedule.id, isOver ? null : coverage, calls),
+    [schedule.id, isOver, coverage, calls],
   );
 
   const day = target?.schedule_date;
@@ -169,8 +185,8 @@ export function CallOff({
         ? undefined
         : [
             {
-              first: moveDate(day, -1),
-              last: moveDate(day, 1),
+              first: windowDate(day, -1),
+              last: windowDate(day, 1),
               dates: [],
               side: null,
               shown: true,
@@ -178,7 +194,12 @@ export function CallOff({
           ],
     [day],
   );
-  const beside = useNeighborShifts(around, neighbors);
+  const beside = useNeighborShifts(
+    around,
+    neighbors,
+    roster,
+    candidateRefresh === null ? null : besideFailed,
+  );
   const { employeeNames } = roster;
   const short = useMemo(
     () =>
@@ -196,46 +217,48 @@ export function CallOff({
     [short],
   );
   const gap = useMemo(() => {
-    if (!target || !around) return null;
+    if (!target || !around || !coverage) return null;
     const { first, last } = around[0]!;
-    const out = new Set(
-      affected.flatMap((a) => (a.assigned_employee_id === person ? a.id : [])),
-    );
+    // An adjacent roster is read-only, but someone out on one of its
+    // overlapping shifts cannot count toward the headcount here.
+    const touches = duringAbsence(coverage);
     return dayGap(
       target,
-      out,
+      (shift) =>
+        shift.assigned_employee_id === coverage.person && touches(shift),
       [
         ...assignmentsInRange(roster.rows, first, last),
         ...assignmentsInRange(beside.assignments, first, last),
       ],
       nameOf,
     );
-  }, [
-    target,
-    around,
-    affected,
-    person,
-    roster.rows,
-    beside.assignments,
-    nameOf,
-  ]);
+  }, [target, around, coverage, roster.rows, beside.assignments, nameOf]);
 
   const canCall =
     target !== undefined &&
-    !covered &&
+    !assigned &&
     !target.locked &&
     schedule.status === "draft";
+  // A call round can cross several shifts and people. Keep the direct
+  // list's contact read until it fails or the staff refresh changes.
+  const [contactsFor, setContactsFor] = useState<number | null>(null);
+  const contacts = useAsyncQuery(
+    candidateRefresh !== null &&
+      ((canCall && rescueTab === "direct") || contactsFor === candidateRefresh)
+      ? String(candidateRefresh)
+      : null,
+    loadContacts,
+  );
+  const contactRequest =
+    contacts.loading || contacts.currentData ? candidateRefresh : null;
+  if (contactsFor !== contactRequest) setContactsFor(contactRequest);
   const query = useAssignmentCandidates(
     schedule,
     canCall ? target : undefined,
     candidateRefresh,
   );
   // The list stays on screen while it is read again, but takes no Yes then.
-  const [lastRead, setLastRead] = useState<Candidates | null>(null);
-  if (query.data && query.data !== lastRead) setLastRead(query.data);
-  const read =
-    query.data ??
-    (lastRead && lastRead.assignment_id === target?.id ? lastRead : null);
+  const read = query.data ?? query.previous;
   const ranked = useMemo(
     () =>
       read && target
@@ -249,10 +272,12 @@ export function CallOff({
     [read, target, person, roster, policy],
   );
   const dominoMoves = useTwoPersonMoves(
-    canCall ? (target ?? null) : null,
-    read,
+    canCall && query.data ? (target ?? null) : null,
+    query.data,
+    ranked,
     roster,
     policy,
+    person,
   );
 
   const headline = useRef<HTMLHeadingElement>(null);
@@ -283,10 +308,6 @@ export function CallOff({
         : null;
   useAnnouncement(noticeText, "assertive");
 
-  function finish() {
-    forgetCalls(schedule.id);
-    onClose();
-  }
   function pick(shift: Assignment) {
     setNotice(null);
     setAbsence(absenceFrom(shift, shift.assigned_employee_id!));
@@ -309,17 +330,18 @@ export function CallOff({
             noticeText && (
               <p className="notice">
                 {noticeText}{" "}
-                {notice?.kind === "no_shifts" && (
-                  <TimeOffLink
-                    employeeId={notice.person}
-                    name={personName(roster, notice.person)}
-                  />
-                )}
+                {notice?.kind === "no_shifts" &&
+                  roster.employeesById.has(notice.person) && (
+                    <TimeOffLink
+                      employeeId={notice.person}
+                      name={personName(roster, notice.person)}
+                    />
+                  )}
               </p>
             )
           }
           onPick={pick}
-          onClose={finish}
+          onClose={onClose}
         />
       </div>
     );
@@ -350,12 +372,13 @@ export function CallOff({
     />
   );
   function select(shift: Assignment) {
-    setAbsence(movedTo(absence!, shift.id));
+    // Keep the same set of shifts when moving on after an approval.
+    setAbsence(movedTo(coverage!, shift.id));
   }
 
   const window = absenceWindow(absence);
   const sickLeave =
-    recordSickPto && window ? { ...window, employee_id: person } : undefined;
+    recording && window ? { ...window, employee_id: person } : undefined;
   const startDate = window?.start.slice(0, 10);
   const endDate =
     window &&
@@ -368,8 +391,17 @@ export function CallOff({
         ? startDate === endDate
           ? dayTitle(startDate)
           : `${dayTitle(startDate)} – ${dayTitle(endDate)}`
-        : `${dayTitle(startDate)} ${window.start.slice(11, 16)} – ${dayTitle(window.end.slice(0, 10))} ${window.end.slice(11, 16)}`
+        : `${dayTitle(startDate)} ${clockAt(window.start)} – ${dayTitle(window.end.slice(0, 10))} ${clockAt(window.end)}`
       : "";
+
+  const timeOffLink = canRecord && (
+    <TimeOffLink
+      employeeId={person}
+      name={name}
+      startDate={startDate}
+      endDate={recording ? undefined : (endDate ?? undefined)}
+    />
+  );
 
   function save(
     row: Assignment,
@@ -388,10 +420,10 @@ export function CallOff({
             <button
               type="button"
               className="btn btn-sm btn-quiet co-back-btn"
-              onClick={finish}
+              onClick={onClose}
             >
               <BackIcon />
-              Back to board
+              Back to schedule
             </button>
             <h2 id={headlineId} ref={headline} tabIndex={-1}>
               {name} is out.
@@ -403,15 +435,10 @@ export function CallOff({
             </p>
             {controls}
             <div className="co-none">
-              <button type="button" className="btn" onClick={finish}>
+              <button type="button" className="btn" onClick={onClose}>
                 Done
               </button>
-              <TimeOffLink
-                employeeId={person}
-                name={name}
-                startDate={startDate}
-                endDate={endDate ?? undefined}
-              />
+              {timeOffLink}
             </div>
           </header>
         </section>
@@ -419,28 +446,38 @@ export function CallOff({
     );
 
   const position = positionLabel(target);
-  const taker = covered ? nameOf(target) : null;
+  const taker = assigned ? nameOf(target) : null;
+  const overlap = gap?.overlap;
   const when = `${dayTitle(target.schedule_date)}, ${boardShiftClock(target)}.`;
 
   function meaning(gap: NonNullable<ReturnType<typeof dayGap>>) {
-    if (!covered) {
-      if (beside.error)
-        return "The schedules beside this one could not be read, so the people below may not be everyone.";
-      return beside.ready ? withoutCover(gap) : "";
-    }
-    if (gap.unreadable)
-      return "Some shifts that day have times that cannot be read, so they are not shown.";
-    const open = gap.otherOpen.map(positionLabel);
-    return open.length
-      ? `Still open that day: ${open.join(", ")}.`
-      : "Everything that day is covered again.";
+    const incomplete = beside.error
+      ? "The clock may be missing people."
+      : !beside.ready
+        ? "Checking nearby schedules…"
+        : gap.unreadable
+          ? "Some shift times could not be read. Those shifts are missing from the clock."
+          : "";
+    if (!assigned) return incomplete || withoutCover(gap);
+    const count = gap.otherOpen.length;
+    if (!count) return incomplete;
+    const labels = Array.from(
+      groupBy(gap.otherOpen, positionWithSlot),
+      ([label, shifts]) =>
+        shifts.length === 1 ? label : `${shifts.length} × ${label}`,
+    );
+    return `${openPositions.format(labels)} ${count === 1 ? "is" : "are"} still open that day. ${incomplete}`.trimEnd();
   }
 
   function panel(target: Assignment) {
-    if (covered)
+    if (assigned)
       return {
-        title: "Covered",
-        line: `${taker} takes ${position}. You can stop calling.`,
+        title: overlap ? "Double-booked" : "Assigned",
+        line: overlap
+          ? `${taker} also has ${positionWithSlot(overlap)} on ${dayTitle(overlap.schedule_date)}, ${boardShiftClock(overlap)}. The clock counts ${taker} once during the overlap.`
+          : upNext
+            ? `${name} has another shift that needs someone.`
+            : `${taker} takes ${position}.`,
         body: (
           <div className="co-tell">
             {upNext && (
@@ -449,24 +486,18 @@ export function CallOff({
                 className="btn btn-primary"
                 onClick={() => select(upNext)}
               >
-                Next: {positionLabel(upNext)}, {dayTitle(upNext.schedule_date)}
+                Next: {positionWithSlot(upNext)},{" "}
+                {dayTitle(upNext.schedule_date)} {boardShiftClock(upNext)}
               </button>
             )}
             <button
               type="button"
               className={`btn${upNext ? "" : " btn-primary"}`}
-              onClick={finish}
+              onClick={onClose}
             >
               Done
             </button>
-            <p>
-              <TimeOffLink
-                employeeId={person}
-                name={name}
-                startDate={startDate}
-                endDate={endDate ?? undefined}
-              />
-            </p>
+            {timeOffLink && <p>{timeOffLink}</p>}
           </div>
         ),
       };
@@ -504,7 +535,7 @@ export function CallOff({
                 if (!busy) onReview(target);
               }}
             >
-              Open shift
+              View shift
             </button>
           </div>
         ),
@@ -544,14 +575,21 @@ export function CallOff({
             </div>
           </div>
           <div className="side-panel-body">
+            {rescueTab === "direct" && contacts.error && (
+              <LoadError
+                message="Could not load staff contact details."
+                onRetry={contacts.reload}
+              />
+            )}
             {rescueTab === "direct" ? (
               ranked ? (
                 <CallList
                   key={target.id}
                   ranked={ranked}
+                  names={short}
                   position={position}
-                  shiftWhen={when}
-                  employeesById={roster.employeesById}
+                  shiftWhen={`${dayTitle(target.schedule_date)}, ${boardShiftClock(target)}`}
+                  contacts={contacts.currentData}
                   answers={calls.get(target.id)?.replies ?? noReplies}
                   busy={busy}
                   checking={query.data === null}
@@ -563,7 +601,7 @@ export function CallOff({
                     save(
                       target,
                       { kind: "assign", employee_id: employeeId },
-                      candidate.warnings.map((w) => w.warning_id),
+                      shownWarningIds(candidate),
                     )
                   }
                 />
@@ -577,37 +615,54 @@ export function CallOff({
                 {dominoMoves.list.length > 0 && onApplyDomino ? (
                   <DominoArcCanvas
                     target={target}
-                    roster={roster}
-                    policy={policy}
-                    ranked={ranked}
                     moves={dominoMoves}
                     busy={busy}
-                    compact
+                    recordsSickLeave={!!sickLeave}
                     onApplyDomino={(chain) => {
                       select(target);
                       onApplyDomino(target, chain, sickLeave);
                     }}
                   />
+                ) : dominoMoves.isOld ? (
+                  <LoadingLine text="Checking two-person moves…" />
                 ) : (
-                  <p className="muted">
-                    No 2-person zero-overtime chains are needed or available for
-                    this shift. Check Call ladder or leave the shift open below.
-                  </p>
+                  !dominoMoves.hasFailed && (
+                    <p className="muted">
+                      No two-person moves found without overtime. Check the call
+                      ladder or leave the shift open below.
+                    </p>
+                  )
+                )}
+                {dominoMoves.hasFailed && !dominoMoves.isOld && (
+                  <LoadError
+                    message="Some moves of two people could not be checked."
+                    onRetry={onReload}
+                  />
                 )}
               </div>
             )}
           </div>
           <footer className="co-foot">
-            <label className="co-sick-check">
-              <input
-                type="checkbox"
-                checked={recordSickPto}
-                onChange={(e) => setRecordSickPto(e.target.checked)}
-              />
-              <span>
-                Also record approved sick time off for {name} ({spanLabel})
-              </span>
-            </label>
+            {canRecord && (
+              <label className="co-sick-check">
+                <input
+                  type="checkbox"
+                  checked={recording}
+                  disabled={busy}
+                  onChange={(e) => setRecordSickPto(e.target.checked)}
+                />
+                <span>
+                  Also record approved sick time off for {name} ({spanLabel})
+                  {coverage !== absence && (
+                    <small>
+                      {" "}
+                      This includes shifts that started earlier and run into the
+                      day off.
+                    </small>
+                  )}
+                </span>
+              </label>
+            )}
             <div>
               {target.assigned_employee_id === person && (
                 <button
@@ -629,16 +684,11 @@ export function CallOff({
                   if (!busy) onReview(target);
                 }}
               >
-                Open shift / swap…
+                View shift / swap…
               </button>
-              <span className="co-foot-link">
-                <TimeOffLink
-                  employeeId={person}
-                  name={name}
-                  startDate={startDate}
-                  endDate={endDate ?? undefined}
-                />
-              </span>
+              {timeOffLink && (
+                <span className="co-foot-link">{timeOffLink}</span>
+              )}
             </div>
           </footer>
         </>
@@ -654,14 +704,14 @@ export function CallOff({
           <button
             type="button"
             className="btn btn-sm btn-quiet co-back-btn"
-            onClick={finish}
+            onClick={onClose}
           >
             <BackIcon />
-            Back to board
+            Back to schedule
           </button>
           <h2 id={headlineId} ref={headline} tabIndex={-1}>
-            {covered
-              ? `${taker} covers ${position}`
+            {assigned
+              ? `${taker} is assigned to ${positionWithSlot(target)}`
               : `${name} is out. ${position} needs someone.`}
           </h2>
           <p>
@@ -675,83 +725,51 @@ export function CallOff({
               <h3>{title}</h3>
               <p>{line}</p>
             </div>
-            <button
-              type="button"
-              className="btn btn-quiet"
-              aria-label="Close the call-off"
-              title="Close"
-              onClick={finish}
-            >
-              ✕
-            </button>
           </header>
           {body}
         </aside>
         <div className="co-stage">
           {canCall &&
+            query.data &&
             target &&
             ranked &&
-            (() => {
-              const cleanest = ranked.find(
-                (c) => c.tone === "ready" && c.assignable,
-              );
-              if (!cleanest && dominoMoves.list.length === 0) return null;
-              return (
-                <div
-                  className="co-quick-banner"
-                  role="region"
-                  aria-label="Fastest cover"
+            !ranked.some(
+              (c) =>
+                c.tone === "ready" &&
+                c.assignable &&
+                !calls.get(target.id)?.replies.has(c.employeeId),
+            ) &&
+            !dominoMoves.isOld &&
+            dominoMoves.list.length > 0 && (
+              <div
+                className="co-quick-banner"
+                role="region"
+                aria-label="Zero-overtime option"
+              >
+                <span className="tag tag-warn">Zero-OT option</span>
+                <span>
+                  No clean direct cover, but{" "}
+                  <strong>
+                    {dominoMoves.list.length} 2-person{" "}
+                    {dominoMoves.list.length === 1 ? "move" : "moves"}
+                  </strong>{" "}
+                  available.
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setRescueTab("domino")}
                 >
-                  {cleanest ? (
-                    <>
-                      <span className="tag tag-ok">Fastest clean cover</span>
-                      <span>
-                        <strong>{cleanest.name}</strong> ({cleanest.summary})
-                      </span>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        aria-disabled={busy || undefined}
-                        onClick={() => {
-                          if (!busy)
-                            save(
-                              target,
-                              {
-                                kind: "assign",
-                                employee_id: cleanest.employeeId,
-                              },
-                              cleanest.candidate.warnings.map(
-                                (w) => w.warning_id,
-                              ),
-                            );
-                        }}
-                      >
-                        Assign {cleanest.name}
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <span className="tag tag-warn">Zero-OT option</span>
-                      <span>
-                        No clean direct cover, but{" "}
-                        <strong>
-                          {dominoMoves.list.length} 2-person domino{" "}
-                          {dominoMoves.list.length === 1 ? "move" : "moves"}
-                        </strong>{" "}
-                        available.
-                      </span>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => setRescueTab("domino")}
-                      >
-                        View domino →
-                      </button>
-                    </>
-                  )}
-                </div>
-              );
-            })()}
+                  View 2-person moves →
+                </button>
+              </div>
+            )}
+          {beside.error && !besideFailed && (
+            <LoadError
+              message={`Nearby shifts could not be loaded. ${beside.error}`}
+              {...neighborRetry(beside, onReloadNeighbors)}
+            />
+          )}
           {gap ? (
             <DayClock
               gap={gap}

@@ -1,51 +1,31 @@
-import { timeOfDayOf } from "./timeOfDay";
+import { hoursText } from "./duration";
+import { wallClockMinutes } from "./localDateTime";
+import { longestRun } from "./schedulingPolicy";
+import { timeOfDayCode, timeOfDayCodeTitle, timeOfDayOf } from "./timeOfDay";
 import type { Assignment } from "./schedules";
 
-export type BridgeSeverity = "safe" | "quick" | "whiplash";
-
 export interface ShiftBridge {
-  readonly fromId: string;
-  readonly toId: string;
-  readonly restMinutes: number;
-  readonly severity: BridgeSeverity;
-  readonly flipLabel: string | null;
+  readonly severity: "quick" | "whiplash";
+  readonly label: string;
+  readonly suffix: " turn" | " flip" | "";
+  readonly detail: string;
 }
 
 export interface StaffCircadianProfile {
   /** 0 (severely strained) to 100 (well rested) */
   readonly recoveryScore: number;
+  readonly through: string;
   readonly level: "steady" | "watch" | "strained";
   readonly quickTurnarounds: number;
   readonly circadianFlips: number;
   readonly consecutiveNightsMax: number;
   readonly woclShifts: number;
-  /** Keyed by the incoming shift id (`toId`). */
+  /** Only visible turnaround and transition labels, by incoming shift ID. */
   readonly bridgesByShift: ReadonlyMap<string, ShiftBridge>;
 }
 
-function parseMinutes(iso: string): number {
-  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/);
-  if (!m) return NaN;
-  const ms = Date.UTC(
-    Number(m[1]),
-    Number(m[2]) - 1,
-    Number(m[3]),
-    Number(m[4]),
-    Number(m[5]),
-  );
-  return Math.round(ms / 60_000);
-}
-
-/** True when a shift overlaps the Window of Circadian Low (02:00 to 06:00). */
-export function touchesWocl(row: Assignment): boolean {
-  const startMin = parseMinutes(row.actual_start_datetime);
-  const endMin = parseMinutes(row.actual_end_datetime);
-  if (
-    !Number.isFinite(startMin) ||
-    !Number.isFinite(endMin) ||
-    endMin <= startMin
-  )
-    return row.shift_night_snapshot;
+/** The window of circadian low runs from 0200 to 0600 each civil day. */
+function touchesWocl(startMin: number, endMin: number): boolean {
   const dayStart = Math.floor(startMin / 1440) * 1440;
   for (let d = dayStart; d <= endMin; d += 1440) {
     const woclStart = d + 120; // 02:00
@@ -55,59 +35,48 @@ export function touchesWocl(row: Assignment): boolean {
   return false;
 }
 
-export function formatRestHours(minutes: number): string {
-  const hrs = Math.round((minutes / 60) * 10) / 10;
-  return Number.isInteger(hrs) ? `${hrs}h` : `${hrs.toFixed(1)}h`;
-}
-
 /**
  * Evaluates inter-shift recovery bridges, circadian flips (Day <-> Night),
  * WOCL exposure, and a 0-100 Recovery Battery score for one staff member.
  */
 export function evaluateStaffCircadian(
   shifts: readonly Assignment[],
-  minRestMinutes = 660,
+  minRestMinutes: number,
+  scoreStart: string,
+  through: string,
 ): StaffCircadianProfile {
-  const ordered = shifts
-    .filter((s) => !s.open_shift)
-    .map((s) => ({
-      row: s,
-      start: parseMinutes(s.actual_start_datetime),
-      end: parseMinutes(s.actual_end_datetime),
-      tod: timeOfDayOf(s),
-    }))
-    .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end))
-    .sort((a, b) => a.start - b.start);
+  const ordered = [];
+  for (const row of shifts) {
+    if (row.open_shift) continue;
+    const start = wallClockMinutes(row.actual_start_datetime);
+    const end = wallClockMinutes(row.actual_end_datetime);
+    if (start === null || end === null || end <= start) continue;
+    ordered.push({ row, start, end, tod: timeOfDayOf(row) });
+  }
+  ordered.sort((a, b) => a.start - b.start || b.end - a.end);
 
   const bridgesByShift = new Map<string, ShiftBridge>();
   let quickTurnarounds = 0;
   let circadianFlips = 0;
+  let restPenalty = 0;
   let woclShifts = 0;
-  let nightRun = 0;
-  let consecutiveNightsMax = 0;
-  let prevNightDate: number | null = null;
+  const nights = new Set<string>();
+  let latest: (typeof ordered)[number] | undefined;
 
-  for (let i = 0; i < ordered.length; i++) {
-    const cur = ordered[i]!;
-    if (touchesWocl(cur.row)) woclShifts++;
-
-    if (cur.tod === "night") {
-      const curDay = Math.floor(cur.start / 1440);
-      if (prevNightDate !== null && curDay - prevNightDate <= 1) {
-        nightRun++;
-      } else {
-        nightRun = 1;
-      }
-      prevNightDate = curDay;
-      if (nightRun > consecutiveNightsMax) consecutiveNightsMax = nightRun;
-    } else {
-      nightRun = 0;
-      prevNightDate = null;
+  // Keep labels on every visible shift. Only incoming shifts in the score
+  // window contribute to the totals, including rest from a preceding shift.
+  for (const cur of ordered) {
+    const date = cur.row.schedule_date;
+    const scored = date >= scoreStart && date <= through;
+    if (scored) {
+      if (touchesWocl(cur.start, cur.end)) woclShifts++;
+      if (cur.row.shift_night_snapshot) nights.add(date);
     }
-
-    if (i === 0) continue;
-    const prev = ordered[i - 1]!;
-    const restMinutes = Math.max(0, cur.start - prev.end);
+    const prev = latest;
+    if (!prev || cur.end > prev.end) latest = cur;
+    // Overlaps form one stretch. A contained shift cannot start a rest.
+    if (!prev || cur.start < prev.end) continue;
+    const restMinutes = cur.start - prev.end;
     // Only connect adjacent shifts within 48 hours.
     if (restMinutes > 48 * 60) continue;
 
@@ -115,35 +84,35 @@ export function evaluateStaffCircadian(
       (prev.tod === "day" && cur.tod === "night") ||
       (prev.tod === "night" && cur.tod === "day");
     const isQuick = restMinutes < minRestMinutes;
-
-    let severity: BridgeSeverity = "safe";
-    let flipLabel: string | null = null;
-    if (isFlip && restMinutes < 24 * 60) {
-      severity = "whiplash";
-      circadianFlips++;
-      flipLabel = prev.tod === "day" ? "D→N flip" : "N→D flip";
-    } else if (isQuick) {
-      severity = "quick";
-      quickTurnarounds++;
-      flipLabel = `${formatRestHours(restMinutes)} turn`;
-    } else if (isFlip) {
-      severity = "quick";
-      circadianFlips++;
-      flipLabel = prev.tod === "day" ? "D→N" : "N→D";
+    if (!isFlip && !isQuick) continue;
+    const shortFlip = isFlip && restMinutes < 24 * 60;
+    if (scored) {
+      // A short turnaround can also be a flip. Report both, but retain
+      // the single penalty for the label shown on the incoming shift.
+      if (isQuick) quickTurnarounds++;
+      if (isFlip) circadianFlips++;
+      if (isQuick && !shortFlip) restPenalty += 22;
+      else if (isFlip) restPenalty += 18;
     }
 
+    const hours = hoursText(restMinutes);
+    const flip = isFlip
+      ? `${timeOfDayCode[prev.tod]}→${timeOfDayCode[cur.tod]}`
+      : "";
+    const transition = isFlip
+      ? `${timeOfDayCodeTitle[prev.tod]} → ${timeOfDayCodeTitle[cur.tod]} · `
+      : "";
     bridgesByShift.set(cur.row.id, {
-      fromId: prev.row.id,
-      toId: cur.row.id,
-      restMinutes,
-      severity,
-      flipLabel,
+      severity: shortFlip ? "whiplash" : "quick",
+      label: isQuick && !shortFlip ? `${hours}h` : flip,
+      suffix: shortFlip ? " flip" : isQuick ? " turn" : "",
+      detail: `${transition}${hours} h since the previous shift`,
     });
   }
 
+  const consecutiveNightsMax = longestRun(nights);
   const penalty =
-    quickTurnarounds * 22 +
-    circadianFlips * 18 +
+    restPenalty +
     Math.max(0, consecutiveNightsMax - 2) * 14 +
     Math.max(0, woclShifts - 3) * 4;
   const recoveryScore = Math.max(12, Math.min(100, 100 - penalty));
@@ -152,6 +121,7 @@ export function evaluateStaffCircadian(
 
   return {
     recoveryScore,
+    through,
     level,
     quickTurnarounds,
     circadianFlips,

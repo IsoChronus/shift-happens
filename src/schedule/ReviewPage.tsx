@@ -19,33 +19,32 @@ import type { AssignmentIndex } from "../lib/board";
 import { formatHours } from "../lib/duration";
 import type { Schedule } from "../lib/schedules";
 import type { SchedulingPolicy } from "../lib/schedulingPolicy";
-import { plural } from "../lib/text";
-import { ACCEPT_NOTE_LIMIT, type ValidationResult } from "../lib/validation";
+import { notesError, plural } from "../lib/text";
+import { warningCount, type ValidationResult } from "../lib/validation";
 import { Confirmation, LoadError } from "../RecordControls";
-import { FindingList, ShortHours } from "./CauseParts";
+import { AcceptanceForm, FindingList, ShortHours } from "./CauseParts";
 import {
-  aboutHours,
   asSentence,
   causeKey,
   causeLink,
   causeNames,
   causeNotes,
-  causeText,
+  causeTexts,
   findCause,
   fineChecks,
-  groupCauses,
-  hoursShortage,
-  reopenedNote,
-  reviewText,
   saysEverything,
   scheduleDates,
-  suggestedNote,
   type Cause,
   type CauseNames,
+  type CauseText,
 } from "./causes";
 import { OpenRows, PreferenceRows, type OpenShift } from "./ReviewRows";
 import { Shortfalls } from "./Shortfalls";
-import { useBoundary, type Boundary } from "./useBoundary";
+import {
+  useBoundary,
+  type Boundary,
+  type NeighborChoices,
+} from "./useBoundary";
 import type { Issues } from "./useIssues";
 
 const BoundaryReview = lazy(() =>
@@ -57,36 +56,32 @@ const BoundaryReview = lazy(() =>
 export interface ReviewView {
   /** The chosen decision, or `ADJACENT`. Null picks the first. */
   readonly selected: string | null;
-  /** Notes typed but not yet kept, by cause. */
-  readonly notes: ReadonlyMap<string, string>;
   /** The page of a long list of findings. */
   readonly page: number;
   /** The finding whose shift was opened from here. */
   readonly opened: string | null;
+  /** Adjacent finals picked before opening a shift or print preview. */
+  readonly neighbors?: NeighborChoices;
 }
 
 const ADJACENT = "adjacent";
-const noCauses: readonly Cause[] = [];
 const noChecks: readonly string[] = [];
 
 const isOpen = (cause: Cause) => cause.state === "open";
 
-/** What crosses the edges of the schedule, or null until a neighbor is read. */
-function boundaryText(
-  {
-    alerts,
-    longRuns,
-    overtime,
-    checking,
-    hasEdge,
-    sides,
-    previous,
-    next,
-  }: Boundary,
-  policy: SchedulingPolicy,
-) {
+function boundaryStatus({ checking, previous, next }: Boundary) {
   if (checking) return "Checking…";
   if (previous.error || next.error) return "Could not be checked";
+  if ([previous, next].some((side) => side.options.length && !side.selected))
+    return "Choose a schedule";
+  return null;
+}
+
+/** What crosses the edges of the schedule, or null until a neighbor is read. */
+function boundaryText(
+  { alerts, longRuns, overtime, hasEdge, sides }: Boundary,
+  policy: SchedulingPolicy,
+) {
   if (!hasEdge) return null;
   const found = [
     alerts.length &&
@@ -96,7 +91,9 @@ function boundaryText(
     overtime &&
       `${plural(overtime, "person", "people")} over ${formatHours(policy.weeklyOvertimeThresholdMinutes)} in a week`,
   ].filter(Boolean);
-  return found.length ? found.join(", ") : `No rule is broken between ${sides}`;
+  return found.length
+    ? found.join(", ")
+    : `No boundary alerts between ${sides}`;
 }
 
 /**
@@ -121,6 +118,11 @@ function decisionsOf(causes: readonly Cause[]) {
   );
 }
 
+export interface StagedChanges {
+  readonly count: number;
+  readonly open: () => void;
+}
+
 /** Review of one draft before it is finalized, in place of the board. */
 export function ReviewPage({
   schedule,
@@ -132,11 +134,14 @@ export function ReviewPage({
   view,
   onViewChange,
   unsavedNotes,
+  staged,
   discardNotes,
   onDiscardNotes,
   busy,
   disabled,
   message,
+  onReload,
+  onReloadNeighbors,
   onFinalize,
   onBack,
   onOpenAssignment,
@@ -154,6 +159,7 @@ export function ReviewPage({
   view: ReviewView;
   onViewChange: (update: (view: ReviewView) => ReviewView) => void;
   unsavedNotes: ReadonlyMap<string, string>;
+  staged: StagedChanges | null;
   discardNotes: boolean;
   onDiscardNotes: (value: boolean) => void;
   /** The schedule is being finalized. */
@@ -162,29 +168,44 @@ export function ReviewPage({
   disabled: boolean;
   /** Why the last attempt did not work. */
   message: string;
+  onReload: () => void;
+  onReloadNeighbors: (() => void) | null;
   onFinalize: () => void;
   onBack: () => void;
   onOpenAssignment: (id: string, isSwap?: boolean) => void;
   onQuickAssign?:
     ((assignmentId: string, employeeId: string) => void) | undefined;
-  onAddShift: () => void;
+  onAddShift: (date: string) => void;
   onOpenPrintPreview: () => void;
   resultBar?: ReactNode;
 }) {
-  const { result, accepts, status } = issues;
+  const { result, accepts, status, outdated, causes, typedNotes, keepNote } =
+    issues;
   const { accepted } = accepts;
   const names = useMemo(() => causeNames(roster), [roster]);
-  const decisions = useMemo(
-    () => (result ? decisionsOf(groupCauses(result, accepted)) : noCauses),
-    [result, accepted],
+  const decisions = useMemo(() => decisionsOf(causes), [causes]);
+  const texts = useMemo(
+    () => causeTexts(decisions, result, names),
+    [decisions, result, names],
   );
   const fine = useMemo(
     () => (result ? fineChecks(result) : noChecks),
     [result],
   );
-  const boundary = useBoundary(schedule, schedules, roster.rows, policy);
+  const boundary = useBoundary(schedule, schedules, roster.rows, policy, {
+    choices: view.neighbors,
+    onChoose: (side, id) =>
+      onViewChange((view) => ({
+        ...view,
+        neighbors: { ...view.neighbors, [side]: id },
+      })),
+  });
   const adjacent = [...boundary.previous.options, ...boundary.next.options];
-  const left = decisions.filter(isOpen);
+  const left = useMemo(() => decisions.filter(isOpen), [decisions]);
+  const openKeys = useMemo(
+    () => new Set(left.map((cause) => causeKey(cause.id))),
+    [left],
+  );
   const problems = left.filter((cause) => cause.severity === "error");
   const showsAdjacent = view.selected === ADJACENT && adjacent.length > 0;
   const current = showsAdjacent
@@ -192,7 +213,13 @@ export function ReviewPage({
     : (view.selected && findCause(decisions, view.selected)) ||
       left[0] ||
       decisions[0];
+  const currentText = current && texts.get(current);
+  const kept = useMemo(
+    () => (current?.state === "accepted" ? causeNotes(current, accepted) : []),
+    [current, accepted],
+  );
   const isLocked = busy || disabled;
+  const checkDisabled = isLocked || accepts.isAccepting;
 
   const root = useRef<HTMLDivElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
@@ -213,6 +240,7 @@ export function ReviewPage({
     result.complete &&
     !result.truncated &&
     !left.length &&
+    !staged &&
     (!unsavedNotes.size || discardNotes);
 
   // The control that led here is gone, and so is a row whose shift changed.
@@ -233,7 +261,7 @@ export function ReviewPage({
       );
     const target = opened
       ? opened
-      : result && view.opened && left.length
+      : result && ((view.opened && left.length) || view.selected === ADJACENT)
         ? heading.current
         : canFinalize
           ? finalizeButton.current
@@ -241,12 +269,20 @@ export function ReviewPage({
     target?.focus();
   });
   const hasResult = result !== null;
-  useEffect(() => placeFocus(), [hasResult]);
+  // A reload can remove the selected final and its entire review section.
+  useEffect(() => placeFocus(), [hasResult, showsAdjacent]);
 
   /** In a narrow window the page scrolls, so the decision goes to its top. */
   function showDecision() {
     article.current?.scrollIntoView();
     return heading.current;
+  }
+  function noteField() {
+    return (
+      article.current?.querySelector<HTMLTextAreaElement>(
+        ".review-decision textarea",
+      ) ?? heading.current
+    );
   }
   function select(selected: string, moveFocus = false) {
     // In a narrow window the decision is below the list it was chosen from.
@@ -259,53 +295,31 @@ export function ReviewPage({
     moves.current += 1;
     onViewChange((view) => ({ ...view, selected, page: 0 }));
   }
-  function withNote(
-    { notes: typed }: ReviewView,
-    cause: Cause,
-    note: string | undefined,
-  ) {
-    const notes = new Map(typed);
-    if (note === undefined || (result && note === suggestedNote(cause, result)))
-      notes.delete(causeKey(cause.id));
-    else notes.set(causeKey(cause.id), note);
-    return notes;
-  }
   async function accept(cause: Cause, note: string) {
+    if (isLocked || accepts.isAccepting) return;
     const at = decisions.indexOf(cause);
     const next =
       [...decisions.slice(at + 1), ...decisions.slice(0, at)].find(isOpen) ??
       null;
     const move = moves.current;
-    if (!(await accepts.accept(cause.findings, note))) return;
-    const stayed = moves.current === move;
-    if (stayed)
-      focusAfterRender(() =>
-        next ? showDecision() : (finalizeButton.current ?? heading.current),
-      );
+    if (!(await accepts.accept([{ cause, note }]))) return;
+    if (moves.current !== move) return;
+    focusAfterRender(() =>
+      next ? showDecision() : (finalizeButton.current ?? heading.current),
+    );
     onViewChange((view) => ({
       ...view,
-      ...(stayed && { selected: next?.id ?? cause.id, page: 0 }),
-      notes: withNote(view, cause, undefined),
+      selected: next?.id ?? cause.id,
+      page: 0,
     }));
   }
   async function undo(cause: Cause) {
+    if (isLocked || accepts.isAccepting) return;
     const move = moves.current;
-    if (!(await accepts.undoAccept(cause.findings))) return;
-    const stayed = moves.current === move;
-    if (stayed)
-      focusAfterRender(
-        () =>
-          article.current?.querySelector("input[type=text]") ?? heading.current,
-      );
-    onViewChange((view) => ({
-      ...view,
-      ...(stayed && { selected: cause.id }),
-      notes: withNote(
-        view,
-        cause,
-        reopenedNote(cause, accepted, view.notes.get(causeKey(cause.id))),
-      ),
-    }));
+    if (!(await accepts.undoAccept(cause))) return;
+    if (moves.current !== move) return;
+    focusAfterRender(noteField);
+    onViewChange((view) => ({ ...view, selected: cause.id }));
   }
   const openShift: OpenShift = (returnTo, id, isSwap = false) => {
     moves.current += 1;
@@ -317,53 +331,71 @@ export function ReviewPage({
     onOpenAssignment(id, isSwap);
   };
 
-  const [confirmAcceptAll, setConfirmAcceptAll] = useState(false);
-  const [acceptingAll, setAcceptingAll] = useState(false);
+  const [confirmAcceptAll, setConfirmAcceptAll] = useState<
+    readonly Cause[] | null
+  >(null);
   const total = roster.rows.length;
   const firstUnsaved = unsavedNotes.keys().next().value;
   const checkComplete = result !== null && result.complete && !result.truncated;
   const openWarnings = left.filter((c) => c.severity === "warning");
+  const acceptingAll = !!confirmAcceptAll && accepts.isAccepting;
+  const sameWarnings =
+    checkComplete &&
+    !problems.length &&
+    confirmAcceptAll?.length === openWarnings.length &&
+    confirmAcceptAll.every((group, index) => group === openWarnings[index]);
   const openCause = decisions.find((c) => c.kind === "open");
   const settledCount = decisions.length - left.length;
-  const readinessPct = !checkComplete
+  const blockedByEdits =
+    Boolean(staged) || (unsavedNotes.size > 0 && !discardNotes);
+  const rawPct = !checkComplete
     ? 0
     : decisions.length === 0
       ? 100
-      : Math.round((settledCount / decisions.length) * 100);
+      : Math.round((settledCount * 100) / decisions.length);
+  const readinessPct = !checkComplete
+    ? 0
+    : left.length === 0 && !blockedByEdits
+      ? 100
+      : Math.min(99, rawPct);
+  const decisionsTone = !checkComplete
+    ? " is-warn"
+    : problems.length > 0
+      ? " is-error"
+      : left.length === 0
+        ? " is-ok"
+        : " is-warn";
   const boundaryIssues =
     boundary.alerts.length + boundary.longRuns + boundary.overtime;
+  const pendingBoundary = boundaryStatus(boundary);
+
+  function decisionNote(cause: Cause) {
+    return typedNotes.get(cause.noteKey) ?? texts.get(cause)?.suggestion ?? "";
+  }
+
+  function requestAcceptAll() {
+    if (isLocked || accepts.isAccepting) return;
+    // A draft from Issues or a reopened decision can be off screen.
+    const invalid = openWarnings.find((cause) =>
+      notesError(decisionNote(cause)),
+    );
+    if (invalid) {
+      select(invalid.id);
+      focusAfterRender(noteField);
+    } else setConfirmAcceptAll(openWarnings);
+  }
 
   async function acceptAllWarnings() {
-    if (
-      isLocked ||
-      accepts.isAccepting ||
-      acceptingAll ||
-      openWarnings.length === 0 ||
-      !result
-    )
-      return;
-    setAcceptingAll(true);
-    const clearedKeys: string[] = [];
-    try {
-      for (const cause of openWarnings) {
-        const note =
-          view.notes.get(causeKey(cause.id)) ?? suggestedNote(cause, result);
-        const ok = await accepts.accept(cause.findings, note);
-        if (!ok) break;
-        clearedKeys.push(causeKey(cause.id));
-      }
-      if (clearedKeys.length > 0) {
-        onViewChange((cur) => {
-          const nextNotes = new Map(cur.notes);
-          for (const key of clearedKeys) nextNotes.delete(key);
-          return { ...cur, notes: nextNotes };
-        });
-        focusAfterRender(() => finalizeButton.current ?? heading.current);
-      }
-    } finally {
-      setAcceptingAll(false);
-      setConfirmAcceptAll(false);
-    }
+    if (isLocked || accepts.isAccepting || !sameWarnings || !result) return;
+    const saved = await accepts.accept(
+      openWarnings.map((cause) => ({
+        cause,
+        note: decisionNote(cause),
+      })),
+    );
+    setConfirmAcceptAll(null);
+    if (!saved) return;
+    focusAfterRender(() => finalizeButton.current ?? heading.current);
   }
 
   return (
@@ -371,7 +403,15 @@ export function ReviewPage({
       className="review-page"
       ref={root}
       onKeyDown={(e) => {
-        if (e.key !== "Escape" || e.defaultPrevented || busy) return;
+        if (
+          e.key !== "Escape" ||
+          e.repeat ||
+          e.defaultPrevented ||
+          e.nativeEvent.isComposing ||
+          busy ||
+          document.querySelector("dialog[open], :popover-open")
+        )
+          return;
         e.preventDefault();
         onBack();
       }}
@@ -430,7 +470,9 @@ export function ReviewPage({
               {!checkComplete
                 ? status === "checking"
                   ? "Checking…"
-                  : "Recheck needed"
+                  : outdated
+                    ? "Reload needed"
+                    : "Recheck needed"
                 : problems.length === 0
                   ? "0 blockers"
                   : `${problems.length} to fix`}
@@ -438,7 +480,7 @@ export function ReviewPage({
           </button>
           <button
             type="button"
-            className={`review-pillar${boundaryIssues === 0 ? " is-ok" : " is-warn"}`}
+            className={`review-pillar${!pendingBoundary && boundaryIssues === 0 ? " is-ok" : " is-warn"}`}
             disabled={adjacent.length === 0}
             onClick={() => {
               if (adjacent.length > 0) select(ADJACENT, true);
@@ -446,21 +488,21 @@ export function ReviewPage({
           >
             <span>Boundaries</span>
             <strong>
-              {boundary.checking
-                ? "Checking…"
-                : !boundary.hasEdge
-                  ? "No neighbors"
+              {pendingBoundary ??
+                (adjacent.length === 0
+                  ? "No adjacent finals"
                   : boundaryIssues === 0
                     ? "Clean"
-                    : `${boundaryIssues} alerts`}
+                    : plural(boundaryIssues, "alert"))}
             </strong>
           </button>
           <button
             type="button"
-            className={`review-pillar${!checkComplete ? " is-warn" : openWarnings.length === 0 ? " is-ok" : " is-warn"}`}
-            disabled={!openWarnings[0]}
+            className={`review-pillar${decisionsTone}`}
+            disabled={!left[0]}
             onClick={() => {
-              if (openWarnings[0]) select(openWarnings[0].id, true);
+              const target = problems[0] ?? openWarnings[0] ?? left[0];
+              if (target) select(target.id, true);
             }}
           >
             <span>Decisions</span>
@@ -476,11 +518,18 @@ export function ReviewPage({
         <div className="review-cockpit-right">
           <div
             className="review-progress"
-            aria-label={
-              checkComplete
-                ? `Launch readiness ${readinessPct}%`
-                : "Rule check incomplete"
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={readinessPct}
+            aria-valuetext={
+              !checkComplete
+                ? "Rule check incomplete"
+                : blockedByEdits
+                  ? `${readinessPct}% — resolve unsaved notes or staged changes`
+                  : `${readinessPct}% ready`
             }
+            aria-label="Launch readiness"
           >
             <span style={{ width: `${readinessPct}%` }} />
           </div>
@@ -490,17 +539,12 @@ export function ReviewPage({
               <button
                 type="button"
                 className="btn btn-sm"
-                aria-disabled={
-                  isLocked || accepts.isAccepting || acceptingAll || undefined
-                }
-                onClick={() => {
-                  if (!isLocked && !accepts.isAccepting && !acceptingAll)
-                    setConfirmAcceptAll(true);
-                }}
+                aria-disabled={isLocked || accepts.isAccepting || undefined}
+                onClick={requestAcceptAll}
               >
                 {acceptingAll
                   ? "Accepting…"
-                  : `Accept all ${openWarnings.length} warnings…`}
+                  : `Accept all ${warningCount(openWarnings)} warnings…`}
               </button>
             )}
         </div>
@@ -508,18 +552,24 @@ export function ReviewPage({
       {resultBar && <div className="review-result-pin">{resultBar}</div>}
       {confirmAcceptAll && (
         <Confirmation
-          title={`Accept all ${openWarnings.length} warnings?`}
-          confirmLabel={`Accept all ${openWarnings.length}`}
+          title={`Accept all ${warningCount(confirmAcceptAll)} warnings?`}
+          confirmLabel={`Accept all ${warningCount(confirmAcceptAll)}`}
           busy={acceptingAll}
-          onCancel={() => setConfirmAcceptAll(false)}
+          confirmDisabled={isLocked || !sameWarnings}
+          onCancel={() => setConfirmAcceptAll(null)}
           onConfirm={() => void acceptAllWarnings()}
         >
-          <p>
-            This records acceptance for all{" "}
-            <strong>{plural(openWarnings.length, "remaining warning")}</strong>{" "}
-            using each item&rsquo;s current or suggested note. You can still
-            undo any decision before finalizing.
-          </p>
+          {!sameWarnings && !acceptingAll ? (
+            <p>
+              The rule check changed. Close this dialog and review the warnings
+              again.
+            </p>
+          ) : (
+            <p>
+              Each of the {confirmAcceptAll.length} groups keeps its current or
+              suggested note. You can undo each group before finalizing.
+            </p>
+          )}
         </Confirmation>
       )}
 
@@ -543,7 +593,7 @@ export function ReviewPage({
                 </h2>
                 <ul>
                   {decisions.map((cause) => {
-                    const { label, summary } = causeText(cause, result, names);
+                    const { label, summary } = texts.get(cause)!;
                     const isAccepted = cause.state === "accepted";
                     return (
                       <li key={cause.id}>
@@ -561,10 +611,7 @@ export function ReviewPage({
                             <small>
                               {!isAccepted
                                 ? summary
-                                : left.some(
-                                      (c) =>
-                                        causeKey(c.id) === causeKey(cause.id),
-                                    )
+                                : openKeys.has(causeKey(cause.id))
                                   ? `${cause.findings.length} accepted`
                                   : "Accepted"}
                             </small>
@@ -589,7 +636,8 @@ export function ReviewPage({
                 <span>
                   <b>Schedules before and after</b>
                   <small>
-                    {boundaryText(boundary, policy) ??
+                    {pendingBoundary ??
+                      boundaryText(boundary, policy) ??
                       adjacent.map(scheduleDates).join(", ")}
                   </small>
                 </span>
@@ -624,7 +672,9 @@ export function ReviewPage({
             {status === "failed" && (
               <LoadError
                 message={issues.error}
-                onRetry={() => void issues.run()}
+                onRetry={outdated ? onReload : () => void issues.run()}
+                retryLabel={outdated ? "Reload schedule" : undefined}
+                disabled={checkDisabled}
               />
             )}
             {result && (!result.complete || result.truncated) && (
@@ -635,6 +685,7 @@ export function ReviewPage({
                 <button
                   type="button"
                   className="btn btn-sm"
+                  disabled={checkDisabled}
                   onClick={() => void issues.run()}
                 >
                   Recheck
@@ -677,26 +728,24 @@ export function ReviewPage({
                     roster={roster}
                     policy={policy}
                     boundary={boundary}
+                    onReloadNeighbors={checkDisabled ? null : onReloadNeighbors}
                     onOpenAssignment={(id) => onOpenAssignment(id)}
                   />
                 </Suspense>
               </>
-            ) : result && current ? (
-              <Decision
-                cause={current}
-                result={result}
-                names={names}
-                heading={heading}
-              >
+            ) : result && current && currentText ? (
+              <Decision text={currentText} heading={heading}>
                 {current.kind === "hours" ? (
                   <HoursBody
                     cause={current}
+                    shortage={currentText.shortage}
                     result={result}
                     names={names}
                     roster={roster}
                     schedule={schedule}
                     opened={view.opened}
                     disabled={isLocked}
+                    onOutdated={issues.markOutdated}
                     onOpen={openShift}
                     onAddShift={onAddShift}
                   />
@@ -709,6 +758,7 @@ export function ReviewPage({
                     policy={policy}
                     opened={view.opened}
                     disabled={isLocked}
+                    onOutdated={issues.markOutdated}
                     onOpen={openShift}
                     onQuickAssign={onQuickAssign}
                   />
@@ -743,7 +793,9 @@ export function ReviewPage({
                     ? "Nothing to decide"
                     : status === "checking"
                       ? "Checking rules…"
-                      : "Not checked yet"}
+                      : outdated
+                        ? "Review paused"
+                        : "Not checked yet"}
                 </h2>
                 <p className="review-lead">
                   {result
@@ -757,20 +809,17 @@ export function ReviewPage({
               </>
             )}
           </div>
-          {current && result && (
+          {current && currentText && (
             <DecisionBar
               cause={current}
-              note={
-                view.notes.get(causeKey(current.id)) ??
-                suggestedNote(current, result)
-              }
-              kept={causeNotes(current, accepted)}
+              note={decisionNote(current)}
+              kept={kept}
               isSaving={accepts.isAccepting || isLocked}
               onNote={(note) =>
-                onViewChange((view) => ({
-                  ...view,
-                  notes: withNote(view, current, note),
-                }))
+                keepNote(
+                  current,
+                  note === (currentText.suggestion ?? "") ? null : note,
+                )
               }
               onAccept={(note) => void accept(current, note)}
               onUndo={() => void undo(current)}
@@ -784,7 +833,9 @@ export function ReviewPage({
           <b>
             {total - roster.openRows.length}/{total} shifts filled.
           </b>{" "}
-          Finalizing makes the schedule read-only. You can reopen it as a draft.
+          {staged
+            ? `Apply or clear ${plural(staged.count, "staged change")} in Type before finalizing.`
+            : "Finalizing makes the schedule read-only. You can reopen it as a draft."}
         </p>
         <button
           type="button"
@@ -800,15 +851,18 @@ export function ReviewPage({
         <FinalizeButton
           buttonRef={finalizeButton}
           status={status}
+          outdated={outdated}
           result={result}
           problems={problems.length}
           left={left.length}
           hasUnsaved={unsavedNotes.size > 0 && !discardNotes}
+          staged={staged}
           busy={busy}
-          disabled={disabled}
+          disabled={checkDisabled}
           onCheck={() => {
             focusAfterRender(() => title.current, true);
-            void issues.run();
+            if (outdated) onReload();
+            else void issues.run();
           }}
           onNext={() => {
             const next = problems[0] ?? left[0];
@@ -825,23 +879,18 @@ export function ReviewPage({
 }
 
 function Decision({
-  cause,
-  result,
-  names,
+  text: { title, reviewTitle, lead },
   heading,
   children,
 }: {
-  cause: Cause;
-  result: ValidationResult;
-  names: CauseNames;
+  text: CauseText;
   heading: RefObject<HTMLHeadingElement | null>;
   children: ReactNode;
 }) {
-  const { title, lead } = reviewText(cause, result, names);
   return (
     <>
       <h2 id="review-subject" ref={heading} tabIndex={-1}>
-        {title}
+        {reviewTitle ?? title}
       </h2>
       {lead && <p className="review-lead">{lead}</p>}
       {children}
@@ -852,38 +901,44 @@ function Decision({
 /** Too few hours: the two totals, who is short, and the ways out. */
 function HoursBody({
   cause,
+  shortage,
   result,
   names,
   roster,
   schedule,
   opened,
   disabled,
+  onOutdated,
   onOpen,
   onAddShift,
 }: {
   cause: Cause;
+  shortage: CauseText["shortage"];
   result: ValidationResult;
   names: CauseNames;
   roster: AssignmentIndex;
   schedule: Schedule;
   opened: string | null;
   disabled: boolean;
+  onOutdated: () => void;
   onOpen: OpenShift;
-  onAddShift: () => void;
+  onAddShift: (date: string) => void;
 }) {
-  const shortage = hoursShortage(result);
-  const link = causeLink(cause);
-  const hasOpenings = roster.openRows.some((r) => !r.locked);
+  const link = useMemo(() => causeLink(cause), [cause]);
+  const hasOpenings = useMemo(
+    () => roster.openRows.some((r) => !r.locked),
+    [roster.openRows],
+  );
   return (
     <>
       {shortage && (
         <dl className="review-bars">
           <div>
-            <dt>Weekly minimums, added up</dt>
-            <dd>{formatHours(shortage.minimum)} a week</dd>
+            <dt>Minimum hours</dt>
+            <dd>{formatHours(shortage.minimum)}</dd>
           </div>
           <div className="is-schedule">
-            <dt>Hours in the schedule</dt>
+            <dt>Available shift hours</dt>
             <dd
               style={
                 {
@@ -891,7 +946,7 @@ function HoursBody({
                 } as CSSProperties
               }
             >
-              {formatHours(shortage.shifts)} a week
+              {formatHours(shortage.shifts)}
             </dd>
           </div>
         </dl>
@@ -914,13 +969,21 @@ function HoursBody({
                 className="btn-link"
                 aria-disabled={disabled || undefined}
                 onClick={() => {
-                  if (!disabled) onAddShift();
+                  if (disabled) return;
+                  const first =
+                    shortage?.start ??
+                    cause.findings.reduce((earliest, { context }) => {
+                      const start = context.period_start;
+                      return typeof start === "string" && start < earliest
+                        ? start
+                        : earliest;
+                    }, schedule.end_date);
+                  onAddShift(first);
                 }}
               >
                 Add shifts
               </button>{" "}
               such as a project day
-              {shortage && `, ${aboutHours(shortage)} a week`}
             </li>
             <li>Accept it and keep a note with the schedule</li>
           </ul>
@@ -935,6 +998,7 @@ function HoursBody({
             assignments={roster.rows}
             schedule={schedule}
             disabled={disabled}
+            onOutdated={onOutdated}
             returnFocus={opened}
             onOpenAssignment={(focus, id) => onOpen(focus, id)}
           />
@@ -965,7 +1029,7 @@ function OtherBody({
   disabled: boolean;
   onOpen: OpenShift;
 }) {
-  const link = causeLink(cause);
+  const link = useMemo(() => causeLink(cause), [cause]);
   return (
     <>
       <FindingList
@@ -1038,31 +1102,14 @@ function DecisionBar({
     );
   const count = cause.findings.length;
   return (
-    <form
-      className="review-decision"
-      onSubmit={(e) => {
-        e.preventDefault();
-        if (!isSaving) onAccept(note);
-      }}
-    >
-      <label>
-        Note kept with the schedule
-        <input
-          type="text"
-          className="input"
-          value={note}
-          maxLength={ACCEPT_NOTE_LIMIT}
-          onChange={(e) => onNote(e.target.value)}
-        />
-      </label>
-      <button
-        type="submit"
-        className="btn btn-primary"
-        aria-disabled={isSaving || undefined}
-      >
-        {count > 1 ? `Accept all ${count}` : "Accept"}
-      </button>
-    </form>
+    <AcceptanceForm
+      review
+      isSaving={isSaving}
+      note={note}
+      onNote={onNote}
+      onAccept={onAccept}
+      label={count > 1 ? `Accept all ${count}` : "Accept"}
+    />
   );
 }
 
@@ -1070,10 +1117,12 @@ function DecisionBar({
 function FinalizeButton({
   buttonRef,
   status,
+  outdated,
   result,
   problems,
   left,
   hasUnsaved,
+  staged,
   busy,
   disabled,
   onCheck,
@@ -1083,10 +1132,12 @@ function FinalizeButton({
 }: {
   buttonRef: RefObject<HTMLButtonElement | null>;
   status: Issues["status"];
+  outdated: boolean;
   result: ValidationResult | null;
   problems: number;
   left: number;
   hasUnsaved: boolean;
+  staged: StagedChanges | null;
   busy: boolean;
   disabled: boolean;
   onCheck: () => void;
@@ -1094,38 +1145,58 @@ function FinalizeButton({
   onNotes: () => void;
   onFinalize: () => void;
 }) {
-  let label = "Finalize schedule";
-  let action: (() => void) | null = onFinalize;
+  let blockerLabel = "";
+  let blockerAction: (() => void) | null = null;
   let isReady = false;
   if (busy) {
-    label = "Finalizing…";
-    action = null;
+    blockerLabel = "";
+  } else if (outdated) {
+    blockerLabel = "Reload schedule";
+    blockerAction = onCheck;
   } else if (!result) {
-    label = status === "checking" ? "Checking rules…" : "Check the rules first";
-    action = status === "checking" ? null : onCheck;
+    blockerLabel =
+      status === "checking" ? "Checking rules…" : "Check the rules first";
+    blockerAction = status === "checking" ? null : onCheck;
   } else if (problems) {
-    label = `${plural(problems, "problem")} to fix first`;
-    action = onNext;
+    blockerLabel = `Review ${plural(problems, "problem")} to fix`;
+    blockerAction = onNext;
   } else if (!result.complete || result.truncated) {
-    label = "Recheck before finalizing";
-    action = onCheck;
+    blockerLabel = "Recheck rules";
+    blockerAction = onCheck;
   } else if (left) {
-    label = `${left} left before finalizing`;
-    action = onNext;
+    blockerLabel = `Review ${left} remaining`;
+    blockerAction = onNext;
   } else if (hasUnsaved) {
-    label = "Unsaved notes first";
-    action = onNotes;
+    blockerLabel = "Review unsaved notes";
+    blockerAction = onNotes;
+  } else if (staged) {
+    blockerLabel = "Review staged changes";
+    blockerAction = staged.open;
   } else isReady = true;
-  if (disabled) action = null;
+  if (disabled) blockerAction = null;
   return (
-    <button
-      ref={buttonRef}
-      type="button"
-      className={`btn review-finalize${isReady ? " btn-primary" : " is-waiting"}`}
-      aria-disabled={action === null || undefined}
-      onClick={() => action?.()}
-    >
-      {label}
-    </button>
+    <div className="cluster">
+      {!isReady && blockerLabel && (
+        <button
+          type="button"
+          className="btn review-finalize is-waiting"
+          aria-disabled={blockerAction === null || undefined}
+          onClick={() => blockerAction?.()}
+        >
+          {blockerLabel}
+        </button>
+      )}
+      <button
+        ref={buttonRef}
+        type="button"
+        className="btn btn-primary review-finalize"
+        disabled={!isReady || disabled || busy}
+        onClick={() => {
+          if (isReady && !disabled && !busy) onFinalize();
+        }}
+      >
+        {busy ? "Finalizing…" : "Finalize schedule"}
+      </button>
+    </div>
   );
 }

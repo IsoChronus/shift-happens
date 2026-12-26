@@ -1,18 +1,27 @@
 import { useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
+import { useUnkeptDrafts } from "../draft/unkeptDrafts";
+import { firstEscape } from "../lib/dialogFocus";
 import { formatLocalTimestamp } from "../lib/fileDetails";
-import { scheduleHref, type Schedule } from "../lib/schedules";
+import { compareMetadataInstants } from "../lib/records";
+import { planChoiceLabel, scheduleHref, type Schedule } from "../lib/schedules";
 import { textSearchKey } from "../lib/text";
 import { PlanTags } from "../schedule/PlanTags";
 import { ScheduleRowMenu } from "./ScheduleRowMenu";
-import { inFilter, listFilters, type ListFilter } from "./listFilters";
+import {
+  allListFilters,
+  listFilters,
+  scheduleLists,
+  type ListFilter,
+} from "./listFilters";
 import type { ScheduleActions } from "./scheduleActions";
 import {
+  dayNumber,
   monthName,
   ownName,
   periodLabelWithYear,
   periodOf,
-  sameDateDrafts,
+  publishTarget,
   scheduleWords,
   type Reminder,
   type ShiftCount,
@@ -34,6 +43,8 @@ function searchable(schedule: Schedule) {
   return searchText([name, dates, start_date, end_date, ...ends].join(" "));
 }
 
+type SortCol = "dates" | "state" | "publishing" | "updated";
+
 /** Every saved schedule, newest dates first, with search and filters. */
 export function ScheduleList({
   schedules,
@@ -43,6 +54,7 @@ export function ScheduleList({
   reminder,
   counts,
   details,
+  drafts,
   currentId,
   actions,
 }: {
@@ -53,55 +65,84 @@ export function ScheduleList({
   reminder: Reminder;
   counts: ReadonlyMap<string, ShiftCount>;
   details: ReadonlyMap<string, string>;
+  drafts: ReadonlyMap<string, readonly Schedule[]>;
   currentId: string | null;
   actions: ScheduleActions;
 }) {
   const [search, setSearch] = useState("");
-  const [sortCol, setSortCol] = useState<"dates" | "state" | "updated">(
-    "dates",
-  );
+  const [sortCol, setSortCol] = useState<SortCol>("dates");
   const [sortAsc, setSortAsc] = useState(false);
   const searchField = useRef<HTMLInputElement>(null);
+  const unkept = useUnkeptDrafts(schedules);
+  const unkeptIds = useMemo(() => new Set(unkept.map((s) => s.id)), [unkept]);
+  const lead = reminder.kind === "on" ? reminder.lead : null;
   const sorted = useMemo(() => {
     const dir = sortAsc ? 1 : -1;
-    const rank = (s: Schedule) =>
+    const stateRank = (s: Schedule) =>
       s.archived_at ? 3 : s.status === "final" ? 2 : 1;
+    const publishKey = (s: Schedule): number => {
+      if (s.archived_at) return 4e9;
+      if (s.published_on) return 3e9 + dayNumber(s.published_on);
+      if (s.end_date < today) return 2e9 + dayNumber(s.end_date);
+      const target = publishTarget(s.start_date, reminder);
+      return dayNumber(target ?? s.start_date);
+    };
     return [...schedules].sort((a, b) => {
       if (sortCol === "updated") {
         return (
-          dir * a.updated_at.localeCompare(b.updated_at) ||
+          dir * compareMetadataInstants(a.updated_at, b.updated_at) ||
           b.start_date.localeCompare(a.start_date)
         );
       }
       if (sortCol === "state") {
         return (
-          dir * (rank(a) - rank(b)) || b.start_date.localeCompare(a.start_date)
+          dir * (stateRank(a) - stateRank(b)) ||
+          b.start_date.localeCompare(a.start_date)
+        );
+      }
+      if (sortCol === "publishing") {
+        return (
+          dir * (publishKey(a) - publishKey(b)) ||
+          b.start_date.localeCompare(a.start_date)
         );
       }
       return (
         dir * a.start_date.localeCompare(b.start_date) ||
         dir * a.end_date.localeCompare(b.end_date) ||
-        dir * a.created_at.localeCompare(b.created_at)
+        dir * compareMetadataInstants(a.created_at, b.created_at)
       );
     });
-  }, [schedules, sortCol, sortAsc]);
-  function toggleSort(col: "dates" | "state" | "updated") {
+  }, [schedules, sortCol, sortAsc, reminder, today]);
+  function toggleSort(col: SortCol) {
     if (sortCol === col) setSortAsc((v) => !v);
     else {
       setSortCol(col);
-      setSortAsc(col === "state");
+      setSortAsc(col === "state" || col === "publishing");
     }
   }
-  const matching = sorted.filter((s) => inFilter(s, filter, reminder, today));
   const query = searchText(search.trim());
-  const rows = query
-    ? matching.filter((s) => searchable(s).includes(query))
-    : matching;
+  const searching = query !== "";
+  const searchFiltered = useMemo(() => {
+    if (!searching) return sorted;
+    return sorted.filter((s) => searchable(s).includes(query));
+  }, [sorted, searching, query]);
+  const lists = useMemo(
+    () => scheduleLists(searchFiltered, lead, today),
+    [searchFiltered, lead, today],
+  );
+  const unfilteredLists = useMemo(
+    () => (searching ? scheduleLists(sorted, lead, today) : lists),
+    [searching, sorted, lead, today, lists],
+  );
+  const rows = lists[filter];
   const dueUnknown = reminder.kind === "loading" || reminder.kind === "failed";
   const countOf = (value: ListFilter) =>
-    value === "due" && reminder.kind !== "on"
-      ? null
-      : sorted.filter((s) => inFilter(s, value, reminder, today)).length;
+    value === "due" && reminder.kind !== "on" ? null : lists[value].length;
+  const visibleFilters = useMemo(() => {
+    if (listFilters.some((item) => item.value === filter)) return listFilters;
+    const extra = allListFilters.find((item) => item.value === filter);
+    return extra ? [...listFilters, extra] : listFilters;
+  }, [filter]);
 
   function help() {
     const orderLabel =
@@ -113,45 +154,70 @@ export function ScheduleList({
           ? sortAsc
             ? "drafts first"
             : "archived first"
-          : sortAsc
-            ? "oldest edits first"
-            : "most recently changed first";
+          : sortCol === "publishing"
+            ? sortAsc
+              ? "earliest publish target first"
+              : "latest publish status first"
+            : sortAsc
+              ? "oldest edits first"
+              : "most recently changed first";
+    let base: string;
     switch (filter) {
       case "all":
-        return `Every saved schedule, ${orderLabel}.`;
+        base = "Every saved schedule";
+        break;
       case "non_archived":
-        return "Drafts and finals that are not archived.";
+        base = "Active drafts and finals";
+        break;
       case "draft":
-        return "Drafts can still be edited.";
+        base = "Drafts that can still be edited";
+        break;
+      case "needs_action":
+        base =
+          "Drafts due soon or late, plus active finals waiting for a publish date";
+        break;
       case "awaiting":
-        return "Finals with no publish date. Review any changes, then record when staff received the schedule. Printing or exporting leaves it on this list.";
+        base =
+          "Active finals with no publish date. Review changes, then record when staff received the schedule";
+        break;
       case "final": {
-        const finals = sorted.filter((s) =>
-          inFilter(s, "final", reminder, today),
-        );
-        const published = finals.filter((s) => s.published_on).length;
-        return `${published} of ${finals.length} published.`;
+        const published = lists.final.length - lists.awaiting.length;
+        base = `${published} of ${lists.final.length} published`;
+        break;
       }
       case "archived":
-        return "Read-only records. An archived schedule can’t be made active again.";
+        base =
+          "Read-only records. An archived schedule can’t be made active again";
+        break;
       case "due":
-        return reminder.kind === "loading"
-          ? "Loading the reminder setting…"
-          : reminder.kind === "failed"
-            ? "The reminder setting isn’t available, so due drafts can’t be shown."
-            : reminder.kind === "off"
-              ? "Publish reminders are off."
-              : "Drafts to publish within 7 days, and late ones that haven’t ended.";
+        base =
+          reminder.kind === "loading"
+            ? "Loading the reminder setting…"
+            : reminder.kind === "failed"
+              ? "The reminder setting isn’t available, so due drafts can’t be shown"
+              : reminder.kind === "off"
+                ? "Publish reminders are off"
+                : "Drafts to publish within 7 days, and late ones that haven’t ended";
+        break;
     }
+    return `${base} · Sorted by ${orderLabel}.`;
   }
 
   function emptyText() {
     if (query) return "No schedules match that search.";
     switch (filter) {
       case "due":
+        if (reminder.kind === "off")
+          return "Publish reminders are turned off, so no drafts are marked due.";
+        if (reminder.kind === "failed")
+          return "The reminder setting couldn’t be loaded.";
+        if (reminder.kind === "loading")
+          return "Loading the publish reminder setting…";
         return "No drafts are due in the next 7 days, and none are late.";
+      case "needs_action":
+        return "No drafts are due soon and no active finals are waiting for publication.";
       case "awaiting":
-        return "No finals are waiting for a publish date.";
+        return "No active finals are waiting for a publish date.";
       case "archived":
         return "Nothing has been archived.";
       case "final":
@@ -168,11 +234,20 @@ export function ScheduleList({
     }
   }
 
+  const sortGlyph = (col: SortCol) =>
+    sortCol === col ? (
+      <span aria-hidden="true">{sortAsc ? "↑" : "↓"}</span>
+    ) : (
+      <span className="sort-idle" aria-hidden="true">
+        ↕
+      </span>
+    );
+
   return (
     <>
       <div className="yl-bar">
         <div className="pill-row" role="group" aria-label="Show schedules">
-          {listFilters.map(({ value, label }) => {
+          {visibleFilters.map(({ value, label }) => {
             const count = countOf(value);
             return (
               <button
@@ -196,48 +271,55 @@ export function ScheduleList({
           placeholder="Search by name or date"
           value={search}
           onChange={(event) => setSearch(event.target.value)}
+          onKeyDown={(event) => {
+            if (!firstEscape(event.nativeEvent) || !search) return;
+            event.preventDefault();
+            setSearch("");
+          }}
         />
       </div>
       <p className="yl-help">
         {help()}
-        {filter === "due" && !dueUnknown && (
+        {(filter === "due" || filter === "needs_action") && !dueUnknown && (
           <>
             {" "}
             <Link to="/settings?tab=rules">Publication settings</Link>
           </>
         )}
-        {query && ` ${rows.length} of ${matching.length} shown.`}
+        {query && ` ${rows.length} of ${unfilteredLists[filter].length} shown.`}
       </p>
       {rows.length === 0 ? (
-        (query || filter !== "due" || reminder.kind === "on") && (
-          <div className="empty">
-            <p>{emptyText()}</p>
-            {query ? (
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  setSearch("");
-                  searchField.current?.focus();
-                }}
-              >
-                Clear search
-              </button>
-            ) : (
-              schedules.length === 0 && (
-                <Link className="btn btn-primary" to="/?open=generate">
-                  New schedule…
-                </Link>
-              )
-            )}
-          </div>
-        )
+        <div className="empty">
+          <p>{emptyText()}</p>
+          {query ? (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setSearch("");
+                searchField.current?.focus();
+              }}
+            >
+              Clear search
+            </button>
+          ) : filter === "due" && reminder.kind === "off" ? (
+            <Link className="btn" to="/settings?tab=rules">
+              Open publication settings
+            </Link>
+          ) : (
+            schedules.length === 0 && (
+              <Link className="btn btn-primary" to="/?open=generate">
+                New schedule…
+              </Link>
+            )
+          )}
+        </div>
       ) : (
         <div className="table-wrap">
           <table className="data-table yl-table">
             <caption className="visually-hidden">
               Saved schedules,{" "}
-              {listFilters.find((item) => item.value === filter)?.label}
+              {allListFilters.find((item) => item.value === filter)?.label}
             </caption>
             <thead>
               <tr>
@@ -253,10 +335,10 @@ export function ScheduleList({
                 >
                   <button
                     type="button"
-                    className={`hist-sort-btn${sortCol === "dates" ? " is-active" : ""}`}
+                    className={`table-sort-btn${sortCol === "dates" ? " is-active" : ""}`}
                     onClick={() => toggleSort("dates")}
                   >
-                    Schedule {sortCol === "dates" ? (sortAsc ? "↑" : "↓") : ""}
+                    Schedule {sortGlyph("dates")}
                   </button>
                 </th>
                 <th
@@ -271,13 +353,30 @@ export function ScheduleList({
                 >
                   <button
                     type="button"
-                    className={`hist-sort-btn${sortCol === "state" ? " is-active" : ""}`}
+                    className={`table-sort-btn${sortCol === "state" ? " is-active" : ""}`}
                     onClick={() => toggleSort("state")}
                   >
-                    State {sortCol === "state" ? (sortAsc ? "↑" : "↓") : ""}
+                    State {sortGlyph("state")}
                   </button>
                 </th>
-                <th scope="col">Publishing</th>
+                <th
+                  scope="col"
+                  aria-sort={
+                    sortCol === "publishing"
+                      ? sortAsc
+                        ? "ascending"
+                        : "descending"
+                      : "none"
+                  }
+                >
+                  <button
+                    type="button"
+                    className={`table-sort-btn${sortCol === "publishing" ? " is-active" : ""}`}
+                    onClick={() => toggleSort("publishing")}
+                  >
+                    Publishing {sortGlyph("publishing")}
+                  </button>
+                </th>
                 <th
                   scope="col"
                   aria-sort={
@@ -290,11 +389,10 @@ export function ScheduleList({
                 >
                   <button
                     type="button"
-                    className={`hist-sort-btn${sortCol === "updated" ? " is-active" : ""}`}
+                    className={`table-sort-btn${sortCol === "updated" ? " is-active" : ""}`}
                     onClick={() => toggleSort("updated")}
                   >
-                    Last changed{" "}
-                    {sortCol === "updated" ? (sortAsc ? "↑" : "↓") : ""}
+                    Last changed {sortGlyph("updated")}
                   </button>
                 </th>
                 <th scope="col" className="actions">
@@ -309,7 +407,7 @@ export function ScheduleList({
                 const name = ownName(schedule);
                 const detail = details.get(schedule.id);
                 const dates = periodLabelWithYear(periodOf(schedule));
-                const label = [name, dates, detail].filter(Boolean).join(" · ");
+                const label = planChoiceLabel(schedule, detail);
                 const words = scheduleWords(schedule, reminder, today);
                 const record =
                   schedule.status === "final" &&
@@ -318,7 +416,13 @@ export function ScheduleList({
                 return (
                   <tr key={schedule.id}>
                     <th scope="row">
-                      <Link to={scheduleHref(schedule.id)}>{dates}</Link>
+                      <Link
+                        to={scheduleHref(schedule.id)}
+                        aria-label={label}
+                        title={label}
+                      >
+                        {dates}
+                      </Link>
                       {name && <small>{name}</small>}
                       {detail && <small>{detail}</small>}
                     </th>
@@ -328,7 +432,10 @@ export function ScheduleList({
                           schedule={schedule}
                           current={schedule.id === currentId}
                         />
-                        {count && !archived && schedule.end_date >= today && (
+                        {unkeptIds.has(schedule.id) && (
+                          <span className="tag tag-warn">Unkept</span>
+                        )}
+                        {count && !archived && (
                           <span className="fine-print">
                             {count.total === 0
                               ? "No shifts"
@@ -379,19 +486,18 @@ export function ScheduleList({
                         ) : (
                           <Link
                             className="btn btn-sm"
-                            aria-label={`Open ${label}`}
+                            aria-label={`${archived ? "View" : "Open"} ${label}`}
                             to={scheduleHref(schedule.id)}
                           >
-                            Open
+                            {archived ? "View" : "Open"}
                           </Link>
                         )}
                         <ScheduleRowMenu
                           schedule={schedule}
                           label={label}
                           isCurrent={schedule.id === currentId}
-                          hasTwin={
-                            sameDateDrafts(schedule, schedules).length > 0
-                          }
+                          hasTwin={drafts.has(schedule.id)}
+                          inlineRecord={record}
                           actions={actions}
                         />
                       </span>

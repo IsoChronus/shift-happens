@@ -1,12 +1,16 @@
-import { useEffect, useEffectEvent, useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import {
   entryDatesInWindow,
   entryHoursOnDate,
 } from "../availability/intervalPreview";
 import { useAsyncQuery } from "../hooks/useCommandQuery";
-import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
 import { onAppEvent } from "../lib/appEvents";
-import { loadSchedulingEntries } from "../lib/availabilityPto";
+import {
+  listPto,
+  loadSchedulingEntries,
+  type EntryFilters,
+} from "../lib/availabilityPto";
+import { readCommandResult } from "../lib/ipc";
 
 export type CellGhost =
   | { kind: "pto-approved"; label: "PTO"; title: string }
@@ -14,15 +18,15 @@ export type CellGhost =
   | { kind: "pto-requested"; label: "PTO?"; title: string }
   | { kind: "available"; label: "Pref" | "Avail"; title: string };
 
-export function useAvailabilityOverlay(
-  enabled: boolean,
-  visibleDateStrings: readonly string[],
+function useOverlayEntries<T>(
+  dates: readonly string[] | null,
+  load: (filters: EntryFilters & { omit_notes: true }) => Promise<T>,
 ) {
-  const first = visibleDateStrings[0];
-  const last = visibleDateStrings.at(-1);
-  const key = enabled && first && last ? first + ":" + last : null;
+  const first = dates?.[0];
+  const last = dates?.at(-1);
+  const key = first && last ? first + ":" + last : null;
   const overlay = useAsyncQuery(key, () =>
-    loadSchedulingEntries({
+    load({
       omit_notes: true,
       employee_id: null,
       filter: "active",
@@ -30,21 +34,60 @@ export function useAvailabilityOverlay(
       end_date: last ?? null,
     }),
   );
-  useOtherScreenChanges(overlay.reload);
-  // Time off can also be typed in over the board itself.
-  const reload = useEffectEvent(overlay.reload);
-  useEffect(
-    () =>
-      onAppEvent("operation", ({ command, origin, status }) => {
-        if (
-          status === "success" &&
-          origin === window.location.hash &&
-          command.endsWith("_pto_entry") &&
-          !command.startsWith("get_")
-        )
-          reload();
-      }),
-    [],
+  // Sick leave can be saved together with one or two assignment changes.
+  const { reload } = overlay;
+  const enabled = key !== null;
+  useEffect(() => {
+    if (!enabled) return;
+    return onAppEvent("operation", ({ changesAvailability, status }) => {
+      if (status === "success" && changesAvailability) reload();
+    });
+  }, [enabled, reload]);
+  return overlay;
+}
+
+export interface ApprovedTimeOff {
+  fullDay: boolean;
+  hours: Set<string>;
+}
+
+/** Fairness marks full days off and shows the actual approved hours on each date. */
+export function useApprovedTimeOff(dates: readonly string[]) {
+  const { currentData, error, reload } = useOverlayEntries(dates, (filters) =>
+    listPto(filters, "approved").then(readCommandResult),
+  );
+  const byPerson = useMemo(() => {
+    const people = new Map<string, Map<string, ApprovedTimeOff>>();
+    if (!currentData?.length) return people;
+    const datesFor = entryDatesInWindow(dates);
+    for (const entry of currentData) {
+      let days = people.get(entry.employee_id);
+      if (!days) {
+        days = new Map();
+        people.set(entry.employee_id, days);
+      }
+      for (const date of datesFor(entry)) {
+        const day = days.get(date) ?? {
+          fullDay: false,
+          hours: new Set<string>(),
+        };
+        day.fullDay ||= entry.is_full_day;
+        day.hours.add(entryHoursOnDate(entry, date));
+        days.set(date, day);
+      }
+    }
+    return people;
+  }, [currentData, dates]);
+  return { byPerson, error, reload };
+}
+
+export function useAvailabilityOverlay(
+  enabled: boolean,
+  visibleDateStrings: readonly string[],
+) {
+  const overlay = useOverlayEntries(
+    enabled ? visibleDateStrings : null,
+    loadSchedulingEntries,
   );
   const overlayData = overlay.currentData;
   // Build lookup map of ghost availability/PTO badges by `${employeeId}|${date}`

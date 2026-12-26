@@ -1,5 +1,13 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { Link, Navigate, useSearchParams } from "react-router";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { Link, Navigate, useLocation, useSearchParams } from "react-router";
 import { MenuChevron, Popover } from "./Popover";
 import {
   DraftNavigationGuard,
@@ -13,7 +21,7 @@ import { useAsyncQuery, useCommandQuery } from "./hooks/useCommandQuery";
 import { useFocusAfterRender } from "./hooks/useFocusAfterRender";
 import { useLocalToday } from "./hooks/useLocalToday";
 import { useOtherScreenChanges } from "./hooks/useOtherScreenChanges";
-import { useAnnouncement } from "./lib/announce";
+import { holidayLabels } from "./holidays/labels";
 import { dayTitle } from "./lib/handoffWeeks";
 import { listHolidays } from "./lib/holidays";
 import { getSettings, readCommandResult } from "./lib/ipc";
@@ -25,9 +33,9 @@ import { policyFromSettings } from "./lib/schedulingPolicy";
 import {
   deleteSchedule,
   getCurrentSchedule,
-  getScheduleDashboard,
   listSchedules,
   planChoiceDetails,
+  publicationLead,
   scheduleHref,
   type Schedule,
 } from "./lib/schedules";
@@ -35,25 +43,25 @@ import {
   PlanLifecycleDialog,
   type Lifecycle,
 } from "./schedule/PlanLifecycleDialog";
-import { ReviewDialog } from "./schedule/ReviewDialog";
+import { ScheduleTools, type ScheduleTool } from "./schedule/ScheduleTools";
 import { useCurrentSelection } from "./schedule/useCurrentSelection";
 import { useWorkspaceOperation } from "./schedule/useWorkspaceOperation";
 import { ScheduleList } from "./year/ScheduleList";
 import { YearAxis } from "./year/YearAxis";
-import { listFilters, type ListFilter } from "./year/listFilters";
+import { allListFilters } from "./year/listFilters";
 import type { ScheduleActions } from "./year/scheduleActions";
 import { useShiftCounts } from "./year/useShiftCounts";
 import {
   axisFrom,
   dayNumber,
   habitWeeks,
-  moveMonth,
+  adjacentWindow,
   openPeriods,
-  sameDateDrafts,
+  draftGroups,
+  timelineOverlaps,
   usualMonth,
-  WINDOW_STEP,
-  type Reminder,
   type ShiftCount,
+  type Reminder,
 } from "./year/yearPlan";
 
 const CompareDrafts = lazy(() =>
@@ -61,17 +69,9 @@ const CompareDrafts = lazy(() =>
     default: m.CompareDrafts,
   })),
 );
-const CopyWeek = lazy(() =>
-  import("./schedule/CopyWeek").then((m) => ({ default: m.CopyWeek })),
-);
 const RosterChanges = lazy(() =>
   import("./schedule/RosterChanges").then((m) => ({
     default: m.RosterChanges,
-  })),
-);
-const ImportSchedule = lazy(() =>
-  import("./schedule/ImportSchedule").then((m) => ({
-    default: m.ImportSchedule,
   })),
 );
 const FairnessHistory = lazy(() =>
@@ -83,7 +83,7 @@ const FairnessHistory = lazy(() =>
 const NO_SCHEDULES: readonly Schedule[] = [];
 const WEEKS_KEY = "shifthappens.new-schedule-weeks";
 
-type Tool = "compare" | "copy" | "import" | "history" | "coverage";
+type Tool = ScheduleTool | "history" | "coverage";
 
 /** The year ahead, and every saved schedule. Opening one shows it in the
  * Schedule workspace. */
@@ -94,60 +94,26 @@ export function AllSchedules() {
   return <SchedulesPage />;
 }
 
-function PlanPicker({
-  tool,
-  onChanged,
-  onClose,
-}: {
-  tool: "copy" | "compare";
-  onChanged: () => void;
-  onClose: () => void;
-}) {
-  const plans = useCommandQuery(tool, () =>
-    listSchedules(tool === "compare" ? "draft" : "all"),
-  );
-  useOtherScreenChanges(() => {
-    if (tool === "compare") plans.reload();
-  });
-  useAnnouncement(
-    !plans.error && (!plans.data || plans.stale) ? "Loading schedules…" : null,
-  );
-  if (plans.error || !plans.data || plans.stale)
-    return (
-      <ReviewDialog
-        title={tool === "copy" ? "Copy a week" : "Compare drafts"}
-        busy={false}
-        onClose={onClose}
-      >
-        {plans.error ? (
-          <LoadError message={plans.error} onRetry={plans.reload} />
-        ) : (
-          <LoadingLine text="Loading schedules…" />
-        )}
-      </ReviewDialog>
-    );
-  return tool === "copy" ? (
-    <CopyWeek plans={plans.data} onClose={onClose} />
-  ) : (
-    <CompareDrafts onChanged={onChanged} plans={plans.data} onClose={onClose} />
-  );
-}
-
 function SchedulesPage() {
   const [params, setParams] = useSearchParams();
+  const locationState: unknown = useLocation().state;
+  function update(name: "show" | "from" | "publish", value: string | null) {
+    const next = new URLSearchParams(params);
+    if (value === null) next.delete(name);
+    else next.set(name, value);
+    setParams(next, { replace: true, state: locationState });
+  }
+
   // An address with `show` is the list; without it, the year.
   const filter =
-    listFilters.find((item) => item.value === params.get("show"))?.value ??
+    allListFilters.find((item) => item.value === params.get("show"))?.value ??
     null;
   const today = useLocalToday();
   const heading = useRef<HTMLHeadingElement>(null);
   const focusAfterRender = useFocusAfterRender();
 
   const settings = useCommandQuery("publication", getSettings);
-  const savedLead = settings.data?.find(
-    (s) => s.key === "publication_lead_days",
-  )?.value;
-  const lead = savedLead?.kind === "integer" ? savedLead.value : null;
+  const lead = settings.data && publicationLead(settings.data);
   // No setting read yet means unknown, not off.
   const reminder: Reminder = !settings.data
     ? { kind: settings.error ? "failed" : "loading" }
@@ -156,26 +122,15 @@ function SchedulesPage() {
       : { kind: "on", lead };
 
   const saved = useAsyncQuery("schedules", async () => {
-    const [schedules, current, dashboard] = await Promise.all([
+    const [schedules, current] = await Promise.all([
       listSchedules("all").then(readCommandResult),
       getCurrentSchedule().then(readCommandResult),
-      getScheduleDashboard(false)
-        .then(readCommandResult)
-        .catch(() => null),
     ]);
-    // The newest schedules come with their open shifts already counted.
-    const openCounts = new Map<string, ShiftCount>();
-    for (const item of [dashboard?.shown, ...(dashboard?.recent ?? [])])
-      if (item)
-        openCounts.set(item.schedule.id, {
-          open: item.open_shift_count,
-          total: null,
-        });
     return {
       schedules,
       active: schedules.filter((s) => !s.archived_at),
       current,
-      openCounts,
+      drafts: draftGroups(schedules),
       details: planChoiceDetails(schedules),
     };
   });
@@ -185,55 +140,66 @@ function SchedulesPage() {
   const currentId =
     loaded?.current.kind === "current" ? loaded.current.schedule.id : null;
 
-  const usualFrom = usualMonth(active, lead, today);
-  const axis = axisFrom(params.get("from") ?? "") ?? axisFrom(usualFrom)!;
+  const timeline = filter === null;
+  const timelinePlans = timeline ? active : NO_SCHEDULES;
+  const usualFrom = useMemo(
+    () => usualMonth(timelinePlans, lead, today),
+    [timelinePlans, lead, today],
+  );
+  const from = params.get("from") ?? "";
+  const axis = useMemo(
+    () => axisFrom(from) ?? axisFrom(usualFrom)!,
+    [from, usualFrom],
+  );
+  const earlier = timeline ? adjacentWindow(axis.from, -1) : null;
+  const later = timeline ? adjacentWindow(axis.from, 1) : null;
+  const overlaps = useMemo(
+    () => timelineOverlaps(timelinePlans),
+    [timelinePlans],
+  );
   const onScreen = useMemo(
     () =>
-      active.filter(
-        (s) =>
-          dayNumber(s.start_date) < axis.end &&
-          dayNumber(s.end_date) >= axis.start,
-      ),
-    [active, axis.start, axis.end],
+      timeline
+        ? active.filter(
+            (s) =>
+              dayNumber(s.start_date) < axis.end &&
+              dayNumber(s.end_date) >= axis.start,
+          )
+        : active,
+    [timeline, active, axis.start, axis.end],
   );
-  const notEnded = useMemo(
-    () => active.filter((s) => s.end_date >= today),
-    [active, today],
-  );
-  const shiftCounts = useShiftCounts(filter ? notEnded : onScreen);
-  const counts = useMemo(
-    () => new Map([...(loaded?.openCounts ?? []), ...(shiftCounts.data ?? [])]),
-    [loaded, shiftCounts.data],
-  );
+  const shiftCounts = useShiftCounts(onScreen);
+  const counts = shiftCounts.data ?? new Map<string, ShiftCount>();
 
-  const years = [
-    ...new Set(
-      [axis.months[0]!, axis.months[axis.months.length - 1]!].map((month) =>
-        Number(month.key.slice(0, 4)),
-      ),
-    ),
-  ];
-  const holidays = useAsyncQuery(filter ? null : years.join(), async () =>
-    (
-      await Promise.all(
-        years.map((year) => listHolidays(year).then(readCommandResult)),
-      )
-    )
-      .flat()
-      .flatMap((holiday) =>
-        isActive(holiday) && holiday.resolved_date !== null
-          ? [
-              {
-                day: dayNumber(holiday.resolved_date),
-                label: `${holiday.name} ${dayTitle(holiday.resolved_date)}`,
-              },
-            ]
-          : [],
-      ),
+  const firstYear = Number(axis.from.slice(0, 4));
+  const lastYear = Number(axis.months.at(-1)!.key.slice(0, 4));
+  const holidays = useAsyncQuery(
+    filter ? null : `${firstYear}-${lastYear}`,
+    async () => {
+      const rows = readCommandResult(
+        await listHolidays(firstYear, lastYear - firstYear),
+      );
+      const label = holidayLabels(rows);
+      return rows
+        .filter(isActive)
+        .flatMap((holiday) =>
+          [holiday.resolved_date, ...holiday.following_dates].flatMap((date) =>
+            date
+              ? [
+                  {
+                    day: dayNumber(date),
+                    label: `${label(holiday)} ${dayTitle(date)}`,
+                  },
+                ]
+              : [],
+          ),
+        )
+        .sort((a, b) => a.day - b.day);
+    },
   );
 
   // The usual length applies until the manager picks another one.
-  const habit = habitWeeks(active);
+  const habit = useMemo(() => habitWeeks(timelinePlans), [timelinePlans]);
   const [chosenWeeks, setChosenWeeks] = useState<PeriodWeeks | null>(
     () =>
       PERIOD_WEEKS.find((w) => String(w) === readPreference(WEEKS_KEY)) ?? null,
@@ -244,10 +210,15 @@ function SchedulesPage() {
     setChosenWeeks(choice);
     writePreference(WEEKS_KEY, choice === null ? "" : String(choice));
   }
-  const weekStart = policyFromSettings(settings.data ?? []).workweekStart;
+  const weekStart = timeline
+    ? policyFromSettings(settings.data ?? []).workweekStart
+    : null;
   const periods = useMemo(
-    () => openPeriods(active, today, weeks, weekStart, axis.end),
-    [active, today, weeks, weekStart, axis.end],
+    () =>
+      weekStart
+        ? openPeriods(timelinePlans, today, weeks, weekStart, axis)
+        : [],
+    [timelinePlans, today, weeks, weekStart, axis],
   );
 
   const [feedback, setFeedback] = useState<Feedback | null>(null);
@@ -257,7 +228,52 @@ function SchedulesPage() {
     schedule: Schedule;
     source: "published" | "final";
   } | null>(null);
+  const publishId = params.get("publish");
+  const fromInbox =
+    publishId &&
+    active.find((plan) => plan.id === publishId && plan.status === "final");
+  const [stalePublishNotice, setStalePublishNotice] = useState(false);
+  // Consume an Inbox link once the final is available. Clearing the address
+  // on save would replace a Back request already waiting for that save.
+  const [openedPublication, setOpenedPublication] = useState<string | null>(
+    null,
+  );
+  const requested = fromInbox ? fromInbox.id : null;
+  if (requested !== openedPublication) {
+    setOpenedPublication(requested);
+    if (fromInbox) {
+      setStalePublishNotice(false);
+      setChanges({ schedule: fromInbox, source: "published" });
+    }
+  }
+  const stalePublishLink = Boolean(loaded && publishId && !fromInbox);
+  if (stalePublishLink && !stalePublishNotice) {
+    setStalePublishNotice(true);
+  }
+  const clearPublicationLink = useEffectEvent(() => update("publish", null));
+  useEffect(() => {
+    if (requested || stalePublishLink) clearPublicationLink();
+  }, [requested, stalePublishLink]);
   const [comparing, setComparing] = useState<Schedule | null>(null);
+  const comparison = useMemo(() => {
+    if (!comparing) return null;
+    const group = loaded?.drafts.get(comparing.id);
+    // The pair can have changed since the dialog opened. Both choices can
+    // still exist even if the draft that opened the dialog was finalized.
+    if (!group)
+      return (
+        loaded?.active.filter(
+          (s) =>
+            s.status === "draft" &&
+            s.start_date === comparing.start_date &&
+            s.end_date === comparing.end_date,
+        ) ?? []
+      );
+    return [
+      ...group.filter((s) => s.id === comparing.id),
+      ...group.filter((s) => s.id !== comparing.id),
+    ];
+  }, [comparing, loaded]);
   const { busy, run } = useWorkspaceOperation("schedules", "");
   const selection = useCurrentSelection(
     loaded?.current.setting_revision ?? null,
@@ -289,19 +305,10 @@ function SchedulesPage() {
     if (document.activeElement === document.body) heading.current?.focus();
   }, [loaded]);
 
-  function update(name: "show" | "from", value: string | null) {
-    const next = new URLSearchParams(params);
-    if (value === null) next.delete(name);
-    else next.set(name, value);
-    setParams(next, { replace: true });
-  }
-  function viewHref(show: ListFilter | null) {
-    const next = new URLSearchParams(params);
-    if (show) next.set("show", show);
-    else next.delete("show");
-    const search = next.toString();
-    return search ? `/schedules?${search}` : "/schedules";
-  }
+  const hasAnySchedules = (loaded?.schedules.length ?? 0) > 0;
+  const activeDraftCount = active.filter((s) => s.status === "draft").length;
+  const canCompareDrafts = activeDraftCount >= 2;
+  const archivedCount = loaded ? loaded.schedules.length - active.length : 0;
 
   async function previewDelete(schedule: Schedule) {
     await run(async (isOpen) => {
@@ -367,13 +374,14 @@ function SchedulesPage() {
         lastFocused.current = event.target;
       }}
     >
-      {/* Filters preserve dialogs. A legacy schedule ID redirects off the page. */}
-      <DraftNavigationGuard guardSearch={(next) => !!next.get("id")} />
+      <DraftNavigationGuard
+        guardSearch={(next) =>
+          !!next.get("id") ||
+          (!!next.get("publish") && next.get("publish") !== publishId)
+        }
+      />
       <header className="view-head">
         <div>
-          <Link className="yr-back" to="/">
-            <span aria-hidden="true">‹</span> Schedule
-          </Link>
           <h1 id="page-title" ref={heading} tabIndex={-1}>
             All schedules
           </h1>
@@ -388,11 +396,24 @@ function SchedulesPage() {
           </p>
         </div>
         <div className="cluster push">
+          <div className="segmented" role="group" aria-label="Schedules layout">
+            <button
+              type="button"
+              aria-pressed={timeline}
+              onClick={() => update("show", null)}
+            >
+              Timeline
+            </button>
+            <button
+              type="button"
+              aria-pressed={!timeline}
+              onClick={() => update("show", "non_archived")}
+            >
+              Table
+            </button>
+          </div>
           <Link className="btn btn-primary" to="/?open=generate">
             New schedule
-          </Link>
-          <Link className="btn" to={viewHref(filter ? null : "all")}>
-            {filter ? "Year timeline" : "Table view"}
           </Link>
           <Popover
             label={
@@ -406,9 +427,6 @@ function SchedulesPage() {
             panelLabel="Schedule tools"
             panelClassName="menu"
           >
-            <Link className="menu-item" to="/?open=generate">
-              New schedule, other dates…
-            </Link>
             <button
               type="button"
               className="menu-item"
@@ -420,6 +438,12 @@ function SchedulesPage() {
             <button
               type="button"
               className="menu-item"
+              disabled={!canCompareDrafts}
+              title={
+                canCompareDrafts
+                  ? undefined
+                  : "Create at least two active drafts to compare."
+              }
               onClick={() => setTool("compare")}
             >
               Compare drafts…
@@ -427,6 +451,12 @@ function SchedulesPage() {
             <button
               type="button"
               className="menu-item"
+              disabled={!hasAnySchedules}
+              title={
+                hasAnySchedules
+                  ? undefined
+                  : "Create a schedule first to copy a week."
+              }
               onClick={() => setTool("copy")}
             >
               Copy a week…
@@ -435,6 +465,12 @@ function SchedulesPage() {
             <button
               type="button"
               className="menu-item"
+              disabled={!hasAnySchedules}
+              title={
+                hasAnySchedules
+                  ? undefined
+                  : "No schedules available for history yet."
+              }
               onClick={() => setTool("history")}
             >
               History &amp; analytics…
@@ -473,7 +509,25 @@ function SchedulesPage() {
           onRetry={reload}
         />
       )}
+      {shiftCounts.error && (
+        <LoadError
+          message={`Open shift counts couldn’t be loaded. ${shiftCounts.error}`}
+          onRetry={shiftCounts.reload}
+        />
+      )}
       {!loaded && !saved.error && <LoadingLine text="Loading schedules…" />}
+      {stalePublishNotice && (
+        <p className="notice notice-warn">
+          The selected schedule is no longer an active final.{" "}
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setStalePublishNotice(false)}
+          >
+            Dismiss
+          </button>
+        </p>
+      )}
 
       {loaded && filter && (
         <ScheduleList
@@ -484,6 +538,7 @@ function SchedulesPage() {
           reminder={reminder}
           counts={counts}
           details={loaded.details}
+          drafts={loaded.drafts}
           currentId={currentId}
           actions={actions}
         />
@@ -495,9 +550,8 @@ function SchedulesPage() {
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() =>
-                  update("from", moveMonth(axis.from, -WINDOW_STEP))
-                }
+                disabled={earlier === null}
+                onClick={() => update("from", earlier)}
               >
                 <span aria-hidden="true">‹</span> Earlier
               </button>
@@ -507,9 +561,8 @@ function SchedulesPage() {
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() =>
-                  update("from", moveMonth(axis.from, WINDOW_STEP))
-                }
+                disabled={later === null}
+                onClick={() => update("from", later)}
               >
                 Later <span aria-hidden="true">›</span>
               </button>
@@ -544,13 +597,16 @@ function SchedulesPage() {
           <YearAxis
             axis={axis}
             today={today}
-            schedules={active}
+            schedules={onScreen}
+            overlaps={overlaps}
             periods={periods}
-            holidays={holidays.data ?? []}
+            holidays={holidays.currentData ?? []}
             reminder={reminder}
             counts={counts}
             details={loaded.details}
+            drafts={loaded.drafts}
             currentId={currentId}
+            archivedCount={archivedCount}
             actions={actions}
           />
         </>
@@ -560,7 +616,6 @@ function SchedulesPage() {
         <PlanLifecycleDialog
           lifecycle={lifecycle}
           planDetail={loaded?.details.get(lifecycle.schedule.id)}
-          hasDraftNotes={false}
           isCurrent={lifecycle.schedule.id === currentId}
           busy={busy}
           runOperation={run}
@@ -572,13 +627,9 @@ function SchedulesPage() {
             if (lifecycle.kind === "archive") reloadFromHeading();
             else reload();
           }}
-          onDeleted={(schedule) => {
+          onDeleted={(_, result) => {
             setLifecycle(null);
-            setFeedback({
-              message: `Deleted ${schedule.name}.`,
-              stale: false,
-              failed: false,
-            });
+            setFeedback(result);
             reloadFromHeading();
           }}
         />
@@ -586,12 +637,12 @@ function SchedulesPage() {
       {changes && (
         <Suspense fallback={<LoadingLine text="Loading publication…" />}>
           <RosterChanges
+            key={changes.schedule.id}
             source={changes.source}
             schedule={changes.schedule}
             detail={loaded?.details.get(changes.schedule.id)}
-            onClose={() => {
-              // The dialog can change the publish date of a published final.
-              if (changes.source === "published" && !recording) reload();
+            onClose={(publicationChanged) => {
+              if (publicationChanged) reload();
               setChanges(null);
             }}
             {...(recording && {
@@ -608,32 +659,36 @@ function SchedulesPage() {
           />
         </Suspense>
       )}
-      {comparing && (
+      {comparison && (
         <Suspense fallback={<LoadingLine text="Loading schedule tools…" />}>
           <CompareDrafts
             onChanged={reload}
-            plans={[comparing, ...sameDateDrafts(comparing, active)]}
+            onReloadPlans={reload}
+            plans={comparison}
             onClose={() => setComparing(null)}
           />
         </Suspense>
       )}
       {tool && (
         <Suspense fallback={<LoadingLine text="Loading schedule tools…" />}>
-          {tool === "import" ? (
-            <ImportSchedule onClose={() => setTool(null)} />
-          ) : tool === "history" || tool === "coverage" ? (
+          {tool === "history" || tool === "coverage" ? (
             <FairnessHistory
               mode={tool}
-              onClose={() => {
-                // Reload whenever closing History & analytics because publication
-                // dates can be edited after switching to the Coverage tab.
-                reload();
+              schedules={saved.currentData?.schedules}
+              onClose={(publicationChanged) => {
+                if (publicationChanged) reload();
                 setTool(null);
               }}
             />
           ) : (
-            <PlanPicker
+            <ScheduleTools
+              available={
+                tool === "copy"
+                  ? saved.currentData?.schedules
+                  : loaded?.schedules
+              }
               onChanged={reload}
+              onReloadPlans={reload}
               key={tool}
               tool={tool}
               onClose={() => {

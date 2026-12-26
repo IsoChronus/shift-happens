@@ -1,51 +1,63 @@
-import { moveDate } from "../lib/localDate";
-import type { Schedule } from "../lib/schedules";
-import type { Reminder } from "./yearPlan";
+import { draftDeadlines, type Schedule } from "../lib/schedules";
 
 /** The `show` values in the address. Links elsewhere use them. */
 export type ListFilter =
-  "all" | "non_archived" | "draft" | "due" | "awaiting" | "final" | "archived";
+  | "all"
+  | "non_archived"
+  | "draft"
+  | "needs_action"
+  | "due"
+  | "awaiting"
+  | "final"
+  | "archived";
 
+/** Primary filter pills shown in ScheduleList. */
 export const listFilters: readonly { value: ListFilter; label: string }[] = [
-  { value: "all", label: "All" },
   { value: "non_archived", label: "Active" },
   { value: "draft", label: "Drafts" },
-  { value: "due", label: "Due soon" },
-  { value: "awaiting", label: "Awaiting publication" },
+  { value: "needs_action", label: "Needs action" },
   { value: "final", label: "Final" },
   { value: "archived", label: "Archived" },
 ];
 
-/** Drafts whose publish target passed or comes within a week, until they end. */
-function isDue(schedule: Schedule, reminder: Reminder, today: string) {
-  if (reminder.kind !== "on" || schedule.status !== "draft") return false;
-  const target = moveDate(schedule.start_date, -reminder.lead);
-  return (
-    target !== "" &&
-    target <= (moveDate(today, 7) || "9999-12-31") &&
-    schedule.end_date >= today
-  );
-}
+/** All accepted URL `show` query parameter values, including deep links. */
+export const allListFilters: readonly { value: ListFilter; label: string }[] = [
+  { value: "all", label: "All" },
+  ...listFilters,
+  { value: "due", label: "Due soon" },
+  { value: "awaiting", label: "Awaiting publication" },
+];
 
-export function inFilter(
-  schedule: Schedule,
-  filter: ListFilter,
-  reminder: Reminder,
+/** Preserve the selected sort order in every filter, including searches. */
+export function scheduleLists(
+  sorted: Schedule[],
+  lead: number | null,
   today: string,
 ) {
-  if (filter === "all") return true;
-  if (schedule.archived_at) return filter === "archived";
-  switch (filter) {
-    case "archived":
-      return false;
-    case "non_archived":
-      return true;
-    case "due":
-      return isDue(schedule, reminder, today);
-    case "awaiting":
-      return schedule.status === "final" && !schedule.published_on;
-    case "draft":
-    case "final":
-      return schedule.status === filter;
+  const due = lead === null ? null : draftDeadlines(sorted, lead, today);
+  const lists: Record<ListFilter, Schedule[]> = {
+    all: sorted,
+    non_archived: [],
+    draft: [],
+    needs_action: [],
+    due: [],
+    awaiting: [],
+    final: [],
+    archived: [],
+  };
+  for (const plan of sorted) {
+    if (plan.archived_at) {
+      lists.archived.push(plan);
+      continue;
+    }
+    lists.non_archived.push(plan);
+    lists[plan.status].push(plan);
+    const isDue = Boolean(due?.has(plan.id));
+    const isAwaiting =
+      plan.status === "final" && !plan.published_on && plan.end_date >= today;
+    if (isDue) lists.due.push(plan);
+    if (isAwaiting) lists.awaiting.push(plan);
+    if (isDue || isAwaiting) lists.needs_action.push(plan);
   }
+  return lists;
 }

@@ -1,22 +1,21 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 import {
   boardShiftClock,
   employeeLabel,
   isOpen,
+  positionTitleWithSlot,
   positionWithSlot,
   type AssignmentIndex,
 } from "../lib/board";
-import {
-  hoursChange,
-  rankCandidates,
-  type RankedCandidate,
-} from "../lib/candidateRanking";
+import { hoursChange } from "../lib/candidateRanking";
 import { dayTitle } from "../lib/handoffWeeks";
-import { readCommandResult } from "../lib/ipc";
-import { getCandidates } from "../lib/scheduleEditor";
+import type { Candidates } from "../lib/scheduleEditor";
+import { useQuickCovers } from "./quickCovers";
 import type { Assignment, Schedule } from "../lib/schedules";
 import type { SchedulingPolicy } from "../lib/schedulingPolicy";
-import { coverageAfter } from "./editSentence";
+import { timeOfDayOf } from "../lib/timeOfDay";
+import type { DayCoverage } from "./boardCoverage";
 
 export type BoardMenuState =
   | {
@@ -42,20 +41,6 @@ export type BoardMenuState =
       openOnDay: readonly Assignment[];
     };
 
-/** ": evening on Tue Jan 12 would be 2/3", after the name of a choice. */
-function Result(props: {
-  rows: readonly Assignment[];
-  shift: Assignment;
-  change: 1 | -1;
-}) {
-  if (props.rows.length === 0) return null;
-  return (
-    <span className="board-ctx-result">
-      : {coverageAfter(props.rows, props.shift, props.change)}
-    </span>
-  );
-}
-
 /**
  * Cursor-anchored context menu for shifts, staff rows, and empty cells.
  * Stays inside the viewport, closes on Escape, Tab, or an outside click, and
@@ -63,8 +48,10 @@ function Result(props: {
  */
 export function BoardContextMenu({
   menu,
-  rows = [],
+  coverage,
   schedule,
+  candidateRefresh,
+  reviewedCandidates,
   roster,
   policy,
   readOnly,
@@ -83,16 +70,17 @@ export function BoardContextMenu({
   onOpenPerson,
 }: {
   menu: BoardMenuState;
-  /** All shifts of the schedule, to say what a choice would do to the day. */
-  rows?: readonly Assignment[];
-  schedule?: Schedule | undefined;
+  coverage: ReadonlyMap<string, DayCoverage>;
+  schedule: Schedule;
+  candidateRefresh: number | null;
+  reviewedCandidates: () => Candidates | null;
   roster?: AssignmentIndex | undefined;
   policy?: SchedulingPolicy | undefined;
   readOnly: boolean;
   disabled: boolean;
   onClose: () => void;
   onInspect: (a: Assignment) => void;
-  onStartSwap: (a: Assignment) => void;
+  onStartSwap?: ((a: Assignment) => void) | undefined;
   onQuickOpen?: ((a: Assignment) => void) | undefined;
   onQuickLockToggle?: ((a: Assignment) => void) | undefined;
   onQuickAssign?: ((a: Assignment, employeeId: string) => void) | undefined;
@@ -100,61 +88,42 @@ export function BoardContextMenu({
   onAddShift?: ((date: string, employeeId: string) => void) | undefined;
   onRemoveShift?: ((a: Assignment) => void) | undefined;
   onFocusStaff: (employeeId: string, displayName: string) => void;
-  onOpenPto: (employeeId: string) => void;
+  onOpenPto: (employeeId: string, date?: string) => void;
   onOpenPerson?: ((employeeId: string) => void) | undefined;
 }) {
+  function result(shift: Assignment, change: 1 | -1) {
+    const time = timeOfDayOf(shift);
+    const period = coverage.get(shift.schedule_date)?.periods[time];
+    if (!period) return null;
+    return (
+      <span
+        className="board-ctx-pill"
+        title={`${time} coverage on ${dayTitle(shift.schedule_date)} would be ${period.filled + change}/${period.total}`}
+      >
+        {period.filled + change}/{period.total}
+      </span>
+    );
+  }
   const ref = useRef<HTMLDivElement>(null);
-  // Anchored Floating Micro-Inspector: fetch top 3 clean covers inline for unlocked draft shifts.
-  const [coverResult, setCoverResult] = useState<{
-    targetId: string;
-    items: readonly RankedCandidate[];
-  } | null>(null);
-
   const shiftMenuTarget =
     menu.kind === "shift" &&
     !readOnly &&
     !menu.assignment.locked &&
-    Boolean(onQuickAssign) &&
-    schedule &&
-    roster &&
-    policy
+    onQuickAssign
       ? menu.assignment
       : null;
-
-  const coversLoading =
-    shiftMenuTarget !== null && coverResult?.targetId !== shiftMenuTarget.id;
-  const quickCovers =
-    shiftMenuTarget !== null && coverResult?.targetId === shiftMenuTarget.id
-      ? coverResult.items
-      : [];
-
-  useEffect(() => {
-    if (!shiftMenuTarget || !schedule || !roster || !policy) return;
-    let cancelled = false;
-    const targetId = shiftMenuTarget.id;
-    void getCandidates(schedule.id, targetId)
-      .then((res) => {
-        if (cancelled) return;
-        const data = readCommandResult(res);
-        const top3 = rankCandidates(
-          data.candidates.filter(
-            (c) => c.employee_id !== shiftMenuTarget.assigned_employee_id,
-          ),
-          shiftMenuTarget,
-          roster,
-          policy,
-        )
-          .filter((c) => c.tone === "ready" && c.assignable)
-          .slice(0, 3);
-        setCoverResult({ targetId, items: top3 });
-      })
-      .catch(() => {
-        if (!cancelled) setCoverResult({ targetId, items: [] });
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [shiftMenuTarget, schedule, roster, policy]);
+  const {
+    options: quickCovers,
+    loading: coversLoading,
+    error: coverError,
+  } = useQuickCovers(
+    schedule,
+    shiftMenuTarget,
+    roster,
+    policy,
+    candidateRefresh,
+    reviewedCandidates,
+  );
 
   // Closing hands focus back to the cell or button that opened the menu.
   useLayoutEffect(() => {
@@ -171,16 +140,28 @@ export function BoardContextMenu({
     };
   }, []);
 
+  // Anchor once when the menu opens so async quick-covers appended at the
+  // bottom scroll cleanly instead of jumping top actions under the pointer.
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
     const w = el.offsetWidth;
     const h = el.offsetHeight;
-    const left = Math.max(8, Math.min(menu.x, window.innerWidth - w - 8));
-    const top = Math.max(8, Math.min(menu.y, window.innerHeight - h - 38));
+    const margin = 8;
+    const left = Math.max(
+      margin,
+      Math.min(menu.x, window.innerWidth - w - margin),
+    );
+    const spaceBelow = window.innerHeight - menu.y - margin;
+    const placeAbove = spaceBelow < Math.min(h, 240) && menu.y > spaceBelow;
+    const top = placeAbove
+      ? Math.max(margin, menu.y - h)
+      : Math.max(margin, Math.min(menu.y, window.innerHeight - h - margin));
+    const maxHeight = Math.max(160, window.innerHeight - top - margin);
     el.style.left = `${left}px`;
     el.style.top = `${top}px`;
-  }, [menu, coverResult]);
+    el.style.maxHeight = `${Math.min(420, maxHeight)}px`;
+  }, [menu]);
 
   useLayoutEffect(() => {
     ref.current
@@ -260,7 +241,7 @@ export function BoardContextMenu({
     fn();
   };
 
-  return (
+  return createPortal(
     <>
       <div
         className="board-ctx-backdrop"
@@ -279,7 +260,10 @@ export function BoardContextMenu({
       >
         {menu.kind === "shift" && (
           <>
-            <div className="board-ctx-head">
+            <div
+              className="board-ctx-head"
+              title={positionTitleWithSlot(menu.assignment)}
+            >
               {positionWithSlot(menu.assignment)} ·{" "}
               {isOpen(menu.assignment)
                 ? "Open shift"
@@ -302,7 +286,7 @@ export function BoardContextMenu({
               </span>
               <kbd>R</kbd>
             </button>
-            {!readOnly && !menu.assignment.locked && (
+            {onStartSwap && !menu.assignment.locked && (
               <button
                 type="button"
                 role="menuitem"
@@ -339,11 +323,11 @@ export function BoardContextMenu({
                   disabled={disabled}
                   onClick={() => act(() => onQuickOpen(menu.assignment))}
                 >
-                  <span>
-                    Mark open
-                    <Result rows={rows} shift={menu.assignment} change={-1} />
+                  <span>Mark open</span>
+                  <span className="board-ctx-tail">
+                    {result(menu.assignment, -1)}
+                    <kbd>O</kbd>
                   </span>
-                  <kbd>O</kbd>
                 </button>
               )}
             {!isOpen(menu.assignment) &&
@@ -393,7 +377,7 @@ export function BoardContextMenu({
                     ? "Checking clean covers…"
                     : "Quick-assign (clean)"}
                 </div>
-                {quickCovers.map((person) => (
+                {quickCovers?.map((person) => (
                   <button
                     key={person.employeeId}
                     type="button"
@@ -415,7 +399,10 @@ export function BoardContextMenu({
                     </span>
                   </button>
                 ))}
-                {!coversLoading && quickCovers.length === 0 && (
+                {coverError && (
+                  <div className="board-ctx-empty">{coverError}</div>
+                )}
+                {quickCovers?.length === 0 && (
                   <div className="board-ctx-empty">
                     No clean cover — inspect for trade-offs
                   </div>
@@ -488,11 +475,11 @@ export function BoardContextMenu({
                     act(() => onQuickAssign(slot, menu.employeeId))
                   }
                 >
-                  <span>
+                  <span title={positionTitleWithSlot(slot)}>
                     Fill open: {positionWithSlot(slot)} ({boardShiftClock(slot)}
                     )
-                    <Result rows={rows} shift={slot} change={1} />
                   </span>
+                  {result(slot, 1)}
                 </button>
               ))}
             {!readOnly && onAddShift && (
@@ -516,13 +503,14 @@ export function BoardContextMenu({
               type="button"
               role="menuitem"
               className="board-ctx-item"
-              onClick={() => act(() => onOpenPto(menu.employeeId))}
+              onClick={() => act(() => onOpenPto(menu.employeeId, menu.date))}
             >
               <span>Mark PTO or unavailable…</span>
             </button>
           </>
         )}
       </div>
-    </>
+    </>,
+    document.body,
   );
 }

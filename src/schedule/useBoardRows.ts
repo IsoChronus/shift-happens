@@ -1,15 +1,23 @@
-import { useMemo, useState } from "react";
+import { groupBy } from "../lib/grouping";
+import { useCallback, useMemo, useState } from "react";
 import {
   assignmentsInRange,
   type AssignmentIndex,
+  employeeLabel,
   isOpen,
   positionLabel,
 } from "../lib/board";
 import type { Assignment } from "../lib/schedules";
-import { textSearchKey } from "../lib/text";
+import { staffSearchKey } from "../lib/staffLabels";
+import { foldSearchText } from "../lib/text";
+import {
+  addPositionAliases,
+  useBesideRows,
+  type NeighborWindow,
+} from "./useBesideRows";
 import type { BoardQuickFilter, BoardView } from "./useBoardPreferences";
 
-const sortKey = (text: string) => text.normalize("NFC").toLowerCase();
+type StaffFilter = string | { employeeId: string; displayName: string };
 
 interface Row {
   key: string;
@@ -21,9 +29,11 @@ interface Row {
 }
 
 function compareLabels(x: Row, y: Row) {
-  const a = sortKey(x.label);
-  const b = sortKey(y.label);
-  return a < b ? -1 : a > b ? 1 : x.key < y.key ? -1 : x.key > y.key ? 1 : 0;
+  const cmp = x.label.localeCompare(y.label, undefined, {
+    sensitivity: "base",
+    numeric: true,
+  });
+  return cmp !== 0 ? cmp : x.key < y.key ? -1 : x.key > y.key ? 1 : 0;
 }
 
 function staffRows(roster: AssignmentIndex): Row[] {
@@ -44,6 +54,7 @@ function staffRows(roster: AssignmentIndex): Row[] {
 interface PositionRow extends Row {
   order: number;
   items: Assignment[];
+  aliases: Set<string>;
 }
 
 function positionRows(
@@ -53,36 +64,45 @@ function positionRows(
   const positions = new Map<string, PositionRow>();
   for (const a of assignments) {
     const key = a.shift_position_id;
-    const row = positions.get(key);
-    if (row) {
-      row.order = Math.min(row.order, a.coverage_sort_order_snapshot);
-      row.items.push(a);
-    } else {
-      positions.set(key, {
+    let row = positions.get(key);
+    if (!row) {
+      row = {
         key,
         label: positionLabel(a),
-        // A short display label can hide the full name used in setup.
-        positionSearch: textSearchKey(
-          a.position_name_snapshot + "\n" + (a.position_display_snapshot ?? ""),
-        ),
         open: false,
         order: a.coverage_sort_order_snapshot,
-        items: [a],
-      });
+        items: [],
+        aliases: new Set(),
+      };
+      positions.set(key, row);
     }
+    row.order = Math.min(row.order, a.coverage_sort_order_snapshot);
+    row.items.push(a);
+    // Extra shifts can capture a new name or code after a position is renamed.
+    addPositionAliases(row.aliases, a);
   }
-  return [...positions.values()].sort(
-    (a, b) =>
-      positionRank(a.key) - positionRank(b.key) ||
-      a.order - b.order ||
-      compareLabels(a, b),
-  );
+  return [...positions.values()]
+    .map(({ aliases, ...row }) => ({
+      ...row,
+      positionSearch: foldSearchText([...aliases].join("\n")),
+    }))
+    .sort(
+      (a, b) =>
+        positionRank(a.key) - positionRank(b.key) ||
+        a.order - b.order ||
+        compareLabels(a, b),
+    );
 }
+
+type RowOrder =
+  | { view: "employees"; positionRank?: never }
+  | { view: BoardView; positionRank: (id: string) => number };
 
 export function useBoardRows({
   view,
   positionRank,
   roster,
+  neighbors,
   firstVisible,
   lastVisible,
   selectedId,
@@ -96,10 +116,9 @@ export function useBoardRows({
   keepOrder,
   keepOpenRow,
   keepRows,
-}: {
-  view: BoardView;
-  positionRank: (id: string) => number;
+}: RowOrder & {
   roster: AssignmentIndex;
+  neighbors: NeighborWindow;
   firstVisible: string | undefined;
   lastVisible: string | undefined;
   selectedId: string;
@@ -121,11 +140,21 @@ export function useBoardRows({
   // usable even when a large schedule requires a manual recheck.
   const quickFilter =
     selectedFilter === "issues" && !issueDetails ? "all" : selectedFilter;
-  const [filter, setFilter] = useState<
-    string | { employeeId: string; displayName: string }
-  >("");
+  const [staffFilter, setStaffFilter] = useState<StaffFilter>("");
+  const [positionFilter, setPositionFilter] = useState("");
+  const positions = view === "positions";
+  const filter = positions ? positionFilter : staffFilter;
+  const setFilter = useCallback(
+    (next: StaffFilter) => {
+      // Focus staff can be chosen from Positions before the view switches.
+      if (positions && typeof next === "string") setPositionFilter(next);
+      else setStaffFilter(next);
+    },
+    [positions],
+  );
   const filterText = typeof filter === "string" ? filter : filter.displayName;
   const exactStaffId = typeof filter === "string" ? null : filter.employeeId;
+  const { beside, search: neighborNames } = useBesideRows(view, neighbors);
 
   const boardRows = useMemo(() => {
     if (view === "employees") return staffRows(roster);
@@ -142,12 +171,7 @@ export function useBoardRows({
         firstVisible,
         lastVisible,
       );
-      const byDate = new Map<string, Assignment[]>();
-      for (const item of weekItems) {
-        const group = byDate.get(item.schedule_date);
-        if (group) group.push(item);
-        else byDate.set(item.schedule_date, [item]);
-      }
+      const byDate = groupBy(weekItems, (item) => item.schedule_date);
       for (const group of byDate.values())
         group.sort((a, b) =>
           a.actual_start_datetime !== b.actual_start_datetime
@@ -164,6 +188,30 @@ export function useBoardRows({
     });
   }, [boardRows, firstVisible, lastVisible]);
 
+  // An archived employee or position can appear only in a neighboring week.
+  // Open and Flagged apply to this schedule alone, including during a drag.
+  const visibleRows = useMemo(() => {
+    if (!beside.size || quickFilter !== "all") return windowRows;
+    const known = new Set(windowRows.map((row) => row.key));
+    const rows = [...windowRows];
+    const empty = new Map<string, Assignment[]>();
+    for (const [key, byDate] of beside) {
+      if (known.has(key)) continue;
+      const shift = byDate.values().next().value?.[0];
+      if (!shift) continue;
+      rows.push({
+        key,
+        label: positions ? positionLabel(shift) : employeeLabel(shift),
+        open: false,
+        items: [],
+        weekItems: [],
+        byDate: empty,
+        allByDate: empty,
+      });
+    }
+    return rows;
+  }, [windowRows, beside, positions, quickFilter]);
+
   // Open-only hides every employee. During a drag reveal the matching staff
   // and their actual shifts so occupied cells don't look like free time.
   const quickRows = useMemo(() => {
@@ -172,9 +220,9 @@ export function useBoardRows({
       if (quickFilter === "issues") return Boolean(issueDetails?.has(a.id));
       return true;
     };
-    if (showDropTargets || quickFilter === "all") return windowRows;
+    if (showDropTargets || quickFilter === "all") return visibleRows;
     const include = (a: Assignment) => a.id === selectedId || matchesQuick(a);
-    return windowRows.map((row) => {
+    return visibleRows.map((row) => {
       if (keepRows?.has(row.key) || row.weekItems.every(include)) return row;
       const byDate = new Map<string, Assignment[]>();
       const weekItems: Assignment[] = [];
@@ -188,7 +236,7 @@ export function useBoardRows({
       return { ...row, weekItems, byDate };
     });
   }, [
-    windowRows,
+    visibleRows,
     showDropTargets,
     selectedId,
     quickFilter,
@@ -196,18 +244,23 @@ export function useBoardRows({
     keepRows,
   ]);
 
-  const matchingStaff = useMemo(
-    () =>
-      view !== "positions" && !exactStaffId
-        ? roster.findRosterIds(filterText)
-        : null,
-    [view, exactStaffId, filterText, roster],
-  );
+  const matchingStaff = useMemo(() => {
+    if (view !== "employees" && view !== "fairness") return null;
+    if (exactStaffId) return new Set([exactStaffId]);
+    const matches = roster.findRosterIds(filterText);
+    if (!matches || !neighborNames.size) return matches;
+    const ids = new Set(matches);
+    const query = staffSearchKey(filterText);
+    for (const [id, names] of neighborNames)
+      if (foldSearchText(names).includes(query)) ids.add(id);
+    return ids;
+  }, [view, exactStaffId, filterText, roster, neighborNames]);
   const filteredRows = useMemo(() => {
-    const query = textSearchKey(filterText.trim());
+    const query = foldSearchText(filterText.trim());
     return quickRows.filter((row) => {
+      const hasNeighbor = quickFilter === "all" && beside.has(row.key);
       // A full schedule still needs a target for reopening its first shift.
-      if (row.open && !row.items.length)
+      if (row.open && !row.items.length && !hasNeighbor)
         return keepOpenRow || (showDropTargets && canOpen);
       if (keepRows?.has(row.key)) return true;
       if (selectedId && row.weekItems.some((a) => a.id === selectedId))
@@ -215,21 +268,23 @@ export function useBoardRows({
       if (
         !showDropTargets &&
         (hideEmpty || quickFilter !== "all") &&
-        row.weekItems.length === 0
+        row.weekItems.length === 0 &&
+        !hasNeighbor
       )
         return false;
       if (exactStaffId) return row.open || row.key === exactStaffId;
-      if (
-        query &&
-        !row.open &&
-        !matchingStaff?.has(row.key) &&
-        !row.positionSearch?.includes(query)
-      )
-        return false;
-      return true;
+      if (!query || row.open) return true;
+      if (!positions) return matchingStaff?.has(row.key);
+      return (
+        row.positionSearch?.includes(query) ||
+        foldSearchText(neighborNames.get(row.key) ?? "").includes(query)
+      );
     });
   }, [
     quickRows,
+    beside,
+    positions,
+    neighborNames,
     showDropTargets,
     canOpen,
     filterText,
@@ -242,31 +297,38 @@ export function useBoardRows({
     keepRows,
   ]);
 
-  // Candidate hover changes only the two pinned rows. Show their complete
-  // days without sorting or re-filtering every shift for each preview.
+  // Candidate hover changes only the two pinned rows. Keep existing order
+  // whenever both rows are already visible, and keep Open shifts pinned first.
   const rows = useMemo(() => {
     if (!sourceKey && !targetKey) return filteredRows;
     if (
       keepOrder &&
-      quickFilter === "all" &&
       [sourceKey, targetKey].every(
         (key) => !key || filteredRows.some((row) => row.key === key),
       )
     )
       return filteredRows;
-    const pinned = [];
+    const pinned: typeof filteredRows = [];
+    const openRow =
+      filteredRows.find((row) => row.open) ??
+      (sourceKey === "open" || targetKey === "open"
+        ? windowRows.find((row) => row.open)
+        : undefined);
     const source = windowRows.find((row) => row.key === sourceKey);
     const target = windowRows.find((row) => row.key === targetKey);
-    if (source) pinned.push(source);
-    if (target && target !== source) pinned.push(target);
+    if (openRow) pinned.push(openRow);
+    if (source && !source.open) pinned.push(source);
+    if (target && !target.open && target !== source) pinned.push(target);
+    const seen = new Set(pinned.map((row) => row.key));
     for (const row of filteredRows) {
-      if (row.key !== sourceKey && row.key !== targetKey) pinned.push(row);
+      if (!seen.has(row.key)) pinned.push(row);
     }
     return pinned;
-  }, [windowRows, filteredRows, sourceKey, targetKey, keepOrder, quickFilter]);
+  }, [windowRows, filteredRows, sourceKey, targetKey, keepOrder]);
 
   return {
     rows,
+    beside,
     matchingStaff,
     filterText,
     /** Set while the filter is one person, not a text. */

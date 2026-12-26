@@ -6,7 +6,7 @@ import {
   type ReactNode,
 } from "react";
 import { Link, useLocation } from "react-router";
-import { SearchIcon } from "./components/icons";
+import { CloseIcon, SearchIcon } from "./components/icons";
 import {
   howTo,
   limitations,
@@ -18,7 +18,8 @@ import {
   shortcuts,
 } from "./lib/appManifest";
 import { plural } from "./lib/text";
-import { SetupChecklist } from "./schedule/SetupChecklist";
+import { SetupChecklist, type GuideSetup } from "./schedule/SetupChecklist";
+import { displayedDraftId } from "./typeIt/opener";
 
 function highlightText(text: string, query: string): ReactNode {
   if (!query) return text;
@@ -61,29 +62,37 @@ function Steps({
 }) {
   const { pathname, search } = useLocation();
   const scheduleId =
-    pathname === "/" ? new URLSearchParams(search).get("id") : null;
-  // Without its ID, a step on Schedule would switch to the default schedule.
+    pathname === "/"
+      ? (new URLSearchParams(search).get("id") ?? displayedDraftId())
+      : null;
+  // Keep the open schedule for board steps. On the draft page an ID
+  // requests a rebuild of that schedule.
   function keepSchedule(path: string) {
     const [route, query] = path.split("?");
     if (route !== "/" || !scheduleId) return path;
     const params = new URLSearchParams(query);
+    if (params.get("open") === "generate") return path;
     params.set("id", scheduleId);
     return `/?${params.toString()}`;
   }
   return (
     <ol className="help-workflow">
-      {steps.map((step) => (
-        <li key={step.title}>
-          {onNavigate ? (
-            <Link to={keepSchedule(step.path)} onClick={onNavigate}>
-              {highlightText(step.title, query)}
-            </Link>
-          ) : (
-            <strong>{highlightText(step.title, query)}</strong>
-          )}
-          <p>{highlightText(step.detail, query)}</p>
-        </li>
-      ))}
+      {steps.map((step) => {
+        const destination = keepSchedule(step.path);
+        const sameRoute = (destination.split("?")[0] || "/") === pathname;
+        return (
+          <li key={step.title}>
+            {onNavigate ? (
+              <Link to={destination} replace={sameRoute} onClick={onNavigate}>
+                {highlightText(step.title, query)}
+              </Link>
+            ) : (
+              <strong>{highlightText(step.title, query)}</strong>
+            )}
+            <p>{highlightText(step.detail, query)}</p>
+          </li>
+        );
+      })}
     </ol>
   );
 }
@@ -150,10 +159,9 @@ function ScheduleLabels({
       {items.map((item) => (
         <article key={item.term} className="help-legend-card">
           <div className="help-legend-top">
-            <span className={labelTagClass[item.term]} aria-hidden="true">
-              {item.term}
+            <span className={labelTagClass[item.term]}>
+              {highlightText(item.term, query)}
             </span>
-            <strong>{highlightText(item.term, query)}</strong>
           </div>
           <p>{highlightText(item.meaning, query)}</p>
         </article>
@@ -171,38 +179,47 @@ function CollapsibleTopics({
   query?: string;
   initialTopic?: string | null | undefined;
 }) {
-  const [expandAll, setExpandAll] = useState(false);
-  const [toggleKey, setToggleKey] = useState(0);
-  const topicRef = useRef<HTMLDetailsElement>(null);
+  const [openTitles, setOpenTitles] = useState<ReadonlySet<string>>(() => {
+    const target = initialTopic ?? items[0]?.title;
+    return target ? new Set([target]) : new Set();
+  });
+  const allOpen =
+    items.length > 0 && items.every((item) => openTitles.has(item.title));
 
-  useEffect(() => {
-    if (initialTopic) {
-      topicRef.current?.scrollIntoView({ block: "start", behavior: "smooth" });
-    }
-  }, [initialTopic]);
+  function toggleAll() {
+    setOpenTitles(
+      allOpen ? new Set() : new Set(items.map((item) => item.title)),
+    );
+  }
 
   return (
     <div className="help-accordions">
-      <div className="cluster" style={{ justifyContent: "flex-end" }}>
+      <div className="cluster cluster-end">
         <button
           type="button"
           className="btn btn-sm btn-quiet"
-          onClick={() => {
-            setExpandAll((v) => !v);
-            setToggleKey((k) => k + 1);
-          }}
+          onClick={toggleAll}
         >
-          {expandAll ? "Collapse all" : "Expand all"}
+          {allOpen ? "Collapse all" : "Expand all"}
         </button>
       </div>
-      {items.map(({ title, text }, idx) => {
+      {items.map(({ title, text }) => {
         const isTarget = initialTopic !== null && title === initialTopic;
         return (
           <details
-            key={`${title}:${toggleKey}`}
-            ref={isTarget ? topicRef : undefined}
+            key={title}
             className={`help-accordion${isTarget ? " is-target" : ""}`}
-            open={expandAll || (initialTopic ? isTarget : idx === 0)}
+            open={openTitles.has(title)}
+            onToggle={(event) => {
+              const isOpen = event.currentTarget.open;
+              setOpenTitles((prev) => {
+                if (prev.has(title) === isOpen) return prev;
+                const next = new Set(prev);
+                if (isOpen) next.add(title);
+                else next.delete(title);
+                return next;
+              });
+            }}
           >
             <summary>{highlightText(title, query)}</summary>
             <div className="help-accordion-body">
@@ -254,32 +271,55 @@ function Topics({
 
 /** Searchable Help modal content synced via appManifest.ts. */
 export function HelpContent({
-  initialTopic = null,
+  initialTopic,
+  initialSection: requestedSection,
+  request,
+  setup,
   onNavigate,
 }: {
-  initialTopic?: string | null | undefined;
+  initialTopic: string | null;
+  initialSection?: Section | undefined;
+  request: number;
+  setup: GuideSetup;
   onNavigate: () => void;
 }) {
-  const [section, setSection] = useState<Section>(() =>
-    initialTopic ? "how" : "start",
-  );
+  const initialSection: Section =
+    requestedSection ?? (initialTopic ? "how" : "start");
+  const [section, setSection] = useState<Section>(initialSection);
   const [search, setSearch] = useState("");
+  // Find can choose a guide over an existing search, even the same guide
+  // the reader just collapsed. Keep the checklist for this whole visit.
+  const [seen, setSeen] = useState(request);
+  if (seen !== request) {
+    setSeen(request);
+    setSection(initialSection);
+    setSearch("");
+  }
   const sectionRef = useRef<HTMLElement>(null);
   const searchBox = useRef<HTMLInputElement>(null);
   const query = search.trim().toLowerCase();
+  const gettingStarted = !query && section === "start";
 
   useEffect(() => {
-    if (!initialTopic) {
-      const frame = requestAnimationFrame(() => searchBox.current?.focus());
-      return () => cancelAnimationFrame(frame);
-    }
-    return undefined;
-  }, [initialTopic]);
+    // The dialog opens after its children mount.
+    const frame = requestAnimationFrame(() => {
+      if (!initialTopic) {
+        searchBox.current?.focus();
+        return;
+      }
+      const target = sectionRef.current?.querySelector<HTMLElement>(
+        ".help-accordion.is-target > summary",
+      );
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView({ block: "start" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [initialTopic, request]);
 
   // Results replace the section in the same pane, which keeps its scroll.
   useLayoutEffect(() => {
     if (sectionRef.current) sectionRef.current.scrollTop = 0;
-  }, [query]);
+  }, [query, request]);
 
   const matching = <T,>(items: readonly T[], text: (item: T) => string) =>
     query
@@ -314,9 +354,18 @@ export function HelpContent({
           <input
             ref={searchBox}
             type="search"
+            autoComplete="off"
+            spellCheck={false}
             aria-label="Search help"
             placeholder="Search help…"
             value={search}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && search.trim() !== "") {
+                event.preventDefault();
+                event.stopPropagation();
+                setSearch("");
+              }
+            }}
             onChange={(e) => setSearch(e.target.value)}
           />
           {query && (
@@ -331,7 +380,7 @@ export function HelpContent({
                 searchBox.current?.focus();
               }}
             >
-              ×
+              <CloseIcon />
             </button>
           )}
         </div>
@@ -392,7 +441,19 @@ export function HelpContent({
               matchingPrivacy,
               matchingLimitations,
             ].every((list) => list.length === 0) && (
-              <p className="muted">No help topics matched that search.</p>
+              <div className="empty">
+                <p>No help topics matched &ldquo;{search.trim()}&rdquo;.</p>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setSearch("");
+                    searchBox.current?.focus();
+                  }}
+                >
+                  Clear search
+                </button>
+              </div>
             )}
             {matchingSetup.length > 0 && (
               <section className="help-topic">
@@ -453,25 +514,19 @@ export function HelpContent({
           <>
             <h3 id="help-section-title">{label}</h3>
             {section === "start" && (
-              <>
-                <p>
-                  Configure your department once, then build, review, and
-                  finalize each schedule period. Select any step below to jump
-                  directly to its screen.
-                </p>
-                <SetupChecklist
-                  variant="full"
-                  refresh={0}
-                  heading="Live setup status"
-                  level={4}
-                  onNavigate={onNavigate}
-                />
-                <h4>Each schedule period</h4>
-                <Steps steps={monthlySteps} onNavigate={onNavigate} />
-              </>
+              <p>
+                Configure your department once, then build, review, and finalize
+                each schedule period. Select any step below to jump directly to
+                its screen.
+              </p>
             )}
             {section === "how" && (
-              <Topics items={howTo} collapsible initialTopic={initialTopic} />
+              <Topics
+                key={request}
+                items={howTo}
+                collapsible
+                initialTopic={initialTopic}
+              />
             )}
             {section === "labels" && (
               <>
@@ -483,7 +538,34 @@ export function HelpContent({
               </>
             )}
             {section === "keys" && <ShortcutTable grouped />}
-            {section === "privacy" && <Topics items={privacy} />}
+            {section === "privacy" && (
+              <>
+                <Topics items={privacy} />
+                <section className="help-topic">
+                  <h4>Scope &amp; limitations</h4>
+                  <ul className="bullets">
+                    {limitations.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </section>
+              </>
+            )}
+          </>
+        )}
+        <SetupChecklist
+          variant="full"
+          visible={gettingStarted}
+          setup={setup}
+          refresh={0}
+          heading="Live setup status"
+          level={4}
+          onNavigate={onNavigate}
+        />
+        {gettingStarted && (
+          <>
+            <h4>Each schedule period</h4>
+            <Steps steps={monthlySteps} onNavigate={onNavigate} />
           </>
         )}
       </section>
@@ -493,26 +575,38 @@ export function HelpContent({
 
 /** The one-page printed summary; shown only when printing from Help. */
 export function HelpQuickReference() {
+  const coreShortcuts = shortcuts.filter(
+    (s) =>
+      s.category === "Navigation" ||
+      s.category === "Board editing" ||
+      s.category === "Forms & setup",
+  );
   return (
     <div className="help-quick-reference">
       <h2>Shift Happens quick reference</h2>
-      <h3>Set up once</h3>
-      <Steps steps={setupSteps} />
-      <h3>Each schedule period</h3>
-      <Steps steps={monthlySteps} />
-      <h3>Keyboard shortcuts</h3>
-      <ShortcutTable />
-      <h3>Schedule labels</h3>
-      {scheduleLabels.map((item) => (
-        <p key={item.term}>
-          <strong>{item.term}:</strong> {item.meaning}
-        </p>
-      ))}
-      <h3>Data and privacy</h3>
-      <p>
-        Data stays on this computer with no cloud sync. Store backups and
-        printouts in hospital-approved locations.
-      </p>
+      <div className="help-qr-cols">
+        <div>
+          <h3>Set up once</h3>
+          <Steps steps={setupSteps} />
+          <h3>Each schedule period</h3>
+          <Steps steps={monthlySteps} />
+        </div>
+        <div>
+          <h3>Core keyboard shortcuts</h3>
+          <ShortcutTable items={coreShortcuts} />
+          <h3>Schedule labels</h3>
+          {scheduleLabels.map((item) => (
+            <p key={item.term}>
+              <strong>{item.term}:</strong> {item.meaning}
+            </p>
+          ))}
+          <h3>Data and privacy</h3>
+          <p>
+            Data stays on this computer with no cloud sync. Store backups and
+            printouts in hospital-approved locations.
+          </p>
+        </div>
+      </div>
     </div>
   );
 }

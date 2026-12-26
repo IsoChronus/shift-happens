@@ -1,3 +1,4 @@
+import { groupBy } from "../lib/grouping";
 import {
   type ActiveStatus,
   type RecordFilter,
@@ -8,9 +9,12 @@ import {
 import { capitalize, textSearchKey } from "../lib/text";
 import { StatusAndNotesFields } from "./RecordFields";
 import { useGuardedDraft, type DraftSwitch } from "../hooks/useDraftSwitch";
+import { useWriteGuard } from "../hooks/useWindowDraft";
+import { useMatrixKeys } from "../hooks/useMatrixKeys";
+import { useColumnHover } from "../hooks/useColumnHover";
+import { useStableHandler } from "../schedule/useStableHandler";
 import {
   memo,
-  useCallback,
   useDeferredValue,
   useEffect,
   useEffectEvent,
@@ -18,10 +22,9 @@ import {
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent,
   type RefObject,
 } from "react";
-import { staffLabels } from "../lib/staffLabels";
+import { staffLabels, staffSearchIndex } from "../lib/staffLabels";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { Link, useSearchParams } from "react-router";
 import {
@@ -36,16 +39,31 @@ import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
 import { useRecordMutation } from "../hooks/useRecordMutation";
 import { listEmployees, type Employee } from "../lib/employees";
 import { readCommandResult, type CommandResult } from "../lib/ipc";
+import type { Position } from "../lib/positionsCoverage";
+import {
+  restrictionTargetLabels,
+  type ShiftTemplate,
+} from "../lib/shiftTemplates";
 import { useAnnouncement } from "../lib/announce";
 import { useRevealOnMount } from "../lib/reveal";
+import { restrictionConflict, targetBlockChange } from "./restrictionTargets";
 
-/** A record an employee can be kept off, such as a shift. */
-export interface RestrictionTargetRecord {
-  readonly id: string;
-  readonly name: string;
-  readonly active_status: ActiveStatus;
-  readonly archived_at: string | null;
+export type RestrictionTargetRecord = ShiftTemplate | Position;
+
+/** Display copies only. Each restriction command uses the original target id. */
+function useNamedTargets<T extends RestrictionTargetRecord>(
+  rows: readonly T[] | null,
+): readonly T[] {
+  return useMemo(() => {
+    if (!rows) return [];
+    const labels = restrictionTargetLabels(rows);
+    return rows.map((row) => {
+      const name = labels.get(row.id)!;
+      return name === row.name ? row : { ...row, name };
+    });
+  }, [rows]);
 }
+
 export interface RestrictionRecord {
   readonly id: string;
   readonly employee_id: string;
@@ -69,7 +87,7 @@ export interface RestrictionTarget<
   readonly noun: string;
   /** The section's id, so other screens can link to it. */
   readonly sectionId: string;
-  readonly listTargets: () => Promise<CommandResult<readonly T[]>>;
+  readonly profileAllows: (employee: Employee, item: T) => boolean;
   /** Null lists every employee's restrictions. */
   readonly list: (
     employeeId: string | null,
@@ -89,6 +107,10 @@ export interface RestrictionTarget<
 
 type Mutation = ReturnType<typeof useRecordMutation>;
 type RestrictionList<R> = ReturnType<typeof useCommandQuery<readonly R[]>>;
+export type PersonRestrictionList<R> = RestrictionList<R> & {
+  currentCount: number | null;
+  onFilterChange: (filter: RecordFilter) => void;
+};
 
 /**
  * Cannot-work restrictions for a target category (shifts or positions).
@@ -101,12 +123,14 @@ export function RestrictionsPanel<
 >({
   target,
   edits,
-  sourceRefresh,
+  targets,
 }: {
   target: RestrictionTarget<T, R>;
   edits: DraftSwitch;
-  /** Changes when the targets were edited on this screen, to reload them. */
-  sourceRefresh: number;
+  targets: Pick<
+    RestrictionList<T>,
+    "data" | "currentData" | "error" | "reload"
+  >;
 }) {
   const [params, setParams] = useSearchParams();
   const linkedId = params.get("employee") ?? "";
@@ -118,7 +142,7 @@ export function RestrictionsPanel<
   // choice shows here first and goes into the URL after.
   const [chosenId, setChosenId] = useState<string | null>(null);
   const [seenLinkedId, setSeenLinkedId] = useState(linkedId);
-  const mutation = useRecordMutation();
+  const mutation = useRecordMutation(edits.setSaving);
   if (linkedId !== seenLinkedId) {
     setSeenLinkedId(linkedId);
     setChosenId(null);
@@ -131,7 +155,11 @@ export function RestrictionsPanel<
   }
   const employeeId = chosenId ?? linkedId;
   const linkTo = useEffectEvent((id: string) => {
-    if (id !== linkedId) setParams(id ? { employee: id } : {});
+    if (id === linkedId) return;
+    const next = new URLSearchParams(params);
+    if (id) next.set("employee", id);
+    else next.delete("employee");
+    setParams(next);
   });
   useEffect(() => {
     if (chosenId !== null && !edits.dirty) linkTo(chosenId);
@@ -140,23 +168,23 @@ export function RestrictionsPanel<
   const employees = useCommandQuery("employees", () =>
     listEmployees("all", null, "", { omit_notes: true }),
   );
-  const targets = useCommandQuery(`targets#${sourceRefresh}`, () =>
-    target.listTargets(),
-  );
-  function reload() {
-    employees.reload();
-    targets.reload();
-  }
-  useOtherScreenChanges(reload);
+  // The surrounding setup page also refreshes its targets on outside edits.
+  useOtherScreenChanges(employees.reload);
   const error = employees.error || targets.error;
+  const sourcesReady = !!employees.currentData && !!targets.currentData;
+  function reload() {
+    if (employees.error) employees.reload();
+    if (targets.error) targets.reload();
+  }
   const staff = useMemo(
     () => staffLabels(employees.data ?? []).employees(),
     [employees.data],
   );
   const activeStaff = useMemo(() => staff.filter(isActive), [staff]);
+  const namedTargets = useNamedTargets(targets.data);
   const activeTargets = useMemo(
-    () => (targets.data ?? []).filter(isActive),
-    [targets.data],
+    () => namedTargets.filter(isActive),
+    [namedTargets],
   );
   const employee = staff.find((e) => e.id === employeeId);
   const titleId = `${target.sectionId}-title`;
@@ -175,27 +203,23 @@ export function RestrictionsPanel<
     "assertive",
   );
 
-  // Opening an employee takes the matrix away, so focus moves to the picker.
+  // Back and Forward can remove the focused row, picker or open editor.
+  // Leave focus alone when the control stays visible.
   const employeeSelect = useRef<HTMLSelectElement>(null);
-  const focusAfterRender = useFocusAfterRender();
-  const openEmployee = useCallback(
-    (id: string) => {
-      setChosenId(id);
-      setMode("employee");
-      focusAfterRender(() => employeeSelect.current);
-    },
-    [focusAfterRender],
-  );
-  // Going Back to the matrix takes the picker away. The cleanup of a layout
-  // effect asks in time for the focus move of the same render.
   const everyoneButton = useRef<HTMLButtonElement>(null);
-  const leaveEmployee = useCallback(
-    () => focusAfterRender(() => everyoneButton.current, true),
-    [focusAfterRender],
-  );
+  const focusAfterRender = useFocusAfterRender();
   useLayoutEffect(() => {
-    if (mode === "employee") return leaveEmployee;
-  }, [mode, leaveEmployee]);
+    focusAfterRender(
+      () =>
+        mode === "employee" ? employeeSelect.current : everyoneButton.current,
+      true,
+    );
+  }, [employeeId, mode, focusAfterRender]);
+  const openEmployee = useStableHandler((id: string) => {
+    if (edits.saving) return;
+    setChosenId(id);
+    setMode("employee");
+  });
 
   function switchMode(next: "matrix" | "employee") {
     if (mode === next) return;
@@ -217,14 +241,17 @@ export function RestrictionsPanel<
         <div>
           <h2 id={titleId}>Who can work each {target.noun}</h2>
           <p className="section-lede">
-            Press a cell to block a {target.noun} for a person or to open it
-            again. Choose one person to add notes and see older entries.
+            Press a cell to add or remove a {target.noun} block. Counts include
+            staff whose profiles allow the {target.noun} and who have no block
+            here. A dash means the staff profile rules it out. Choose one person
+            to add notes and see older entries.
           </p>
         </div>
         <div className="segmented" role="group" aria-label="Who to show">
           <button
             ref={everyoneButton}
             type="button"
+            disabled={edits.saving}
             aria-pressed={mode === "matrix"}
             onClick={() => switchMode("matrix")}
           >
@@ -232,6 +259,7 @@ export function RestrictionsPanel<
           </button>
           <button
             type="button"
+            disabled={edits.saving}
             aria-pressed={mode === "employee"}
             onClick={() => switchMode("employee")}
           >
@@ -255,8 +283,12 @@ export function RestrictionsPanel<
       ) : mode === "matrix" ? (
         <RestrictionsMatrix
           target={target}
+          onSavingChange={edits.setSaving}
           employees={activeStaff}
           targets={activeTargets}
+          sourcesReady={sourcesReady}
+          reloadEmployee={employees.reload}
+          reloadTargets={targets.reload}
           onOpenEmployee={openEmployee}
         />
       ) : (
@@ -304,8 +336,10 @@ export function RestrictionsPanel<
               key={employee.id}
               target={target}
               employee={employee}
-              targets={targets.data}
-              sourcesReady={!!employees.currentData && !!targets.currentData}
+              targets={namedTargets}
+              sourcesReady={sourcesReady}
+              reloadEmployee={employees.reload}
+              reloadTargets={targets.reload}
               edits={edits}
               mutation={mutation}
             />
@@ -320,34 +354,58 @@ export function RestrictionsPanel<
  * their rows. */
 const NO_ROWS: readonly never[] = [];
 
+function activeRestrictions<R extends RestrictionRecord>(
+  rows: readonly R[],
+  targetOf: (row: R) => string,
+) {
+  const active = new Map<string, R>();
+  for (const row of rows) if (isActive(row)) active.set(targetOf(row), row);
+  return active;
+}
+
 function RestrictionsMatrix<
   T extends RestrictionTargetRecord,
   R extends RestrictionRecord,
 >({
   target,
+  onSavingChange,
   employees,
   targets,
+  sourcesReady,
+  reloadEmployee,
+  reloadTargets,
   onOpenEmployee,
 }: {
   target: RestrictionTarget<T, R>;
+  onSavingChange: (saving: boolean) => void;
   employees: readonly Employee[];
   targets: readonly T[];
+  sourcesReady: boolean;
+  reloadEmployee: () => void;
+  reloadTargets: () => void;
   onOpenEmployee: (employeeId: string) => void;
 }) {
   const [search, setSearch] = useState("");
   const [targetSearch, setTargetSearch] = useState("");
-  const [hoverCol, setHoverCol] = useState<number | null>(null);
-  const [pendingCells, setPendingCells] = useState<ReadonlySet<string>>(
-    () => new Set(),
+  const columnHover = useColumnHover();
+  // Only one target can be saving per employee.
+  const [pending, setPending] = useState<ReadonlyMap<string, string>>(
+    () => new Map(),
   );
-  const [pendingEmployees, setPendingEmployees] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
+  const pendingRef = useRef<Set<string>>(new Set());
   const [statusNote, setStatusNote] = useState("");
   // An object, so the same error after another failed click is read again.
   const [actionError, setActionError] = useState<{ message: string } | null>(
     null,
   );
+  const saving = pending.size > 0;
+  useWriteGuard(saving, "these restrictions", !!actionError);
+  // Independent writes share one switch guard until the last one finishes.
+  useLayoutEffect(() => {
+    if (!saving) return;
+    onSavingChange(true);
+    return () => onSavingChange(false);
+  }, [saving, onSavingChange]);
   useAnnouncement(actionError?.message, "assertive", actionError);
 
   // One read for every employee. Rows of employees not shown are ignored, so
@@ -355,16 +413,20 @@ function RestrictionsMatrix<
   const matrixQuery = useAsyncQuery(
     `${target.sectionId}:matrix`,
     async (): Promise<ReadonlyMap<string, readonly R[]>> => {
-      const byEmployee = new Map<string, R[]>();
-      for (const row of readCommandResult(await target.list(null, "current"))) {
-        const rows = byEmployee.get(row.employee_id);
-        if (rows) rows.push(row);
-        else byEmployee.set(row.employee_id, [row]);
-      }
-      return byEmployee;
+      return groupBy(
+        readCommandResult(await target.list(null, "current")),
+        (row) => row.employee_id,
+      );
     },
   );
-  useOtherScreenChanges(matrixQuery.reload);
+  // A refresh replaces every local row. Wait for the other employees'
+  // writes before reading the matrix back after a failed change.
+  const [refresh, setRefresh] = useState(false);
+  useOtherScreenChanges(() => setRefresh(true));
+  if (refresh && !saving) {
+    setRefresh(false);
+    matrixQuery.reload();
+  }
   useAnnouncement(
     targets.length > 0 &&
       employees.length > 0 &&
@@ -388,28 +450,25 @@ function RestrictionsMatrix<
     [matrixQuery.data, overrides],
   );
   const rowsFor = (empId: string) => rowsByEmployee.get(empId) ?? NO_ROWS;
-  const blockedByTarget = useMemo(() => {
+  const availableByTarget = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const emp of employees)
-      for (const row of rowsByEmployee.get(emp.id) ?? NO_ROWS)
-        if (isActive(row)) {
-          const id = target.targetOf(row);
-          counts.set(id, (counts.get(id) ?? 0) + 1);
-        }
+    for (const emp of employees) {
+      const blocked = activeRestrictions(
+        rowsByEmployee.get(emp.id) ?? NO_ROWS,
+        target.targetOf,
+      );
+      for (const item of targets) {
+        if (!blocked.has(item.id) && target.profileAllows(emp, item))
+          counts.set(item.id, (counts.get(item.id) ?? 0) + 1);
+      }
+    }
     return counts;
-  }, [employees, rowsByEmployee, target]);
+  }, [employees, targets, rowsByEmployee, target]);
 
   // Typing stays quick in a long staff list; the rows catch up after it.
-  const needle = textSearchKey(useDeferredValue(search));
-  const filteredEmployees = useMemo(
-    () =>
-      needle
-        ? employees.filter((e) =>
-            textSearchKey(e.display_name).includes(needle),
-          )
-        : employees,
-    [employees, needle],
-  );
+  const find = useMemo(() => staffSearchIndex(employees), [employees]);
+  const needle = useDeferredValue(search);
+  const filteredEmployees = useMemo(() => find(needle), [find, needle]);
 
   const targetNeedle = textSearchKey(useDeferredValue(targetSearch));
   const visibleTargets = useMemo(
@@ -420,161 +479,76 @@ function RestrictionsMatrix<
     [targets, targetNeedle],
   );
 
-  function onMatrixKeyDown(e: KeyboardEvent<HTMLTableElement>) {
-    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-    const cell =
-      e.target instanceof Element ? e.target.closest("td, th") : null;
-    const row = cell?.parentElement;
-    const body = e.currentTarget.tBodies[0];
-    if (
-      !(cell instanceof HTMLTableCellElement) ||
-      !(row instanceof HTMLTableRowElement) ||
-      !body ||
-      row.parentElement !== body
-    )
-      return;
-    let r = row.sectionRowIndex;
-    let c = cell.cellIndex;
-    const maxR = body.rows.length - 1;
-    const maxC = row.cells.length - 1;
-    switch (e.key) {
-      case "ArrowRight":
-        c = Math.min(c + 1, maxC);
-        break;
-      case "ArrowLeft":
-        c = Math.max(c - 1, 0);
-        break;
-      case "ArrowDown":
-        r = Math.min(r + 1, maxR);
-        break;
-      case "ArrowUp":
-        r = Math.max(r - 1, 0);
-        break;
-      case "Home":
-        c = 0;
-        break;
-      case "End":
-        c = maxC;
-        break;
-      default:
-        return;
-    }
-    e.preventDefault();
-    const nextCell = body.rows[r]?.cells[c];
-    const focusable =
-      nextCell?.querySelector<HTMLElement>("button") ?? nextCell;
-    focusable?.focus();
-    focusable?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }
+  const empty = useRef<HTMLParagraphElement>(null);
+  const { stop, tableProps } = useMatrixKeys(
+    filteredEmployees.map((employee) => employee.id),
+    ["staff", ...visibleTargets.map((t) => t.id)],
+    empty,
+  );
 
+  const ready = sourcesReady && !!matrixQuery.currentData && !refresh;
   async function toggleCell(emp: Employee, t: T) {
-    if (pendingEmployees.has(emp.id)) return;
-    const cellKey = `${emp.id}|${t.id}`;
-    setPendingCells((prev) => new Set(prev).add(cellKey));
-    setPendingEmployees((prev) => new Set(prev).add(emp.id));
-    setActionError(null);
+    if (pendingRef.current.has(emp.id) || pending.has(emp.id) || !ready) return;
+    pendingRef.current.add(emp.id);
+    setPending((prev) => new Map(prev).set(emp.id, t.id));
+    if (!saving) setActionError(null);
     const current = rowsFor(emp.id);
-    const activeRow = current.find(
-      (r) => target.targetOf(r) === t.id && isActive(r),
-    );
-    const inactiveRow = current.find(
-      (r) => target.targetOf(r) === t.id && !isActive(r) && !r.archived_at,
-    );
     try {
-      let nextRows: readonly R[];
-      if (activeRow) {
-        if (activeRow.notes) {
-          const updated = readCommandResult(
-            await target.update(activeRow, {
-              targetId: t.id,
-              active_status: "inactive",
-              notes: activeRow.notes,
-            }),
-          );
-          nextRows = current.map((r) => (r.id === activeRow.id ? updated : r));
-        } else {
-          readCommandResult(await target.archive(activeRow));
-          nextRows = current.filter((r) => r.id !== activeRow.id);
-        }
-        setStatusNote(
-          activeRow.notes
-            ? `${emp.display_name} can work ${t.name} again. The note is kept.`
-            : `${emp.display_name} can work ${t.name} again.`,
-        );
-      } else if (inactiveRow) {
-        const updated = readCommandResult(
-          await target.update(inactiveRow, {
-            targetId: t.id,
-            active_status: "active",
-            notes: inactiveRow.notes,
-          }),
-        );
-        nextRows = current.map((r) => (r.id === inactiveRow.id ? updated : r));
-        setStatusNote(`${emp.display_name} no longer works ${t.name}.`);
-      } else {
-        const created = readCommandResult(
-          await target.create(emp.id, {
-            targetId: t.id,
-            active_status: "active",
-            notes: null,
-          }),
-        );
-        nextRows = [...current, created];
-        setStatusNote(`${emp.display_name} no longer works ${t.name}.`);
-      }
+      const change = targetBlockChange(target, emp.id, t.id, current);
+      const result = await change.save();
+      const conflict = restrictionConflict(result, emp.id);
+      if (conflict === "target") reloadTargets();
+      if (conflict === "employee") reloadEmployee();
+      const saved = readCommandResult(result);
+      const others = current.filter((r) => r.id !== saved.id);
+      const nextRows = saved.archived_at ? others : [saved, ...others];
+      setStatusNote(change.message(emp.display_name, t.name));
       setOverrides((prev) => new Map(prev).set(emp.id, nextRows));
     } catch (err) {
-      setActionError({
-        message:
-          err instanceof Error ? err.message : "Couldn’t save the change.",
-      });
-      // Else the result of an earlier press stays beside the error.
-      setStatusNote("");
-      matrixQuery.reload();
+      const reason =
+        err instanceof Error ? err.message : "Couldn’t save the change.";
+      const message = `${emp.display_name} · ${t.name}. ${reason}`;
+      setActionError((previous) => ({
+        message: previous ? previous.message + " " + message : message,
+      }));
+      setRefresh(true);
     } finally {
-      setPendingCells((prev) => {
-        const next = new Set(prev);
-        next.delete(cellKey);
-        return next;
-      });
-      setPendingEmployees((prev) => {
-        const next = new Set(prev);
+      pendingRef.current.delete(emp.id);
+      setPending((prev) => {
+        const next = new Map(prev);
         next.delete(emp.id);
         return next;
       });
     }
   }
   // A stable handler lets memo(MatrixRow) skip the rows a save doesn't change.
-  const latestToggle = useRef(toggleCell);
-  useEffect(() => {
-    latestToggle.current = toggleCell;
-  });
-  const onToggle = useCallback(
-    (emp: Employee, t: T) => void latestToggle.current(emp, t),
-    [],
+  const onToggle = useStableHandler(
+    (emp: Employee, t: T) => void toggleCell(emp, t),
   );
 
   if (targets.length === 0) {
     return (
       <div className="empty">
-        <p>No {target.noun} is in use yet. Add one or make one active first.</p>
+        <p ref={empty} tabIndex={-1}>
+          No {target.noun} is in use yet. Add one or make one active first.
+        </p>
       </div>
     );
   }
   if (employees.length === 0) {
     return (
       <div className="empty">
-        <p>Nobody on the staff list is active.</p>
+        <p ref={empty} tabIndex={-1}>
+          Nobody on the staff list is active.
+        </p>
       </div>
     );
   }
-  if (matrixQuery.error) {
-    return (
-      <LoadError message={matrixQuery.error} onRetry={matrixQuery.reload} />
-    );
-  }
+  const loadError = matrixQuery.error && (
+    <LoadError message={matrixQuery.error} onRetry={matrixQuery.reload} />
+  );
   if (!matrixQuery.data) {
-    return <p className="status-line">Loading who works what…</p>;
+    return loadError || <p className="status-line">Loading who works what…</p>;
   }
 
   return (
@@ -589,7 +563,7 @@ function RestrictionsMatrix<
             onChange={(e) => setSearch(e.target.value)}
           />
         </label>
-        {targets.length >= 6 && (
+        {(targets.length >= 6 || targetSearch !== "") && (
           <label>
             Filter {target.noun}s
             <input
@@ -602,9 +576,11 @@ function RestrictionsMatrix<
         )}
         <div className="toolbar-end">
           <span className="fine-print" role="status" aria-live="polite">
-            {pendingCells.size > 0
-              ? `Saving ${pendingCells.size}…`
-              : statusNote || "Each press saves right away."}
+            {saving
+              ? `Saving ${pending.size}…`
+              : actionError
+                ? null
+                : statusNote || "Each press saves right away."}
           </span>
         </div>
       </div>
@@ -613,37 +589,34 @@ function RestrictionsMatrix<
           <p>{actionError.message}</p>
         </div>
       )}
+      {loadError}
       <div
         className="table-wrap restriction-matrix-wrap"
-        tabIndex={0}
         role="region"
         aria-label={`Who can work each ${target.noun}`}
-        onMouseLeave={() => setHoverCol(null)}
       >
         <table
           className="data-table restriction-matrix"
+          {...columnHover}
+          aria-busy={refresh || matrixQuery.loading}
           role="grid"
-          onKeyDown={onMatrixKeyDown}
+          aria-label={`Who can work each ${target.noun}`}
+          {...tableProps}
         >
           <thead>
             <tr>
               <th scope="col" className="rm-staff-col">
                 Person
               </th>
-              {visibleTargets.map((t, idx) => {
-                const blocked = blockedByTarget.get(t.id) ?? 0;
-                const available = Math.max(0, employees.length - blocked);
+              {visibleTargets.map((t) => {
+                const available = availableByTarget.get(t.id) ?? 0;
                 return (
-                  <th
-                    key={t.id}
-                    scope="col"
-                    className={`rm-target-col${hoverCol === idx ? " is-col-hover" : ""}`}
-                  >
+                  <th key={t.id} scope="col" className="rm-target-col">
                     {t.name}
                     <span
-                      className={`rm-col-count${blocked > 0 ? " is-blocked" : ""}`}
+                      className={`rm-col-count${available < employees.length ? " is-blocked" : ""}`}
                     >
-                      {available}/{employees.length} can work
+                      {available}/{employees.length} eligible here
                     </span>
                   </th>
                 );
@@ -651,17 +624,16 @@ function RestrictionsMatrix<
             </tr>
           </thead>
           <tbody>
-            {filteredEmployees.map((emp) => (
+            {filteredEmployees.map((emp, r) => (
               <MatrixRow
+                stopCol={r === stop.r ? stop.c : -1}
                 key={emp.id}
                 target={target}
                 employee={emp}
                 rows={rowsFor(emp.id)}
                 targets={visibleTargets}
-                hoverCol={hoverCol}
-                rowBusy={pendingEmployees.has(emp.id)}
-                pendingCells={pendingCells}
-                onHoverCol={setHoverCol}
+                ready={ready}
+                pendingTarget={pending.get(emp.id)}
                 onToggle={onToggle}
                 onOpenEmployee={onOpenEmployee}
               />
@@ -681,10 +653,9 @@ function MatrixRowView<
   employee,
   rows,
   targets,
-  hoverCol,
-  rowBusy,
-  pendingCells,
-  onHoverCol,
+  ready,
+  pendingTarget,
+  stopCol,
   onToggle,
   onOpenEmployee,
 }: {
@@ -692,18 +663,19 @@ function MatrixRowView<
   employee: Employee;
   rows: readonly R[];
   targets: readonly T[];
-  hoverCol: number | null;
-  rowBusy: boolean;
-  pendingCells: ReadonlySet<string>;
-  onHoverCol: (col: number | null) => void;
+  ready: boolean;
+  pendingTarget: string | undefined;
+  stopCol: number;
   onToggle: (employee: Employee, target: T) => void;
   onOpenEmployee: (employeeId: string) => void;
 }) {
   // A shift or position no longer in use keeps its restrictions but has no
   // column here.
-  const blockedCount = targets.filter((t) =>
-    rows.some((r) => target.targetOf(r) === t.id && isActive(r)),
-  ).length;
+  const activeByTarget = useMemo(
+    () => activeRestrictions(rows, target.targetOf),
+    [rows, target],
+  );
+  const blockedCount = targets.filter((t) => activeByTarget.has(t.id)).length;
   return (
     <tr>
       <th scope="row" className="rm-staff-cell">
@@ -711,6 +683,7 @@ function MatrixRowView<
           <button
             type="button"
             className="btn-link rm-staff-btn"
+            tabIndex={stopCol === 0 ? 0 : -1}
             onClick={() => onOpenEmployee(employee.id)}
             title="Show notes and older entries for this person"
           >
@@ -721,34 +694,36 @@ function MatrixRowView<
           )}
         </div>
       </th>
-      {targets.map((t, idx) => {
-        const activeRow = rows.find(
-          (r) => target.targetOf(r) === t.id && isActive(r),
-        );
+      {targets.map((t, column) => {
+        const activeRow = activeByTarget.get(t.id);
         const isBlocked = Boolean(activeRow);
-        const cellBusy = pendingCells.has(`${employee.id}|${t.id}`);
+        const eligible = target.profileAllows(employee, t);
+        const status = isBlocked
+          ? "Blocked"
+          : eligible
+            ? "Allowed"
+            : "Excluded by staff profile";
+        const cellBusy = pendingTarget === t.id;
         return (
-          <td
-            key={t.id}
-            className={`rm-cell${hoverCol === idx ? " is-col-hover" : ""}`}
-            onMouseEnter={() => onHoverCol(idx)}
-          >
+          <td key={t.id} className="rm-cell">
             {/* The text names the state, so no aria-pressed. */}
             <button
               type="button"
-              className={`rm-toggle${isBlocked ? " is-blocked hatch-off" : " is-allowed"}`}
-              aria-disabled={rowBusy}
+              className={`rm-toggle${isBlocked || !eligible ? " is-blocked hatch-off" : " is-allowed"}`}
+              tabIndex={stopCol === column + 1 ? 0 : -1}
+              aria-disabled={!ready || pendingTarget !== undefined}
               title={
                 isBlocked
                   ? `${employee.display_name} never works ${t.name}.${activeRow?.notes ? ` Note: ${activeRow.notes}` : ""}`
-                  : `${employee.display_name} can work ${t.name}.`
+                  : eligible
+                    ? `${employee.display_name} can work ${t.name}.`
+                    : `${employee.display_name}’s profile excludes ${t.name}. Click to add a separate block.`
               }
               onClick={() => onToggle(employee, t)}
             >
-              {cellBusy ? "…" : isBlocked ? "✕" : "✓"}
+              {cellBusy ? "…" : isBlocked ? "✕" : eligible ? "✓" : "—"}
               <span className="visually-hidden">
-                {isBlocked ? "Blocked" : "Allowed"}: {employee.display_name} on{" "}
-                {t.name}
+                {status}: {employee.display_name} on {t.name}
               </span>
             </button>
           </td>
@@ -771,18 +746,19 @@ export function EmployeeRestrictionSection<
   target,
   employee,
   edits,
-  currentRows,
+  sharedRows,
+  targets,
+  reloadEmployee,
 }: {
+  targets: RestrictionList<T>;
+  reloadEmployee: () => void;
   target: RestrictionTarget<T, R>;
   employee: Employee;
   edits: DraftSwitch;
-  currentRows: RestrictionList<R>;
+  sharedRows: PersonRestrictionList<R>;
 }) {
-  const targets = useCommandQuery(`emp-targets:${target.sectionId}`, () =>
-    target.listTargets(),
-  );
-  useOtherScreenChanges(targets.reload);
-  const mutation = useRecordMutation();
+  const mutation = useRecordMutation(edits.setSaving);
+  const namedTargets = useNamedTargets(targets.data);
   useAnnouncement(
     !targets.data && !targets.error ? `Loading ${target.noun}s…` : null,
   );
@@ -796,12 +772,13 @@ export function EmployeeRestrictionSection<
           key={`${target.sectionId}:${employee.id}`}
           target={target}
           employee={employee}
-          targets={targets.data}
+          targets={namedTargets}
           sourcesReady={!!targets.currentData}
+          reloadEmployee={reloadEmployee}
+          reloadTargets={targets.reload}
           mutation={mutation}
           edits={edits}
-          currentRows={currentRows}
-          embedded
+          sharedRows={sharedRows}
         />
       ) : (
         !targets.error && <p className="status-line">Loading {target.noun}s…</p>
@@ -819,29 +796,33 @@ function RestrictionManager<
   targets,
   mutation,
   edits,
-  currentRows,
+  sharedRows,
   sourcesReady,
-  embedded = false,
+  reloadEmployee,
+  reloadTargets,
 }: {
   target: RestrictionTarget<T, R>;
   employee: Employee;
   targets: readonly T[];
   mutation: Mutation;
   edits: DraftSwitch;
-  currentRows?: RestrictionList<R>;
+  sharedRows?: PersonRestrictionList<R>;
   sourcesReady: boolean;
-  embedded?: boolean;
+  reloadEmployee: () => void;
+  reloadTargets: () => void;
 }) {
   const { busy, feedback, setFeedback, run } = mutation;
+  useWriteGuard(busy, "this restriction", feedback?.failed);
   const [filter, setFilter] = useState<RecordFilter>("current");
   const scope = filter === "archived" || filter === "all" ? "all" : "current";
-  const shared = scope === "current" ? currentRows : undefined;
   const local = useCommandQuery(
-    shared ? null : JSON.stringify([employee.id, scope]),
+    sharedRows ? null : JSON.stringify([employee.id, scope]),
     () => target.list(employee.id, scope),
   );
-  useOtherScreenChanges(local.reload);
-  const rows = shared ?? local;
+  useOtherScreenChanges(() => {
+    if (!sharedRows) local.reload();
+  });
+  const rows = sharedRows ?? local;
   const ready = sourcesReady && !!rows.currentData;
   useAnnouncement(
     !rows.error && (rows.data === null || rows.stale)
@@ -860,25 +841,16 @@ function RestrictionManager<
   const [archive, setArchive] = useState<R | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const form = useRef<HTMLFormElement>(null);
+  const togglingRef = useRef(false);
   const focusAfterRender = useFocusAfterRender();
   const focusHeading = () => focusAfterRender(() => heading.current);
   const employeeActive = isActive(employee);
   const activeTargets = targets.filter(isActive);
 
-  const activeByTarget = useMemo(() => {
-    const map = new Map<string, R>();
-    for (const row of rows.data ?? [])
-      if (isActive(row)) map.set(target.targetOf(row), row);
-    return map;
-  }, [rows.data, target]);
-
-  const inactiveByTarget = useMemo(() => {
-    const map = new Map<string, R>();
-    for (const row of rows.data ?? [])
-      if (!isActive(row) && !row.archived_at)
-        map.set(target.targetOf(row), row);
-    return map;
-  }, [rows.data, target]);
+  const activeByTarget = useMemo(
+    () => activeRestrictions(rows.data ?? NO_ROWS, target.targetOf),
+    [rows.data, target],
+  );
 
   const restricted = useMemo(() => {
     const ids = new Map<string, string>();
@@ -893,6 +865,8 @@ function RestrictionManager<
   const findTarget = (id: string) => byId.get(id);
   const targetName = (id: string) =>
     findTarget(id)?.name ?? `Unavailable ${target.noun}`;
+  const restrictionLabel = (row: R) =>
+    `${row.active_status} ${target.noun} restriction for ${employee.display_name} · ${targetName(target.targetOf(row))}`;
   function inEffectStatus(row: R) {
     const linked = findTarget(target.targetOf(row));
     // The status tag beside it already says inactive or archived.
@@ -911,58 +885,44 @@ function RestrictionManager<
   }
   function changed() {
     setDraft(null);
-    rows.reload();
-    if (!shared) currentRows?.reload();
+    // The person sheet refreshes its shared read on each successful write.
+    if (!sharedRows) local.reload();
+  }
+  function refreshConflict(result: CommandResult<R> | null) {
+    const conflict = restrictionConflict(result, employee.id);
+    if (conflict === "target") reloadTargets();
+    if (conflict === "employee") reloadEmployee();
+    if (conflict === "blocks") rows.reload();
+    return conflict;
   }
   async function quickToggleTarget(t: T) {
-    if (busy || !ready || !employeeActive) return;
-    const activeRow = activeByTarget.get(t.id);
-    const inactiveRow = inactiveByTarget.get(t.id);
-    if (activeRow) {
-      if (activeRow.notes) {
-        await run(
-          () =>
-            target.update(activeRow, {
-              targetId: t.id,
-              active_status: "inactive",
-              notes: activeRow.notes,
-            }),
-          {
-            success: `${t.name} is open again. The note is kept.`,
-            onSuccess: changed,
-          },
-        );
-      } else {
-        await run(() => target.archive(activeRow), {
-          success: `${t.name} is open again.`,
-          onSuccess: changed,
-        });
-      }
-    } else if (inactiveRow) {
-      await run(
-        () =>
-          target.update(inactiveRow, {
-            targetId: t.id,
-            active_status: "active",
-            notes: inactiveRow.notes,
-          }),
-        { success: `${t.name} is blocked now.`, onSuccess: changed },
+    if (togglingRef.current || busy || !ready || !employeeActive) return;
+    togglingRef.current = true;
+    const trigger = document.activeElement;
+    try {
+      const change = targetBlockChange(
+        target,
+        employee.id,
+        t.id,
+        rows.data ?? NO_ROWS,
       );
-    } else {
-      await run(
-        () =>
-          target.create(employee.id, {
-            targetId: t.id,
-            active_status: "active",
-            notes: null,
-          }),
-        { success: `${t.name} is blocked now.`, onSuccess: changed },
-      );
+      const result = await run(change.save, {
+        success: change.message(employee.display_name, t.name),
+        onSuccess: changed,
+      });
+      const conflict = refreshConflict(result);
+      if (
+        (conflict === "employee" || conflict === "target") &&
+        trigger === document.activeElement
+      )
+        focusHeading();
+    } finally {
+      togglingRef.current = false;
     }
   }
   async function save(values: RestrictionValues) {
     const row = draft?.row ?? null;
-    await run(
+    const result = await run(
       () =>
         row ? target.update(row, values) : target.create(employee.id, values),
       {
@@ -982,6 +942,7 @@ function RestrictionManager<
           }, true),
       },
     );
+    refreshConflict(result);
   }
   async function confirmArchive() {
     if (!archive) return;
@@ -996,20 +957,21 @@ function RestrictionManager<
   }
   const Noun = capitalize(target.noun);
   return (
-    <div className={embedded ? "restrictions is-embedded" : "restrictions"}>
+    <div className={sharedRows ? "restrictions is-embedded" : "restrictions"}>
       <h3
         ref={heading}
         tabIndex={-1}
-        className={currentRows ? "visually-hidden" : "restrictions-title"}
+        className={sharedRows ? "visually-hidden" : "restrictions-title"}
       >
         Restrictions for {employee.display_name}
       </h3>
       {!employeeActive && (
         <div className="notice notice-warn">
           <p>
-            This person is inactive or archived. You can turn a restriction off
-            or archive it. To add one, change its {target.noun}, or turn it on
-            again, make the person active first.
+            {employee.archived_at
+              ? "This person is archived and can’t be reactivated."
+              : "This person is inactive. Make them active before adding, moving or turning on a restriction."}{" "}
+            You can still edit notes, turn restrictions off or archive them.
           </p>
         </div>
       )}
@@ -1027,7 +989,8 @@ function RestrictionManager<
                   : `${blockedCount} of ${activeTargets.length} blocked`}
               </span>
               <span className="fine-print">
-                Press a {target.noun} to block it or open it again.
+                Press a {target.noun} to add or remove a block. Profile settings
+                stay the same.
               </span>
             </div>
             <div className="restriction-chip-grid">
@@ -1045,14 +1008,19 @@ function RestrictionManager<
                       className="restriction-chip-toggle"
                       aria-disabled={busy || !ready}
                       // A saved toggle closes the open form, so unsaved edits ask first.
-                      onClick={() =>
-                        edits.change(() => void quickToggleTarget(t))
-                      }
+                      onClick={() => {
+                        if (!busy && ready)
+                          edits.change(() => void quickToggleTarget(t));
+                      }}
                     >
                       <span className="restriction-chip-name">{t.name}</span>
                       <span className="visually-hidden">: </span>
                       <span className={blocked ? "tag" : "fine-print"}>
-                        {blocked ? "Blocked" : "Allowed"}
+                        {blocked
+                          ? "Blocked"
+                          : target.profileAllows(employee, t)
+                            ? "Allowed"
+                            : "Excluded by profile"}
                       </span>
                     </button>
                     {activeRow && (
@@ -1088,7 +1056,10 @@ function RestrictionManager<
           label="Status"
           value={filter}
           disabled={busy}
-          onChange={setFilter}
+          onChange={(next) => {
+            sharedRows?.onFilterChange(next);
+            setFilter(next);
+          }}
         />
         <div className="toolbar-end">
           <button
@@ -1123,7 +1094,8 @@ function RestrictionManager<
         busy={busy}
         onReload={() => {
           setFeedback(null);
-          changed();
+          setDraft(null);
+          rows.reload();
         }}
         reloadLabel="Reload restrictions and discard edits"
       />
@@ -1176,7 +1148,7 @@ function RestrictionManager<
                       Edit
                       <span className="visually-hidden">
                         {" "}
-                        {targetName(targetId)} restriction
+                        {restrictionLabel(r)}
                       </span>
                     </button>
                     <button
@@ -1193,7 +1165,7 @@ function RestrictionManager<
                       Archive
                       <span className="visually-hidden">
                         {" "}
-                        {targetName(targetId)} restriction
+                        {restrictionLabel(r)}
                       </span>
                     </button>
                   </div>
@@ -1227,7 +1199,7 @@ function RestrictionManager<
       )}
       {archive && (
         <Confirmation
-          title="Archive restriction?"
+          title={`Archive ${targetName(target.targetOf(archive))} restriction?`}
           confirmLabel="Archive restriction"
           busyLabel="Archiving…"
           danger
@@ -1238,9 +1210,7 @@ function RestrictionManager<
           onCancel={() => setArchive(null)}
         >
           <p>
-            {employee.display_name} will no longer be kept off{" "}
-            {targetName(target.targetOf(archive))}. Archiving can&rsquo;t be
-            undone.
+            Other restrictions stay unchanged. Archiving can&rsquo;t be undone.
           </p>
         </Confirmation>
       )}
@@ -1282,71 +1252,106 @@ function RestrictionForm<T extends RestrictionTargetRecord>({
     values.active_status === "active" &&
     existing !== undefined &&
     existing !== rowId;
+  const noun = label.toLowerCase();
+  const creating = rowId === undefined;
+  const moved = !creating && values.targetId !== initial.targetId;
+  const selected = targets.find((t) => t.id === values.targetId);
+  const activeSources = employeeActive && !!selected && isActive(selected);
+  // Compare with the saved link. An unsaved deactivation can be undone,
+  // and a pending reactivation can still be reversed after a refresh.
+  const wasInactive = initial.active_status === "inactive";
+  const statusDisabled =
+    !activeSources &&
+    (creating || (wasInactive && values.active_status === "inactive"));
+  let error = "";
+  if (!activeSources) {
+    if (creating && !employeeActive)
+      error =
+        "This person is no longer active. Copy your notes before canceling.";
+    else if (moved)
+      error = employeeActive
+        ? `Choose the original ${noun} or an active one.`
+        : `Choose the original ${noun} to keep editing this restriction.`;
+    else if (creating)
+      error = `Choose an active ${noun} to save this restriction.`;
+    else if (wasInactive && values.active_status === "active")
+      error = employeeActive
+        ? `Choose an active ${noun} or set the restriction back to Inactive.`
+        : "Set the restriction back to Inactive to save your notes.";
+  }
+  if (!error && duplicate)
+    error = `This ${noun} is already blocked. Choose another one or edit the entry in the list.`;
+  const canSave = ready && !busy && !error;
+  const canSelect = (t: T) =>
+    (!creating && t.id === initial.targetId) || (employeeActive && isActive(t));
   const options = targets.filter(
-    (t) => t.id === initial.targetId || t.id === values.targetId || isActive(t),
+    (t) => t.id === values.targetId || canSelect(t),
   );
   useRevealOnMount(formRef);
   // A new restriction starts with what to block, a saved one with its notes.
   // The line above already scrolls to the form.
   useEffect(() => {
     formRef.current
-      ?.querySelector<HTMLElement>(rowId === undefined ? "select" : "textarea")
+      ?.querySelector<HTMLElement>(creating ? "select" : "textarea")
       ?.focus({ preventScroll: true });
-  }, [formRef, rowId]);
-  const duplicateText = `This ${label.toLowerCase()} is already blocked. Choose another one or edit the entry in the list.`;
-  useAnnouncement(duplicate ? duplicateText : null, "assertive");
+  }, [formRef, creating]);
+  useAnnouncement(error, "assertive");
   return (
     <form
       ref={formRef}
       className="panel-quiet restriction-form"
       onSubmit={(e) => {
         e.preventDefault();
-        if (ready && !duplicate) onSave(values);
+        if (canSave) onSave(values);
       }}
     >
       <fieldset className="form-section" disabled={busy}>
-        <legend>
-          {rowId === undefined ? "New restriction" : "Edit restriction"}
-        </legend>
+        <legend>{creating ? "New restriction" : "Edit restriction"}</legend>
         <div className="fields">
           <label>
             {label}
             <select
               required
-              aria-invalid={duplicate}
-              disabled={!employeeActive}
+              aria-invalid={!!error}
+              disabled={!employeeActive && !moved}
               value={values.targetId}
               onChange={(e) =>
                 setValues((v) => ({ ...v, targetId: e.target.value }))
               }
             >
+              {!selected && (
+                <option value={values.targetId} disabled>
+                  Unavailable {noun}
+                </option>
+              )}
               {options.map((t) => (
-                <option key={t.id} value={t.id}>
+                <option key={t.id} value={t.id} disabled={!canSelect(t)}>
                   {t.name}
-                  {statusSuffix(t)}
                 </option>
               ))}
             </select>
+            {employeeActive && statusDisabled && !error && (
+              <span className="field-help">
+                Turning on this restriction requires an active {noun}.
+              </span>
+            )}
           </label>
           <StatusAndNotesFields
             value={values}
+            statusDisabled={statusDisabled}
             onChange={(patch) =>
               setValues((previous) => ({ ...previous, ...patch }))
             }
           />
         </div>
       </fieldset>
-      {duplicate && (
+      {error && (
         <div className="notice notice-error">
-          <p>{duplicateText}</p>
+          <p>{error}</p>
         </div>
       )}
       <div className="form-actions">
-        <button
-          className="btn btn-primary"
-          type="submit"
-          disabled={busy || !ready || duplicate}
-        >
+        <button className="btn btn-primary" type="submit" disabled={!canSave}>
           {busy ? "Saving…" : "Save restriction"}
         </button>
         <button

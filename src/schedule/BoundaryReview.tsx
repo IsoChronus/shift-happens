@@ -1,5 +1,6 @@
+import { useState } from "react";
 import { useAnnouncement } from "../lib/announce";
-import type { AssignmentIndex } from "../lib/board";
+import { assignmentsInRange, type AssignmentIndex } from "../lib/board";
 import { formatHours } from "../lib/duration";
 import { dayTitle } from "../lib/handoffWeeks";
 import { moveDate } from "../lib/localDate";
@@ -8,7 +9,14 @@ import type { SchedulingPolicy } from "../lib/schedulingPolicy";
 import { plural } from "../lib/text";
 import { LoadError } from "../RecordControls";
 import { scheduleDates } from "./causes";
-import type { Boundary, Neighbor, RunKind } from "./useBoundary";
+import { useReviewPages } from "../hooks/useReviewPages";
+import { neighborRetry } from "./useNeighborShifts";
+import {
+  countsForRun,
+  type Boundary,
+  type Neighbor,
+  type RunKind,
+} from "./useBoundary";
 
 const runLabels: Record<RunKind, string> = {
   work: "workdays",
@@ -24,26 +32,30 @@ function NeighborChoice({
   neighbor: Neighbor;
 }) {
   const details = planChoiceDetails(options);
+  if (options.length === 0) {
+    return (
+      <div className="field-readonly">
+        <span className="field-label">{label}</span>
+        <span className="muted">No final schedule</span>
+      </div>
+    );
+  }
   return (
     <label>
       {label}
-      {options.length === 0 ? (
-        <span className="muted">No final schedule</span>
-      ) : (
-        <select
-          value={selected?.id ?? ""}
-          onChange={(e) => onChoose(e.target.value)}
-        >
-          <option value="">Choose a schedule</option>
-          {options.map((s) => (
-            <option key={s.id} value={s.id}>
-              {[...new Set([s.name, scheduleDates(s)]), details.get(s.id)]
-                .filter(Boolean)
-                .join(", ")}
-            </option>
-          ))}
-        </select>
-      )}
+      <select
+        value={selected?.id ?? ""}
+        onChange={(e) => onChoose(e.target.value)}
+      >
+        <option value="">Choose a schedule</option>
+        {options.map((s) => (
+          <option key={s.id} value={s.id}>
+            {[...new Set([s.name, scheduleDates(s)]), details.get(s.id)]
+              .filter(Boolean)
+              .join(", ")}
+          </option>
+        ))}
+      </select>
     </label>
   );
 }
@@ -53,28 +65,27 @@ export function BoundaryReview({
   roster,
   policy,
   boundary,
+  onReloadNeighbors,
   onOpenAssignment,
 }: {
   schedule: Schedule;
   roster?: AssignmentIndex | undefined;
   policy: SchedulingPolicy;
   boundary: Boundary;
+  onReloadNeighbors: (() => void) | null;
   onOpenAssignment?: ((assignmentId: string) => void) | undefined;
 }) {
   function findBoundaryShift(
     employeeId: string,
-    preferStart: string,
-    preferEnd: string,
+    start: string,
+    end: string,
+    kind: RunKind = "work",
   ): string | null {
     if (!roster) return null;
     const personShifts = roster.byPerson.get(employeeId) ?? [];
-    const match =
-      personShifts.find(
-        (r) =>
-          !r.open_shift &&
-          r.schedule_date >= preferStart &&
-          r.schedule_date <= preferEnd,
-      ) ?? personShifts.find((r) => !r.open_shift);
+    const match = assignmentsInRange(personShifts, start, end).find(
+      (r) => !r.open_shift && countsForRun(r, kind),
+    );
     return match?.id ?? null;
   }
   const {
@@ -90,6 +101,14 @@ export function BoundaryReview({
     sides,
     checking,
   } = boundary;
+  const neighborKey = `${previous.selected?.id ?? ""}|${next.selected?.id ?? ""}`;
+  const [seenNeighborKey, setSeenNeighborKey] = useState(neighborKey);
+  const [page, setPage] = useState(0);
+  if (neighborKey !== seenNeighborKey) {
+    setSeenNeighborKey(neighborKey);
+    if (page !== 0) setPage(0);
+  }
+  const pages = useReviewPages(alerts, page, setPage, "alerts");
   const threshold = policy.weeklyOvertimeThresholdMinutes;
   useAnnouncement(checking ? "Checking the schedules before and after…" : null);
   useAnnouncement(
@@ -112,16 +131,18 @@ export function BoundaryReview({
         <NeighborChoice label="After this one" neighbor={next} />
       </div>
       <p className="fine-print">
-        This does not block finalizing. Only this draft and the final schedules
-        chosen here are counted, so a run of days may be longer than shown.
+        This does not block finalizing. Only{" "}
+        {schedule.status === "final" ? "this schedule" : "this draft"} and the
+        final schedules chosen here are counted, so a run of days may be longer
+        than shown.
       </p>
       {[previous, next].map(
-        ({ error, reload }, i) =>
-          error && (
+        (neighbor, i) =>
+          neighbor.error && (
             <LoadError
               key={i}
-              message={`The schedule ${i === 0 ? "before" : "after"} this one could not be read. ${error}`}
-              onRetry={reload}
+              message={`The schedule ${i === 0 ? "before" : "after"} this one could not be read. ${neighbor.error}`}
+              {...neighborRetry(neighbor, onReloadNeighbors)}
             />
           ),
       )}
@@ -152,13 +173,10 @@ export function BoundaryReview({
             </div>
             {alerts.length ? (
               <div className="notice notice-warn">
+                {pages.top}
                 <ul className="boundary-alert-list">
-                  {alerts.map((alert, i) => {
-                    const shiftId = findBoundaryShift(
-                      alert.employeeId,
-                      alert.date,
-                      alert.date,
-                    );
+                  {pages.visible.map((alert, i) => {
+                    const shiftId = alert.assignmentId;
                     return (
                       <li key={i}>
                         {shiftId && onOpenAssignment ? (
@@ -176,6 +194,7 @@ export function BoundaryReview({
                     );
                   })}
                 </ul>
+                {pages.bottom}
               </div>
             ) : (
               <p className="fine-print">
@@ -202,6 +221,7 @@ export function BoundaryReview({
                       r.employeeId,
                       r.start,
                       r.end,
+                      r.kind,
                     );
                     return (
                       <li key={i} className="boundary-run-row">
@@ -245,6 +265,16 @@ export function BoundaryReview({
               const weekEnd = moveDate(date, 6);
               const partial = knownStart > date || knownEnd < weekEnd;
               const over = staff.filter(isOvertime).length;
+              const otherLabel =
+                date < schedule.start_date && previous.selected
+                  ? previous.selected.name
+                  : weekEnd > schedule.end_date && next.selected
+                    ? next.selected.name
+                    : previous.selected && !next.selected
+                      ? previous.selected.name
+                      : next.selected && !previous.selected
+                        ? next.selected.name
+                        : "Adjacent schedules";
               return (
                 <details
                   key={date}
@@ -274,7 +304,7 @@ export function BoundaryReview({
                               This schedule
                             </th>
                             <th scope="col" className="num">
-                              Other schedule
+                              {otherLabel}
                             </th>
                             <th scope="col" className="num">
                               Total

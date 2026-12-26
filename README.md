@@ -56,12 +56,12 @@ still typing saves by itself, and the window then closes without an answer.
   - **Check:** **N to check** opens all findings, grouped by cause. One finding
     can involve two shifts, and a shift can have several findings.
   - **Call-off:** Open it above the board, or right-click a shift, to see the
-    day without one person and who to call, in order. Select **Also record
-    approved sick time off** to save the absence with the shift change.
+    day without one person and who to call, in order. For active staff, select
+    **Also record approved sick time off** to save the absence with the shift change.
     Undo leaves the approval in place. To put the employee back on the shift,
     first change the approval in **Time off**.
-  - **Handoff and Fairness:** See who hands over to whom on one 0700 to 0700
-    clock, or compare everyone's hours, weekends, evenings and nights.
+  - **Handoff and Fairness:** Follow a handoff across midnight, see who is
+    on duty at a given time, or compare hours, weekends, evenings and nights.
   - **Review and finalize:** Decide what is left and lock the schedule. Select
     adjacent final rosters there to review overlaps, rest and split workweeks.
   - **Changes:** After reopening, **More schedule actions → Changes since last
@@ -72,32 +72,38 @@ still typing saves by itself, and the window then closes without an answer.
   - **Keyboard:** Tab enters or leaves the board in one step. Use the arrows to
     move between shifts and Page Up and Page Down to change periods. Press
     **?** to see all shortcuts.
-- **Print:** Print one black-and-white page for the wall, for 1, 2, 4
-  or 6 weeks, or a calendar for each person. Both come in Letter or A4. Other
-  layouts include the weekly grid, a summary table and the detailed shift log. For
-  the weekly grid, choose standard, larger or fit-to-week sizing and check the
-  page estimate and wrapping warnings. Print at 100% scale. Preview the staff
-  copy or manager detail before exporting Excel or PDF. Staff files omit
-  internal IDs and notes. **Phone calendar** saves a calendar file for one
-  employee or the full roster. A QR code lets staff add a single shift.
+- **Print:** Choose **Wall page** for a black-and-white schedule or **Each
+  person** for individual calendars. Both cover 1, 2, 4 or 6 weeks on Letter
+  or A4. A long roster or shift key can span several pages. In **Weekly grid**,
+  choose **Standard**, **Larger** or **Fit week** and check the page estimate
+  and wrapping warnings. Print at 100% scale. **Summary & log** offers a
+  summary table and a full shift log. In **Excel & PDF**, preview **Staff copy**
+  or **Manager detail** before saving. Staff files omit internal IDs and notes.
+  **Phone calendar** saves a calendar file for one employee or the full roster.
+  A QR code lets staff add a single shift.
 - **All schedules:** One row for each schedule on a line of months, with the
   date it has to reach staff, how late it is, and the periods nobody has
   started. Choose **Start** or **Plan** to build a draft. **Table view** has
   filters and a search by name or date. Under **Tools** you can start a
   schedule for other dates, import one from Excel, compare drafts for the
-  same dates, or copy a week into a new draft. **History & analytics**
-  compares scheduled hours and shifts across final schedules over 4, 8 or
-  12 weeks or a custom range of up to a year. Coverage history shows open
-  and edited shifts by position and weekday. Expand a count to see the dates
-  or choose **Export CSV** to save a report.
+  same dates, or copy a week into a new draft. Excel import needs a grid
+  with one row per person and one column per date. The Excel export is a
+  shift log with one row per shift. Use **Copy a week** to reuse a saved
+  schedule. Under **Tools → History & analytics**, choose **Fairness history**
+  to compare hours and shifts across final schedules over 4, 8 or 12 weeks
+  or up to 366 days. **Coverage history** shows open and edited shifts by
+  position and weekday. Expand a count to see the dates or choose **Export
+  CSV** to save a report.
   A final schedule stays marked as not published until you record when staff
   received it. Printing or exporting does not do that. Reopening clears the
-  date and keeps the last published assignments for comparison. Clearing a
+  date and keeps the last published assignments for comparison. For a revised
+  final, choose **Review and record** in the Inbox. Copy or print the changes
+  before recording the new date, which replaces the comparison. Clearing a
   recorded date by hand also clears the comparison.
-- **People:** A list with one sheet per person. Hours, weekends, holiday group,
+- **People:** **Staff** has one sheet per person. Hours, weekends, holiday group,
   **Never works** and the weekly or two-week **Set schedule** each have their
-  own **Change**. **Who can work what** shows everyone in one table. **Import
-  roster** accepts Excel, CSV, TSV or pasted spreadsheet cells. If a name
+  own **Change**. **Who can work what** shows active staff in one table. **Import…**
+  accepts Excel, CSV, TSV or pasted spreadsheet cells. If a name
   matches, choose **Add separately** to give the new person a distinct display
   name. The board uses full names to tell shared display names apart. Staff
   copies use the saved display names with numbers for duplicates, and those
@@ -125,8 +131,8 @@ still typing saves by itself, and the window then closes without an answer.
   change, such as a name, a day and a shift, and shows it on the board before
   you save. Switch to the Inbox and back (`Ctrl+I`), or open searchable
   **Help** (`F1`) with a one-page printable quick reference.
-- **Backup:** Save a single verified backup file anywhere you choose, or restore
-  from one with an automatic safety copy made first.
+- **Backup:** Save one verified file locally or on a drive that supports SQLite
+  file locking. Restoring a backup first saves a safety copy of your workspace.
 
 ## Where your data lives
 

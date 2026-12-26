@@ -31,8 +31,10 @@ export function PlanPicker({
   triggerTitle?: string;
   triggerClassName?: string;
 }) {
-  const [query, setQuery] = useState("");
-  const needle = textSearchKey(query);
+  // Archiving a schedule can shorten this list while the picker is closed.
+  // Keep a used filter visible, even as its last character is erased.
+  const [query, setQuery] = useState<string | null>(null);
+  const needle = textSearchKey(query ?? "");
   const { drafts, finals } = useMemo(() => {
     const matches = needle
       ? schedules.filter((schedule) => {
@@ -53,7 +55,7 @@ export function PlanPicker({
     };
   }, [schedules, details, needle]);
 
-  const showSearch = schedules.length >= 4;
+  const showSearch = schedules.length >= 4 || query !== null;
   const showGroupHeadings = drafts.length > 0 && finals.length > 0;
   const renderList = (items: readonly Schedule[]) => (
     <ul className="plan-picker-list">
@@ -64,7 +66,7 @@ export function PlanPicker({
             to={scheduleHref(schedule.id)}
             aria-current={schedule.id === openId ? "true" : undefined}
             onClick={(event) => {
-              setQuery("");
+              setQuery(null);
               // With one of these keys held, the link doesn't switch the plan.
               const modified =
                 event.ctrlKey ||
@@ -77,7 +79,7 @@ export function PlanPicker({
             <span className="plan-picker-name">{schedule.name}</span>
             <span className="plan-picker-meta">
               <span className="display">
-                {displayLocalDate(schedule.start_date)} to{" "}
+                {displayLocalDate(schedule.start_date)} –{" "}
                 {displayLocalDate(schedule.end_date)}
               </span>
               <PlanTags
@@ -113,16 +115,22 @@ export function PlanPicker({
       align="left"
       className={triggerClassName}
       panelLabel="Schedules"
+      panelRole="dialog"
       panelClassName="menu plan-picker"
+      onOpenChange={(open) => {
+        if (!open) setQuery(null);
+      }}
     >
       <>
         {showSearch && (
           <div className="plan-picker-search" data-popover-keep-open="true">
             <input
               type="search"
+              autoComplete="off"
+              spellCheck={false}
               aria-label="Filter schedules"
               placeholder="Filter schedules…"
-              value={query}
+              value={query ?? ""}
               onChange={(event) => setQuery(event.target.value)}
             />
           </div>
@@ -134,7 +142,7 @@ export function PlanPicker({
           {schedules.length > 0 &&
             drafts.length === 0 &&
             finals.length === 0 && (
-              <p className="menu-note">No schedules match "{query.trim()}".</p>
+              <p className="menu-note">No schedules match "{query?.trim()}".</p>
             )}
           {drafts.length > 0 && (
             <>
@@ -159,7 +167,7 @@ export function PlanPicker({
               type="button"
               className="menu-item"
               onClick={() => {
-                setQuery("");
+                setQuery(null);
                 onGenerate();
               }}
             >
@@ -172,7 +180,7 @@ export function PlanPicker({
               className="menu-item"
               aria-haspopup="dialog"
               onClick={() => {
-                setQuery("");
+                setQuery(null);
                 onImport();
               }}
             >
@@ -182,7 +190,7 @@ export function PlanPicker({
           <Link
             className="menu-item"
             to="/schedules"
-            onClick={() => setQuery("")}
+            onClick={() => setQuery(null)}
           >
             All schedules
           </Link>

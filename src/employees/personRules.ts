@@ -8,15 +8,16 @@ import {
   addLocalDays,
   displayLocalDate,
   formatLocalDate,
+  type LocalDate,
   localDateOrdinal,
   localWeekday,
   parseLocalDate,
 } from "../lib/localDate";
-import type { Schedule } from "../lib/schedules";
 import { nameError, notesError, plural } from "../lib/text";
 
 /** 40 h, the starting amount when a paid-hours rule is first chosen. */
 export const defaultPaidMinutes = 2400;
+export const employeeRuleLimit = 1_000_000;
 
 export type MinimumRule = "none" | "hours" | "assignments";
 
@@ -72,11 +73,16 @@ export function employeeError(data: EmployeeData): string {
   const count = data.minimum_assignment_count;
   if (
     rule === "assignments" &&
-    (count === null || !Number.isInteger(count) || count < 1 || count > 1e6)
+    (count === null ||
+      !Number.isInteger(count) ||
+      count < 1 ||
+      count > employeeRuleLimit)
   )
     return "Enter a whole number of shifts from 1 to 1,000,000.";
   if (data.maximum_period !== "none" && (most === null || most <= 0))
     return "Enter valid maximum paid hours.";
+  if (most !== null && most > employeeRuleLimit)
+    return "Maximum paid hours cannot exceed 16,666 hours and 40 minutes.";
   if (least !== null && most !== null) {
     if (data.minimum_period === data.maximum_period && least > most)
       return "Minimum paid hours cannot exceed the maximum for the same period.";
@@ -98,72 +104,62 @@ export function employeeError(data: EmployeeData): string {
   return "";
 }
 
-/** The number of days in a schedule, or null when its dates cannot be read. */
-function scheduleDayCount(schedule: Pick<Schedule, "start_date" | "end_date">) {
-  const start = parseLocalDate(schedule.start_date);
-  const end = parseLocalDate(schedule.end_date);
-  return start.ok && end.ok
-    ? localDateOrdinal(end.value) - localDateOrdinal(start.value) + 1
-    : null;
-}
+export const blankEmployee: Omit<EmployeeData, keyof EmploymentDefaults> = {
+  first_name: "",
+  last_name: "",
+  display_name: "",
+  employment_type: "full_time",
+  active_status: "active",
+  holiday_group: "none",
+  can_work_day_shift: true,
+  can_work_evening_shift: true,
+  can_work_night_shift: false,
+  can_work_weekdays: true,
+  can_work_weekends: true,
+  can_work_holidays: true,
+  can_work_ortho_or: false,
+  preferred_time_of_day: null,
+  maximum_paid_minutes: null,
+  maximum_period: "none",
+  weekend_rotation_pattern: "none",
+  weekend_rotation_anchor_date: null,
+  notes: null,
+};
 
-/**
- * A minimum scaled to a schedule's dates, so a weekly rule is compared with
- * the whole schedule. Null without a minimum.
- */
-export function minimumForSchedule(
-  rule: EmploymentDefaults,
-  schedule: Pick<Schedule, "start_date" | "end_date">,
-): { minutes: number } | { shifts: number } | null {
-  if (rule.minimum_period === "none") return null;
-  const days = scheduleDayCount(schedule);
-  if (days === null || days < 1) return null;
-  const periods = days / (rule.minimum_period === "week" ? 7 : 14);
-  if (rule.minimum_paid_minutes !== null)
-    return { minutes: Math.round(rule.minimum_paid_minutes * periods) };
-  if (rule.minimum_assignment_count !== null)
-    return { shifts: Math.ceil(rule.minimum_assignment_count * periods) };
-  return null;
-}
-
-export function newEmployee(defaults: EmploymentDefaults): EmployeeData {
-  return {
-    first_name: "",
-    last_name: "",
-    display_name: "",
-    employment_type: "full_time",
-    active_status: "active",
-    holiday_group: "none",
-    can_work_day_shift: true,
-    can_work_evening_shift: true,
-    can_work_night_shift: false,
-    can_work_weekdays: true,
-    can_work_weekends: true,
-    can_work_holidays: true,
-    can_work_ortho_or: false,
-    preferred_time_of_day: null,
-    ...defaults,
-    maximum_paid_minutes: null,
-    maximum_period: "none",
-    weekend_rotation_pattern: "none",
-    weekend_rotation_anchor_date: null,
-    notes: null,
-  };
-}
-
-export function deletionSummary(preview: EmployeeDeletion): string {
+export function deletionSummary(
+  preview: EmployeeDeletion,
+  name: string,
+): string {
   const parts = [
     [preview.availability_count, "availability entry", "availability entries"],
     [preview.pto_count, "time off entry", "time off entries"],
     [preview.restriction_count, "restriction", "restrictions"],
     [preview.set_schedule_count, "set schedule", "set schedules"],
+    [preview.import_name_count, "saved import name", "saved import names"],
   ] as const;
   const owned = parts
     .filter(([count]) => count > 0)
     .map(([count, one, many]) => plural(count, one, many));
   const last = owned.pop();
   const list = owned.length ? `${owned.join(", ")} and ${last}` : last;
-  return `${preview.display_name}${list ? ` and their ${list}` : ""} will be permanently deleted. This can’t be undone.`;
+  return `${name}${list ? ` and their ${list}` : ""} will be permanently deleted. This can’t be undone.`;
+}
+
+/** A Sunday in the editor or on the schedule belongs to the preceding Saturday. */
+function weekendSaturday(date: LocalDate) {
+  const day = localWeekday(date);
+  if (day !== 6 && day !== 0) return null;
+  return localDateOrdinal(date) - (day === 0 ? 1 : 0);
+}
+
+export function weekendRotation(anchorIso: string | null) {
+  const date = anchorIso ? parseLocalDate(anchorIso) : null;
+  const anchor = date?.ok ? weekendSaturday(date.value) : null;
+  if (anchor === null) return null;
+  return (date: LocalDate) => {
+    const saturday = weekendSaturday(date);
+    return saturday === null ? null : (saturday - anchor) % 14 === 0;
+  };
 }
 
 export function upcomingWeekendSaturdays(
@@ -177,31 +173,13 @@ export function upcomingWeekendSaturdays(
   const daysToSat = dow === 6 ? 0 : dow === 0 ? -1 : 6 - dow;
   const firstSat = addLocalDays(baseParsed.value, daysToSat);
   if (!firstSat.ok) return [];
-  let anchorSat: string | null = null;
-  if (anchorIso) {
-    const p = parseLocalDate(anchorIso);
-    if (p.ok) {
-      const w = localWeekday(p.value);
-      if (w === 6) anchorSat = formatLocalDate(p.value);
-      else if (w === 0) {
-        const prev = addLocalDays(p.value, -1);
-        if (prev.ok) anchorSat = formatLocalDate(prev.value);
-      }
-    }
-  }
-  const anchorEpoch = anchorSat
-    ? Math.floor(Date.parse(`${anchorSat}T00:00:00Z`) / 86_400_000)
-    : null;
+  const worksWeekend = weekendRotation(anchorIso);
   const items: { sat: string; label: string; works: boolean | null }[] = [];
   for (let i = 0; i < 8; i++) {
     const d = addLocalDays(firstSat.value, i * 7);
     if (!d.ok) break;
     const sat = formatLocalDate(d.value);
-    const satEpoch = Math.floor(Date.parse(`${sat}T00:00:00Z`) / 86_400_000);
-    const works =
-      anchorEpoch === null
-        ? null
-        : Math.abs(Math.round((satEpoch - anchorEpoch) / 7)) % 2 === 0;
+    const works = worksWeekend?.(d.value) ?? null;
     items.push({ sat, label: displayLocalDate(sat), works });
   }
   return items;

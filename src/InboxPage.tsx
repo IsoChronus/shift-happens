@@ -1,30 +1,30 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { Link } from "react-router";
-import { entryHours } from "./availability/intervalPreview";
+import { entryPeriod } from "./availability/intervalPreview";
 import { LoadingLine } from "./components/LoadingLine";
 import { useFocusAfterRender } from "./hooks/useFocusAfterRender";
 import { useLocalToday } from "./hooks/useLocalToday";
 import { BackupCard } from "./inbox/BackupCard";
 import { RequestCard } from "./inbox/RequestCard";
+import { usePublications } from "./inbox/usePublications";
 import { AwaitingPublication, DueSchedules } from "./inbox/ScheduleCards";
 import { SetupCard } from "./inbox/SetupCard";
 import { StoppedPanel } from "./inbox/StoppedPanel";
-import {
-  coworkersSentence,
-  firstShiftHref,
-  shiftsSentence,
-} from "./inbox/requestText";
-import { useRequestChecks } from "./inbox/useRequestChecks";
+import { firstShiftHref, shiftsSentence } from "./inbox/requestText";
+import { calendarHref } from "./lib/availabilityPto";
+import { needsInboxCheck, useRequestChecks } from "./inbox/useRequestChecks";
 import {
   useRequestDecisions,
   type RequestRow,
 } from "./inbox/useRequestDecisions";
-import { daysBetween, longDay, monthDay, rangeText } from "./inbox/words";
+import { daysBetween, longDay, monthDay } from "./inbox/words";
 import { EMPTY_ATTENTION, type AttentionSummary } from "./lib/attentionSignals";
-import { positionLabel, weekSpanLabel } from "./lib/board";
+import { BACKUP_FAILED, BACKUP_TOO_LARGE, NO_BACKUP } from "./lib/backup";
+import { positionTitleWithSlot, positionWithSlot } from "./lib/board";
+import { rangeWithYear } from "./lib/calendar";
+import { displayLocalDate } from "./lib/localDate";
+import { displayShiftInterval } from "./lib/localDateTime";
 import { isTypingTarget } from "./lib/dialogFocus";
-import { desktopInvoke, readCommandResult } from "./lib/ipc";
-import { errorText } from "./lib/recordFeedback";
 import { nextSetupItem } from "./lib/setup";
 import { scheduleHref } from "./lib/schedules";
 import { plural } from "./lib/text";
@@ -48,18 +48,20 @@ export function InboxPage({
   const list = useRef<HTMLElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
   const focusAfter = useFocusAfterRender();
-  const decisions = useRequestDecisions(summary.pendingPto);
+  const decisions = useRequestDecisions(summary.pendingPto, "window");
+  // The shell can show cached requests before our entry refresh starts.
+  // Only check their dates once the refresh has settled.
+  const [opening, setOpening] = useState<AttentionSummary | null>(summary);
+  if (opening && (loading || summary !== opening)) setOpening(null);
   const { checkFor, checkNow, recheck } = useRequestChecks(
-    summary,
     decisions.rows,
+    summary,
+    loading || Boolean(opening),
   );
   const [selectedRowKey, setSelectedRowKey] = useState<string | null>(null);
   const [deskTab, setDeskTab] = useState<"context" | "stopped">("stopped");
-  const [deskPublishing, setDeskPublishing] = useState(false);
-  const [deskPublishedIds, setDeskPublishedIds] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  const [deskError, setDeskError] = useState("");
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const publications = usePublications(summary.awaitingPublication, today);
 
   useEffect(() => onRefresh(), [onRefresh]);
 
@@ -100,10 +102,16 @@ export function InboxPage({
       focusAfter(() => rowElement(row.entry.id) ?? title.current, true);
     });
   }
-  function reload() {
+  function refresh() {
     decisions.forget();
+    publications.forget();
+    setRefreshVersion((version) => version + 1);
     recheck();
     onRefresh();
+  }
+  function reload() {
+    decisions.forget();
+    refresh();
     title.current?.focus();
   }
 
@@ -166,7 +174,7 @@ export function InboxPage({
   const hasRequests = decisions.rows.length > 0;
   const waiting =
     summary.dueDrafts.length > 0 ||
-    summary.awaitingPublication.length > 0 ||
+    publications.remaining > 0 ||
     summary.backupStale ||
     summary.setup !== null ||
     decisions.rows.some((row) => row.status === "requested");
@@ -181,12 +189,14 @@ export function InboxPage({
     ? summary.dueDrafts.find((d) => `draft:${d.schedule.id}` === selectedRowKey)
     : undefined;
   const focusedPublish = selectedRowKey?.startsWith("publish:")
-    ? summary.awaitingPublication.find(
-        (s) => `publish:${s.id}` === selectedRowKey,
-      )
+    ? publications.schedules.find((s) => `publish:${s.id}` === selectedRowKey)
     : undefined;
+  const draftDetail =
+    focusedDraft && summary.planLabels.get(focusedDraft.schedule.id)?.detail;
+  const publishPlan =
+    focusedPublish && summary.planLabels.get(focusedPublish.id);
   const focusedSetup = selectedRowKey === "setup" && summary.setup !== null;
-  const focusedBackup = selectedRowKey === "backup" && summary.backupStale;
+  const focusedBackup = selectedRowKey === "backup";
   const hasContext = Boolean(
     focusedRequest ||
     focusedDraft ||
@@ -195,25 +205,6 @@ export function InboxPage({
     focusedSetup,
   );
   const showingContext = deskTab === "context" && hasContext;
-
-  async function publishFromDesk(scheduleId: string) {
-    if (deskPublishing) return;
-    setDeskPublishing(true);
-    setDeskError("");
-    try {
-      readCommandResult(
-        await desktopInvoke<string | null>("update_roster_publication", {
-          request: { schedule_id: scheduleId, published_on: today },
-        }),
-      );
-      setDeskPublishedIds((prev) => new Set([...prev, scheduleId]));
-      onRefresh();
-    } catch (error: unknown) {
-      setDeskError(errorText(error));
-    } finally {
-      setDeskPublishing(false);
-    }
-  }
 
   return (
     <section className="page inbox-page" aria-labelledby="page-title">
@@ -234,16 +225,10 @@ export function InboxPage({
             type="button"
             className="btn btn-sm"
             disabled={loading}
-            onClick={() => {
-              recheck();
-              onRefresh();
-            }}
+            onClick={refresh}
           >
             {loading ? "Checking…" : "Refresh"}
           </button>
-          <Link className="btn btn-sm" to="/">
-            Open Schedule →
-          </Link>
         </div>
       </header>
       <div className="inbox-columns">
@@ -252,6 +237,11 @@ export function InboxPage({
           aria-labelledby="inbox-waiting"
           onFocusCapture={(event) => {
             lastFocused.current = event.target;
+            if (
+              event.target instanceof Element &&
+              event.target.closest(".inbox-row-actions")
+            )
+              return;
             const rowEl =
               event.target instanceof Element
                 ? event.target.closest<HTMLElement>("[data-inbox-row]")
@@ -259,6 +249,11 @@ export function InboxPage({
             if (rowEl?.dataset.inboxRow) selectRow(rowEl.dataset.inboxRow);
           }}
           onClickCapture={(event) => {
+            if (
+              event.target instanceof Element &&
+              event.target.closest(".inbox-row-actions")
+            )
+              return;
             const rowEl =
               event.target instanceof Element
                 ? event.target.closest<HTMLElement>("[data-inbox-row]")
@@ -272,10 +267,7 @@ export function InboxPage({
           {failed && (
             <LoadError
               message="Some checks couldn't load. This list may be incomplete or out of date."
-              onRetry={() => {
-                recheck();
-                onRefresh();
-              }}
+              onRetry={refresh}
             />
           )}
           {!waiting &&
@@ -292,27 +284,35 @@ export function InboxPage({
           <SetupCard items={summary.setup} selectedKey={selectedRowKey} />
           <DueSchedules
             items={summary.dueDrafts}
+            planLabels={summary.planLabels}
             today={today}
+            refreshVersion={refreshVersion}
             selectedKey={selectedRowKey}
           />
           <AwaitingPublication
-            schedules={summary.awaitingPublication}
+            publications={publications}
+            planLabels={summary.planLabels}
             today={today}
             selectedKey={selectedRowKey}
-            onPublished={onRefresh}
           />
           <RequestCard
             decisions={decisions}
             checkFor={checkFor}
-            onCheckNow={checkNow}
-            names={summary.staff}
+            onCheckNow={(entry) => {
+              checkNow(entry);
+              focusAfter(() => rowElement(entry.id) ?? title.current, true);
+            }}
             selectedKey={selectedRowKey}
             onDecide={decide}
             onUndo={undo}
             onReload={reload}
           />
-          <BackupCard summary={summary} selectedKey={selectedRowKey} />
-          {waiting && (
+          <BackupCard
+            summary={summary}
+            today={today}
+            selectedKey={selectedRowKey}
+          />
+          {(waiting || Boolean(decisions.lastDecided)) && (
             <p className="inbox-keys-bar" aria-label="Keyboard triage keys">
               <span>
                 <kbd>J</kbd> / <kbd>K</kbd> move &amp; inspect
@@ -337,21 +337,14 @@ export function InboxPage({
           )}
         </section>
 
-        {/* Contextual Live Decision Desk + Where you stopped */}
+        {/* Contextual Live Decision Desk + Where you stopped (stable header) */}
         <div className="inbox-desk-col">
-          {hasContext && (
+          <div className="inbox-desk-header">
             <div
               className="segmented inbox-desk-switch"
               role="group"
-              aria-label="Decision desk view"
+              aria-label="Right pane view"
             >
-              <button
-                type="button"
-                aria-pressed={showingContext}
-                onClick={() => setDeskTab("context")}
-              >
-                Decision preview
-              </button>
               <button
                 type="button"
                 aria-pressed={!showingContext}
@@ -359,18 +352,29 @@ export function InboxPage({
               >
                 Where you stopped
               </button>
+              <button
+                type="button"
+                aria-pressed={showingContext}
+                disabled={!hasContext}
+                title={
+                  hasContext
+                    ? "Inspect details for the selected Inbox item"
+                    : "Select an item on the left to inspect its details"
+                }
+                onClick={() => setDeskTab("context")}
+              >
+                Details
+              </button>
             </div>
-          )}
+          </div>
 
           {showingContext && focusedRequest ? (
             <RequestDecisionDesk
+              key={focusedRequest.entry.id}
               row={focusedRequest}
+              planLabels={summary.planLabels}
               check={checkFor(focusedRequest.entry)}
               onCheckNow={() => checkNow(focusedRequest.entry)}
-              names={summary.staff}
-              busy={decisions.busy}
-              onDecide={decide}
-              onUndo={undo}
             />
           ) : showingContext && focusedSetup && summary.setup ? (
             <section
@@ -382,7 +386,15 @@ export function InboxPage({
                   <span className="fine-print">Department setup</span>
                   <h2>Getting started checklist</h2>
                 </div>
-                <span className="tag tag-warn">
+                <span
+                  className={`tag ${
+                    summary.setup.every((item) => item.state === "ok")
+                      ? "tag-ok"
+                      : summary.setup.some((item) => item.state === "blocking")
+                        ? "tag-danger"
+                        : "tag-warn"
+                  }`}
+                >
                   {summary.setup.filter((item) => item.state === "ok").length}/
                   {summary.setup.length} ready
                 </span>
@@ -403,7 +415,7 @@ export function InboxPage({
                 return (
                   <div className="inbox-desk-actions">
                     <Link
-                      className="btn btn-primary"
+                      className="btn"
                       to={next ? next.path : "/?open=generate"}
                     >
                       {next ? `Open ${next.title} →` : "Build first draft →"}
@@ -413,94 +425,93 @@ export function InboxPage({
               })()}
             </section>
           ) : showingContext && focusedDraft ? (
-            <section
-              className="inbox-desk-card"
-              aria-label="Selected draft preview"
-            >
-              <div className="inbox-desk-head">
-                <div>
-                  <span className="fine-print">Draft schedule</span>
-                  <h2>{focusedDraft.schedule.name}</h2>
-                </div>
-                <span
-                  className={`tag ${focusedDraft.overdue ? "tag-danger" : "tag-warn"}`}
+            (() => {
+              const review =
+                focusedDraft.overdue ||
+                focusedDraft.schedule.start_date > today;
+              const canonicalHref =
+                scheduleHref(focusedDraft.schedule.id) +
+                (review ? "&open=review" : "");
+              return (
+                <section
+                  className="inbox-desk-card"
+                  aria-label="Selected draft preview"
                 >
-                  {focusedDraft.overdue
-                    ? `Overdue ${Math.max(1, -daysBetween(today, focusedDraft.deadline))}d`
-                    : `Target ${monthDay(focusedDraft.deadline)}`}
-                </span>
-              </div>
-              <p className="inbox-desk-copy">
-                Period:{" "}
-                <strong>
-                  {weekSpanLabel(
-                    focusedDraft.schedule.start_date,
-                    focusedDraft.schedule.end_date,
-                  )}
-                </strong>
-                . Publish target is {monthDay(focusedDraft.deadline)}.
-              </p>
-              <div className="inbox-desk-actions">
-                <Link
-                  className="btn btn-primary"
-                  to={scheduleHref(focusedDraft.schedule.id)}
-                >
-                  Open board to fill →
-                </Link>
-                <Link
-                  className="btn"
-                  to={`${scheduleHref(focusedDraft.schedule.id)}&open=issues`}
-                >
-                  Review rules &amp; issues
-                </Link>
-              </div>
-            </section>
+                  <div className="inbox-desk-head">
+                    <div>
+                      <span className="fine-print">Draft schedule</span>
+                      <h2>{focusedDraft.schedule.name}</h2>
+                      {draftDetail && (
+                        <p className="inbox-desk-sub">{draftDetail}</p>
+                      )}
+                    </div>
+                    <span
+                      className={`tag ${focusedDraft.overdue ? "tag-danger" : "tag-warn"}`}
+                    >
+                      {focusedDraft.overdue
+                        ? `Overdue ${Math.max(1, -daysBetween(today, focusedDraft.deadline))}d`
+                        : `Target ${monthDay(focusedDraft.deadline)}`}
+                    </span>
+                  </div>
+                  <p className="inbox-desk-copy">
+                    Period:{" "}
+                    <strong>
+                      {rangeWithYear(
+                        focusedDraft.schedule.start_date,
+                        focusedDraft.schedule.end_date,
+                      )}
+                    </strong>
+                    . Publish target is{" "}
+                    {displayLocalDate(focusedDraft.deadline)}.
+                  </p>
+                  <div className="inbox-desk-actions">
+                    <Link className="btn" to={canonicalHref}>
+                      {review
+                        ? "Open pre-finalization review →"
+                        : "Open schedule board →"}
+                    </Link>
+                  </div>
+                </section>
+              );
+            })()
           ) : showingContext && focusedPublish ? (
             <section
               className="inbox-desk-card"
-              aria-label="Selected schedule awaiting publication"
+              aria-label="Selected final schedule"
             >
               <div className="inbox-desk-head">
                 <div>
                   <span className="fine-print">Final schedule</span>
                   <h2>{focusedPublish.name}</h2>
+                  {publishPlan?.detail && (
+                    <p className="inbox-desk-sub">{publishPlan.detail}</p>
+                  )}
                 </div>
                 <span
-                  className={`tag ${deskPublishedIds.has(focusedPublish.id) ? "tag-ok" : "tag-warn"}`}
+                  className={`tag ${focusedPublish.published_on ? "tag-ok" : "tag-warn"}`}
                 >
-                  {deskPublishedIds.has(focusedPublish.id)
-                    ? "Published today"
+                  {focusedPublish.published_on
+                    ? focusedPublish.published_on === today
+                      ? "Published today"
+                      : "Published"
                     : "Not yet published"}
                 </span>
               </div>
               <p className="inbox-desk-copy">
                 Covers{" "}
                 <strong>
-                  {weekSpanLabel(
+                  {rangeWithYear(
                     focusedPublish.start_date,
                     focusedPublish.end_date,
                   )}
                 </strong>
-                . Recording the publish date tracks your breakroom posting lead
-                time.
+                . Use the inline controls on the left to record today&rsquo;s
+                publish date or choose another date; open the schedule below to
+                print wall sheets or calendars.
               </p>
-              {deskError && <p className="notice notice-error">{deskError}</p>}
               <div className="inbox-desk-actions">
-                {!deskPublishedIds.has(focusedPublish.id) && (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={deskPublishing}
-                    onClick={() => void publishFromDesk(focusedPublish.id)}
-                  >
-                    {deskPublishing ? "Saving…" : "Published today"}
-                  </button>
-                )}
                 <Link className="btn" to={scheduleHref(focusedPublish.id)}>
                   Open &amp; print →
-                </Link>
-                <Link className="btn btn-quiet" to="/schedules?show=awaiting">
-                  Other date…
                 </Link>
               </div>
             </section>
@@ -515,64 +526,88 @@ export function InboxPage({
                   <h2>Workspace backup</h2>
                 </div>
                 <span
-                  className={`tag ${summary.backupLastFailed || summary.backupNeverSaved ? "tag-danger" : "tag-warn"}`}
+                  className={`tag ${
+                    !summary.backupStale
+                      ? "tag-ok"
+                      : summary.backupLastFailed || summary.backupNeverSaved
+                        ? "tag-danger"
+                        : "tag-warn"
+                  }`}
                 >
-                  {summary.backupLastFailed
-                    ? "Last backup failed"
-                    : summary.backupNeverSaved
-                      ? "Never backed up"
-                      : `${plural(summary.backupAgeDays ?? 0, "day")} old`}
+                  {!summary.backupStale
+                    ? "Up to date"
+                    : summary.backupLastFailed
+                      ? BACKUP_FAILED
+                      : summary.backupRestoreWarning
+                        ? BACKUP_TOO_LARGE
+                        : summary.backupNeverSaved
+                          ? NO_BACKUP
+                          : `${plural(summary.backupAgeDays ?? 0, "day")} old`}
                 </span>
               </div>
               <p className="inbox-desk-copy">
-                Shift Happens stores schedules offline on this computer only.
-                Saving a verified SQLite copy to a shared hospital drive or USB
-                protects against hardware loss.
+                {!summary.backupStale
+                  ? "Your latest workspace backup is recorded and current. Open Backup & restore anytime to view backup history or verify another copy."
+                  : summary.backupRestoreWarning
+                    ? "Open Backup to see where the last copy was saved and check the restore limit."
+                    : "Shift Happens stores schedules offline on this computer only. Saving a verified copy to a shared hospital drive or USB protects against hardware loss."}
               </p>
               <div className="inbox-desk-actions">
-                <Link className="btn btn-primary" to="/backup">
+                <Link className="btn" to="/backup">
                   Open Backup &amp; restore →
                 </Link>
               </div>
             </section>
-          ) : (
-            <StoppedPanel today={today} />
-          )}
+          ) : null}
+          <StoppedPanel
+            today={today}
+            planLabels={summary.planLabels}
+            visible={!showingContext}
+            refreshVersion={refreshVersion}
+            showHeading={false}
+          />
         </div>
       </div>
     </section>
   );
 }
 
+const INITIAL_SHIFT_COUNT = 5;
+
 function RequestDecisionDesk({
   row,
+  planLabels,
   check,
   onCheckNow,
-  names,
-  busy,
-  onDecide,
-  onUndo,
 }: {
   row: RequestRow;
+  planLabels: AttentionSummary["planLabels"];
   check: ReturnType<ReturnType<typeof useRequestChecks>["checkFor"]>;
   onCheckNow: () => void;
-  names: AttentionSummary["staff"];
-  busy: boolean;
-  onDecide: (row: RequestRow, status: "approved" | "denied") => void;
-  onUndo: (row: RequestRow) => void;
 }) {
   const { entry, employeeName, status } = row;
-  const dates = rangeText(entry.start_date, entry.end_date);
-  const shifts = check && check !== "skipped" ? (check.shifts ?? []) : [];
+  const dates = entryPeriod(entry);
+  const impact =
+    status !== "denied" && check && check !== "skipped" ? check.shifts : null;
+  const shifts = impact ?? [];
+  const unchecked = !check
+    ? "Checking shifts…"
+    : check === "skipped"
+      ? "Not checked"
+      : "Check failed";
   const [showAllShifts, setShowAllShifts] = useState(false);
-  const visibleShifts = showAllShifts ? shifts : shifts.slice(0, 5);
+  const focusAfter = useFocusAfterRender();
+  const impactHeading = useRef<HTMLHeadingElement>(null);
+  const firstExtraShift = useRef<HTMLAnchorElement>(null);
+  const visibleShifts = showAllShifts
+    ? shifts
+    : shifts.slice(0, INITIAL_SHIFT_COUNT);
   const hiddenShifts = shifts.length - visibleShifts.length;
   const coworkers =
-    check && check !== "skipped"
-      ? coworkersSentence(entry, check.approved, names)
+    status !== "denied" && check && check !== "skipped"
+      ? (check.coworkers ?? "Couldn't check who else is off.")
       : "";
   const firstHref = firstShiftHref(shifts);
-  const calendarHref = `/availability-pto?employee=${encodeURIComponent(entry.employee_id)}&start=${encodeURIComponent(entry.start_date)}`;
 
   return (
     <section
@@ -583,10 +618,7 @@ function RequestDecisionDesk({
         <div>
           <span className="fine-print">Time off request</span>
           <h2>{employeeName}</h2>
-          <p className="inbox-desk-sub">
-            {dates}
-            {entry.is_full_day ? " · Full day" : ` · ${entryHours(entry)}`}
-          </p>
+          <p className="inbox-desk-sub">{dates}</p>
         </div>
         <span
           className={`tag ${
@@ -594,18 +626,24 @@ function RequestDecisionDesk({
               ? "tag-ok"
               : status === "denied"
                 ? "tag-archived"
-                : shifts.length > 0
-                  ? "tag-warn"
-                  : "tag-ok"
+                : !check || check === "skipped"
+                  ? "tag-muted"
+                  : !impact
+                    ? "tag-danger"
+                    : shifts.length > 0
+                      ? "tag-warn"
+                      : "tag-ok"
           }`}
         >
           {status === "approved"
             ? "Approved"
             : status === "denied"
               ? "Denied"
-              : shifts.length > 0
-                ? `${plural(shifts.length, "shift")} affected`
-                : "No shift conflicts"}
+              : !impact
+                ? unchecked
+                : shifts.length > 0
+                  ? `${plural(shifts.length, "shift")} affected`
+                  : "No shift conflicts"}
         </span>
       </div>
 
@@ -614,17 +652,28 @@ function RequestDecisionDesk({
       )}
 
       <div className="inbox-desk-block">
-        <h3>Coverage impact</h3>
+        <h3 ref={impactHeading} tabIndex={-1}>
+          Coverage impact
+        </h3>
         <p className="inbox-desk-copy">
-          {!check
-            ? "Checking scheduled shifts and coworkers off…"
-            : check === "skipped"
-              ? "Schedule impact was not checked yet (over 12 requests waiting)."
-              : shiftsSentence(entry, check.shifts, status === "approved")}
+          {status === "denied"
+            ? "Denied requests do not affect scheduled shifts."
+            : !check
+              ? "Checking scheduled shifts and coworkers off…"
+              : check === "skipped"
+                ? "Schedule impact was not checked yet (over 12 requests waiting)."
+                : shiftsSentence(entry, check.shifts, status === "approved")}
         </p>
-        {check === "skipped" && (
+        {status !== "denied" && needsInboxCheck(check) && (
           <div>
-            <button type="button" className="btn btn-sm" onClick={onCheckNow}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                onCheckNow();
+                focusAfter(() => impactHeading.current, true);
+              }}
+            >
               Check schedule impact now
             </button>
           </div>
@@ -635,26 +684,49 @@ function RequestDecisionDesk({
       {shifts.length > 0 && (
         <div className="inbox-desk-block">
           <h3>Affected shifts ({shifts.length})</h3>
-          <ul className="inbox-desk-shifts">
-            {visibleShifts.map((hit) => (
-              <li key={hit.id}>
-                <Link
-                  to={`${scheduleHref(hit.schedule_id)}&assignment=${encodeURIComponent(hit.id)}`}
-                >
-                  <strong>
-                    {monthDay(hit.actual_start_datetime.slice(0, 10))}
-                  </strong>
-                  <span>{positionLabel(hit)}</span>
-                  <em>Cover on board →</em>
-                </Link>
-              </li>
-            ))}
+          <ul
+            className="inbox-desk-shifts"
+            onKeyDown={(event) => {
+              // Holding Enter on Show more must not open the newly focused link.
+              if (
+                event.key === "Enter" &&
+                event.repeat &&
+                !event.nativeEvent.isComposing
+              )
+                event.preventDefault();
+            }}
+          >
+            {visibleShifts.map((hit, index) => {
+              const plan = planLabels.get(hit.schedule_id);
+              return (
+                <li key={hit.id}>
+                  <Link
+                    ref={index === INITIAL_SHIFT_COUNT ? firstExtraShift : null}
+                    to={`${scheduleHref(hit.schedule_id)}&assignment=${encodeURIComponent(hit.id)}`}
+                  >
+                    <span>
+                      <strong>{displayShiftInterval(hit)}</strong> ·{" "}
+                      <span title={positionTitleWithSlot(hit)}>
+                        {positionWithSlot(hit)}
+                      </span>
+                      {plan && (
+                        <small className="inbox-shift-plan">{plan.label}</small>
+                      )}
+                    </span>
+                    <em>Cover on board →</em>
+                  </Link>
+                </li>
+              );
+            })}
           </ul>
           {hiddenShifts > 0 && (
             <button
               type="button"
               className="btn btn-sm btn-quiet"
-              onClick={() => setShowAllShifts(true)}
+              onClick={() => {
+                setShowAllShifts(true);
+                focusAfter(() => firstExtraShift.current, true);
+              }}
             >
               Show {plural(hiddenShifts, "more affected shift")}
             </button>
@@ -663,49 +735,12 @@ function RequestDecisionDesk({
       )}
 
       <div className="inbox-desk-actions">
-        {status === "requested" ? (
-          <>
-            <button
-              type="button"
-              className="btn btn-primary"
-              aria-disabled={busy || undefined}
-              onClick={() => {
-                if (!busy) onDecide(row, "approved");
-              }}
-            >
-              {shifts.length > 0
-                ? "Approve (review shifts)"
-                : "Approve request"}
-            </button>
-            <button
-              type="button"
-              className="btn"
-              aria-disabled={busy || undefined}
-              onClick={() => {
-                if (!busy) onDecide(row, "denied");
-              }}
-            >
-              Deny
-            </button>
-          </>
-        ) : (
-          <button
-            type="button"
-            className="btn"
-            aria-disabled={busy || undefined}
-            onClick={() => {
-              if (!busy) onUndo(row);
-            }}
-          >
-            Undo decision
-          </button>
-        )}
         {firstHref && (
-          <Link className="btn btn-quiet" to={firstHref}>
+          <Link className="btn btn-sm" to={firstHref}>
             Inspect shift →
           </Link>
         )}
-        <Link className="btn btn-quiet" to={calendarHref}>
+        <Link className="btn btn-sm btn-quiet" to={calendarHref(entry)}>
           Time off calendar →
         </Link>
       </div>

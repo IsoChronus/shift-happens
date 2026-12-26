@@ -12,8 +12,7 @@ import {
 } from "./schedule/useBoardPreferences";
 import { type BoardFocus } from "./schedule/boardFocus";
 import { neighboringSchedules } from "./schedule/boardWeeks";
-import { useNeighborShifts } from "./schedule/useNeighborShifts";
-import { useBesideRows } from "./schedule/useBesideRows";
+import { neighborRetry, useNeighborShifts } from "./schedule/useNeighborShifts";
 import { useStableHandler } from "./schedule/useStableHandler";
 import { TimeLegend, WeekGrid } from "./schedule/WeekGrid";
 import {
@@ -26,12 +25,15 @@ import { SearchIcon } from "./components/icons";
 import { useBoardNavigation } from "./schedule/useBoardNavigation";
 import { useBoardInteractions } from "./schedule/useBoardInteractions";
 import { useCommandQuery } from "./hooks/useCommandQuery";
+import { useFocusAfterRender } from "./hooks/useFocusAfterRender";
+import { useOtherScreenChanges } from "./hooks/useOtherScreenChanges";
 import { listPositions } from "./lib/positionsCoverage";
 import { useBoardRows } from "./schedule/useBoardRows";
 import { useAvailabilityOverlay } from "./schedule/useAvailabilityOverlay";
 import { LoadingLine } from "./components/LoadingLine";
-import { LoadError } from "./RecordControls";
-import { useAnnouncement } from "./lib/announce";
+import { Confirmation, LoadError } from "./RecordControls";
+import { announce, useAnnouncement } from "./lib/announce";
+import { calendarHref } from "./lib/availabilityPto";
 import {
   lazy,
   Suspense,
@@ -51,7 +53,10 @@ import {
   batchEditApplies,
   employeeLabel,
   isOpen,
+  positionDescriptionWithSlot,
+  positionTitleWithSlot,
   positionWithSlot,
+  shiftsByPerson,
 } from "./lib/board";
 import type { Employee } from "./lib/employees";
 import type { Assignment, Schedule } from "./lib/schedules";
@@ -59,12 +64,14 @@ import type { Candidates } from "./lib/scheduleEditor";
 import {
   computeFatigueHighlights,
   computeStaffWindowMetrics,
+  totalPaidMinutes,
   type SchedulingPolicy,
 } from "./lib/schedulingPolicy";
 import { dayTitle } from "./lib/handoffWeeks";
 import type { TimeOfDay } from "./lib/employees";
+import { parseLocalDate, windowDate } from "./lib/localDate";
 import { formatHours } from "./lib/duration";
-import { isTypingTarget } from "./lib/dialogFocus";
+import { firstEscape, isTypingTarget } from "./lib/dialogFocus";
 
 const DayHandoffView = lazy(() =>
   import("./schedule/DayHandoffView").then((m) => ({
@@ -134,18 +141,20 @@ export function ScheduleBoard({
   schedules = [],
   schedule,
   candidateRefresh,
+  onReloadNeighbors,
   reviewedCandidates,
   roster,
+  totalOtMinutes,
   besideFailed = false,
   policy,
   selectedId = "",
+  staffLink,
   focusRequest = 0,
   focusShift,
   focus = null,
   onOpenGap,
   onGapHidden,
   reassignmentPreview,
-  inspectorOpen = false,
   onJumpToNextIssue,
   issueDetails,
   coverageNotice,
@@ -161,7 +170,9 @@ export function ScheduleBoard({
   benchOpen = false,
   onToggleBench,
   onOpenHours,
+  onOpenAnalytics,
   onOpenTypeIt,
+  stagedCount = 0,
   historyOpen = false,
   historyCount = 0,
   onToggleHistory,
@@ -175,15 +186,17 @@ export function ScheduleBoard({
   schedules?: readonly Schedule[];
   schedule: Schedule;
   candidateRefresh: number | null;
+  onReloadNeighbors: (() => void) | null;
   reviewedCandidates: () => Candidates | null;
   roster: AssignmentIndex;
+  totalOtMinutes: number;
   /** The page already says that the neighboring schedules cannot be read. */
   besideFailed?: boolean;
   policy: SchedulingPolicy;
   selectedId?: string;
+  staffLink: { employeeId: string; date: string } | null;
   focusRequest?: number;
   reassignmentPreview?: ReassignmentPreview | null;
-  inspectorOpen?: boolean | undefined;
   focusShift?: Assignment | undefined;
   /** What a tool outside the board draws on it. */
   focus?: BoardFocus | null | undefined;
@@ -213,7 +226,9 @@ export function ScheduleBoard({
   benchOpen?: boolean | undefined;
   onToggleBench?: (() => void) | undefined;
   onOpenHours?: (() => void) | undefined;
+  onOpenAnalytics: () => void;
   onOpenTypeIt?: (() => void) | undefined;
+  stagedCount?: number;
   historyOpen?: boolean | undefined;
   historyCount?: number | undefined;
   onToggleHistory?: (() => void) | undefined;
@@ -228,36 +243,38 @@ export function ScheduleBoard({
   const { start_date: startDate, end_date: endDate } = schedule;
   const { rows: assignments, employeesById } = roster;
   const boardRef = useRef<HTMLDivElement>(null);
-  const [compactTools, setCompactTools] = useState(false);
   const [contextMenu, setContextMenu] = useState<BoardMenuState | null>(null);
   const [multiSelectedIds, setMultiSelectedIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const lastMultiAnchorRef = useRef<string | null>(null);
+  const [pendingBatchOpen, setPendingBatchOpen] = useState<
+    readonly Assignment[] | null
+  >(null);
   /** The person whose name was clicked. Everyone else is dimmed. */
   const [pickedId, setPickedId] = useState<string | null>(null);
-  const [openCollapsed, setOpenCollapsed] = useState(false);
-
-  useLayoutEffect(() => {
-    const board = boardRef.current;
-    if (!board) return;
-    const short = window.matchMedia("(max-height: 700px)");
-    const measure = () =>
-      setCompactTools(short.matches || board.clientWidth < 1080);
-    measure();
-    const resize = new ResizeObserver(measure);
-    resize.observe(board);
-    short.addEventListener("change", measure);
-    return () => {
-      resize.disconnect();
-      short.removeEventListener("change", measure);
-    };
-  }, []);
+  const [openCollapsedPref, setOpenCollapsedPref] = useState<boolean | null>(
+    null,
+  );
+  const manyOpenOnADay = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const a of roster.openRows) {
+      const next = (counts.get(a.schedule_date) ?? 0) + 1;
+      if (next > 2) return true;
+      counts.set(a.schedule_date, next);
+    }
+    return false;
+  }, [roster.openRows]);
+  const collapseOpen = openCollapsedPref ?? manyOpenOnADay;
+  const toggleOpenCollapsed = useCallback(
+    () => setOpenCollapsedPref((v) => !(v ?? manyOpenOnADay)),
+    [manyOpenOnADay],
+  );
 
   const {
     view,
     setView,
     horizon,
-    showOverlay,
     boardLens,
     fatigueLens,
     focusContext,
@@ -265,7 +282,6 @@ export function ScheduleBoard({
     density,
     weeks,
     setWeeks,
-    fillByTime,
     quickFilter,
     setQuickFilter,
     hideEmpty,
@@ -281,15 +297,52 @@ export function ScheduleBoard({
     focus?.source === "gap" ||
     focus?.source === "stamps" ||
     focus?.source === "type-it";
+  const gridView = view === "employees" || view === "positions";
+  const canMove = gridView && !readOnly && !stamping && !modalToolActive;
+  const swap = canMove ? onSwapShifts : undefined;
 
   const wrapRef = useRef<HTMLDivElement>(null);
   const filterInputRef = useRef<HTMLInputElement>(null);
+  const focusAfterRender = useFocusAfterRender();
   const dockRow =
     useRef<React.Dispatch<React.SetStateAction<string | null>>>(null);
   const disabledRef = useRef(disabled);
   useLayoutEffect(() => {
     disabledRef.current = disabled;
   });
+
+  const visibleOrderRef = useRef<readonly string[]>([]);
+  const toggleMultiSelected = useCallback(
+    (shift: Assignment, range = false) => {
+      setMultiSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (range && lastMultiAnchorRef.current) {
+          const order = visibleOrderRef.current;
+          const a = order.indexOf(lastMultiAnchorRef.current);
+          const b = order.indexOf(shift.id);
+          if (a >= 0 && b >= 0) {
+            const [lo, hi] = a <= b ? [a, b] : [b, a];
+            for (let i = lo; i <= hi; i++) next.add(order[i]!);
+            lastMultiAnchorRef.current = shift.id;
+            announce(
+              `${next.size} ${next.size === 1 ? "shift" : "shifts"} selected.`,
+            );
+            return next;
+          }
+        }
+        if (next.has(shift.id)) next.delete(shift.id);
+        else next.add(shift.id);
+        lastMultiAnchorRef.current = next.has(shift.id) ? shift.id : null;
+        announce(
+          next.size === 0
+            ? "Selection cleared."
+            : `${next.size} ${next.size === 1 ? "shift" : "shifts"} selected.`,
+        );
+        return next;
+      });
+    },
+    [],
+  );
 
   const {
     draggingShift,
@@ -313,20 +366,21 @@ export function ScheduleBoard({
     candidateRefresh,
     reviewedCandidates,
     readOnly,
+    canMove,
     disabledRef,
     onSelect,
+    onMultiToggle: !readOnly && onBatchEdit ? toggleMultiSelected : undefined,
     onQuickOpen,
     onQuickLockToggle,
-    onSwapShifts,
+    onSwapShifts: swap,
   });
 
   const showPositions = view === "positions" || view === "handoff";
-  const positions = useCommandQuery(
-    showPositions && candidateRefresh !== null
-      ? String(candidateRefresh)
-      : null,
-    () => listPositions(),
+  // The rank comes from Setup. Editing shifts does not change that order.
+  const positions = useCommandQuery(showPositions ? "positions" : null, () =>
+    listPositions(),
   );
+  useOtherScreenChanges(positions.reload);
   const positionRank = useMemo(() => {
     const order = new Map(
       positions.data?.map((position, i) => [position.id, i]),
@@ -334,7 +388,6 @@ export function ScheduleBoard({
     return (id: string) => order.get(id) ?? Number.MAX_SAFE_INTEGER;
   }, [positions.data]);
 
-  const gridView = view === "employees" || view === "positions";
   const previewAnchor =
     view === "employees"
       ? reassignmentPreview?.assignment.schedule_date
@@ -356,8 +409,15 @@ export function ScheduleBoard({
     focusShift,
     previewAnchor:
       previewAnchor ??
-      (focus?.source === "type-it" || focus?.source === "gap"
+      (focus?.source === "type-it" ||
+      focus?.source === "gap" ||
+      (focus?.source === "assign" && focus.moves)
         ? focus.date
+        : undefined),
+    previewKey:
+      reassignmentPreview?.assignment.id ??
+      (focus?.source === "assign" && focus.moves
+        ? [...focus.moves.keys()].join(",")
         : undefined),
     stripWeeks: weeks,
     neighbors,
@@ -383,7 +443,37 @@ export function ScheduleBoard({
     showWeek,
   } = navigation;
 
-  const nearby = useNeighborShifts(strip?.weeks, neighbors, besideFailed);
+  const recovery = useMemo(() => {
+    if (!fatigueLens || view !== "employees" || !firstVisible || !lastVisible)
+      return null;
+    const scoreStart = windowDate(lastVisible, -13);
+    // Keep labels on visible shifts. Include up to 48 hours of preceding
+    // rest, overnight carry-in and starts on the next operational date.
+    const first = firstVisible < scoreStart ? firstVisible : scoreStart;
+    return {
+      first: windowDate(first, -4),
+      last: windowDate(lastVisible, 1),
+      scoreStart,
+      through: lastVisible,
+    };
+  }, [fatigueLens, view, firstVisible, lastVisible]);
+  // The hour-by-hour count needs overnight conflicts even when neither
+  // neighboring week is displayed. On duty reads its own previous final.
+  const handoffRange = useMemo(
+    () =>
+      view === "handoff" && dayOpen && !clockMode
+        ? { first: windowDate(anchor, -1), last: windowDate(anchor, 1) }
+        : null,
+    [view, dayOpen, clockMode, anchor],
+  );
+  const nearby = useNeighborShifts(
+    strip?.weeks,
+    neighbors,
+    roster,
+    candidateRefresh === null ? null : besideFailed,
+    recovery ?? handoffRange,
+    view === "fairness" ? policy.workweekStart : undefined,
+  );
   const gapHidden =
     focus?.source === "gap" && !days.some((d) => d.date === focus.date);
   useEffect(() => {
@@ -454,44 +544,54 @@ export function ScheduleBoard({
             visibleDateStrings,
             employeesById,
             policy,
-            startDate,
-            endDate,
           ),
-    [
-      view,
-      assignments,
-      visibleDateStrings,
-      employeesById,
-      policy,
-      startDate,
-      endDate,
-    ],
+    [view, assignments, visibleDateStrings, employeesById, policy],
   );
 
   const fatigueHighlights = useMemo(
     () =>
       fatigueLens && view === "employees"
-        ? computeFatigueHighlights(roster.byPerson, policy)
+        ? computeFatigueHighlights(roster, policy)
         : null,
-    [fatigueLens, view, roster.byPerson, policy],
+    [fatigueLens, view, roster, policy],
   );
 
   const circadianProfiles = useMemo<ReadonlyMap<
     string,
     StaffCircadianProfile
   > | null>(() => {
-    if (!fatigueLens) return null;
+    if (!recovery || !nearby.ready) return null;
+    const { first, last, scoreStart, through } = recovery;
+    const adjacent = shiftsByPerson(
+      assignmentsInRange(nearby.payRows, first, last),
+    );
     const map = new Map<string, StaffCircadianProfile>();
     for (const id of employeesById.keys()) {
-      const own = roster.byPerson.get(id) ?? [];
-      const near = roster.beside.get(id) ?? [];
+      const own = assignmentsInRange(
+        roster.byPerson.get(id) ?? [],
+        first,
+        last,
+      );
+      const near = adjacent.get(id) ?? [];
       map.set(
         id,
-        evaluateStaffCircadian([...own, ...near], policy.minimumRestMinutes),
+        evaluateStaffCircadian(
+          [...own, ...near],
+          policy.minimumRestMinutes,
+          scoreStart,
+          through,
+        ),
       );
     }
     return map;
-  }, [fatigueLens, employeesById, roster, policy.minimumRestMinutes]);
+  }, [
+    recovery,
+    nearby.ready,
+    nearby.payRows,
+    employeesById,
+    roster,
+    policy.minimumRestMinutes,
+  ]);
 
   const coverageDates = useMemo(
     () =>
@@ -519,17 +619,6 @@ export function ScheduleBoard({
     ]);
   }, [strip, nearby.assignments, ownCoverage, startDate, endDate]);
 
-  const openByDate = useMemo(() => {
-    const map = new Map<string, Assignment[]>();
-    for (const row of roster.openRows) {
-      if (row.locked) continue;
-      const list = map.get(row.schedule_date);
-      if (list) list.push(row);
-      else map.set(row.schedule_date, [row]);
-    }
-    return map;
-  }, [roster.openRows]);
-
   const effectiveMultiSelected = useMemo(() => {
     if (readOnly || !multiSelectedIds.size) return [] as Assignment[];
     const list: Assignment[] = [];
@@ -541,11 +630,7 @@ export function ScheduleBoard({
   }, [readOnly, multiSelectedIds, roster]);
 
   const effectiveMultiSelectedMinutes = useMemo(
-    () =>
-      effectiveMultiSelected.reduce(
-        (sum, s) => sum + (s.shift_paid_minutes_snapshot ?? 0),
-        0,
-      ),
+    () => totalPaidMinutes(effectiveMultiSelected),
     [effectiveMultiSelected],
   );
 
@@ -553,18 +638,11 @@ export function ScheduleBoard({
     (shift: Assignment) => {
       if (disabledRef.current) return;
       setMultiSelectedIds((prev) => (prev.size > 0 ? new Set() : prev));
+      lastMultiAnchorRef.current = null;
       handleCardClick(shift);
     },
     [handleCardClick],
   );
-  const toggleMultiSelected = useCallback((shift: Assignment) => {
-    setMultiSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(shift.id)) next.delete(shift.id);
-      else next.add(shift.id);
-      return next;
-    });
-  }, []);
   const openShiftMenu = useCallback(
     (e: React.MouseEvent<HTMLButtonElement>, target: Assignment) => {
       e.preventDefault();
@@ -583,7 +661,11 @@ export function ScheduleBoard({
     function onKey(event: KeyboardEvent) {
       if (
         event.defaultPrevented ||
-        document.querySelector("dialog[open], :popover-open")
+        event.isComposing ||
+        event.shiftKey ||
+        document.querySelector("dialog[open], :popover-open") ||
+        (event.target instanceof Element &&
+          event.target.closest(".ws-tool-bar"))
       )
         return;
       if (
@@ -602,6 +684,62 @@ export function ScheduleBoard({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [view]);
+
+  // Edge auto-scroll `.sb-wrap` when dragging shift cards or bench workers near its bounds.
+  useEffect(() => {
+    const wrap = wrapRef.current;
+    if (!wrap || !gridView || readOnly) return;
+    let raf = 0;
+    let dx = 0;
+    let dy = 0;
+    const step = () => {
+      raf = 0;
+      if (!dx && !dy) return;
+      wrap.scrollBy(dx, dy);
+      raf = requestAnimationFrame(step);
+    };
+    const onDragOver = (event: DragEvent) => {
+      const types = event.dataTransfer?.types;
+      if (
+        !types ||
+        (!types.includes("application/x-shifthappens-shift") &&
+          !types.includes("application/x-shifthappens-bench-employee"))
+      )
+        return;
+      const box = wrap.getBoundingClientRect();
+      const edge = 44;
+      dx =
+        event.clientX < box.left + edge
+          ? -12
+          : event.clientX > box.right - edge
+            ? 12
+            : 0;
+      dy =
+        event.clientY < box.top + edge + 40
+          ? -12
+          : event.clientY > box.bottom - edge - 32
+            ? 12
+            : 0;
+      if ((dx || dy) && !raf) raf = requestAnimationFrame(step);
+    };
+    const stop = () => {
+      dx = 0;
+      dy = 0;
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
+    wrap.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragend", stop);
+    window.addEventListener("drop", stop);
+    return () => {
+      stop();
+      wrap.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragend", stop);
+      window.removeEventListener("drop", stop);
+    };
+  }, [gridView, readOnly]);
 
   const metricsAfterMoves = useCallback(
     (
@@ -637,11 +775,9 @@ export function ScheduleBoard({
         visibleDateStrings,
         affected,
         policy,
-        startDate,
-        endDate,
       );
     },
-    [roster, visibleDateStrings, employeesById, policy, startDate, endDate],
+    [roster, visibleDateStrings, employeesById, policy],
   );
 
   function dropSummary(shift: Assignment, rowKey: string) {
@@ -655,7 +791,8 @@ export function ScheduleBoard({
     ).get(rowKey);
     if (!emp || !before || !after) return null;
     const addedMin = after.visiblePaidMinutes - before.visiblePaidMinutes;
-    const addedOt = after.overtimeMinutes - before.overtimeMinutes;
+    const addedOt =
+      after.workweekOvertimeMinutes - before.workweekOvertimeMinutes;
     const status = dragCandidates?.get(rowKey);
     const note =
       addedOt > 0
@@ -665,7 +802,7 @@ export function ScheduleBoard({
           : status === "eligible"
             ? " · ready"
             : "";
-    return `${emp.display_name}: ${formatHours(before.visiblePaidMinutes)} → ${formatHours(after.visiblePaidMinutes)} (+${formatHours(addedMin)})${note}`;
+    return `${emp.display_name}: ${formatHours(before.visiblePaidMinutes)} → ${formatHours(after.visiblePaidMinutes)} (${addedMin > 0 ? "+" : ""}${formatHours(addedMin)})${note}`;
   }
 
   const moves = useMemo(() => {
@@ -716,10 +853,17 @@ export function ScheduleBoard({
     () => (foundId ? new Set([foundId, ...(typedRows ?? [])]) : typedRows),
     [foundId, typedRows],
   );
+  const movingToOpen = moves.some((move) => move.to === "open");
+  const openCollapsed = collapseOpen && !movingToOpen;
   const boardRows = useBoardRows({
     view,
     positionRank,
     roster,
+    neighbors: {
+      assignments: nearby.assignments,
+      first: days[0]?.date,
+      last: days.at(-1)?.date,
+    },
     firstVisible,
     lastVisible,
     selectedId,
@@ -731,11 +875,26 @@ export function ScheduleBoard({
     quickFilter: shownFilter,
     hideEmpty: hidesEmpty,
     keepOrder: true,
-    keepOpenRow: moves.some((move) => move.to === "open"),
+    keepOpenRow: movingToOpen,
     keepRows,
   });
 
   const { matchingStaff, filterText, exactStaffId, setFilter } = boardRows;
+  const [shownLink, setShownLink] = useState<typeof staffLink>(null);
+  if (staffLink && staffLink !== shownLink) {
+    setShownLink(staffLink);
+    const { employeeId, date } = staffLink;
+    const displayName = roster.employeeNames.get(employeeId);
+    if (displayName) {
+      setPickedId(null);
+      setFilter({ employeeId, displayName });
+      // A run or pay period can start before this schedule.
+      if (parseLocalDate(date).ok)
+        setAnchor(
+          date < startDate ? startDate : date > endDate ? endDate : date,
+        );
+    }
+  }
   const filters = `${view}|${shownFilter}|${hidesEmpty}|${filterText}`;
   const [foundWith, setFoundWith] = useState(filters);
   if (filters !== foundWith) {
@@ -750,15 +909,12 @@ export function ScheduleBoard({
       setFilter("");
     }
   }
-  const { rows, beside } = useBesideRows(
-    boardRows.rows,
-    nearby.assignments,
-    view,
-    days[0]?.date,
-    days.at(-1)?.date,
-    filterText.trim() !== "" || shownFilter !== "all" || hidesEmpty,
-    shownFilter === "all" && !hidesEmpty ? exactStaffId : null,
-  );
+  const { rows, beside } = boardRows;
+  useLayoutEffect(() => {
+    visibleOrderRef.current = rows.flatMap((row) =>
+      days.flatMap((day) => (row.byDate.get(day.date) ?? []).map((a) => a.id)),
+    );
+  }, [rows, days]);
   const projected = useMemo(() => {
     if (!moves.length) return null;
     const ids = new Set<string>();
@@ -787,8 +943,7 @@ export function ScheduleBoard({
     if (!selecting && !picking) return;
     function escape(event: KeyboardEvent) {
       if (
-        event.key !== "Escape" ||
-        event.defaultPrevented ||
+        !firstEscape(event) ||
         document.querySelector("dialog[open], :popover-open")
       )
         return;
@@ -806,7 +961,7 @@ export function ScheduleBoard({
     () => focus?.sections?.map((s) => s.employeeIds.join()).join("|") ?? "",
     [focus?.sections],
   );
-  const effectiveBands = fillByTime || asksWho || effectiveLens === "coverage";
+  const effectiveBands = asksWho || effectiveLens === "coverage";
   const keyboard = useBoardKeys(
     wrapRef,
     rows,
@@ -829,7 +984,7 @@ export function ScheduleBoard({
           keyboardSwapSource.open_shift
             ? "open shift"
             : employeeLabel(keyboardSwapSource)
-        } (${positionWithSlot(keyboardSwapSource)} · ${dayTitle(
+        } (${positionDescriptionWithSlot(keyboardSwapSource)} · ${dayTitle(
           keyboardSwapSource.schedule_date,
         )}). Choose the shift to swap with, or press Escape to cancel.`
       : null,
@@ -838,8 +993,11 @@ export function ScheduleBoard({
   const first = days[0]?.date ?? "";
   const last = days.at(-1)?.date ?? "";
   const handoffShifts = useMemo(() => {
-    const near = nearby.assignments.filter(
-      (a) => a.schedule_date >= first && a.schedule_date <= last,
+    if (view !== "handoff") return handoffAssignments;
+    const near = assignmentsInRange(
+      nearby.payRows,
+      handoffRange && handoffRange.first < first ? handoffRange.first : first,
+      handoffRange && handoffRange.last > last ? handoffRange.last : last,
     );
     return near.length
       ? [
@@ -848,7 +1006,15 @@ export function ScheduleBoard({
           ...near.filter((a) => a.schedule_date >= startDate),
         ]
       : handoffAssignments;
-  }, [nearby.assignments, first, last, startDate, handoffAssignments]);
+  }, [
+    view,
+    nearby.payRows,
+    first,
+    last,
+    startDate,
+    handoffRange,
+    handoffAssignments,
+  ]);
 
   // Focused week index inside `days` when Focus+Context lens is active.
   const focusedWeekIdx = useMemo(() => {
@@ -871,7 +1037,9 @@ export function ScheduleBoard({
       employeeId: row.key,
       employeeName: row.label,
       date,
-      openOnDay: openByDate.get(date) ?? [],
+      openOnDay: assignmentsInRange(roster.openRows, date, date).filter(
+        (row) => !row.locked,
+      ),
     });
   }
   function openStaffMenu(
@@ -982,6 +1150,13 @@ export function ScheduleBoard({
       setHideEmpty(false);
       setFilter(person);
       setView("employees");
+      focusAfterRender(
+        () =>
+          wrapRef.current?.querySelector<HTMLButtonElement>(
+            `button[data-board-key="name-${CSS.escape(person.employeeId)}"]`,
+          ) ?? filterInputRef.current,
+        true,
+      );
     },
   );
   const actions = useMemo(
@@ -1011,7 +1186,7 @@ export function ScheduleBoard({
     );
 
   const caption = `${label}, ${dayTitle(first)} to ${dayTitle(last)}, rows by ${view === "employees" ? "staff" : "position"}`;
-  const canDrag = !readOnly && Boolean(onQuickAssign || onSwapShifts);
+  const canDrag = canMove && Boolean(onQuickAssign || swap);
 
   const dock = (
     <BoardDock
@@ -1024,7 +1199,10 @@ export function ScheduleBoard({
     >
       {keyboardSwapSource ? (
         <div className="board-floating-dock is-swap">
-          <span className="board-floating-dock-label">
+          <span
+            className="board-floating-dock-label"
+            title={positionTitleWithSlot(keyboardSwapSource)}
+          >
             ⇄ Swap with{" "}
             {keyboardSwapSource.open_shift
               ? "Open shift"
@@ -1055,30 +1233,40 @@ export function ScheduleBoard({
               {formatHours(effectiveMultiSelectedMinutes)}
             </span>
             <span className="board-floating-dock-sep" aria-hidden="true" />
-            {batchActions.map(
-              ([kind, text]) =>
-                effectiveMultiSelected.some((s) =>
-                  batchEditApplies(kind, s),
-                ) && (
-                  <button
-                    key={kind}
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={disabled}
-                    onClick={() => {
-                      onBatchEdit(effectiveMultiSelected, kind);
-                      setMultiSelectedIds(new Set());
-                    }}
-                  >
-                    {text}
-                  </button>
-                ),
-            )}
+            {batchActions.map(([kind, text]) => {
+              const eligible = effectiveMultiSelected.filter((s) =>
+                batchEditApplies(kind, s),
+              );
+              if (!eligible.length) return null;
+              return (
+                <button
+                  key={kind}
+                  type="button"
+                  className={
+                    kind === "open" ? "btn btn-sm btn-danger" : "btn btn-sm"
+                  }
+                  disabled={disabled}
+                  onClick={() => {
+                    if (kind === "open" && eligible.length > 1) {
+                      setPendingBatchOpen(eligible);
+                      return;
+                    }
+                    onBatchEdit(eligible, kind);
+                    setMultiSelectedIds(new Set());
+                    lastMultiAnchorRef.current = null;
+                  }}
+                >
+                  {text}
+                </button>
+              );
+            })}
             <button
               type="button"
               className="btn btn-sm btn-quiet"
               onClick={(event) => {
                 setMultiSelectedIds(new Set());
+                lastMultiAnchorRef.current = null;
+                announce("Selection cleared.");
                 if (event.detail === 0)
                   wrapRef.current
                     ?.querySelector<HTMLButtonElement>(
@@ -1097,10 +1285,8 @@ export function ScheduleBoard({
 
   const lensControls = gridView && !modalToolActive && (
     <BoardLensTelemetry
-      scheduleStart={startDate}
-      scheduleEnd={endDate}
-      roster={roster}
-      policy={policy}
+      totalOtMinutes={totalOtMinutes}
+      disabled={disabled}
       preferences={preferences}
       effectiveLens={effectiveLens}
       weeks={weeks}
@@ -1115,13 +1301,14 @@ export function ScheduleBoard({
       onToggleBench={onToggleBench}
       onToggleHistory={onToggleHistory}
       onOpenTypeIt={onOpenTypeIt}
+      stagedCount={stagedCount}
     />
   );
 
   return (
     <div
       ref={boardRef}
-      className={`board is-week-board${gridView ? " has-grid" : ""}${inspectorOpen ? " has-inspector" : ""}${density === "compact" ? " is-compact-rows" : ""}${compactTools ? " compact-tools" : ""}${effectiveBands ? " has-three-bands" : ""}`}
+      className={`board${gridView ? " has-grid" : ""}${effectiveBands ? " has-three-bands" : ""}`}
       onFocus={holdFoundRow}
     >
       {strip && !(view === "handoff" && dayOpen) ? (
@@ -1129,10 +1316,8 @@ export function ScheduleBoard({
           weeks={strip.weeks}
           endDate={endDate}
           coverage={dailyCoverage}
-          coverageNotice={coverageNotice}
-          neighbors={
-            nearby.ready ? "ready" : nearby.error ? "failed" : "loading"
-          }
+          coverageChecked={!coverageNotice}
+          neighbors={nearby}
           length={weeks}
           onLength={setWeeks}
           onWeek={(firstDay) => {
@@ -1157,7 +1342,7 @@ export function ScheduleBoard({
       {strip && nearby.error && !besideFailed && (
         <LoadError
           message={`The weeks beside this schedule could not be loaded. ${nearby.error}`}
-          onRetry={nearby.reload}
+          {...neighborRetry(nearby, onReloadNeighbors)}
         />
       )}
       {showPositions && positions.error && (
@@ -1177,6 +1362,9 @@ export function ScheduleBoard({
         <Suspense fallback={<LoadingLine text="Loading schedule view…" />}>
           <DayHandoffView
             scheduleId={schedule.id}
+            refresh={candidateRefresh}
+            onReloadNeighbors={onReloadNeighbors}
+            neighborWindows={roster.neighborWindows}
             positionRank={positionRank}
             clockMode={clockMode}
             onClockMode={setClockMode}
@@ -1198,7 +1386,12 @@ export function ScheduleBoard({
                 }
               : undefined)}
             issues={issueDetails}
-            coverageNotice={coverageNotice}
+            coverageNotice={
+              coverageNotice ??
+              (handoffRange && !nearby.ready
+                ? "Coverage may change when the adjacent shifts load."
+                : undefined)
+            }
             selectedId={selectedId}
             focusRequest={focusRequest}
             onDate={setAnchor}
@@ -1216,8 +1409,9 @@ export function ScheduleBoard({
       ) : view === "fairness" ? (
         <Suspense fallback={<LoadingLine text="Loading schedule view…" />}>
           <FairnessView
+            onOpenAnalytics={onOpenAnalytics}
             roster={roster}
-            neighborShifts={nearby.assignments}
+            neighborShifts={nearby.payRows}
             policy={policy}
             startDate={startDate}
             endDate={endDate}
@@ -1228,6 +1422,7 @@ export function ScheduleBoard({
             onFilterChange={setFilter}
             filterInputRef={filterInputRef}
             matchingStaff={matchingStaff}
+            exactStaffId={exactStaffId}
             onSelectStaff={selectFairnessStaff}
             onSelectShift={onSelect ? selectHandoffShift : undefined}
           />
@@ -1254,7 +1449,7 @@ export function ScheduleBoard({
                   }
                   onChange={(e) => setFilter(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key !== "Escape" || !filterText) return;
+                    if (!firstEscape(e.nativeEvent) || !filterText) return;
                     e.preventDefault();
                     setFilter("");
                   }}
@@ -1268,10 +1463,13 @@ export function ScheduleBoard({
             totalColumns={effectiveLens === "hours"}
             boardLens={effectiveLens}
             openCollapsed={openCollapsed}
-            onToggleOpenCollapsed={() => setOpenCollapsed((v) => !v)}
+            onToggleOpenCollapsed={
+              movingToOpen ? undefined : toggleOpenCollapsed
+            }
             focusedWeekIdx={focusedWeekIdx}
             onFocusWeek={(date) => setAnchor(date)}
-            horizon={`${weeks}w`}
+            assignments={assignments}
+            adjacent={nearby.assignments}
             view={view}
             today={today}
             rows={rows}
@@ -1286,7 +1484,7 @@ export function ScheduleBoard({
             fatigue={fatigueHighlights}
             circadian={circadianProfiles}
             ghosts={ghostMap}
-            showAvailable={showOverlay || effectiveLens === "preferences"}
+            showAvailable={effectiveLens === "preferences"}
             focus={focus}
             moves={moves}
             markedDate={markedDate}
@@ -1305,7 +1503,7 @@ export function ScheduleBoard({
             stamping={stamping}
             onToggleStamps={onToggleStamps}
             onDropBenchEmployee={
-              !readOnly && onQuickAssign ? onQuickAssign : undefined
+              canMove && !disabled ? onQuickAssign : undefined
             }
             cards={{
               onSelect: onSelect ? selectCard : undefined,
@@ -1315,9 +1513,7 @@ export function ScheduleBoard({
               onDragStart: startCardDrag,
               onDragEnd: endCardDrag,
               onDropOnCard:
-                canDrag && draggingShift && onSwapShifts
-                  ? dropOnCard
-                  : undefined,
+                canDrag && draggingShift && swap ? dropOnCard : undefined,
               onKeyDown: handleCardKeyDown,
             }}
             actions={actions}
@@ -1335,16 +1531,18 @@ export function ScheduleBoard({
 
       {contextMenu && (
         <BoardContextMenu
+          candidateRefresh={candidateRefresh}
+          reviewedCandidates={reviewedCandidates}
           menu={contextMenu}
-          rows={roster.rows}
+          coverage={ownCoverage}
           schedule={schedule}
           roster={roster}
           policy={policy}
           readOnly={readOnly}
           disabled={disabled}
           onClose={() => setContextMenu(null)}
-          onInspect={(a) => onSelect?.(a)}
-          onStartSwap={(a) => startSwap(a)}
+          onInspect={openFromSummary}
+          onStartSwap={swap ? startSwap : undefined}
           onQuickOpen={onQuickOpen}
           onQuickLockToggle={onQuickLockToggle}
           onQuickAssign={onQuickAssign}
@@ -1355,9 +1553,13 @@ export function ScheduleBoard({
             setView("employees");
             setFilter({ employeeId, displayName });
           }}
-          onOpenPto={(employeeId) => {
+          onOpenPto={(employeeId, date) => {
             void navigate(
-              `/availability-pto?employee=${encodeURIComponent(employeeId)}`,
+              calendarHref({
+                employee_id: employeeId,
+                start_date: date,
+                end_date: date,
+              }),
             );
           }}
           onOpenPerson={(employeeId) => {
@@ -1366,6 +1568,50 @@ export function ScheduleBoard({
             );
           }}
         />
+      )}
+      {pendingBatchOpen && onBatchEdit && (
+        <Confirmation
+          title={`Mark ${pendingBatchOpen.length} shifts open?`}
+          tone="warning"
+          danger
+          busy={disabled}
+          confirmLabel={`Mark ${pendingBatchOpen.length} open`}
+          busyLabel="Opening…"
+          onCancel={() => setPendingBatchOpen(null)}
+          onConfirm={() => {
+            const targets = pendingBatchOpen;
+            setPendingBatchOpen(null);
+            onBatchEdit(targets, "open");
+            setMultiSelectedIds(new Set());
+            lastMultiAnchorRef.current = null;
+          }}
+        >
+          <div className="stack">
+            {(() => {
+              const staffCount = new Set(
+                pendingBatchOpen
+                  .map((s) => s.assigned_employee_id)
+                  .filter(Boolean),
+              ).size;
+              return (
+                <p>
+                  This will unassign{" "}
+                  <strong>
+                    {pendingBatchOpen.length} shifts across {staffCount}{" "}
+                    {staffCount === 1 ? "person" : "staff"}
+                  </strong>{" "}
+                  ({formatHours(totalPaidMinutes(pendingBatchOpen))}).
+                </p>
+              );
+            })()}
+            {pendingBatchOpen.length > 20 && (
+              <p className="notice notice-warn">
+                This batch has more than 20 shifts and may exceed single-step
+                Undo history.
+              </p>
+            )}
+          </div>
+        </Confirmation>
       )}
     </div>
   );

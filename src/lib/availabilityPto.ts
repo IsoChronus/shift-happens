@@ -4,6 +4,7 @@ import {
   revisionRequest,
   type RecordMetadata,
 } from "./records";
+import type { Assignment } from "./schedules";
 import { desktopInvoke, readCommandResult, type CommandResult } from "./ipc";
 
 export type AvailabilityType =
@@ -38,6 +39,28 @@ export const previewSeries = (row: EntryMetadata) =>
   });
 export type PtoEntry = PtoData & EntryMetadata;
 export type Entry = AvailabilityEntry | PtoEntry;
+
+/** Link to a saved entry, a range to add, or just a person or date. */
+export function calendarHref({
+  employee_id,
+  start_date,
+  end_date,
+  id,
+}: {
+  employee_id: string | null;
+  start_date?: string | null | undefined;
+  end_date?: string | undefined;
+  id?: string | null;
+}) {
+  const query = new URLSearchParams();
+  if (employee_id) query.set("employee", employee_id);
+  if (start_date) query.set("start", start_date);
+  if (employee_id && start_date) {
+    if (id) query.set("request", id);
+    else if (end_date) query.set("end", end_date);
+  }
+  return query.size ? `/availability-pto?${query}` : "/availability-pto";
+}
 export type UpcomingEntry = Pick<
   Entry,
   "id" | "start_date" | "end_date" | "start_time" | "end_time"
@@ -82,8 +105,8 @@ export const entryTagClass: Record<AvailabilityType | PtoStatus, string> = {
   denied: "tag tag-muted",
   canceled: "tag tag-muted",
 };
-export function entryData(row: Entry): EntryDraft {
-  const data: EntryData = {
+function entryFields(row: EntryData): EntryData {
+  return {
     employee_id: row.employee_id,
     start_date: row.start_date,
     end_date: row.end_date,
@@ -93,15 +116,53 @@ export function entryData(row: Entry): EntryDraft {
     active_status: row.active_status,
     notes: row.notes,
   };
+}
+export function entryData(row: EntryDraft): EntryDraft {
+  const data = entryFields(row);
   return "entry_type" in row
     ? { ...data, entry_type: row.entry_type }
     : { ...data, status: row.status };
 }
+
+export type AffectedShift = Pick<
+  Assignment,
+  | "id"
+  | "schedule_id"
+  | "position_seed_key_snapshot"
+  | "position_name_snapshot"
+  | "position_display_snapshot"
+  | "roster_position_label"
+  | "coverage_required_count_snapshot"
+  | "coverage_slot_index_snapshot"
+  | "actual_start_datetime"
+  | "actual_end_datetime"
+  | "locked"
+>;
+
+/** Only the full review drawer needs to load rosters and rank replacements. */
+export async function affectedShifts(entry: EntryDraft) {
+  // Blocking availability has the same interval but the command requires PTO.
+  const request: PtoData = {
+    ...entryFields(entry),
+    status: "status" in entry ? entry.status : "approved",
+    notes: null,
+  };
+  const review = await desktopInvoke<{ shifts: readonly AffectedShift[] }>(
+    "get_pto_impact",
+    { request, countOnly: true },
+  );
+  return readCommandResult(review).shifts;
+}
+
 type EntryPage = { offset: number; limit: number };
 // Read-only overlays and overlap counts don't need the editor's notes.
-type EntryRead = EntryFilters & { omit_notes?: true };
+type EntryRead = EntryFilters & {
+  active_employees_only?: boolean;
+  omit_notes?: true;
+  date_ranges?: readonly (readonly [string, string])[];
+};
 export const listAvailability = (
-  filters: EntryRead,
+  filters: EntryRead & { blocking_only?: true },
   entryType: AvailabilityType | null,
   page?: EntryPage,
 ) =>
@@ -117,13 +178,24 @@ export const listPto = (
     request: { ...filters, status, page },
   });
 /** Both the Time off calendar and the board use the scheduling subset of PTO. */
-export async function loadSchedulingEntries(filters: EntryRead) {
-  const [availability, pto] = await Promise.all([
-    listAvailability(filters, null),
-    listPto({ ...filters, scheduling_only: true }, null),
+export const listSchedulingPto = (filters: EntryRead) =>
+  listPto({ ...filters, scheduling_only: true }, null);
+
+export async function loadSchedulingEntries(
+  filters: EntryRead,
+  availability: "all" | "blocking" = "all",
+) {
+  const [entries, pto] = await Promise.all([
+    listAvailability(
+      availability === "blocking"
+        ? { ...filters, blocking_only: true }
+        : filters,
+      null,
+    ),
+    listSchedulingPto(filters),
   ]);
   return {
-    availability: readCommandResult(availability),
+    availability: readCommandResult(entries),
     pto: readCommandResult(pto),
   };
 }

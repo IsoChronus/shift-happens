@@ -11,6 +11,7 @@ import type { PeriodWeeks } from "../lib/periods";
 import { TIMES_OF_DAY } from "../lib/timeOfDay";
 import type { DayCoverage } from "./boardCoverage";
 import type { StripWeek } from "./boardWeeks";
+import type { NeighborShifts } from "./useNeighborShifts";
 
 /**
  * The weeks above the board. A tile says what is still open in its week and
@@ -20,8 +21,8 @@ export function WeekStrip({
   weeks,
   endDate,
   coverage,
-  coverageNotice,
-  neighbors,
+  coverageChecked,
+  neighbors: { schedules, ready, error },
   length,
   onLength,
   onWeek,
@@ -31,10 +32,10 @@ export function WeekStrip({
   /** The schedule's last day. The clock also shows the morning after it. */
   endDate: string;
   coverage: ReadonlyMap<string, DayCoverage>;
-  /** Set while the rule check runs or failed. Nothing is "Covered" then. */
-  coverageNotice: string | undefined;
+  /** Only a completed rule check can establish coverage. */
+  coverageChecked: boolean;
   /** The shifts of the schedules before and after this one. */
-  neighbors: "ready" | "loading" | "failed";
+  neighbors: Pick<NeighborShifts, "schedules" | "ready" | "error">;
   length: PeriodWeeks;
   onLength: (weeks: PeriodWeeks) => void;
   onWeek: (first: string) => void;
@@ -54,18 +55,24 @@ export function WeekStrip({
         const total = add((day) => day.total);
         const open = add((day) => day.open);
         const errors = add((day) => day.errors);
-        const missing = week.side !== null && neighbors !== "ready";
-        const [sub, alert]: [string, boolean] = missing
-          ? [neighbors === "failed" ? "Could not load" : "Loading…", false]
-          : total === 0
-            ? [after ? "Last night ends" : "No shifts", false]
-            : open > 0
-              ? [`${open} open`, true]
-              : errors > 0
-                ? [`${errors} to fix`, true]
-                : week.side === null && coverageNotice
-                  ? ["All filled", false]
-                  : week.side === null
+        // The first or last week can include shifts outside the rule check.
+        // A blank edge without a neighboring schedule needs no extra read.
+        const includesNeighbor =
+          week.side !== null ||
+          (!after &&
+            schedules.some(
+              (s) => s.start_date <= week.last && s.end_date >= week.first,
+            ));
+        const [sub, alert]: [string, boolean] =
+          includesNeighbor && !ready
+            ? [error ? "Could not load" : "Loading…", open > 0 || errors > 0]
+            : total === 0
+              ? [after ? "Last night ends" : "No shifts", false]
+              : open > 0
+                ? [`${open} open`, true]
+                : errors > 0
+                  ? [`${errors} to fix`, true]
+                  : !includesNeighbor && coverageChecked
                     ? ["Covered", false]
                     : ["All filled", false];
         const title = dateSpanLabel(week.first, week.last);
@@ -89,7 +96,7 @@ export function WeekStrip({
           ),
         };
       }),
-    [weeks, endDate, coverage, coverageNotice, neighbors],
+    [weeks, endDate, coverage, coverageChecked, schedules, ready, error],
   );
   const shown = new Set(
     weeks.filter((week) => week.shown).map((week) => week.first),
@@ -102,7 +109,16 @@ export function WeekStrip({
           shown={(key) => shown.has(key)}
           onSelect={onWeek}
         />
-        <PeriodSwitch value={length} onChange={onLength} />
+        <span className="sb-weeks-zoom">
+          <span className="fine-print" aria-hidden="true">
+            View
+          </span>
+          <PeriodSwitch
+            label="View weeks shown on board"
+            value={length}
+            onChange={onLength}
+          />
+        </span>
       </div>
       {children}
     </div>

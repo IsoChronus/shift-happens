@@ -1,81 +1,121 @@
-import type { RefObject } from "react";
+import { useLayoutEffect, useState } from "react";
+import { usePointerDrag } from "../hooks/usePointerDrag";
 import { rememberInspectorWidth } from "../lib/theme";
 
-/** Keeps the docked inspector between 280px and 560px, and under half the window. */
-function clampDockWidth(width: number) {
-  return Math.max(
-    280,
-    Math.min(560, Math.round(window.innerWidth * 0.48), Math.round(width)),
-  );
-}
+const FALLBACK_MIN = 280;
+const FALLBACK_MAX = 560;
 
-/** The docked panel's left edge. Drag it or press the arrow keys to resize. */
+/** The docked panel's left edge. Drag it or use Arrow, Home, End, or Enter/Space keys. */
 export function DockSplitter({
-  inspector,
+  inspectorId,
   width,
   onWidth,
   onResizing,
 }: {
-  inspector: RefObject<HTMLElement | null>;
+  inspectorId: string;
   /** Null while the panel keeps its standard width. */
   width: number | null;
   onWidth: (width: number | null) => void;
   onResizing: (resizing: boolean) => void;
 }) {
-  const shownWidth = () =>
-    inspector.current?.getBoundingClientRect().width ?? width ?? 360;
+  const drag = usePointerDrag();
+  const [size, setSize] = useState<{
+    min: number;
+    max: number;
+    measured: number;
+  } | null>(null);
+  const automatic = width === null;
+  useLayoutEffect(() => {
+    const panel = document.getElementById(inspectorId);
+    if (!panel) return;
+    const measure = () => {
+      const style = getComputedStyle(panel);
+      const parsedMin = parseFloat(style.minWidth);
+      const parsedMax = parseFloat(style.maxWidth);
+      const min =
+        Number.isFinite(parsedMin) && parsedMin > 0 ? parsedMin : FALLBACK_MIN;
+      const max =
+        Number.isFinite(parsedMax) && parsedMax >= min
+          ? parsedMax
+          : FALLBACK_MAX;
+      setSize({
+        min,
+        max,
+        measured: panel.offsetWidth || 360,
+      });
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [inspectorId, automatic]);
+  if (!size) return null;
+  const clampDockWidth = (value: number) =>
+    Math.max(size.min, Math.min(size.max, Math.round(value)));
+  const shown = clampDockWidth(width ?? size.measured);
+  const resetWidth = () => {
+    onWidth(null);
+    rememberInspectorWidth(0);
+  };
   return (
     <div
       className="ws-dock-splitter"
       role="separator"
       aria-orientation="vertical"
       aria-label="Resize inspector panel"
-      aria-valuemin={280}
-      aria-valuemax={560}
-      aria-valuenow={width ?? 360}
+      aria-controls={inspectorId}
+      aria-valuemin={Math.round(size.min)}
+      aria-valuemax={Math.round(size.max)}
+      aria-valuenow={shown}
+      aria-valuetext={`${shown} pixels`}
       tabIndex={0}
-      title="Drag or press the arrow keys to resize the inspector (double-click to reset)"
-      onDoubleClick={() => {
-        onWidth(null);
-        // A width outside 280 to 560 is read back as none saved.
-        rememberInspectorWidth(0);
-      }}
+      title="Drag or press Arrow keys to resize; double-click, Enter, or Space to reset"
+      onDoubleClick={resetWidth}
       onKeyDown={(event) => {
-        // Alt with an arrow goes back or forward.
         if (event.altKey || event.ctrlKey || event.metaKey) return;
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          event.stopPropagation();
+          resetWidth();
+          return;
+        }
+        if (event.key === "Home" || event.key === "End") {
+          event.preventDefault();
+          event.stopPropagation();
+          const next = Math.round(event.key === "Home" ? size.min : size.max);
+          onWidth(next);
+          rememberInspectorWidth(next);
+          return;
+        }
         // The handle is the panel's left edge: left widens it.
         const step =
           event.key === "ArrowLeft" ? 24 : event.key === "ArrowRight" ? -24 : 0;
         if (!step) return;
         event.preventDefault();
         event.stopPropagation();
-        const next = clampDockWidth(shownWidth() + step);
+        const next = clampDockWidth(shown + step);
+        if (next === shown) return;
         onWidth(next);
         rememberInspectorWidth(next);
       }}
-      onPointerDown={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        event.currentTarget.setPointerCapture(event.pointerId);
-        const startX = event.clientX;
-        const startWidth = shownWidth();
-        onResizing(true);
-        let latest: number | null = null;
-        const onMove = (moveEvent: PointerEvent) => {
-          latest = clampDockWidth(startWidth - (moveEvent.clientX - startX));
-          onWidth(latest);
-        };
-        const onUp = () => {
-          onResizing(false);
-          if (latest !== null) rememberInspectorWidth(latest);
-          window.removeEventListener("pointermove", onMove);
-          window.removeEventListener("pointerup", onUp);
-          window.removeEventListener("pointercancel", onUp);
-        };
-        window.addEventListener("pointermove", onMove);
-        window.addEventListener("pointerup", onUp);
-        window.addEventListener("pointercancel", onUp);
-      }}
+      onPointerDown={(event) =>
+        drag(event, () => {
+          const startX = event.clientX;
+          onResizing(true);
+          let latest: number | null = null;
+          return {
+            move(clientX) {
+              const next = clampDockWidth(shown - (clientX - startX));
+              if (next === (latest ?? shown)) return;
+              latest = next;
+              onWidth(latest);
+            },
+            end() {
+              onResizing(false);
+              if (latest !== null) rememberInspectorWidth(latest);
+            },
+          };
+        })
+      }
     />
   );
 }

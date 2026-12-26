@@ -4,22 +4,25 @@ import {
   localWeekday,
   parseLocalDate,
 } from "../lib/localDate";
-import { shortWeekdays } from "../lib/calendar";
-import { positionWithSlot } from "../lib/board";
+import { shortMonths, shortWeekdays } from "../lib/calendar";
+import { positionTitleWithSlot, positionWithSlot } from "../lib/board";
 import { memo, useMemo } from "react";
 import { Link } from "react-router";
 import type { EntryDraft } from "../lib/availabilityPto";
 import type { Employee } from "../lib/employees";
 import { isActive } from "../lib/records";
 import { scheduleHref } from "../lib/schedules";
+import { plural } from "../lib/text";
 import { LoadError } from "../RecordControls";
 import { useAnnouncement } from "../lib/announce";
 import {
+  approvalOverlap,
   approvedWindows,
   entryHours,
   intervalPreview,
-  overlappingCoworkers,
+  ownTimeOffConflict,
 } from "./intervalPreview";
+import { affectedSchedules } from "./requestEffect";
 import type { useImpact, useRecurrence } from "./useEntryReview";
 export function ImpactPreview({
   impact,
@@ -41,17 +44,42 @@ export function ImpactPreview({
     return approvedWindows(approved.currentData, (id) => active.has(id));
   }, [employees, approved.currentData]);
   const shifts = impact.visible ? query.currentData?.shifts : undefined;
-  const count = shifts
-    ? (impact.coworkerCount ??
-      (windows && overlappingCoworkers(data, windows, editedId)))
+  const schedules = useMemo(
+    () => (shifts ? affectedSchedules(shifts) : ""),
+    [shifts],
+  );
+  const withoutCover = useMemo(
+    () =>
+      shifts?.reduce((n, a) => n + Number(a.replacements?.count === 0), 0) ?? 0,
+    [shifts],
+  );
+  const overlap = shifts
+    ? (impact.overlap ?? (windows && approvalOverlap(data, windows, editedId)))
     : null;
-  useAnnouncement(shifts ? impactSummary(shifts, count, !!approved.error) : "");
+  const count = overlap?.coworkers.size;
+  const coworkers = count
+    ? `${plural(count, "coworker")} off at the same time`
+    : overlap && !overlap.own
+      ? "No coworker is off then"
+      : "";
+  // Announce the review once both checks finish.
+  useAnnouncement(
+    shifts && (overlap || approved.error)
+      ? [
+          overlap?.own && ownTimeOffConflict,
+          coworkers && coworkers + ".",
+          `${plural(shifts.length, "affected shift")}${schedules}${withoutCover > 0 ? `, ${withoutCover} with no replacement` : ""}.`,
+        ]
+          .filter(Boolean)
+          .join(" ")
+      : "",
+  );
   const checking =
     !impact.visible || query.error
       ? ""
       : !shifts
         ? "Checking shifts and possible replacements…"
-        : count === null && !approved.error
+        : !overlap && !approved.error
           ? "Checking approved time off…"
           : "";
   useAnnouncement(checking);
@@ -62,20 +90,23 @@ export function ImpactPreview({
   return (
     <section className="roster-review">
       <div className="impact-overlap-row">
+        {overlap?.own && (
+          <p className="notice notice-warn">{ownTimeOffConflict}</p>
+        )}
         {approved.error ? (
           <LoadError message={approved.error} onRetry={approved.reload} />
-        ) : count === null ? (
+        ) : !overlap ? (
           <span className="summary-line">{checking}</span>
-        ) : (
-          <span className={count > 0 ? "tag tag-warn" : "tag tag-ok"}>
-            {count === 0
-              ? "No coworker is off then"
-              : `${count} ${count === 1 ? "coworker" : "coworkers"} off at the same time`}
+        ) : coworkers ? (
+          <span className={count ? "tag tag-warn" : "tag tag-ok"}>
+            {coworkers}
           </span>
-        )}
+        ) : null}
       </div>
       <AffectedShifts
         shifts={query.currentData.shifts}
+        schedules={schedules}
+        withoutCover={withoutCover}
         labels={impact.labels}
         employeeId={data.employee_id}
         employees={employees}
@@ -85,43 +116,32 @@ export function ImpactPreview({
   );
 }
 
-/** One spoken line for the review below; waits for the count of coworkers off. */
-function impactSummary(
-  shifts: NonNullable<ReturnType<typeof useImpact>["query"]["data"]>["shifts"],
-  coworkers: number | null,
-  overlapFailed: boolean,
-) {
-  if (coworkers === null && !overlapFailed) return "";
-  const overlap =
-    coworkers === null
-      ? ""
-      : coworkers === 0
-        ? "No coworker is off then. "
-        : `${coworkers} ${coworkers === 1 ? "coworker" : "coworkers"} off at the same time. `;
-  const withoutCover = shifts.filter((a) => a.replacements?.count === 0).length;
-  return `${overlap}${shifts.length} affected ${shifts.length === 1 ? "shift" : "shifts"}${withoutCover > 0 ? `, ${withoutCover} with no replacement` : ""}.`;
-}
-
 // Notes and approval status do not change the replacement review.
 const AffectedShifts = memo(function AffectedShifts({
   shifts,
+  schedules,
+  withoutCover,
   labels,
   employeeId,
   employees,
   onLeave,
 }: {
   shifts: NonNullable<ReturnType<typeof useImpact>["query"]["data"]>["shifts"];
+  schedules: string;
+  withoutCover: number;
   labels: ReadonlyMap<string, string>;
   employeeId: string;
   employees: readonly Employee[];
   onLeave: (to: string) => void;
 }) {
   const names = new Map(employees.map((e) => [e.id, e.display_name]));
-  const withoutCover = shifts.filter((a) => a.replacements?.count === 0).length;
   return (
     <>
       <div className="impact-head">
-        <strong>Affected shifts · {shifts.length}</strong>
+        <strong>
+          Affected shifts · {shifts.length}
+          {schedules}
+        </strong>
         {withoutCover > 0 && (
           <strong className="tag tag-warn">
             {withoutCover} with no replacement
@@ -146,6 +166,7 @@ const AffectedShifts = memo(function AffectedShifts({
                   <div className="impact-item-head">
                     <div className="impact-item-title">
                       <Link
+                        title={positionTitleWithSlot(a)}
                         aria-label={shift + " · " + roster}
                         onClick={(e) => {
                           e.preventDefault();
@@ -235,7 +256,9 @@ const AffectedShifts = memo(function AffectedShifts({
               );
             })}
           </ul>
-          <small>Save any changes before opening a shift.</small>
+          <small>
+            Covering a shift will prompt to save any pending approval first.
+          </small>
         </>
       )}
     </>
@@ -364,22 +387,47 @@ const RecurrenceDates = memo(function RecurrenceDates({
 }: Pick<ReturnType<typeof useRecurrence>, "skip" | "setSkip"> & {
   matches: string[];
 }) {
+  const byMonth = useMemo(() => {
+    const groups: { key: string; label: string; dates: string[] }[] = [];
+    for (const date of matches) {
+      const key = date.slice(0, 7);
+      const last = groups.at(-1);
+      if (last && last.key === key) {
+        last.dates.push(date);
+      } else {
+        const m = Number(date.slice(5, 7)) - 1;
+        groups.push({
+          key,
+          label: `${shortMonths[m] ?? key} ${date.slice(0, 4)}`,
+          dates: [date],
+        });
+      }
+    }
+    return groups;
+  }, [matches]);
   return (
-    <div className="recurrence-dates">
-      {matches.map((date) => (
-        <label key={date} className="choice-line">
-          <input
-            type="checkbox"
-            checked={!skip.has(date)}
-            onChange={(e) => {
-              const next = new Set(skip);
-              if (e.target.checked) next.delete(date);
-              else next.add(date);
-              setSkip(next);
-            }}
-          />
-          {displayFriendlyDate(date)}
-        </label>
+    <div className="recurrence-months">
+      {byMonth.map((group) => (
+        <div key={group.key} className="recurrence-month-group">
+          <strong className="recurrence-month-label">{group.label}</strong>
+          <div className="recurrence-dates">
+            {group.dates.map((date) => (
+              <label key={date} className="choice-line">
+                <input
+                  type="checkbox"
+                  checked={!skip.has(date)}
+                  onChange={(e) => {
+                    const next = new Set(skip);
+                    if (e.target.checked) next.delete(date);
+                    else next.add(date);
+                    setSkip(next);
+                  }}
+                />
+                {displayFriendlyDate(date)}
+              </label>
+            ))}
+          </div>
+        </div>
       ))}
     </div>
   );

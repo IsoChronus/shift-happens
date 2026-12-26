@@ -12,6 +12,7 @@ import {
   SetupIcon,
   WelcomeIcon,
 } from "./components/icons";
+import { useDraftSubject } from "./hooks/useWindowDraft";
 import { EMPTY_ATTENTION, type AttentionSummary } from "./lib/attentionSignals";
 import { routeByKey } from "./lib/appManifest";
 import {
@@ -19,16 +20,15 @@ import {
   rememberLastSetupPath,
   type RailMode,
 } from "./lib/layout";
-import { useShellStatus } from "./lib/shellStatus";
+import { useShellSetupAlert } from "./lib/shellStatus";
 import { getThemeDefinition, type ThemePreference } from "./lib/themes";
 
 const SETUP_PATHS: readonly string[] = [
   routeByKey.shift_templates.path,
   routeByKey.positions_coverage.path,
-  routeByKey.holidays.path,
   routeByKey.settings.path,
-  routeByKey.backup.path,
-  routeByKey.about.path,
+  "/settings",
+  routeByKey.holidays.path,
 ];
 
 interface RailPlace {
@@ -41,12 +41,12 @@ interface RailPlace {
 }
 
 /**
- * Adaptive Canvas Rail (Surface 1 Bold Proposal).
- * Supports 3 densities: "icon" (76px), "expanded" (212px), and "auto" (edge reveal).
+ * Unified 2-state navigation rail: Compact (icon + label) or Expanded (wide).
+ * The collapse/expand toggle stays anchored in the rail header in both states.
  */
 export function AppRail({
   railMode,
-  onCycleRail,
+  onToggleRail,
   openQuickJump,
   attention,
   openHelp,
@@ -54,10 +54,9 @@ export function AppRail({
   openWelcome,
   openTheme,
   theme,
-  circadianAuto,
 }: {
   railMode: RailMode;
-  onCycleRail: () => void;
+  onToggleRail: () => void;
   openQuickJump: () => void;
   attention: AttentionSummary;
   openHelp: () => void;
@@ -65,27 +64,32 @@ export function AppRail({
   openWelcome: () => void;
   openTheme: () => void;
   theme: ThemePreference;
-  circadianAuto: boolean;
 }) {
   const { pathname, search } = useLocation();
-  const { setupAlert } = useShellStatus();
+  const setupAlert = useShellSetupAlert();
+  const draft = useDraftSubject();
+
+  const onAppearanceLegacy =
+    pathname === "/settings" &&
+    new URLSearchParams(search).get("tab") === "appearance";
+  const inSetup = SETUP_PATHS.includes(pathname) && !onAppearanceLegacy;
 
   useEffect(() => {
-    if (SETUP_PATHS.includes(pathname)) {
-      rememberLastSetupPath(pathname + search);
+    if (inSetup) {
+      rememberLastSetupPath(pathname);
     }
-  }, [pathname, search]);
+  }, [inSetup, pathname]);
 
   const activeTheme = getThemeDefinition(theme);
   const waiting = attention.totalCount;
   const expanded = railMode === "expanded";
+  const onSchedule = pathname === routeByKey.schedule.path;
   const hasSetupWarning =
     setupAlert ||
-    attention.backupStale ||
-    attention.backupNeverSaved ||
-    attention.backupLastFailed ||
+    (inSetup && Boolean(draft)) ||
     (attention.setup !== null &&
       attention.setup.some((item) => item.state !== "ok"));
+  const backupActive = pathname === routeByKey.backup.path;
 
   const inboxState =
     waiting > 0
@@ -121,12 +125,16 @@ export function AppRail({
     },
     {
       key: "setup",
-      to: SETUP_PATHS.includes(pathname) ? pathname + search : lastSetupPath(),
+      to: inSetup ? pathname : lastSetupPath(),
       label: "Setup",
       icon: <SetupIcon />,
       paths: SETUP_PATHS,
     },
   ];
+
+  const toggleTitle = expanded
+    ? "Collapse sidebar (Ctrl+B)"
+    : "Expand sidebar (Ctrl+B)";
 
   return (
     <aside
@@ -139,34 +147,37 @@ export function AppRail({
             className="app-rail-logo"
             src="./icon.svg"
             alt=""
-            width="32"
-            height="32"
+            width="28"
+            height="28"
           />
           {expanded && (
             <span className="app-rail-brand-name">Shift Happens</span>
           )}
         </div>
-        {expanded && (
-          <button
-            type="button"
-            className="btn btn-sm btn-quiet app-rail-cycle"
-            onClick={onCycleRail}
-            title="Cycle rail density: Wide → Auto-hide → Compact (Ctrl+B)"
-            aria-label="Switch to auto-hide rail"
-          >
-            <RailToggleIcon collapsed={false} />
-          </button>
-        )}
+        <button
+          type="button"
+          className="btn btn-sm btn-quiet app-rail-toggle"
+          onClick={onToggleRail}
+          title={toggleTitle}
+          aria-label={toggleTitle}
+          aria-expanded={expanded}
+        >
+          <RailToggleIcon collapsed={!expanded} />
+        </button>
       </div>
 
       <button
         type="button"
         className="rail-item rail-find"
         onClick={openQuickJump}
-        title="Command bar: type a change or find anything (Ctrl+K)"
+        title={
+          onSchedule
+            ? "Command bar: type a shift change or jump anywhere (Ctrl+K)"
+            : "Command palette: jump to a person, schedule, screen, or help (Ctrl+K)"
+        }
       >
         <SearchIcon />
-        <span className="rail-label">{expanded ? "Command…" : "Find"}</span>
+        <span className="rail-label">Command</span>
         {expanded && <kbd>Ctrl+K</kbd>}
       </button>
 
@@ -175,7 +186,7 @@ export function AppRail({
           {places.map((place) => {
             const inbox = place.key === "inbox";
             const setup = place.key === "setup";
-            const active = place.paths.includes(pathname);
+            const active = setup ? inSetup : place.paths.includes(pathname);
             return (
               <li key={place.key}>
                 <Link
@@ -211,7 +222,7 @@ export function AppRail({
                     <span
                       className="rail-alert-dot"
                       aria-hidden="true"
-                      title="Setup or backup needs attention"
+                      title="Setup needs attention"
                     />
                   )}
                 </Link>
@@ -222,42 +233,43 @@ export function AppRail({
       </nav>
 
       <div className="rail-foot">
-        {!expanded && (
-          <button
-            type="button"
-            className="rail-item rail-small"
-            onClick={onCycleRail}
-            title={`Rail mode: ${railMode}. Press Ctrl+B to switch (Compact / Wide / Auto-hide).`}
-            aria-label="Cycle navigation rail width"
-          >
-            <RailToggleIcon collapsed />
-            <span className="rail-label">Rail</span>
-          </button>
-        )}
+        <Link
+          to={routeByKey.backup.path}
+          className={`rail-item rail-small${backupActive ? " is-active" : ""}`}
+          aria-current={backupActive ? "page" : undefined}
+          aria-label={
+            attention.backupStale ? "Backup, needs attention" : "Backup"
+          }
+          title={
+            attention.backupStale
+              ? "Backup — needs attention"
+              : "Backup and restore"
+          }
+        >
+          <NavIcon routeKey="backup" />
+          <span className="rail-label">Backup</span>
+          {attention.backupStale && (
+            <span className="rail-alert-dot" aria-hidden="true" />
+          )}
+        </Link>
+
         <button
           type="button"
           className="rail-item rail-small"
           onClick={openTheme}
           aria-haspopup="dialog"
-          aria-label={`Theme, currently ${circadianAuto ? `Auto shift lighting (${activeTheme.name})` : activeTheme.name}`}
-          title={`Lighting and theme: ${circadianAuto ? `Auto (${activeTheme.name})` : activeTheme.name}`}
+          aria-label={`Theme, currently ${activeTheme.name}`}
+          title={`Theme: ${activeTheme.name}`}
         >
           <PaletteIcon />
-          <span className="rail-label">
-            {expanded
-              ? circadianAuto
-                ? `Auto · ${activeTheme.name}`
-                : activeTheme.name
-              : "Theme"}
-          </span>
-          {circadianAuto && (
-            <span
-              className="rail-lighting-dot"
-              title="Auto shift lighting active"
-              aria-hidden="true"
-            />
+          <span className="rail-label">Theme</span>
+          {expanded && (
+            <span className="rail-sub" aria-hidden="true">
+              {activeTheme.name}
+            </span>
           )}
         </button>
+
         <Popover
           label={
             <>
@@ -267,26 +279,53 @@ export function AppRail({
           }
           className="rail-item rail-small"
           side="right"
-          title="Help, shortcuts and welcome guide (F1)"
+          title="Help, shortcuts, appearance, and app info (F1)"
           panelLabel="Help and app info"
           panelClassName="menu rail-help"
         >
-          <button type="button" className="menu-item" onClick={openHelp}>
+          <button
+            type="button"
+            role="menuitem"
+            className="menu-item"
+            onClick={openHelp}
+          >
             <HelpIcon />
             <span className="menu-item-label">Help &amp; quick reference</span>
             <kbd>F1</kbd>
           </button>
-          <button type="button" className="menu-item" onClick={openShortcuts}>
+          <button
+            type="button"
+            role="menuitem"
+            className="menu-item"
+            onClick={openShortcuts}
+          >
             <KeyboardIcon />
             <span className="menu-item-label">Keyboard shortcuts</span>
             <kbd>?</kbd>
           </button>
-          <button type="button" className="menu-item" onClick={openWelcome}>
+          <button
+            type="button"
+            role="menuitem"
+            className="menu-item"
+            onClick={openWelcome}
+          >
             <WelcomeIcon />
             <span className="menu-item-label">Welcome guide</span>
           </button>
           <hr className="menu-sep" />
-          <NavLink to={routeByKey.about.path} className="menu-item">
+          <NavLink
+            to={routeByKey.appearance.path}
+            role="menuitem"
+            className="menu-item"
+          >
+            <PaletteIcon />
+            <span className="menu-item-label">Appearance</span>
+          </NavLink>
+          <NavLink
+            to={routeByKey.about.path}
+            role="menuitem"
+            className="menu-item"
+          >
             <NavIcon routeKey="about" />
             <span className="menu-item-label">About · v{__APP_VERSION__}</span>
           </NavLink>

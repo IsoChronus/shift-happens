@@ -5,9 +5,11 @@ import {
   daysBetween,
   rangeText,
 } from "../inbox/words";
-import { isOpen, positionLabel } from "../lib/board";
+import { boardShiftClock, isOpen, positionLabel } from "../lib/board";
 import {
   hoursChange,
+  minimumAfterRemoval,
+  noFreeCandidates,
   whyNot,
   type RankedCandidate,
 } from "../lib/candidateRanking";
@@ -19,7 +21,9 @@ import { typedDays, type Days } from "./dates";
 import type { Book } from "./parse";
 import {
   codeAndClock,
+  shiftChoices,
   shiftList,
+  shiftWordsFor,
   type Action,
   type Choice,
   type Reading,
@@ -66,13 +70,6 @@ const entryDays = (entries: TimeOffCheck["approved"]): readonly Days[] =>
     last: end_date,
   }));
 
-/** The request for exactly these days, which is approved instead of adding a
- * second entry beside it. */
-export const sameRequest = (check: TimeOffCheck, { first, last }: Days) =>
-  check.requested.find(
-    (entry) => entry.start_date === first && entry.end_date === last,
-  ) ?? null;
-
 function timeOffOutcome(
   action: Extract<Action, { kind: "off" }>,
   check: TimeOffCheck,
@@ -87,6 +84,13 @@ function timeOffOutcome(
     byEnter: false,
     tone: "caution",
   } as const;
+  const { exactRequest: request, otherRequests: others } = check;
+  if (request === "ambiguous")
+    return {
+      ...question,
+      text: `${label} has multiple requests for ${days}. Open Time off, switch to List and choose the request to approve.`,
+      choices: [],
+    };
   if (approved.length > 0) {
     const left = daysLeft(action, entryDays(approved));
     if (left.length > 0)
@@ -98,17 +102,17 @@ function timeOffOutcome(
           text: `${typed} off ${typedDays(run, book)}`,
         })),
       };
+    const { choices, notice } = shiftChoices(opens, book);
+    const shiftWords = shiftWordsFor(book);
     return {
       ...question,
-      text: `${label} already has ${days} off.`,
-      choices: opens.map((row) => ({
-        label: `Open ${shiftPlace(row)}`,
-        text: `${typed} open ${codeAndClock(row).toLowerCase().replace("–", "-")} ${typedDays({ first: row.schedule_date, last: row.schedule_date }, book)}`,
+      text: join(`${label} already has ${days} off.`, notice),
+      choices: choices.map((row) => ({
+        label: `Open ${shiftPlace(row)}, ${boardShiftClock(row)}`,
+        text: `${typed} open ${shiftWords(row)} ${typedDays({ first: row.schedule_date, last: row.schedule_date }, book)}`,
       })),
     };
   }
-  const request = sameRequest(check, action);
-  const others = check.requested.filter((entry) => entry !== request);
   return {
     text: join(
       request && `Approves what ${short} asked for.`,
@@ -117,7 +121,7 @@ function timeOffOutcome(
         : locked.length + elsewhere.length === 0 && "No shifts to move.",
       // A night that starts the day before is in the way too.
       ...opens
-        .filter((row) => row.schedule_date < action.first)
+        .filter((row) => row.actual_start_datetime.slice(0, 10) < action.first)
         .map(
           (row) =>
             `The one on ${dayText(row.schedule_date)} ends at ${row.shift_end_snapshot} the next day.`,
@@ -151,14 +155,16 @@ function timeOffOutcome(
 const why = (one: RankedCandidate) =>
   one.clash && one.assignable
     ? `works ${shiftPlace(one.clash)} at that time`
-    : whyNot({ ...one, clash: null });
+    : whyNot(one);
 
 function assignOutcome(
   { from }: Extract<Action, { kind: "assign" }>,
   person: RankedCandidate,
   book: Book,
 ): Outcome {
-  const taken = from !== null && `Takes it from ${book.person(from).label}.`;
+  const loss = minimumAfterRemoval(person.candidate.source_minimum);
+  const taken =
+    from !== null && join(`Takes it from ${book.person(from).label}.`, loss);
   const { short } = book.person(person.employeeId);
   const base = { choices: [], isReady: true };
   if (!person.assignable)
@@ -192,11 +198,13 @@ function assignOutcome(
       taken,
       person.tone === "caution"
         ? `Check: ${person.summary}.`
-        : `No problems. ${hoursChange(person)} that week.`,
+        : loss
+          ? `${hoursChange(person)} for ${short} that week.`
+          : `No problems. ${hoursChange(person)} that week.`,
     ),
     button: "Assign",
     byEnter: true,
-    tone: person.tone === "caution" ? "caution" : "plain",
+    tone: loss || person.tone === "caution" ? "caution" : "plain",
   };
 }
 
@@ -236,7 +244,7 @@ const buttonOf: Record<Action["kind"], string> = {
   assign: "Assign",
   off: "Add time off",
   sick: "Find who covers",
-  open: "Open",
+  open: "Mark open",
   swap: "Swap",
 };
 
@@ -264,21 +272,46 @@ export function outcomeOf(
       };
     if (!check.ranked)
       return { ...base, text: `${message} Checking who can work it…` };
-    const lit = check.ranked.filter((one) => one.tone !== "off");
-    const nobody =
-      check.ranked.length > 0
-        ? "Nobody is free without a clash."
-        : "The staff list is empty. Type “people” to add someone.";
+    // Ranking puts every unavailable person after the usable choices.
+    const lit = check.ranked
+      .slice(0, MOST_PEOPLE)
+      .filter((one) => one.tone !== "off");
+    const nobody = lit.length
+      ? ""
+      : check.ranked.length > 0
+        ? noFreeCandidates(check.ranked)
+        : book.people.some((p) => p.active)
+          ? "No other active staff can work this shift."
+          : "The staff list is empty. Type “people” to add someone.";
+    // Deduplicate alsoNames and ranked candidates by target command text, keeping
+    // the richer ranked label when the same employee appears in both lists.
+    const rankedChoices = lit.map((one) => ({
+      label: `${one.name}, ${one.reasons[0]?.tag ?? hoursChange(one)}`,
+      text: `${book.person(one.employeeId).typed} ${rank.text}`,
+    }));
+    const rankedByText = new Map(
+      rankedChoices.map((choice) => [choice.text, choice]),
+    );
+    const combined: Choice[] = [];
+    const seenTexts = new Set<string>();
+    for (const choice of reading.choices) {
+      if (!("text" in choice)) {
+        combined.push(choice);
+        continue;
+      }
+      if (seenTexts.has(choice.text)) continue;
+      seenTexts.add(choice.text);
+      combined.push(rankedByText.get(choice.text) ?? choice);
+    }
+    for (const choice of rankedChoices) {
+      if (seenTexts.has(choice.text)) continue;
+      seenTexts.add(choice.text);
+      combined.push(choice);
+    }
     return {
       ...base,
-      text: lit.length > 0 ? message : `${message} ${nobody}`,
-      choices: [
-        ...reading.choices,
-        ...lit.map((one) => ({
-          label: `${one.name}, ${one.reasons[0]?.tag ?? hoursChange(one)}`,
-          text: `${book.person(one.employeeId).typed} ${rank.text}`,
-        })),
-      ].slice(0, MOST_PEOPLE),
+      text: join(message, nobody),
+      choices: combined.slice(0, MOST_PEOPLE),
     };
   }
   if (!action) return base;
@@ -314,11 +347,11 @@ export function outcomeOf(
       return {
         ...ready,
         text: join(
-          `Opens ${shiftList(rows)}.`,
+          `Marks ${shiftList(rows)} open.`,
           locked.length > 0 &&
             `${shiftList(locked)} ${locked.length === 1 ? "is locked and stays" : "are locked and stay"}.`,
         ),
-        button: rows.length === 1 ? "Open shift" : `Open ${rows.length} shifts`,
+        button: rows.length === 1 ? "Mark open" : `Mark ${rows.length} open`,
         tone: locked.length > 0 ? "caution" : "plain",
       };
     }
@@ -374,23 +407,33 @@ export function movesOf(
 ): readonly (readonly [string, string | null])[] {
   switch (action?.kind) {
     case "assign":
-      return [[action.row.id, action.id]];
+      return check.person && !check.person.assignable
+        ? []
+        : [[action.row.id, action.id]];
     case "open":
       return action.rows.map((row) => [row.id, null]);
     case "off":
-      return check.timeOff && check.timeOff.approved.length === 0
+      return check.timeOff &&
+        check.timeOff.exactRequest !== "ambiguous" &&
+        check.timeOff.approved.length === 0
         ? check.timeOff.opens.map((row) => [row.id, null])
         : [];
     case "swap":
-      return [
-        [action.first.id, action.second.assigned_employee_id],
-        [action.second.id, action.first.assigned_employee_id],
-      ];
+      return check.swap &&
+        (check.swap.length < 2 || check.swap.some((one) => one.tone === "off"))
+        ? []
+        : [
+            [action.first.id, action.second.assigned_employee_id],
+            [action.second.id, action.first.assigned_employee_id],
+          ];
     default:
       return [];
   }
 }
 /** Whether a proposed row ended up as it was proposed. */
-export const isMoved = (row: Assignment | undefined, to: string | null) =>
+export const isMoved = (
+  row: Pick<Assignment, "open_shift" | "assigned_employee_id"> | undefined,
+  to: string | null,
+) =>
   row !== undefined &&
   (to === null ? isOpen(row) : row.assigned_employee_id === to);

@@ -1,83 +1,65 @@
-import { LoadError } from "./RecordControls";
-import { ModalDialog } from "./components/ModalDialog";
-import { ThemeCard } from "./components/ThemeCard";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
-import { routeByKey, shortcuts, welcomeTourAreas } from "./lib/appManifest";
-import { useAnnouncement } from "./lib/announce";
+import { LoadError } from "./RecordControls";
+import { CloseIcon } from "./components/icons";
+import { ModalDialog } from "./components/ModalDialog";
+import { ThemeCard } from "./components/ThemeCard";
 import { useAsyncQuery } from "./hooks/useCommandQuery";
-import { loadSetupStatus } from "./lib/setup";
-import {
-  getThemeDefinition,
-  THEMES,
-  WELCOME_CURATED_THEME_IDS,
-  type ThemePreference,
-} from "./lib/themes";
+import { useAnnouncement } from "./lib/announce";
+import { routeByKey, welcomeTourAreas } from "./lib/appManifest";
+import { nextSetupItem } from "./lib/setup";
+import { THEMES, type ThemePreference } from "./lib/themes";
+import type { GuideSetup } from "./schedule/SetupChecklist";
 
 interface WelcomeModalProps {
-  open: boolean;
-  initialStep?: number | undefined;
+  setup: GuideSetup;
   theme: ThemePreference;
-  circadianAuto?: boolean;
+  themeError?: string | undefined;
   onSelectTheme: (theme: ThemePreference) => void;
-  onToggleCircadianAuto?: (enabled: boolean) => void;
   onNavigate: () => void;
   onClose: (markCompleted: boolean) => void;
 }
 
 const STEPS = [
-  { id: 1, label: "Welcome & theme" },
-  { id: 2, label: "Workspace tour" },
-  { id: 3, label: "Setup checklist" },
-  { id: 4, label: "Shortcuts & start" },
+  { id: 1, label: "Workspace tour" },
+  { id: 2, label: "Theme & setup" },
 ] as const;
 
 export function WelcomeModal({
-  open,
-  initialStep = 1,
+  setup,
   theme,
-  circadianAuto = false,
+  themeError,
   onSelectTheme,
-  onToggleCircadianAuto,
   onNavigate,
   onClose,
 }: WelcomeModalProps) {
   const bodyRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLHeadingElement>(null);
   const navigate = useNavigate();
-  const [step, setStep] = useState<number>(initialStep);
-  const [wasOpen, setWasOpen] = useState(open);
-  if (open !== wasOpen) {
-    setWasOpen(open);
-    if (open) setStep(initialStep);
-  }
-
+  const [step, setStep] = useState<number>(1);
   const {
-    currentData: setupItems,
+    data,
+    stale,
     error: setupError,
     reload,
-  } = useAsyncQuery(open ? "setup" : null, loadSetupStatus);
+  } = useAsyncQuery(
+    setup.active && step >= 2 && !setup.items ? setup.key : null,
+    setup.load,
+  );
+  const setupItems = setup.items ?? (setup.active && stale ? null : data);
   useAnnouncement(
-    open && step === 3 && !setupError && setupItems === null
+    setup.active && step >= 2 && !setupError && setupItems === null
       ? "Checking setup progress…"
       : null,
   );
 
   useEffect(() => {
-    if (!open) return;
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
     titleRef.current?.focus();
-  }, [step, open]);
-
-  if (!open) return null;
-
-  function finish(markCompleted: boolean) {
-    setStep(1);
-    onClose(markCompleted);
-  }
+  }, [step]);
 
   function jumpTo(path: string) {
-    finish(true);
+    onClose(true);
     onNavigate();
     void navigate(path);
   }
@@ -89,13 +71,15 @@ export function WelcomeModal({
   const progressPct = totalCount
     ? Math.round((readyCount / totalCount) * 100)
     : 0;
+  const next = setupItems && nextSetupItem(setupItems);
+  const required = next?.state === "blocking" ? next : null;
 
   return (
     <ModalDialog
       busy={false}
       className="welcome-dialog"
       aria-labelledby="welcome-title"
-      onClose={() => finish(false)}
+      onClose={() => onClose(step >= STEPS.length)}
     >
       <div className="welcome-shell">
         <header className="welcome-top">
@@ -115,10 +99,12 @@ export function WelcomeModal({
           </nav>
           <button
             type="button"
-            className="btn btn-quiet btn-sm"
-            onClick={() => finish(true)}
+            className="btn btn-quiet btn-sm modal-close-btn"
+            aria-label="Close welcome guide (Esc)"
+            title="Close (Esc)"
+            onClick={() => onClose(true)}
           >
-            Skip intro
+            <CloseIcon />
           </button>
         </header>
 
@@ -135,74 +121,16 @@ export function WelcomeModal({
                 />
                 <div>
                   <h2 id="welcome-title" ref={titleRef} tabIndex={-1}>
-                    Welcome to Shift Happens
+                    How Shift Happens is organized
                   </h2>
                   <p className="welcome-lede">
-                    Build clear, fair hospital staff schedules right on this
-                    computer. Everything stays private and offline, with no
-                    cloud accounts. Ready-to-use shifts, positions, and holidays
-                    are already loaded for you.
+                    Everything stays private and offline on this computer.
+                    Choose any area below to jump straight there, or press{" "}
+                    <kbd>?</kbd> anytime for keyboard shortcuts.
                   </p>
                 </div>
               </div>
 
-              <section
-                className="panel-quiet welcome-theme-box"
-                aria-labelledby="welcome-theme-heading"
-              >
-                <div className="welcome-theme-head">
-                  <div
-                    className="cluster"
-                    style={{ justifyContent: "space-between", width: "100%" }}
-                  >
-                    <h3 id="welcome-theme-heading">
-                      Choose a comfortable color theme
-                    </h3>
-                    {onToggleCircadianAuto && (
-                      <label className="welcome-circadian-toggle">
-                        <input
-                          type="checkbox"
-                          checked={circadianAuto}
-                          onChange={(e) =>
-                            onToggleCircadianAuto(e.target.checked)
-                          }
-                        />
-                        <span>Auto day/night lighting</span>
-                      </label>
-                    )}
-                  </div>
-                  <p className="field-help">
-                    Click any theme below to preview and save it immediately.
-                    All {THEMES.length} themes, including high-contrast and
-                    colorblind-safe palettes, are available anytime from the
-                    theme button in the bottom status bar or Appearance.
-                  </p>
-                </div>
-                <div className="welcome-theme-grid">
-                  {WELCOME_CURATED_THEME_IDS.map((id) => (
-                    <ThemeCard
-                      key={id}
-                      theme={getThemeDefinition(id)}
-                      selected={theme === id}
-                      onSelect={onSelectTheme}
-                    />
-                  ))}
-                </div>
-              </section>
-            </div>
-          )}
-
-          {step === 2 && (
-            <div className="welcome-pane">
-              <div>
-                <h2 id="welcome-title" ref={titleRef} tabIndex={-1}>
-                  How Shift Happens is organized
-                </h2>
-                <p className="welcome-lede">
-                  Four areas, in the order they appear in the navigation rail on
-                  the left. Choose a page to open it.
-                </p>
-              </div>
               <div className="welcome-tour-grid">
                 {welcomeTourAreas.map((area) => (
                   <article key={area.id} className="welcome-tour-card">
@@ -226,36 +154,51 @@ export function WelcomeModal({
             </div>
           )}
 
-          {step === 3 && (
+          {step === 2 && (
             <div className="welcome-pane">
               <div>
                 <h2 id="welcome-title" ref={titleRef} tabIndex={-1}>
-                  Your live setup checklist
+                  Color theme &amp; setup status
                 </h2>
                 <p className="welcome-lede">
                   Common shifts, positions, weekly needs, and holidays are
-                  already filled in. Finish what is left below before you build
-                  your first draft.
+                  preloaded. Switch themes anytime from the sidebar footer.
                 </p>
               </div>
 
-              {setupError ? (
-                <LoadError message={setupError} onRetry={reload} />
-              ) : setupItems === null ? (
-                <p className="status-line">Checking setup progress…</p>
-              ) : (
-                <>
-                  <div className="welcome-progress">
-                    <div className="welcome-progress-bar" aria-hidden="true">
-                      <div
-                        className="welcome-progress-fill"
-                        style={{ width: `${progressPct}%` }}
-                      />
-                    </div>
+              {themeError && (
+                <p className="notice notice-error">{themeError}</p>
+              )}
+
+              <div className="welcome-theme-grid">
+                {THEMES.map((def) => (
+                  <ThemeCard
+                    key={def.id}
+                    theme={def}
+                    selected={theme === def.id}
+                    onSelect={onSelectTheme}
+                    showActive
+                  />
+                ))}
+              </div>
+
+              <section
+                className="panel-quiet"
+                aria-labelledby="welcome-setup-heading"
+              >
+                <div className="cluster-between">
+                  <h3 id="welcome-setup-heading">Setup checklist</h3>
+                  {setupItems && (
                     <span className="welcome-progress-label">
-                      {readyCount} of {totalCount} ready
+                      {readyCount} of {totalCount} ready ({progressPct}%)
                     </span>
-                  </div>
+                  )}
+                </div>
+                {setupError ? (
+                  <LoadError message={setupError} onRetry={reload} />
+                ) : setupItems === null ? (
+                  <p className="status-line">Checking setup progress…</p>
+                ) : (
                   <ul className="welcome-checklist">
                     {setupItems.map((item) => (
                       <li key={item.key} className="welcome-check-row">
@@ -290,72 +233,8 @@ export function WelcomeModal({
                       </li>
                     ))}
                   </ul>
-                </>
-              )}
-            </div>
-          )}
-
-          {step === 4 && (
-            <div className="welcome-pane">
-              <div>
-                <h2 id="welcome-title" ref={titleRef} tabIndex={-1}>
-                  You&rsquo;re ready to schedule
-                </h2>
-                <p className="welcome-lede">
-                  Keep these keyboard shortcuts nearby to move quickly. You can
-                  open this welcome guide again anytime from{" "}
-                  <strong>Help</strong>.
-                </p>
-              </div>
-
-              <div className="welcome-shortcuts">
-                {shortcuts.slice(0, 8).map((item) => (
-                  <div key={item.keys} className="welcome-shortcut-row">
-                    <span>{item.action}</span>
-                    <kbd>{item.keys}</kbd>
-                  </div>
-                ))}
-              </div>
-
-              <div className="welcome-start-actions">
-                {setupItems?.some(
-                  (i) => i.key === "employees" && i.state !== "ok",
-                ) ? (
-                  <>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => jumpTo(routeByKey.employees.path)}
-                    >
-                      Add your staff
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => jumpTo(routeByKey.schedule.path)}
-                    >
-                      Go to Schedule
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => jumpTo(routeByKey.schedule.path)}
-                    >
-                      Go to Schedule
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => jumpTo(routeByKey.employees.path)}
-                    >
-                      Review staff
-                    </button>
-                  </>
                 )}
-              </div>
+              </section>
             </div>
           )}
         </div>
@@ -366,11 +245,7 @@ export function WelcomeModal({
           </span>
           <div className="cluster">
             {step > 1 && (
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setStep((s) => Math.max(1, s - 1))}
-              >
+              <button type="button" className="btn" onClick={() => setStep(1)}>
                 Back
               </button>
             )}
@@ -378,7 +253,7 @@ export function WelcomeModal({
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => setStep((s) => Math.min(STEPS.length, s + 1))}
+                onClick={() => setStep(2)}
               >
                 Continue
               </button>
@@ -386,9 +261,12 @@ export function WelcomeModal({
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => finish(true)}
+                onClick={() => {
+                  if (required) jumpTo(required.path);
+                  else onClose(true);
+                }}
               >
-                Finish
+                {required ? `Open ${required.title}` : "Done"}
               </button>
             )}
           </div>

@@ -1,9 +1,16 @@
 import { positionLabel } from "./board";
+import { appendToGroup } from "./grouping";
 import { localDateOrdinal, parseLocalDate } from "./localDate";
 import { wallClockMinutes } from "./localDateTime";
+import { shiftEvents } from "./shiftTime";
 import type { Assignment } from "./schedules";
 
 type Issues = ReadonlyMap<string, { severity: "error" | "warning" }>;
+
+export function onDutyAt(shift: Assignment, at: string) {
+  return shift.actual_start_datetime <= at && at < shift.actual_end_datetime;
+}
+
 interface Interval {
   assignment: Assignment;
   start: number;
@@ -32,43 +39,6 @@ interface Segment {
   } | null;
 }
 
-/** Comparison needs only the total gap. Count open and blocked time in
- * full, then count each person's simultaneous shifts beyond the first.
- * Operational dates and coverage order do not imply actual start order. */
-export function uncoveredMinutes(rows: readonly Assignment[], issues: Issues) {
-  const staff = new Map<string, { start: number; end: number }[]>();
-  let minutes = 0;
-  for (const row of rows) {
-    // list_schedule_assignments verifies these snapshots against both clocks.
-    // Coverage includes the break, even when it is unpaid.
-    const duration =
-      row.shift_paid_minutes_snapshot + row.shift_lunch_minutes_snapshot;
-    if (!Number.isInteger(duration) || duration <= 0 || duration >= 1440)
-      return null;
-    const id = row.assigned_employee_id;
-    if (!id || row.open_shift || issues.get(row.id)?.severity === "error") {
-      minutes += duration;
-      continue;
-    }
-    const start = wallClockMinutes(row.actual_start_datetime);
-    if (start === null) return null;
-    const end = start + duration;
-    const shifts = staff.get(id);
-    if (shifts) shifts.push({ start, end });
-    else staff.set(id, [{ start, end }]);
-  }
-  for (const shifts of staff.values()) {
-    if (shifts.length < 2) continue;
-    shifts.sort((a, b) => a.start - b.start);
-    let latestEnd = -Infinity;
-    for (const { start, end } of shifts) {
-      if (start < latestEnd) minutes += Math.min(end, latestEnd) - start;
-      latestEnd = Math.max(latestEnd, end);
-    }
-  }
-  return minutes;
-}
-
 // Half-open intervals. At a handoff the ending shift no longer counts.
 function computeCoverageSegments(
   date: string,
@@ -76,19 +46,10 @@ function computeCoverageSegments(
   neighbors: readonly Interval[],
   issues?: Issues,
 ) {
-  const events = new Map<number, { add: Assignment[]; remove: Assignment[] }>();
-  function event(at: number) {
-    const entry = events.get(at) ?? { add: [], remove: [] };
-    events.set(at, entry);
-    return entry;
-  }
-  for (const group of [intervals, neighbors]) {
-    for (const { start, end, assignment } of group) {
-      event(start).add.push(assignment);
-      event(end).remove.push(assignment);
-    }
-  }
-  const bounds = [...events.keys()].sort((a, b) => a - b);
+  const events = shiftEvents<Assignment>();
+  for (const group of [intervals, neighbors])
+    for (const { start, end, assignment } of group)
+      events.add(start, end, assignment);
   const open = new Map<string, Assignment>();
   const blocked = new Map<string, Assignment>();
   const working = new Map<string, Map<string, Assignment>>();
@@ -99,7 +60,8 @@ function computeCoverageSegments(
   const later = new Map<string, number>();
   const countedEarlier = new Set<string>();
   const sharedWithNext = new Set<string>();
-  let crossDayOverlap = false;
+  let overlapsBefore = false;
+  let overlapsAfter = false;
   let required = 0;
   const segments: Segment[] = [];
   // An employee can cover one position at a time, even if a manager
@@ -135,13 +97,9 @@ function computeCoverageSegments(
       overlaps.set(id, shifts.values().next().value!);
     else overlaps.delete(id);
   }
-  for (const [index, start] of bounds.entries()) {
-    const end = bounds[index + 1],
-      change = events.get(start);
-    if (!change || end === undefined) break;
-    for (const a of change.remove) update(a, false);
-    for (const a of change.add) update(a, true);
-    if (countedEarlier.size || sharedWithNext.size) crossDayOverlap = true;
+  events.segments(update, (start, end) => {
+    if (countedEarlier.size) overlapsBefore = true;
+    if (sharedWithNext.size) overlapsAfter = true;
     const gap: Segment["gap"] = blocked.size
       ? { shift: blocked.values().next().value!, reason: "Blocked" }
       : open.size
@@ -160,8 +118,8 @@ function computeCoverageSegments(
     ) {
       last.end = end;
     } else segments.push({ start, end, required, validCovered, gap });
-  }
-  return { segments, crossDayOverlap };
+  });
+  return { segments, overlapsBefore, overlapsAfter };
 }
 
 /** All offsets are civil minutes from midnight on the operational date. */
@@ -171,6 +129,7 @@ export function handoffTimeline(
   positionRank: (id: string) => number,
   issues?: Issues,
   adjacentDays: readonly (readonly Assignment[])[] = [],
+  entryMinute: number | null = null,
 ) {
   const parsed = parseLocalDate(date);
   if (!parsed.ok) return null;
@@ -220,6 +179,11 @@ export function handoffTimeline(
     }
   }
   end = Math.max(end, start + 1440);
+  if (entryMinute !== null) {
+    const hour = Math.floor(entryMinute / 60) * 60;
+    start = Math.min(start, hour);
+    end = Math.max(end, hour + 60);
+  }
   const percent = (minute: number) => ((minute - start) * 100) / (end - start);
   const lanes = new Map<string, Lane>();
   for (const interval of intervals.sort(
@@ -250,6 +214,21 @@ export function handoffTimeline(
     });
     lanes.set(id, lane);
   }
+  // A day comes from one schedule. Only a real overlap across a schedule
+  // boundary needs a second eligibility check, even on a long roster.
+  const coverage = computeCoverageSegments(date, intervals, neighbors, issues);
+  const review = new Map<string, Assignment[]>();
+  const own = intervals[0]?.assignment.schedule_id;
+  for (const { assignment } of neighbors) {
+    if (assignment.schedule_id === own) continue;
+    if (
+      assignment.schedule_date < date
+        ? coverage.overlapsBefore
+        : coverage.overlapsAfter
+    ) {
+      appendToGroup(review, assignment.schedule_id, assignment);
+    }
+  }
   return {
     start,
     end,
@@ -261,6 +240,17 @@ export function handoffTimeline(
         a.order - b.order ||
         a.name.localeCompare(b.name),
     ),
-    ...computeCoverageSegments(date, intervals, neighbors, issues),
+    review,
+    ...coverage,
+    // A blocked carry-in must not take coverage from this day. Only the
+    // counts change, so keep the positions, bars and timeline geometry.
+    excludeBlocked(blocked: ReadonlySet<string>) {
+      const valid = neighbors.filter(
+        ({ assignment }) => !blocked.has(assignment.id),
+      );
+      return valid.length === neighbors.length
+        ? coverage
+        : computeCoverageSegments(date, intervals, valid, issues);
+    },
   };
 }

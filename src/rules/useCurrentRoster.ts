@@ -1,6 +1,7 @@
+import { appendToGroup } from "../lib/grouping";
 import { useAsyncQuery } from "../hooks/useCommandQuery";
 import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
-import { employeeLabel, isOpen, positionLabel } from "../lib/board";
+import { employeeLabel, isOpen, positionTitle } from "../lib/board";
 import { listEmployees } from "../lib/employees";
 import { desktopInvoke, readCommandResult } from "../lib/ipc";
 import { moveDate } from "../lib/localDate";
@@ -143,9 +144,7 @@ async function loadRoster(
     if (!id) return;
     if (!names.has(id))
       names.set(id, display ? labels.label(id, display) : "Employee");
-    const list = shifts.get(id) ?? [];
-    shifts.set(id, list);
-    list.push({
+    appendToGroup(shifts, id, {
       actual_start_datetime: row.actual_start_datetime,
       actual_end_datetime: row.actual_end_datetime,
       shift_recovery_snapshot: row.shift_recovery_snapshot,
@@ -156,7 +155,7 @@ async function loadRoster(
     });
   };
   for (const row of rows)
-    add(row, employeeLabel(row), positionLabel(row), "here");
+    add(row, employeeLabel(row), positionTitle(row), "here");
   for (const row of before.edge.shifts)
     add(row, row.employee_display_name_snapshot, null, "before");
   for (const row of after.edge.shifts)
@@ -207,8 +206,8 @@ async function load() {
 }
 
 /** The current schedule, with the shifts that touch it on either side. */
-export function useCurrentRoster() {
-  const query = useAsyncQuery("current-roster", load);
+export function useCurrentRoster(enabled: boolean) {
+  const query = useAsyncQuery(enabled ? "current-roster" : null, load);
   useOtherScreenChanges(query.reload);
   return query;
 }

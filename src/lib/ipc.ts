@@ -1,6 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { describeError } from "./errors";
-import { reportOperation } from "./operations";
+import { localToday } from "./localDate";
+import { reportOperation, type UnchangedData } from "./operations";
 import type { ThemePreference } from "./themes";
 
 export type { ThemePreference };
@@ -216,6 +217,17 @@ export function unreachableResult(value: never): never {
   throw new Error("Unsupported desktop result. Reload the application.");
 }
 
+/** Keep the error code for callers that need to refresh the owning record
+ * before retrying a read. */
+export class CommandError extends Error {
+  readonly code: ErrorCode;
+
+  constructor(error: AppError) {
+    super(describeError(error));
+    this.code = error.code;
+  }
+}
+
 export function readCommandResult<T>(result: CommandResult<T>): T {
   switch (result.status) {
     case "success":
@@ -235,7 +247,7 @@ export function readCommandResult<T>(result: CommandResult<T>): T {
     case "stale_revision":
     case "blocked":
     case "failure":
-      throw new Error(describeError(result.error));
+      throw new CommandError(result.error);
     default:
       return unreachableResult(result);
   }
@@ -247,6 +259,11 @@ export function readCommandResult<T>(result: CommandResult<T>): T {
 const sharedReads = new Map<string, Promise<CommandResult<unknown>>>();
 const shareable = new Set([
   "get_settings",
+  "get_backup_screen",
+  "get_boundary_shifts",
+  "get_current_schedule",
+  "get_date_coverage",
+  "get_pto_impact",
   "get_fairness_history",
   "get_coverage_history",
   "list_employees",
@@ -255,13 +272,17 @@ const shareable = new Set([
   "list_employee_shift_template_restrictions",
   "list_shift_templates",
   "list_coverage_templates",
+  "list_holidays",
   "list_coverage_items",
   "list_shift_positions",
   "list_schedules",
+  "get_schedule",
   "get_schedule_dashboard",
   "list_schedule_assignments",
   "get_shift_counts",
   "get_assignment_candidates",
+  "get_open_shift_candidates",
+  "get_swap_target_blockers",
   "get_shortfall_matches",
   "preview_availability_series",
   "build_print_dto",
@@ -272,12 +293,13 @@ const shareable = new Set([
   "read_holiday_collisions",
   "get_generation_readiness",
   "validate_schedule",
+  "list_accepted_findings",
 ]);
 
 export function desktopInvoke<T>(
   command: string,
   args?: Record<string, unknown>,
-  keepsFindings?: (outcome: T) => boolean,
+  unchanged?: UnchangedData<T>,
 ): Promise<CommandResult<T>> {
   if (!isTauri())
     return Promise.reject(
@@ -290,18 +312,26 @@ export function desktopInvoke<T>(
   // reads with get, list, preview, read, validate, build or upcoming. A write
   // named with a new verb needs that verb added here.
   const mutation =
-    /^(create|update|archive|delete|reset|set|clear|edit|swap|copy|replay|generate|rebuild|finalize|reopen|export|add|remove|save|stage|apply)_/.test(
+    /^(create|update|archive|delete|reset|set|clear|edit|swap|copy|replay|generate|rebuild|restore|finalize|reopen|export|add|remove|save|stage|apply)_/.test(
       command,
     );
   if (mutation) sharedReads.clear();
-  const key = shareable.has(command) ? JSON.stringify([command, args]) : null;
+  // Both previews use SQLite's local date even for identical request data.
+  // A refresh after midnight must not reuse yesterday's in-flight read.
+  const day =
+    command === "build_print_pages" || command === "preview_availability_series"
+      ? localToday()
+      : null;
+  const key = shareable.has(command)
+    ? JSON.stringify([command, args, day])
+    : null;
   const existing = key ? sharedReads.get(key) : undefined;
   if (existing) return existing as Promise<CommandResult<T>>;
   const pending = invoke<CommandResult<T>>(command, args)
     .then((result) => {
       if (mutation) {
         sharedReads.clear();
-        reportOperation(command, args, result, origin, started, keepsFindings);
+        reportOperation(command, args, result, origin, started, unchanged);
       }
       return result;
     })

@@ -3,24 +3,47 @@ import { useMemo, useState } from "react";
 import { Link } from "react-router";
 import { useAsyncQuery, useCommandQuery } from "./hooks/useCommandQuery";
 import { useAnnouncement } from "./lib/announce";
-import { getDatabaseHealth, type DatabaseHealth } from "./lib/ipc";
+import { describeError } from "./lib/errors";
+import {
+  getDatabaseHealth,
+  getSettings,
+  type DatabaseHealth,
+  type SettingView,
+} from "./lib/ipc";
 import { limitations } from "./lib/appManifest";
 import { classificationLabels, type StartupReport } from "./lib/startup";
 import { textSearchKey } from "./lib/text";
 import { LoadError } from "./RecordControls";
 import noticesUrl from "./generated/third-party-notices.txt?url";
 
+const systemFacts: Partial<Record<SettingView["key"], string>> = {
+  local_workplace_time_policy: "Clock times",
+  local_date_format: "Date format",
+  local_time_format: "Time format",
+  local_datetime_format: "Date and time format",
+};
+
+function factValue({ key, value }: SettingView): string {
+  if (value === null) return "Not set";
+  if (key === "local_workplace_time_policy" && value.value === "wall_clock")
+    return "As scheduled, with no daylight-saving shift";
+  return String(value.value);
+}
+
 function HealthPanel({
   health,
   error,
   startup,
+  settings,
   onRetry,
 }: {
   health: DatabaseHealth | null;
   error: string;
   startup: StartupReport;
+  settings: readonly SettingView[] | null;
   onRetry: () => void;
 }) {
+  const formatFacts = (settings ?? []).filter(({ key }) => key in systemFacts);
   const summary = health
     ? [
         `Shift Happens v${__APP_VERSION__}`,
@@ -46,76 +69,121 @@ function HealthPanel({
   const checking = !error && health === null;
   useAnnouncement(checking ? "Checking workspace health…" : null);
 
-  if (error) {
-    return (
-      <>
-        <LoadError message={error} onRetry={onRetry} />
-        <div className="cluster set-note">{diagnostics}</div>
-      </>
-    );
-  }
-  if (health === null)
-    return <p className="status-line">Checking workspace health…</p>;
-
   return (
     <>
       <dl className="facts">
-        <dt>Health</dt>
+        {startup.version !== __APP_VERSION__ && (
+          <>
+            <dt>Installed version</dt>
+            <dd className="display">{startup.version}</dd>
+          </>
+        )}
+        <dt>Startup status</dt>
         <dd>
-          <span
-            className={`tag ${health.health === "ok" ? "tag-ok" : "tag-danger"}`}
-          >
-            {health.health === "ok" ? "Healthy" : "Needs attention"}
-          </span>
+          {startup.classification === "pending"
+            ? "Upgraded to this version"
+            : classificationLabels[startup.classification]}
         </dd>
-        <dt>Schema</dt>
-        <dd>
-          <span
-            className={`tag ${health.migrations.current ? "tag-ok" : "tag-warn"}`}
-          >
-            {health.migrations.current ? "Up to date" : "Needs attention"}
-          </span>
-        </dd>
-        <dt>Workspace file</dt>
-        <dd className="literal">{health.path}</dd>
+        {startup.pre_migration_backup.status === "success" && (
+          <>
+            <dt>Pre-upgrade backup</dt>
+            <dd className="cluster">
+              <span className="literal">
+                {startup.pre_migration_backup.path}
+              </span>
+              {startup.pre_migration_backup.path && (
+                <CopyPath path={startup.pre_migration_backup.path} />
+              )}
+            </dd>
+          </>
+        )}
+        {health && (
+          <>
+            <dt>Health</dt>
+            <dd>
+              <span
+                className={`tag ${health.health === "ok" ? "tag-ok" : "tag-danger"}`}
+              >
+                {health.health === "ok" ? "Healthy" : "Needs attention"}
+              </span>
+            </dd>
+            <dt>Schema</dt>
+            <dd>
+              <span
+                className={`tag ${health.migrations.current ? "tag-ok" : "tag-warn"}`}
+              >
+                {health.migrations.current ? "Up to date" : "Needs attention"}
+              </span>
+            </dd>
+            <dt>Workspace file</dt>
+            <dd className="literal">{health.path}</dd>
+          </>
+        )}
       </dl>
+      {error && <LoadError message={error} onRetry={onRetry} />}
+      {checking && <p className="status-line">Checking workspace health…</p>}
       <div className="cluster set-note">
-        <CopyPath path={health.path} label="Copy file path" />
+        {health && <CopyPath path={health.path} label="Copy file path" />}
         {diagnostics}
         <Link className="btn btn-sm" to="/backup">
           Open Backup →
         </Link>
       </div>
-      <details className="set-technical">
-        <summary>Technical details</summary>
-        <dl className="facts">
-          <dt>Foreign keys</dt>
-          <dd>{health.foreign_keys ? "Enabled" : "Disabled"}</dd>
-          <dt>Journal mode</dt>
-          <dd>{health.journal_mode}</dd>
-          <dt>Synchronous mode</dt>
-          <dd>{health.synchronous}</dd>
-          <dt>Busy timeout / pool limit</dt>
-          <dd>
-            <span className="display">{health.busy_timeout_ms}</span> ms /{" "}
-            <span className="display">{health.max_pool_connections}</span>{" "}
-            connections
-          </dd>
-          <dt>SQLite engine</dt>
-          <dd className="display">{health.engine.version}</dd>
-          <dt>SQLite source ID</dt>
-          <dd className="literal">{health.engine.source_id}</dd>
-        </dl>
-        <p className="fine-print set-note">
-          Read-only health check of the active local SQLite workspace.
-        </p>
-      </details>
+      {formatFacts.length > 0 && (
+        <details className="set-technical">
+          <summary>Date &amp; time formats</summary>
+          <dl className="facts set-readonly">
+            {formatFacts.map((setting) => (
+              <div key={setting.key}>
+                <dt>{systemFacts[setting.key]}</dt>
+                <dd>
+                  {factValue(setting)}
+                  <span className="field-help">{setting.description}</span>
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </details>
+      )}
+      {health && (
+        <details className="set-technical">
+          <summary>Technical details</summary>
+          <dl className="facts">
+            <dt>Foreign keys</dt>
+            <dd>{health.foreign_keys ? "Enabled" : "Disabled"}</dd>
+            <dt>Journal mode</dt>
+            <dd>{health.journal_mode}</dd>
+            <dt>Synchronous mode</dt>
+            <dd>{health.synchronous}</dd>
+            <dt>Busy timeout / pool limit</dt>
+            <dd>
+              <span className="display">{health.busy_timeout_ms}</span> ms /{" "}
+              <span className="display">{health.max_pool_connections}</span>{" "}
+              connections
+            </dd>
+            <dt>SQLite engine</dt>
+            <dd className="display">{health.engine.version}</dd>
+            <dt>SQLite source ID</dt>
+            <dd className="literal">{health.engine.source_id}</dd>
+          </dl>
+          <p className="fine-print set-note">
+            Read-only health check of the active local SQLite workspace.
+          </p>
+        </details>
+      )}
     </>
   );
 }
 
-export function About({ startup }: { startup: StartupReport }) {
+export function About({
+  startup,
+  showWarnings,
+}: {
+  startup: StartupReport;
+  showWarnings: boolean;
+}) {
   const health = useCommandQuery("database-health", getDatabaseHealth);
+  const settings = useCommandQuery("about-settings", getSettings);
   return (
     <section className="page page-narrow" aria-labelledby="page-title">
       <header className="view-head">
@@ -127,52 +195,24 @@ export function About({ startup }: { startup: StartupReport }) {
           </p>
         </div>
       </header>
-      {startup.warnings.map((warning, index) => (
-        <p className="notice notice-warn" key={index}>
-          {warning.message}
-        </p>
-      ))}
+      {showWarnings &&
+        startup.warnings.map((warning, index) => (
+          <p className="notice notice-warn prewrap" key={index}>
+            {describeError(warning)}
+          </p>
+        ))}
       <div className="about-cards">
         <section className="fluent-card">
           <div className="fluent-card-head">
-            <h2>Shift Happens</h2>
+            <h2>Shift Happens &amp; workspace health</h2>
             <span className="tag">v{__APP_VERSION__}</span>
-          </div>
-          <div className="fluent-card-body">
-            <dl className="facts">
-              {startup.version !== __APP_VERSION__ && (
-                <>
-                  <dt>Installed version</dt>
-                  <dd className="display">{startup.version}</dd>
-                </>
-              )}
-              <dt>Startup status</dt>
-              <dd>
-                {startup.classification === "pending"
-                  ? "Upgraded to this version"
-                  : classificationLabels[startup.classification]}
-              </dd>
-              {startup.pre_migration_backup.status === "success" && (
-                <>
-                  <dt>Pre-upgrade backup</dt>
-                  <dd className="literal">
-                    {startup.pre_migration_backup.path}
-                  </dd>
-                </>
-              )}
-            </dl>
-          </div>
-        </section>
-
-        <section className="fluent-card">
-          <div className="fluent-card-head">
-            <h2>Workspace health</h2>
           </div>
           <div className="fluent-card-body">
             <HealthPanel
               health={health.data}
               error={health.error}
               startup={startup}
+              settings={settings.data}
               onRetry={health.reload}
             />
           </div>
@@ -180,7 +220,7 @@ export function About({ startup }: { startup: StartupReport }) {
 
         <section className="fluent-card">
           <div className="fluent-card-head">
-            <h2>Intended use &amp; limitations</h2>
+            <h2>Intended use &amp; open-source licenses</h2>
           </div>
           <div className="fluent-card-body">
             <p className="set-intended-use">
@@ -193,18 +233,6 @@ export function About({ startup }: { startup: StartupReport }) {
                 <li key={limit}>{limit}</li>
               ))}
             </ul>
-          </div>
-        </section>
-
-        <section className="fluent-card">
-          <div className="fluent-card-head">
-            <h2>Open-source software</h2>
-          </div>
-          <div className="fluent-card-body">
-            <p className="set-intended-use">
-              Shift Happens is built with open-source packages, each licensed
-              under its own terms.
-            </p>
             <ThirdPartyNotices />
           </div>
         </section>
@@ -241,7 +269,8 @@ async function loadNotices() {
 
 function ThirdPartyNotices() {
   const [requested, setRequested] = useState(false);
-  const [selection, setSelection] = useState(0);
+  const [selection, setSelection] = useState<number>(0);
+  const [showFullText, setShowFullText] = useState(false);
   const [query, setQuery] = useState("");
   const { currentData, error, reload } = useAsyncQuery(
     requested ? "notices" : null,
@@ -259,17 +288,18 @@ function ThirdPartyNotices() {
         ({ entry }) => !needle || textSearchKey(entry.label).includes(needle),
       );
   }, [currentData, needle]);
-  // A package the filter hides is not shown: the list then falls back to the
-  // full text, and the text below must match what the list shows.
-  const selected = matching.find(({ idx }) => idx === selection)?.entry;
+  const selected = !showFullText
+    ? (matching.find(({ idx }) => idx === selection)?.entry ??
+      matching[0]?.entry)
+    : undefined;
   return (
     <details
-      className="about-notices"
+      className="about-notices set-technical"
       onToggle={(event) => {
         if (event.currentTarget.open) setRequested(true);
       }}
     >
-      <summary>Third-party notices</summary>
+      <summary>Open-source software notices</summary>
       {error ? (
         <LoadError
           message="The notices could not be loaded."
@@ -282,31 +312,39 @@ function ThirdPartyNotices() {
           {currentData.entries.length > 0 && (
             <div className="fields about-notices-controls">
               <label>
-                Filter packages
+                Filter packages ({matching.length} of{" "}
+                {currentData.entries.length})
                 <input
                   type="search"
                   placeholder="Search package name…"
                   value={query}
                   onChange={(e) => {
+                    setShowFullText(false);
                     setQuery(e.target.value);
-                    const nextNeedle = textSearchKey(e.target.value);
-                    if (nextNeedle) {
-                      const firstMatch = currentData.entries.findIndex((ent) =>
-                        textSearchKey(ent.label).includes(nextNeedle),
-                      );
-                      if (firstMatch >= 0) setSelection(firstMatch);
-                    }
                   }}
                 />
               </label>
               <label>
-                Package ({matching.length} of {currentData.entries.length})
+                Package
                 <select
-                  disabled={Boolean(needle) && matching.length === 0}
-                  value={selected ? selection : -1}
-                  onChange={(event) => setSelection(Number(event.target.value))}
+                  disabled={matching.length === 0}
+                  value={
+                    showFullText
+                      ? -1
+                      : (matching.find(({ idx }) => idx === selection)?.idx ??
+                        matching[0]?.idx ??
+                        -1)
+                  }
+                  onChange={(event) => {
+                    const next = Number(event.target.value);
+                    if (next === -1) setShowFullText(true);
+                    else {
+                      setShowFullText(false);
+                      setSelection(next);
+                    }
+                  }}
                 >
-                  {needle && matching.length === 0 ? (
+                  {matching.length === 0 ? (
                     <option value={-1}>No matching packages</option>
                   ) : (
                     <>
@@ -323,12 +361,21 @@ function ThirdPartyNotices() {
             </div>
           )}
           {needle && matching.length === 0 ? (
-            <p className="status-line" role="status">
-              No packages match “{query.trim()}”.
-            </p>
+            <div className="cluster set-note">
+              <p className="status-line" style={{ margin: 0 }}>
+                No packages match &ldquo;{query.trim()}&rdquo;.
+              </p>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setQuery("")}
+              >
+                Clear search
+              </button>
+            </div>
           ) : (
             <pre
-              key={selection}
+              key={showFullText ? "full" : (selected?.label ?? "empty")}
               className="about-notices-text"
               tabIndex={0}
               role="region"

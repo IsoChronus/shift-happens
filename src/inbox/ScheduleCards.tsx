@@ -1,10 +1,9 @@
-import { useState } from "react";
 import { Link } from "react-router";
 import { useAsyncQuery } from "../hooks/useCommandQuery";
 import type { AttentionSummary } from "../lib/attentionSignals";
-import { weekSpanLabel } from "../lib/board";
-import { desktopInvoke, readCommandResult } from "../lib/ipc";
-import { errorText } from "../lib/recordFeedback";
+import { rangeWithYear } from "../lib/calendar";
+import { readCommandResult } from "../lib/ipc";
+import type { usePublications } from "./usePublications";
 import {
   getShiftCounts,
   scheduleHref,
@@ -12,7 +11,7 @@ import {
   type Schedule,
 } from "../lib/schedules";
 import { plural } from "../lib/text";
-import { ownName } from "../year/yearPlan";
+import { ownName, planLabel } from "../year/yearPlan";
 import { countWord, daysBetween, monthDay, weekdayText } from "./words";
 
 /** "Started Sunday", "Starts in 10 days" */
@@ -36,18 +35,20 @@ function targetText(deadline: string, today: string) {
 }
 
 /** A schedule's name, with its dates when the name doesn't say them. */
-function ScheduleName({ schedule }: { schedule: Schedule }) {
-  const span = weekSpanLabel(schedule.start_date, schedule.end_date);
-  const plain = (text: string) => text.replace(/[\s–—-]+/gu, "");
-  const named =
-    ownName(schedule) === null ||
-    [span, monthDay(schedule.start_date) + monthDay(schedule.end_date)]
-      .map(plain)
-      .includes(plain(schedule.name));
+function ScheduleName({
+  schedule,
+  detail,
+}: {
+  schedule: Schedule;
+  detail: string | undefined;
+}) {
+  const dates = rangeWithYear(schedule.start_date, schedule.end_date);
+  const name = ownName(schedule);
   return (
     <p>
-      <b>{schedule.name}</b>
-      {!named && <span> {span}</span>}
+      <b>{name ?? dates}</b>
+      {name && <span>{dates}</span>}
+      {detail && <span>· {detail}</span>}
     </p>
   );
 }
@@ -75,16 +76,22 @@ function countText(count: SavedShiftCount | null | undefined) {
 
 export function DueSchedules({
   items,
+  planLabels,
   today,
+  refreshVersion,
   selectedKey,
 }: {
   items: AttentionSummary["dueDrafts"];
+  planLabels: AttentionSummary["planLabels"];
   today: string;
+  refreshVersion: number;
   selectedKey?: string | null | undefined;
 }) {
   const counts = useAsyncQuery(
     items.length
-      ? items.map(({ schedule: s }) => `${s.id}:${s.revision}`).join("|")
+      ? refreshVersion +
+          ":" +
+          items.map(({ schedule: s }) => `${s.id}:${s.revision}`).join("|")
       : null,
     async () =>
       new Map(
@@ -107,7 +114,10 @@ export function DueSchedules({
           ? null
           : (counts.data?.get(schedule.id) ??
             (counts.loading ? undefined : null));
-        const started = schedule.start_date <= today;
+        const plan = planLabels.get(schedule.id);
+        const label = plan?.label ?? planLabel(schedule);
+        const review = overdue || schedule.start_date > today;
+        const action = overdue ? "Review & fix" : review ? "Review" : "Open";
         const filled = count ? count.total - count.open : 0;
         const lateDays = overdue
           ? Math.max(1, -daysBetween(today, deadline))
@@ -118,12 +128,12 @@ export function DueSchedules({
             className={`inbox-row${selectedKey === `draft:${schedule.id}` ? " is-selected" : ""}`}
             data-inbox-row={`draft:${schedule.id}`}
             role="group"
-            aria-label={schedule.name}
+            aria-label={label}
             tabIndex={-1}
           >
             <div className="inbox-row-text">
               <div className="inbox-row-titleline">
-                <ScheduleName schedule={schedule} />
+                <ScheduleName schedule={schedule} detail={plan?.detail} />
                 {overdue ? (
                   <span className="tag tag-danger">Overdue {lateDays}d</span>
                 ) : (
@@ -133,6 +143,18 @@ export function DueSchedules({
               <small>
                 {startText(schedule.start_date, today)}. {countText(count)},{" "}
                 {targetText(deadline, today)}
+                {counts.error && (
+                  <>
+                    {" "}
+                    <button
+                      type="button"
+                      className="btn-link"
+                      onClick={counts.reload}
+                    >
+                      Retry
+                    </button>
+                  </>
+                )}
               </small>
             </div>
             {count && count.total > 0 && (
@@ -151,12 +173,12 @@ export function DueSchedules({
             )}
             <div className="inbox-row-actions">
               <Link
-                className={`btn${overdue || !started ? " btn-primary" : ""}`}
-                to={scheduleHref(schedule.id) + (started ? "" : "&open=issues")}
-                aria-label={`${started ? "Open" : "Review"} ${schedule.name}`}
+                className={`btn${review ? " btn-primary" : ""}`}
+                to={scheduleHref(schedule.id) + (review ? "&open=review" : "")}
+                aria-label={`${action} ${label}`}
                 data-inbox-open
               >
-                {overdue ? "Review & fix" : started ? "Open" : "Review"}
+                {action}
               </Link>
             </div>
           </div>
@@ -166,83 +188,77 @@ export function DueSchedules({
   );
 }
 
+type Publications = ReturnType<typeof usePublications>;
+
+export function PublicationActions({
+  schedule,
+  label,
+  publications,
+}: {
+  schedule: Schedule;
+  label: string;
+  publications: Publications;
+}) {
+  const done = schedule.published_on !== null;
+  const busy = publications.savingId === schedule.id;
+  // Clearing a first publication reverses it. Once staff have an older
+  // roster, clearing cannot bring that comparison back.
+  const review = !done && schedule.has_published_roster;
+  const action = done
+    ? busy
+      ? "Undoing…"
+      : "Undo"
+    : busy
+      ? "Saving…"
+      : "Published today";
+  return (
+    <>
+      {!review && (
+        <button
+          type="button"
+          className={done ? "btn btn-quiet" : "btn btn-primary"}
+          aria-label={`${action} · ${label}`}
+          aria-disabled={publications.busy || undefined}
+          onClick={(event) => {
+            if (!publications.busy && event.detail <= 1)
+              publications.toggle(schedule);
+          }}
+        >
+          {action}
+        </button>
+      )}
+      <Link
+        className={review ? "btn btn-primary" : "btn btn-quiet"}
+        to={`/schedules?show=${done ? "final" : "awaiting"}&publish=${encodeURIComponent(schedule.id)}`}
+        aria-label={
+          review
+            ? `Review and record publication for ${label}`
+            : `Other date for publication of ${label}`
+        }
+        data-inbox-open
+      >
+        {review ? "Review and record…" : "Other date…"}
+      </Link>
+    </>
+  );
+}
+
 export function AwaitingPublication({
-  schedules,
+  publications,
+  planLabels,
   today,
   selectedKey,
-  onPublished,
 }: {
-  schedules: readonly Schedule[];
+  publications: Publications;
+  planLabels: AttentionSummary["planLabels"];
   today: string;
   selectedKey?: string | null | undefined;
-  onPublished: () => void;
 }) {
-  const [savingId, setSavingId] = useState<string | null>(null);
-  const [publishedLocally, setPublishedLocally] = useState<readonly Schedule[]>(
-    [],
-  );
-  const [pubError, setPubError] = useState("");
-
-  const savedIds = new Set(publishedLocally.map((s) => s.id));
-  const combined = [
-    ...schedules,
-    ...publishedLocally.filter(
-      (saved) => !schedules.some((s) => s.id === saved.id),
-    ),
-  ];
-  if (!combined.length) return null;
-
-  async function publishToday(schedule: Schedule) {
-    if (savingId !== null) return;
-    setSavingId(schedule.id);
-    setPubError("");
-    try {
-      readCommandResult(
-        await desktopInvoke<string | null>("update_roster_publication", {
-          request: {
-            schedule_id: schedule.id,
-            published_on: today,
-          },
-        }),
-      );
-      setPublishedLocally((prev) =>
-        prev.some((s) => s.id === schedule.id) ? prev : [...prev, schedule],
-      );
-      onPublished();
-    } catch (error: unknown) {
-      setPubError(errorText(error));
-    } finally {
-      setSavingId(null);
-    }
-  }
-
-  async function undoPublish(schedule: Schedule) {
-    if (savingId !== null) return;
-    setSavingId(schedule.id);
-    setPubError("");
-    try {
-      readCommandResult(
-        await desktopInvoke<string | null>("update_roster_publication", {
-          request: {
-            schedule_id: schedule.id,
-            published_on: null,
-          },
-        }),
-      );
-      setPublishedLocally((prev) => prev.filter((s) => s.id !== schedule.id));
-      onPublished();
-    } catch (error: unknown) {
-      setPubError(errorText(error));
-    } finally {
-      setSavingId(null);
-    }
-  }
-
-  const remaining = combined.filter((s) => !savedIds.has(s.id)).length;
-
+  const { schedules, remaining, error, dismissError } = publications;
+  if (!schedules.length) return null;
   return (
     <section
-      className="inbox-card is-tier-warn"
+      className={`inbox-card ${remaining === 0 ? "is-tier-ok" : "is-tier-warn"}`}
       aria-labelledby="inbox-publish"
     >
       <h3 id="inbox-publish">
@@ -250,24 +266,40 @@ export function AwaitingPublication({
           ? "Publication recorded"
           : `${countWord(remaining)} ${remaining === 1 ? "schedule is" : "schedules are"} final but not published`}
       </h3>
-      {pubError && <p className="notice notice-error">{pubError}</p>}
-      {combined.map((schedule) => {
-        const done = savedIds.has(schedule.id);
-        const busy = savingId === schedule.id;
+      {error && (
+        <div role="alert" className="notice notice-error is-dismissible">
+          <p>{error}</p>
+          <button
+            type="button"
+            className="btn btn-sm btn-quiet"
+            onClick={dismissError}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+      {schedules.map((schedule) => {
+        const done = schedule.published_on !== null;
+        const plan = planLabels.get(schedule.id);
+        const label = plan?.label ?? planLabel(schedule);
         return (
           <div
             key={schedule.id}
             className={`inbox-row${done ? " is-decided" : ""}${selectedKey === `publish:${schedule.id}` ? " is-selected" : ""}`}
             data-inbox-row={`publish:${schedule.id}`}
             role="group"
-            aria-label={schedule.name}
+            aria-label={label}
             tabIndex={-1}
           >
             <div className="inbox-row-text">
               <div className="inbox-row-titleline">
-                <ScheduleName schedule={schedule} />
+                <ScheduleName schedule={schedule} detail={plan?.detail} />
                 {done ? (
-                  <span className="tag tag-ok">Published today</span>
+                  <span className="tag tag-ok">
+                    {schedule.published_on === today
+                      ? "Published today"
+                      : "Published"}
+                  </span>
                 ) : (
                   <span className="tag tag-warn">Awaiting publish</span>
                 )}
@@ -275,38 +307,18 @@ export function AwaitingPublication({
               <small>
                 {startText(schedule.start_date, today)}.{" "}
                 {done
-                  ? `Publication date recorded for ${monthDay(today)}.`
-                  : "No publish date recorded"}
+                  ? `Publication date recorded for ${monthDay(schedule.published_on)}.`
+                  : schedule.has_published_roster
+                    ? "Review changes since the last publication."
+                    : "No publish date recorded"}
               </small>
             </div>
             <div className="inbox-row-actions">
-              {done ? (
-                <button
-                  type="button"
-                  className="btn btn-quiet"
-                  aria-disabled={savingId !== null || undefined}
-                  onClick={() => void undoPublish(schedule)}
-                >
-                  {busy ? "Undoing…" : "Undo"}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  aria-disabled={savingId !== null || undefined}
-                  onClick={() => void publishToday(schedule)}
-                >
-                  {busy ? "Saving…" : "Published today"}
-                </button>
-              )}
-              <Link
-                className="btn btn-quiet"
-                to="/schedules?show=awaiting"
-                aria-label={`Choose publish date for ${schedule.name}`}
-                data-inbox-open
-              >
-                Other date…
-              </Link>
+              <PublicationActions
+                schedule={schedule}
+                label={label}
+                publications={publications}
+              />
             </div>
           </div>
         );

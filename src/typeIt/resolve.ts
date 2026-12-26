@@ -1,10 +1,23 @@
-import { andList, countWord, dayText, orList, rangeText } from "../inbox/words";
-import { dateSpanLabel, isOpen, positionLabel, shiftClock } from "../lib/board";
-import type { Assignment } from "../lib/schedules";
+import { andList, countWord, dayText, rangeText } from "../inbox/words";
+import {
+  assignmentsInRange,
+  boardShiftClock,
+  isOpen,
+  positionLabel,
+  shiftClock,
+} from "../lib/board";
+import { rangeWithYear } from "../lib/calendar";
+import { shiftBeforeDate } from "../lib/localDateTime";
+import {
+  planChoiceDetails,
+  planChoiceLabel,
+  type Assignment,
+  type Schedule,
+} from "../lib/schedules";
 import { shiftPlace } from "../schedule/editSentence";
 import { typedDays, type Days } from "./dates";
 import type { Book, Meaning, Verb } from "./parse";
-import { keysOf, rewrite } from "./words";
+import { rewrite } from "./words";
 
 /**
  * Decides what a typed line asks for in the open schedule. Anything missing or
@@ -56,11 +69,6 @@ export interface Reading {
   readonly people: readonly string[];
   readonly days: Days | null;
 }
-interface OtherSchedule {
-  readonly id: string;
-  readonly start_date: string;
-  readonly end_date: string;
-}
 
 /** Why nothing can be changed, for a schedule that is final or archived. */
 export interface ReadOnly {
@@ -70,18 +78,146 @@ export interface ReadOnly {
 }
 
 const MOST_CHOICES = 8;
-/** What a question has room for. Cut before the texts are written, because
- * finding the words for one shift looks at all of them. */
+/** What a question has room for. */
 const shown = <T>(items: readonly T[]) => items.slice(0, MOST_CHOICES);
 const verbLabel: Record<Verb, string> = {
   off: "Time off",
   sick: "Call-off",
-  open: "Open the shift",
+  open: "Mark open",
   swap: "Swap",
 };
 
 export const codeAndClock = (row: Assignment) =>
-  `${positionLabel(row)} ${shiftClock(row)}`;
+  `${positionLabel(row)} ${boardShiftClock(row)}`;
+
+function samePositionAndTime(a: Assignment, b: Assignment) {
+  return (
+    a.shift_position_id === b.shift_position_id &&
+    a.actual_start_datetime === b.actual_start_datetime &&
+    a.actual_end_datetime === b.actual_end_datetime
+  );
+}
+
+function sameWork(a: Assignment, b: Assignment) {
+  return (
+    samePositionAndTime(a, b) && a.shift_template_id === b.shift_template_id
+  );
+}
+
+/** Only unlocked openings on the same coverage line share a choice. Extras
+ * have their own IDs, even when they use the same position and clocks. */
+function openLine(row: Assignment) {
+  return JSON.stringify([
+    row.schedule_date,
+    row.shift_position_id,
+    row.shift_template_id,
+    row.coverage_item_id,
+    row.coverage_item_id === null ? row.id : null,
+    row.actual_start_datetime,
+    row.actual_end_datetime,
+  ]);
+}
+
+/** A choice names the holder (when staffed), position, date and any
+ * distinguishing clocks. A shared raw code can itself be a board label. */
+export function shiftChoices(rows: readonly Assignment[], book: Book) {
+  const byWords = new Map<string, Assignment>();
+  let ambiguous = false;
+  const key = (
+    row: Assignment,
+    name: string,
+    holder = row.assigned_employee_id,
+  ) =>
+    JSON.stringify([
+      holder,
+      row.schedule_date,
+      row.actual_start_datetime,
+      row.actual_end_datetime,
+      name,
+    ]);
+  for (const row of rows) {
+    const { typed } = book.callsOf(row);
+    const id = key(row, typed);
+    if (!typed) ambiguous = true;
+    else if (!byWords.has(id)) byWords.set(id, row);
+  }
+  const count = byWords.size;
+  // Re-reading the choice starts with the whole day. Its wording might also
+  // match a row hidden by an earlier qualifier, or a different raw code.
+  const holder = rows[0]?.assigned_employee_id;
+  const hasOpen = rows.some(isOpen);
+  const relevant =
+    holder && rows.every((row) => row.assigned_employee_id === holder)
+      ? (book.roster.byPerson.get(holder) ?? [])
+      : book.roster.rows;
+  for (const date of new Set(rows.map((row) => row.schedule_date))) {
+    for (const row of assignmentsInRange(relevant, date, date)) {
+      const { code, typed } = book.callsOf(row);
+      for (const name of code === typed ? [typed] : [code, typed]) {
+        const id = key(row, name);
+        const other = byWords.get(id);
+        if (
+          other &&
+          other.id !== row.id &&
+          (!isOpen(row) || (!row.locked && openLine(row) !== openLine(other)))
+        )
+          byWords.delete(id);
+        // An open target has no "from" name. Its words must identify one
+        // position even if a second position is staffed or locked.
+        if (hasOpen && (!isOpen(row) || row.locked)) {
+          const open = key(row, name, null);
+          const target = byWords.get(open);
+          if (target && target.shift_position_id !== row.shift_position_id)
+            byWords.delete(open);
+        }
+      }
+    }
+  }
+  const choices = [...byWords.values()];
+  return {
+    choices,
+    notice:
+      ambiguous || choices.length < count
+        ? "For shifts with the same name and time, select the shift on the board."
+        : "",
+  };
+}
+
+/** A choice must select the same shift when read again. Look up the times
+ * behind both raw codes and qualified names once per day of choices. */
+export function shiftWordsFor(book: Book) {
+  type Time = { offset: number | null; clock: string | null };
+  const days = new Map<string, Map<string, Time>>();
+  return (row: Assignment) => {
+    const date = row.schedule_date;
+    let times = days.get(date);
+    if (!times) {
+      times = new Map<string, Time>();
+      for (const other of assignmentsInRange(book.roster.rows, date, date)) {
+        const { code, typed } = book.callsOf(other);
+        const offset = other.coverage_start_offset_snapshot;
+        const clock = shiftClock(other);
+        for (const name of code === typed ? [typed] : [code, typed]) {
+          const time = times.get(name);
+          if (!time) times.set(name, { offset, clock });
+          else {
+            if (time.offset !== offset) time.offset = null;
+            if (time.clock !== clock) time.clock = null;
+          }
+        }
+      }
+      days.set(date, times);
+    }
+    const { typed, label } = book.callsOf(row);
+    const code = typed === label ? positionLabel(row).toLowerCase() : typed;
+    const time = times.get(typed)!;
+    if (time.offset !== null && time.clock !== null) return code;
+    // Separate the position from its clock. "T3 0900-1730" can itself be
+    // a template name that selects a different shift in the same position.
+    const clock = `${row.shift_start_snapshot}-${row.shift_end_snapshot}`;
+    return `${code} +${row.coverage_start_offset_snapshot}d ${clock}`;
+  };
+}
 /** "M on Thu Jan 21 and M on Fri Jan 22", or a count when there are many. */
 export function shiftList(rows: readonly Assignment[]) {
   if (rows.length <= 4) return andList(rows.map(shiftPlace));
@@ -90,18 +226,22 @@ export function shiftList(rows: readonly Assignment[]) {
 /** The first of each kind, in the same order. */
 function distinct<T>(items: readonly T[], keyOf: (item: T) => string): T[] {
   const first = new Map<string, T>();
-  for (const item of items)
-    if (!first.has(keyOf(item))) first.set(keyOf(item), item);
+  for (const item of items) {
+    const key = keyOf(item);
+    if (!first.has(key)) first.set(key, item);
+  }
   return [...first.values()];
 }
 
 export function resolve(
   meaning: Meaning,
   book: Book,
-  others: readonly OtherSchedule[],
+  others: readonly Schedule[],
   readOnly: ReadOnly | null = null,
 ): Reading {
-  const { tokens, names, calls, clock, dates } = meaning;
+  const { tokens, names, clocks, dates } = meaning;
+  const calls = meaning.calls.map(({ name }) => name);
+  const [clock = null] = clocks;
   const { rows } = book.roster;
   const days: Days | null =
     dates.kind === "days" ? { first: dates.first, last: dates.last } : null;
@@ -117,12 +257,11 @@ export function resolve(
   /** A shift the way the board writes it, or the words as they were typed. */
   const shiftText = (() => {
     if (!hasShift) return "";
-    const words = calls.map((name) => {
-      const row = rows.find((r) => book.callsOf(r).code === name);
-      return row ? positionLabel(row) : `${name} shift`;
-    });
-    if (clock)
+    const words = calls.map((name) => book.codes.get(name) ?? `${name} shift`);
+    if (clock) {
+      if (clock.offset !== null) words.push(`+${clock.offset}d`);
       words.push(clock.end ? `${clock.start}–${clock.end}` : clock.start);
+    }
     return words.join(" ");
   })();
 
@@ -158,6 +297,17 @@ export function resolve(
     ...more,
   });
   const say = (...words: readonly string[]) => words.filter(Boolean).join(" ");
+  function askShift(
+    question: string,
+    shifts: readonly Assignment[],
+    offer: (row: Assignment) => Choice,
+    all?: Choice,
+  ) {
+    const { choices, notice } = shiftChoices(shifts, book);
+    const options = choices.slice(0, MOST_CHOICES - (all ? 1 : 0)).map(offer);
+    if (all) options.push(all);
+    return ask(say(options.length ? question : "", notice), options);
+  }
   /** The full name in place of typed words. "Hana's T4" still says who gives
    * the shift away. */
   function fullName(at: readonly number[], name: string) {
@@ -168,17 +318,22 @@ export function resolve(
     return rewrite(tokens, at, isGiver ? `from ${name}` : name);
   }
 
+  const fitsClock = (row: Assignment, time = clock) =>
+    time !== null &&
+    (time.offset === null ||
+      row.coverage_start_offset_snapshot === time.offset) &&
+    row.shift_start_snapshot === time.start &&
+    (time.end === null || row.shift_end_snapshot === time.end);
   const fitsShift = (row: Assignment) =>
-    calls.every((name) => fitsCall(row, name)) &&
-    (!clock ||
-      (row.shift_start_snapshot === clock.start &&
-        (clock.end === null || row.shift_end_snapshot === clock.end)));
+    (!clock || fitsClock(row)) && calls.every((name) => fitsCall(row, name));
   function fitsCall(row: Assignment, name: string) {
-    const { code, all } = book.callsOf(row);
-    return book.codes.has(name) ? code === name : all.has(name);
+    const { code, label, typed, all } = book.callsOf(row);
+    return book.codes.has(name)
+      ? code === name || label === name || typed === name
+      : all.has(name);
   }
   const during = ({ first, last }: Days) =>
-    rows.filter((r) => first <= r.schedule_date && r.schedule_date <= last);
+    assignmentsInRange(rows, first, last);
   const holds = (id: string) => (row: Assignment) =>
     !isOpen(row) && row.assigned_employee_id === id;
   /** Today, or the day of this schedule that is closest to it. */
@@ -190,22 +345,10 @@ export function resolve(
         : book.today;
   /** Shifts to offer when the day is missing: the coming ones, if any. */
   function coming(all: readonly Assignment[]) {
-    const next = all.filter((row) => row.schedule_date >= book.today);
+    const next = all.filter((row) => !shiftBeforeDate(row, book.today));
     return next.length > 0 ? next : all;
   }
-  /** Words that find this shift again, with its time when the code is shared. */
-  function shiftWords(row: Assignment) {
-    const code = positionLabel(row).toLowerCase();
-    const isShared = rows.some(
-      (other) =>
-        other.schedule_date === row.schedule_date &&
-        book.callsOf(other).code === book.callsOf(row).code &&
-        shiftClock(other) !== shiftClock(row),
-    );
-    return isShared
-      ? `${code} ${row.shift_start_snapshot}-${row.shift_end_snapshot}`
-      : code;
-  }
+  const shiftWords = shiftWordsFor(book);
   const dayOf = (row: Assignment) =>
     typedDays({ first: row.schedule_date, last: row.schedule_date }, book);
   const exampleDay = typedDays({ first: nearest, last: nearest }, book);
@@ -215,18 +358,16 @@ export function resolve(
       return null;
     const elsewhere = others.filter(
       ({ start_date, end_date }) =>
-        start_date <= days.first && days.first <= end_date,
+        start_date <= days.last && days.first <= end_date,
     );
-    const year = days.last.slice(0, 4);
-    const isOtherYear =
-      year !== book.first.slice(0, 4) || year !== book.last.slice(0, 4);
+    const details = planChoiceDetails(elsewhere);
     return ask(
-      `${isOneDay ? "That date is" : "Those dates are"} outside ${dateSpanLabel(book.first, book.last)}.`,
-      elsewhere.map(({ id, start_date, end_date }) => ({
-        label: `Open ${dateSpanLabel(start_date, end_date)}`,
-        scheduleId: id,
+      `${isOneDay ? "That date is" : "Those dates are"} outside ${rangeWithYear(book.first, book.last)}.`,
+      elsewhere.map((plan) => ({
+        label: `Open ${planChoiceLabel(plan, details.get(plan.id))}`,
+        scheduleId: plan.id,
       })),
-      { when: isOtherYear ? `${base.when}, ${year}` : base.when },
+      { when: rangeWithYear(days.first, days.last, dayText) },
     );
   }
   const notActive = (id: string) =>
@@ -274,17 +415,31 @@ export function resolve(
       return ask("This adds whole days off. For hours, use Time off.", [
         { label: "Whole days", text: say(typed(id), "off", when) },
       ]);
-    if (!days)
+    if (!days) {
+      // Whole days off follow the calendar. Each shift touches one or two
+      // dates, and the last shift can extend beyond this schedule.
+      const worked = new Set<string>();
+      for (const row of book.roster.byPerson.get(id) ?? []) {
+        const start = row.actual_start_datetime.slice(0, 10);
+        const end = row.actual_end_datetime.slice(0, 10);
+        if (start <= book.last) worked.add(start);
+        if (end !== start && end <= book.last && !shiftBeforeDate(row, end))
+          worked.add(end);
+      }
+      const all = [...worked].sort();
+      const upcoming = all.filter((date) => date >= book.today);
       return ask(
         `Add the days, for example ${exampleDay}.`,
-        distinct(
-          coming(rows.filter(holds(id))),
-          (row) => row.schedule_date,
-        ).map((row) => ({
-          label: dayText(row.schedule_date),
-          text: say(typed(id), "off", dayOf(row)),
+        shown(upcoming.length ? upcoming : all).map((date) => ({
+          label: dayText(date),
+          text: say(
+            typed(id),
+            "off",
+            typedDays({ first: date, last: date }, book),
+          ),
         })),
       );
+    }
     return outside() ?? act({ kind: "off", id, ...days });
   }
   /** The typed shift words again. */
@@ -314,6 +469,24 @@ export function resolve(
         )
       : [];
     if (id === undefined) {
+      if (!days) {
+        if (!hasShift)
+          return ask(
+            "Who called off?",
+            whoChoices([], say("sick", rewriteShift())),
+          );
+        return theirs.length > 0
+          ? askShift("Which shift?", coming(theirs), (row) => ({
+              label: `${shiftPlace(row)}, ${boardShiftClock(row)}, ${label(row.assigned_employee_id!)}`,
+              text: say(
+                typed(row.assigned_employee_id!),
+                "sick",
+                shiftWords(row),
+                dayOf(row),
+              ),
+            }))
+          : ask(`Nobody works ${shiftText} in this schedule.`);
+      }
       const [only] = found;
       if (only && hasShift && found.length === 1)
         return act(
@@ -323,23 +496,21 @@ export function resolve(
             people: [only.assigned_employee_id!],
           },
         );
-      const day = days ?? { first: nearest, last: nearest };
-      const there = holders(during(day).filter(fitsShift));
+      const there = holders(during(days).filter(fitsShift));
       return ask(
         hasShift && there.length === 0
-          ? `Nobody works ${shiftText} on ${rangeText(day.first, day.last)}.`
+          ? `Nobody works ${shiftText} on ${rangeText(days.first, days.last)}.`
           : "Who called off?",
-        whoChoices(there, say("sick", rewriteShift(), typedDays(day, book))),
+        whoChoices(there, say("sick", rewriteShift(), when)),
       );
     }
-    const choose = (shifts: readonly Assignment[]) =>
-      shown(shifts).map((row) => ({
-        label: `${positionLabel(row)} on ${dayText(row.schedule_date)}`,
-        text: say(typed(id), "sick", shiftWords(row), dayOf(row)),
-      }));
+    const offer = (row: Assignment) => ({
+      label: `${shiftPlace(row)}, ${boardShiftClock(row)}`,
+      text: say(typed(id), "sick", shiftWords(row), dayOf(row)),
+    });
     if (!days)
       return theirs.length > 0
-        ? ask("Which shift?", choose(coming(theirs)))
+        ? askShift("Which shift?", coming(theirs), offer)
         : ask(`${label(id)} has no ${shiftText || "shift"} in this schedule.`);
     const [row] = found;
     if (!row)
@@ -351,7 +522,7 @@ export function resolve(
       );
     return found.length === 1
       ? act({ kind: "sick", id, row })
-      : ask("One shift at a time. Which one?", choose(found));
+      : askShift("One shift at a time. Which one?", found, offer);
   }
 
   function openUp(): Reading {
@@ -366,16 +537,15 @@ export function resolve(
       );
     const away = outside();
     if (away) return away;
-    const choose = (shifts: readonly Assignment[], withName = true) =>
-      shown(shifts).map((row) => ({
-        label: `${positionLabel(row)} on ${dayText(row.schedule_date)}${withName ? `, ${label(row.assigned_employee_id!)}` : ""}`,
-        text: say(
-          typed(row.assigned_employee_id!),
-          "open",
-          shiftWords(row),
-          dayOf(row),
-        ),
-      }));
+    const offer = (row: Assignment) => ({
+      label: `${shiftPlace(row)}, ${boardShiftClock(row)}${id === undefined ? `, ${label(row.assigned_employee_id!)}` : ""}`,
+      text: say(
+        typed(row.assigned_employee_id!),
+        "open",
+        shiftWords(row),
+        dayOf(row),
+      ),
+    });
     const taken = rows.filter(
       (row) =>
         !isOpen(row) && (id === undefined || holds(id)(row)) && fitsShift(row),
@@ -387,7 +557,7 @@ export function resolve(
           whoChoices([], "open"),
         );
       return taken.length > 0
-        ? ask("Which shift?", choose(coming(taken), id === undefined))
+        ? askShift("Which shift?", coming(taken), offer)
         : ask(
             id === undefined
               ? `Nobody works ${shiftText} in this schedule.`
@@ -409,14 +579,16 @@ export function resolve(
       );
     }
     if (id === undefined && !hasShift)
-      return ask("Which shift?", choose(found));
+      return askShift("Which shift?", found, offer);
     // Two shifts on one day are only opened together when that was said.
     const perDay = new Map<string, number>();
     for (const { schedule_date } of found)
       perDay.set(schedule_date, (perDay.get(schedule_date) ?? 0) + 1);
     if (!meaning.all && [...perDay.values()].some((count) => count > 1))
-      return ask(id === undefined ? "Whose shift?" : "Which shift?", [
-        ...choose(found, id === undefined).slice(0, MOST_CHOICES - 1),
+      return askShift(
+        id === undefined ? "Whose shift?" : "Which shift?",
+        found,
+        offer,
         {
           label: found.length === 2 ? "Both" : `All ${found.length}`,
           text: say(
@@ -426,14 +598,21 @@ export function resolve(
             when,
           ),
         },
-      ]);
+      );
     const locked = found.filter((row) => row.locked);
     const free = found.filter((row) => !row.locked);
     if (free.length === 0) return ask(lockedText(locked));
     const people = [...new Set(holders(free))];
     return act(
       { kind: "open", rows: free, locked },
-      { who: andList(people.map(label)), people },
+      {
+        who: andList(people.map(label)),
+        what:
+          free.length === 1
+            ? `Mark ${codeAndClock(free[0]!)} open`
+            : `Mark ${free.length} shifts open`,
+        people,
+      },
     );
   }
   const lockedText = (shifts: readonly Assignment[]) =>
@@ -444,85 +623,141 @@ export function resolve(
     if (one === undefined)
       return ask(
         `Add two names and the day, for example ${exampleDay}.`,
-        whoChoices([], say("swap", when)),
+        whoChoices([], say("swap", rewriteShift(), when)),
       );
     if (known.length > 2) return ask("Two people can swap. Take a name out.");
     const away = outside();
     if (away) return away;
-    const mine = rows.filter((row) => holds(one)(row));
-    const swapText = (other: string, day: string) =>
-      say("swap", typed(one), other, day);
+    const worked = (id: string) => {
+      const shifts = book.roster.byPerson.get(id) ?? [];
+      return days ? assignmentsInRange(shifts, days.first, days.last) : shifts;
+    };
+    const mine = worked(one);
+    // Keep each position and time beside the name it qualified.
+    const swapDay = (row: Assignment) =>
+      rewrite(tokens, meaning.dateAt, dayOf(row));
     if (two === undefined) {
+      if (mine.length === 0)
+        return ask(
+          `${label(one)} has no shift${days ? ` on ${rangeText(days.first, days.last)}` : " in this schedule"}.`,
+        );
+      const unlockedMine = mine.filter((row) => !row.locked);
+      if (unlockedMine.length === 0) return ask(lockedText(mine));
       if (!isOneDay)
         return ask(
           "Which day?",
-          distinct(
-            coming(days ? during(days).filter(holds(one)) : mine),
-            (row) => row.schedule_date,
-          ).map((row) => ({
-            label: dayText(row.schedule_date),
-            text: swapText("", dayOf(row)),
-          })),
+          distinct(coming(unlockedMine), (row) => row.schedule_date).map(
+            (row) => ({
+              label: dayText(row.schedule_date),
+              text: swapDay(row),
+            }),
+          ),
         );
       const there = during(days).filter(
         (row) => !isOpen(row) && !row.locked && !holds(one)(row),
       );
+      if (there.length === 0)
+        return ask(
+          `Nobody else has an unlocked shift on ${base.when} to swap with ${label(one)}.`,
+        );
       return ask(
         `Who swaps with ${label(one)}?`,
         [...new Set(holders(there))].map((other) => ({
           label: label(other),
-          text: swapText(`with ${typed(other)}`, when),
+          text: rewrite(tokens, [], `with ${typed(other)}`),
         })),
       );
     }
     if (one === two) return ask("Add a second person to swap with.");
+    const other = worked(two);
     if (!isOneDay) {
-      const both = distinct(
-        coming(days ? during(days).filter(holds(one)) : mine),
-        (row) => row.schedule_date,
-      ).filter((row) =>
-        rows.some(
-          (other) =>
-            other.schedule_date === row.schedule_date && holds(two)(other),
-        ),
+      // Look for upcoming shifts only among the days they share. Otherwise
+      // reversing the two names could hide every matching day.
+      const dateOf = (row: Assignment) => row.schedule_date;
+      const otherDates = new Set(other.map(dateOf));
+      const shared = mine.filter((row) => otherDates.has(dateOf(row)));
+      const upcoming = (row: Assignment) => !shiftBeforeDate(row, book.today);
+      const later = new Set(other.filter(upcoming).map(dateOf));
+      const next = shared.filter(
+        (row) => later.has(dateOf(row)) && upcoming(row),
       );
+      const both = distinct(next.length ? next : shared, dateOf);
       return both.length > 0
         ? ask(
             "Swap on which day?",
             both.map((row) => ({
               label: dayText(row.schedule_date),
-              text: swapText(`with ${typed(two)}`, dayOf(row)),
+              text: swapDay(row),
             })),
           )
         : ask(
             `${label(one)} and ${label(two)} have no day in common${days ? " then" : " in this schedule"}.`,
           );
     }
-    const isNamed = (row: Assignment) =>
-      calls.some((name) => fitsCall(row, name)) ||
-      (clock !== null && row.shift_start_snapshot === clock.start);
     const pair = [one, two];
-    const theirs = pair.map((id) => during(days).filter(holds(id)));
-    // A choice writes the shift right after its person's name.
-    const { shiftAt } = meaning;
+    const theirs = [mine, other];
+    // A shift immediately following a name may include a full range even
+    // when the board could identify it by code alone.
     const after = names.map(({ at }) => {
-      const words: string[] = [];
-      for (let i = at.at(-1)! + 1; shiftAt.includes(i); i++)
-        words.push(tokens[i]!.key);
-      return words;
+      const first = at.at(-1)! + 1;
+      let end = first;
+      while (meaning.shiftAt.includes(end)) end++;
+      const follows = ({ at }: { at: readonly number[] }) =>
+        at[0]! >= first && at[0]! < end;
+      return {
+        size: end - first,
+        calls: meaning.calls.filter(follows),
+        times: clocks.filter(follows),
+      };
     });
-    const picked = theirs.map((all, n) =>
-      all.filter(
-        (row) => keysOf(shiftWords(row)).join(" ") === after[n]!.join(" "),
-      ),
+    const picked = after.map(({ size, calls, times }, n) =>
+      size === 0 || times.length > 1
+        ? []
+        : theirs[n]!.filter(
+            (row) =>
+              calls.every(({ name }) => fitsCall(row, name)) &&
+              times.every((time) => fitsClock(row, time)),
+          ),
     );
-    // Typed words can also stand before a name, or beside the person who gets
-    // the shift. Unless each one fits the name before it, they count for both.
+    // A shift can also come before a name or beside the recipient. Use it
+    // for either person only when the words aren't a pair of named shifts.
     const isPlaced =
-      after.flat().length === shiftAt.length &&
-      after.every((words, n) => words.length === 0 || picked[n]!.length > 0);
+      after[0]!.size + after[1]!.size === meaning.shiftAt.length &&
+      after.every(({ size }, n) => size === 0 || picked[n]!.length > 0);
+    // Each swap choice can need its own range to identify the shift. Never
+    // pool two clocks across people when a name and shift do not match.
+    if (clocks.length > 1 && !isPlaced) return chooseClock();
+    // In "AM 0645", the clock and position must belong to one shift.
+    // A separate position by the other person's name can name their shift.
+    const timedCall =
+      clock &&
+      (meaning.calls.find(({ at }) => at.at(-1)! + 1 === clock.at[0]) ??
+        meaning.calls.find(({ at }) => at[0] === clock.at.at(-1)! + 1));
+    const qualifiers = meaning.calls
+      .filter((call) => call !== timedCall)
+      .map(
+        ({ name }) =>
+          (row: Assignment) =>
+            fitsCall(row, name),
+      );
+    if (clock)
+      qualifiers.push(
+        (row) =>
+          fitsClock(row) && (!timedCall || fitsCall(row, timedCall.name)),
+      );
+    const missingShift = () =>
+      ask(
+        `Neither ${label(one)} nor ${label(two)} has ${shiftText} on ${base.when}.`,
+      );
+    if (
+      !isPlaced &&
+      qualifiers.some((fits) => !theirs.some((all) => all.some(fits)))
+    )
+      return missingShift();
     const left = theirs.map((all, n) => {
-      const named = isPlaced ? picked[n]! : all.filter(isNamed);
+      const named = isPlaced
+        ? picked[n]!
+        : all.filter((row) => qualifiers.some((fits) => fits(row)));
       return named.length > 0 ? named : all;
     });
     /** Says again which of several shifts it is, once that is clear. */
@@ -535,36 +770,25 @@ export function resolve(
       const [row] = left[n]!;
       if (!row) return ask(`${label(id)} has no shift on ${base.when}.`);
       if (left[n]!.length > 1)
-        return ask(
-          `Which shift of ${label(id)}?`,
-          left[n]!.map((shift) => ({
-            label: codeAndClock(shift),
-            text: say(
-              "swap",
-              ...pair.flatMap((other, m) => [
-                typed(other),
-                m === n ? shiftWords(shift) : settled(m),
-              ]),
-              when,
-            ),
-          })),
-        );
+        return askShift(`Which shift of ${label(id)}?`, left[n]!, (shift) => ({
+          label: codeAndClock(shift),
+          text: say(
+            "swap",
+            ...pair.flatMap((other, m) => [
+              typed(other),
+              m === n ? shiftWords(shift) : settled(m),
+            ]),
+            when,
+          ),
+        }));
       chosen.push(row);
     }
-    const missing = calls.filter(
-      (name) => !chosen.some((row) => fitsCall(row, name)),
-    );
-    if (
-      missing.length > 0 ||
-      (clock && !chosen.some((row) => row.shift_start_snapshot === clock.start))
-    )
-      return ask(
-        `Neither ${orList([label(one), label(two)])} has ${shiftText} on ${base.when}.`,
-      );
+    if (!isPlaced && qualifiers.some((fits) => !chosen.some(fits)))
+      return missingShift();
     const locked = chosen.filter((row) => row.locked);
     if (locked.length > 0) return ask(lockedText(locked));
     const [first, second] = chosen;
-    if (codeAndClock(first!) === codeAndClock(second!))
+    if (sameWork(first!, second!))
       return ask(
         `Both work ${codeAndClock(first!)} that day. A swap changes nothing.`,
       );
@@ -577,7 +801,6 @@ export function resolve(
     const inactive = id === null ? null : notActive(id);
     if (inactive) return inactive;
     const from = source === null ? "" : `from ${typed(source)}`;
-    const all = rows.filter(fitsShift);
     const offerDays = (shifts: readonly Assignment[]) => {
       const free = shifts.filter(isOpen);
       return distinct(
@@ -588,109 +811,189 @@ export function resolve(
         text: say(who, rewriteShift(), dayOf(row), from),
       }));
     };
-    const mine = source === null ? all : all.filter(holds(source));
-    if (!days)
-      return all.length > 0
-        ? ask(`Add the day, for example ${exampleDay}.`, offerDays(mine))
-        : ask(`There is no ${shiftText} in this schedule.`);
+    const alsoNameChoices = (): Choice[] => {
+      if (id !== null || meaning.alsoNames.length === 0) return [];
+      return meaning.alsoNames.flatMap((personId) => {
+        const words = new Set(book.person(personId).words);
+        const replaceAt = meaning.shiftAt.filter((idx) =>
+          words.has(tokens[idx]!.key),
+        );
+        if (replaceAt.length === 0) return [];
+        return [
+          {
+            label: `${label(personId)} (person)`,
+            text: rewrite(tokens, replaceAt, typed(personId)),
+          },
+        ];
+      });
+    };
+    if (!days) {
+      const all = rows.filter(fitsShift);
+      const mine = source === null ? all : all.filter(holds(source));
+      if (all.length > 0)
+        return ask(`Add the day, for example ${exampleDay}.`, offerDays(mine));
+      const personChoices = alsoNameChoices();
+      return ask(
+        personChoices.length > 0
+          ? `There is no ${shiftText} in this schedule. Did you mean:`
+          : `There is no ${shiftText} in this schedule.`,
+        personChoices,
+      );
+    }
     const away = outside();
     if (away) return away;
-    const there = during(days).filter(fitsShift);
+    const inDays = during(days);
+    const there = inDays.filter(fitsShift);
     if (there.length === 0) {
-      const free = during(days).filter(isOpen);
-      return ask(
+      const personChoices = alsoNameChoices();
+      const free = inDays.filter((row) => isOpen(row) && !row.locked);
+      if (personChoices.length > 0 && !free.length)
+        return ask(
+          `There is no ${shiftText} on ${base.when}. Did you mean:`,
+          personChoices,
+        );
+      if (!free.length) return ask(`There is no ${shiftText} on ${base.when}.`);
+      const openPrompt = askShift(
         `There is no ${shiftText} on ${base.when}.`,
-        shown(free).map((row) => ({
-          label: `${positionLabel(row)} on ${dayText(row.schedule_date)}, open`,
+        free,
+        (row) => ({
+          label: `${shiftPlace(row)}, ${boardShiftClock(row)}, open`,
           text: say(who, shiftWords(row), dayOf(row)),
-        })),
+        }),
       );
+      return personChoices.length > 0
+        ? ask(openPrompt.message, [...personChoices, ...openPrompt.choices])
+        : openPrompt;
     }
     if (!isOneDay)
       return ask("One shift at a time. Which day?", offerDays(there));
-    if (id !== null && there.some(holds(id)))
-      return ask(`${label(id)} already has ${shiftText} that day.`);
-    const open = source === null ? there.filter(isOpen) : [];
-    const left =
-      open.length > 0
-        ? open
-        : source === null
-          ? there
-          : there.filter(holds(source));
-    if (left.length === 0)
+    const matching = source === null ? there : there.filter(holds(source));
+    if (matching.length === 0)
       return ask(`${label(source!)} has no ${shiftText} on ${base.when}.`);
+    // An opening takes precedence among seats for one position. A shared
+    // code must still let the manager choose which position they mean.
+    const multiplePositions =
+      calls.some((name) => book.codes.has(name)) &&
+      matching.some(
+        (row) => row.shift_position_id !== matching[0]!.shift_position_id,
+      );
+    const held = id === null ? [] : there.filter(holds(id));
+    const available = held.length
+      ? matching.filter(
+          (row) => !held.some((mine) => samePositionAndTime(mine, row)),
+        )
+      : matching;
+    if (id !== null && !available.length)
+      return ask(`${label(id)} already has ${shiftText} that day.`);
+    const open =
+      source === null && !multiplePositions ? available.filter(isOpen) : [];
+    const left = open.length ? open : available;
     const free = left.filter((row) => !row.locked);
     if (free.length === 0) return ask(lockedText(left.slice(0, 1)));
-    const kinds = distinct(
-      free,
-      (row) => `${book.callsOf(row).code} ${shiftClock(row)}`,
+    const targets = distinct(free, (row) =>
+      isOpen(row) ? openLine(row) : row.id,
     );
-    if (kinds.length > 1)
-      return ask(
-        "Which shift?",
-        kinds.map((row) => ({
-          label: codeAndClock(row),
-          text: say(who, shiftWords(row), when, from),
-        })),
+    if (
+      targets.length > 1 ||
+      multiplePositions ||
+      available.length < matching.length
+    ) {
+      const same =
+        targets.length > 1 &&
+        targets.every((row) => !isOpen(row) && sameWork(row, targets[0]!));
+      return askShift(
+        same ? `Whose ${shiftText}?` : "Which shift?",
+        targets,
+        (row) => {
+          const holder = row.assigned_employee_id;
+          return {
+            label: !holder
+              ? codeAndClock(row)
+              : same
+                ? label(holder)
+                : `${codeAndClock(row)}, ${label(holder)}`,
+            text: say(
+              who,
+              shiftWords(row),
+              when,
+              holder ? `from ${typed(holder)}` : "",
+            ),
+          };
+        },
       );
-    if (open.length === 0 && free.length > 1)
-      return ask(
-        `Whose ${shiftText}?`,
-        shown(free).map((row) => ({
-          label: label(row.assigned_employee_id!),
-          text: say(
-            who,
-            shiftWords(row),
-            when,
-            `from ${typed(row.assigned_employee_id!)}`,
-          ),
-        })),
-      );
-    const row = free[0]!;
+    }
+    const row = targets[0]!;
     const holder = isOpen(row) ? null : row.assigned_employee_id;
-    if (id === null)
+    if (id === null) {
+      // Keep a supplied template or other qualifier when adding the name.
+      const text = say(rewriteShift(), when, from);
       return ask(
         holder === null
           ? `Who works ${shiftPlace(row)}?`
           : `${label(holder)} has ${shiftPlace(row)}. Who takes it?`,
-        whoChoices([], say(shiftWords(row), when, from)),
+        whoChoices([], text),
         {
-          rank: { row, text: say(shiftWords(row), when, from) },
+          rank: { row, text },
           what: codeAndClock(row),
         },
       );
+    }
     return act(
       { kind: "assign", id, row, from: holder },
-      { what: codeAndClock(row) },
+      {
+        who: holder ? `${label(id)} ← ${label(holder)}` : label(id),
+        what: codeAndClock(row),
+      },
     );
   }
 
   function noVerb(): Reading {
+    const uniqueKnown = [...new Set(known)];
+    if (names.length > 1 && uniqueKnown.length === 1) {
+      const onlyId = uniqueKnown[0]!;
+      return ask(`${label(onlyId)} is named more than once.`, [
+        {
+          label: `Use ${label(onlyId)} once`,
+          text: say(typed(onlyId), rewriteShift(), when),
+        },
+      ]);
+    }
     const from = names.filter(({ role }) => role === "from");
-    if (names.length === 2 && hasShift && from.length === 1) {
-      const source = from[0]!.ids[0]!;
-      const target = known.find((id) => id !== source);
-      if (target !== undefined) return assign(target, source);
+    const to = names.filter(({ role }) => role === "to");
+    if (names.length === 2 && hasShift) {
+      if (from.length === 1) {
+        const source = from[0]!.ids[0]!;
+        const target = uniqueKnown.find((id) => id !== source);
+        if (target !== undefined) return assign(target, source);
+      }
+      if (to.length === 1) {
+        const target = to[0]!.ids[0]!;
+        const source = uniqueKnown.find((id) => id !== target);
+        if (source !== undefined) return assign(target, source);
+      }
     }
     if (names.length > 1) {
-      const [one, two] = known;
-      if (names.length > 2)
+      const [one, two] = uniqueKnown;
+      if (uniqueKnown.length > 2)
         return ask(
           "One person at a time. Who is it about?",
-          names.map(({ ids: [id], role }) => ({
-            label: label(id!),
-            text: say(
-              role === "from" ? "from" : "",
-              typed(id!),
-              rewriteShift(),
-              when,
-            ),
-          })),
+          uniqueKnown.map((id) => {
+            const role = names.find((group) => group.ids[0] === id)?.role;
+            return {
+              label: label(id),
+              text: say(
+                role === "from" ? "from" : "",
+                typed(id),
+                rewriteShift(),
+                when,
+              ),
+            };
+          }),
         );
       return ask(`${label(one!)} and ${label(two!)}: what should happen?`, [
         {
           label: "Swap their shifts",
-          text: say("swap", typed(one!), "with", typed(two!), when),
+          text: say("swap", rewrite(tokens, [], "")),
         },
         ...(hasShift
           ? [
@@ -705,7 +1008,7 @@ export function resolve(
                 `from ${typed(other!)}`,
               ),
             }))
-          : known.map((id) => ({
+          : uniqueKnown.map((id) => ({
               label: `Only ${label(id)}`,
               text: say(typed(id), when),
             }))),
@@ -725,32 +1028,58 @@ export function resolve(
     const away = outside();
     if (away) return away;
     const inDays = during(days);
-    const theirs = inDays.filter(holds(id));
     const person = book.person(id);
-    return ask(`What changes for ${person.label} on ${base.when}?`, [
-      ...(person.active
-        ? [{ label: "Time off", text: say(typed(id), "off", when) }]
-        : []),
-      ...shown(theirs).map((row) => ({
-        label: `Open ${shiftPlace(row)}`,
-        text: say(typed(id), "open", shiftWords(row), dayOf(row)),
-      })),
-      ...(person.active
-        ? shown(
-            distinct(
-              inDays.filter((row) => isOpen(row) && !row.locked),
-              (row) => row.schedule_date + codeAndClock(row),
-            ),
-          ).map((row) => ({
-            label: `Work ${shiftPlace(row)}`,
-            text: say(typed(id), shiftWords(row), dayOf(row)),
-          }))
-        : []),
-      ...shown(theirs).map((row) => ({
-        label: `Called off ${shiftPlace(row)}`,
-        text: say(typed(id), "sick", shiftWords(row), dayOf(row)),
-      })),
-    ]);
+    const mine = holds(id);
+    const { choices, notice } = shiftChoices(
+      inDays.filter(
+        (row) => mine(row) || (person.active && isOpen(row) && !row.locked),
+      ),
+      book,
+    );
+    const theirsAll = choices.filter(mine);
+    const theirsOpenable = theirsAll.filter((row) => !row.locked);
+    if (!person.active && theirsAll.length === 0)
+      return ask(
+        `${person.label} is not on the active staff list and has no shifts on ${base.when}.`,
+      );
+    const limit = MOST_CHOICES - Number(person.active);
+    const openAll = choices.filter(isOpen);
+    const formatShift = (row: Assignment) => ({
+      label: `${shiftPlace(row)}, ${boardShiftClock(row)}`,
+      words: say(shiftWords(row), dayOf(row)),
+    });
+    // Reserve budget for "Called off" so open shifts never crowd it out.
+    const reservedSick = Math.min(
+      theirsAll.length,
+      openAll.length > 0 ? 2 : limit,
+    );
+    const openableCap = Math.max(0, limit - reservedSick);
+    const openableCount = Math.min(theirsOpenable.length, openableCap);
+    const openSlots = Math.max(0, limit - openableCount - reservedSick);
+    const openPicked = openAll.slice(0, openSlots);
+    const sickCap = Math.max(0, limit - openableCount - openPicked.length);
+    const theirs = theirsOpenable.slice(0, openableCount).map(formatShift);
+    const sickChoices = theirsAll.slice(0, sickCap).map(formatShift);
+    return ask(
+      say(`What changes for ${person.label} on ${base.when}?`, notice),
+      [
+        ...(person.active
+          ? [{ label: "Time off", text: say(typed(id), "off", when) }]
+          : []),
+        ...theirs.map(({ label, words }) => ({
+          label: `Mark ${label} open`,
+          text: say(typed(id), "open", words),
+        })),
+        ...sickChoices.map(({ label, words }) => ({
+          label: `Called off ${label}`,
+          text: say(typed(id), "sick", words),
+        })),
+        ...openPicked.map((row) => ({
+          label: `Work ${shiftPlace(row)}, ${boardShiftClock(row)}`,
+          text: say(typed(id), shiftWords(row), dayOf(row)),
+        })),
+      ],
+    );
   }
   const needsDay = (month: string) =>
     `Write the day after “${month}”, for example “${month} 3”.`;
@@ -769,7 +1098,28 @@ export function resolve(
     return id === undefined ? ask(reason) : act({ kind: "person", id }, what);
   }
 
+  const clockHint = "Use one start time or a range like 0700–1500.";
+  function chooseClock(): Reading {
+    return ask(
+      `${clockHint} Which shift did you mean?`,
+      clocks.map((choice) => ({
+        label: choice.at.map((i) => tokens[i]!.raw).join(" "),
+        text: rewrite(
+          tokens,
+          clocks.flatMap((other) => (other === choice ? [] : other.at)),
+          "",
+        ),
+      })),
+      { what: null },
+    );
+  }
+
   function read(): Reading {
+    if (
+      clocks.length > 1 &&
+      !(verb === "swap" && verbs.length === 1 && clocks.length === 2)
+    )
+      return chooseClock();
     const unclear = names.find(({ ids }) => ids.length > 1);
     if (unclear) {
       const { at, ids } = unclear;
@@ -830,19 +1180,22 @@ export function resolve(
     hasShift ||
     dates.kind !== "none" ||
     meaning.monthAt !== null;
+  if (meaning.incompleteClock) return ask(clockHint, [], { what: null });
   const { unknown } = meaning;
-  const [strange] = unknown;
-  if (strange) {
+  if (unknown.length > 0) {
     const words = unknown.map(({ raw }) => `“${raw}”`);
     const isOne = words.length === 1;
-    return ask(
-      `${andList(words)} ${isOne ? "is not a name, shift or day" : "are not names, shifts or days"} here.${strange.near.length > 0 ? " Did you mean:" : ""}`,
-      strange.near.map((near) => ({
-        label: near.label,
+    const suggestions = unknown.flatMap((entry) =>
+      entry.near.map((near) => ({
+        label: isOne ? near.label : `${near.label} (for “${entry.raw}”)`,
         text: book.people.some((person) => person.typed === near.typed)
-          ? fullName([strange.at], near.typed)
-          : rewrite(tokens, [strange.at], near.typed),
+          ? fullName([entry.at], near.typed)
+          : rewrite(tokens, [entry.at], near.typed),
       })),
+    );
+    return ask(
+      `${andList(words)} ${isOne ? "is not a name, shift or day" : "are not names, shifts or days"} here.${suggestions.length > 0 ? " Did you mean:" : ""}`,
+      suggestions,
       { isOther: !isAnything, isUnknown: true },
     );
   }

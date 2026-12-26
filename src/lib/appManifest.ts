@@ -67,6 +67,14 @@ export const managerRoutes = [
       "How many people each position needs each day, one date at a time, and coverage plans for holidays",
   },
   {
+    path: "/rules",
+    key: "settings",
+    label: "Rules",
+    group: "setup",
+    detail:
+      "Rest between shifts, days in a row, work week, pay periods, and publish reminders",
+  },
+  {
     path: "/holidays",
     key: "holidays",
     label: "Holidays",
@@ -82,12 +90,11 @@ export const managerRoutes = [
     detail: "Save a complete verified backup file or restore from one",
   },
   {
-    path: "/settings",
-    key: "settings",
-    label: "Rules & appearance",
+    path: "/appearance",
+    key: "appearance",
+    label: "Appearance",
     group: "utility",
-    detail:
-      "Rest between shifts, days in a row, work week and pay periods, publish reminders, color themes and the layout",
+    detail: "Color themes, sidebar width, undo bar behavior, and date formats",
   },
   {
     path: "/about",
@@ -113,19 +120,6 @@ export const routeByKey: Record<ManagerRouteKey, ManagerRoute> =
     managerRoutes.map((route) => [route.key, route]),
   ) as Record<ManagerRouteKey, ManagerRoute>;
 
-function keysFor(group: ManagerRoute["group"]) {
-  return managerRoutes
-    .filter((route) => route.group === group)
-    .map((route) => route.key);
-}
-
-export const navGroups = [
-  { label: null, keys: keysFor("workspace") },
-  { label: "People", keys: keysFor("people") },
-  { label: "Setup", keys: keysFor("setup") },
-];
-export const utilityKeys = keysFor("utility");
-
 /**
  * Welcome Guide tour cards, one for each place in the navigation. They link to
  * live routes in `managerRoutes`, so names stay accurate automatically.
@@ -141,7 +135,7 @@ export const welcomeTourAreas: readonly {
     title: "Inbox",
     routeKeys: ["inbox"],
     summary:
-      "The app opens here. Late schedules, open shifts and time-off requests wait in one list, most urgent first, with live context and instant actions beside each item.",
+      "The app opens here. Check drafts due soon, finals awaiting publication, time off requests and backup reminders.",
   },
   {
     id: "schedule",
@@ -165,9 +159,8 @@ export const welcomeTourAreas: readonly {
       "positions_coverage",
       "settings",
       "holidays",
-      "backup",
     ],
-    summary: `Shift times, how many people each day needs, rest rules, holidays, backups and ${THEMES.length} color themes. Common shifts, positions and holidays are already filled in.`,
+    summary: `Shift times, how many people each day needs, rest rules, and holidays. Backups, ${THEMES.length} color themes, and About live in the sidebar footer.`,
   },
 ];
 
@@ -183,7 +176,7 @@ export const setupSteps = [
     path: routeByKey.employees.path,
     title: "Add your people",
     detail:
-      "Add people one at a time or import a roster. Check each person's hours, weekends and what they never work.",
+      "Choose Add or Import… in People → Staff. Check each person's hours, weekends and what they never work.",
   },
   {
     path: routeByKey.shift_templates.path,
@@ -201,7 +194,7 @@ export const setupSteps = [
     path: routeByKey.availability_pto.path,
     title: "Enter time off and availability",
     detail:
-      "Approved time off keeps a person off the schedule. A request only adds a warning until you answer it.",
+      "Approved time off blocks new assignments. Reassign any existing shifts that overlap it. Pending requests raise warnings.",
   },
   {
     path: routeByKey.holidays.path,
@@ -229,18 +222,19 @@ export const monthlySteps = [
     path: "/?open=issues",
     title: "Review what needs a look",
     detail:
-      "Open the checks to see problems and warnings, grouped by cause. They refresh as you edit.",
+      "Check problems and warnings by cause. For more than 5,000 shifts, run the check again after edits.",
   },
   {
     path: "/",
     title: "Finalize",
-    detail: "Fix problems, accept the warnings that are fine, then finalize.",
+    detail:
+      "Choose Review and finalize. Fix problems and accept any remaining warnings.",
   },
   {
     path: "/",
     title: "Print or export",
     detail:
-      "Print one page for the wall or a calendar for each person, or export to Excel (.xlsx) or PDF.",
+      "Print a wall schedule or individual calendars, or save an Excel workbook, PDF or phone calendar.",
   },
   {
     path: routeByKey.backup.path,
@@ -253,12 +247,12 @@ export const monthlySteps = [
 export const scheduleLabels = [
   {
     term: "Draft",
-    meaning: "Open for editing, building, and rule checks.",
+    meaning: "You can edit or rebuild an active draft and check the rules.",
   },
   {
     term: "Final",
     meaning:
-      "Read-only for printing and sharing. You can reopen a final schedule as a draft anytime.",
+      "Read-only. You can reopen an active final as a draft. Record publication when staff receive it.",
   },
   {
     term: "Archived",
@@ -271,7 +265,8 @@ export const scheduleLabels = [
   },
   {
     term: "Most recent",
-    meaning: "Shown automatically when no schedule is marked as current.",
+    meaning:
+      "If no current schedule is available, the active one with the latest end date opens.",
   },
 ] as const;
 
@@ -279,15 +274,16 @@ export const howTo = [
   {
     title: "Import a roster",
     text: [
-      "In People, choose Import roster. Download the header template or copy it into a spreadsheet. Enter one person per row, using Full-time, Part-time or PRN. Display name and holiday group can be blank.",
+      "In People → Staff, open Import… and choose Download CSV template or Copy headers. Enter one person per row, using Full-time, Part-time or PRN. Display name and holiday group can be blank.",
       "Choose an XLSX file, CSV or TSV, or paste cells with the header. Preview the rows and decide each name match. Invalid rows are skipped. Import adds active people with standard defaults. Check their hours and what they never work before you build a draft.",
     ],
   },
   {
     title: "Import a schedule from Excel",
     text: [
+      "To reuse a week already in Shift Happens, choose Copy a week. The Excel export lists one shift per row. Import needs a grid of people and dates.",
       "In All schedules, choose Tools → Import schedule and pick an XLSX file with one row per person and one column per date. Codes such as T1, B, P, M and OR become shifts. A cell with two codes, such as T1/T4, T2/T5, T3/T4 or T3/T5, is a double shift: each shift goes in at its own time, hours the shifts share count once, and each shift keeps its own lunch. Blue cells become approved days off and grey cells become unavailable days. Comments in the file are never read.",
-      "Connect each name on the sheet to someone on the staff list, add them as a new person, or skip their days. Click days to connect only some of them. Names you connect are remembered for the next import, except a name used on several rows for different people. They are listed on that person's sheet in People, where you can forget them.",
+      "Connect each name on the sheet to someone on the staff list, add a new person, or skip the row. Click individual days to split a row between people. If the usual person still has days on that row, the saved match stays. Review shows which saved matches the import will remove. You can also forget a match on the person's sheet in People.",
       "Review the shifts and issues before importing as a new draft. Project days, and shifts beyond what the weekly needs ask for, are added as extra shifts. A shift that can't be assigned, such as one during approved time off, stays open or is left out. Shifts with warnings are still imported.",
     ],
   },
@@ -334,16 +330,16 @@ export const howTo = [
     title: "Compare schedules and review fairness",
     text: [
       "In All schedules, choose Tools → Compare drafts for two active drafts covering the same dates. Review shortfalls, weekly overtime and rule findings. Open any changed shift to inspect it.",
-      "In Rules, say how long before it starts each schedule should reach staff. The Inbox and All schedules then show the date for every draft and say when one is late. Untick Remind me to turn the reminders off.",
-      "Choose Tools → Coverage history to compare open shifts by position and weekday. Expand a gap count to see dates. Record the actual staff publication date for each active final to see lead time. Reopening resets the date and keeps the last staff roster for comparison.",
-      "Open Fairness history from the same menu or from the Fairness view. Choose an end date and select final schedules. Resolve overlapping dates before comparing scheduled hours, nights and weekends. Sort by night or weekend share to compare each person’s percentage of scheduled shifts. Expand a count to see dates.",
+      "In Rules, set how many days before the start to publish. The Inbox shows drafts due in the next 7 days and late drafts through their last day. Clear Remind me to turn off reminders.",
+      "In All schedules, choose Tools → History & analytics → Coverage history. Compare open shifts by position and weekday. Expand a count to see dates. Record when staff received each final schedule to see its lead time.",
+      "Choose Fairness history in the same window. You can also open History & analytics from the Fairness view. Choose an end date and select final schedules. Resolve overlapping dates before comparing hours, nights and weekends. Sort by night or weekend share to compare percentages. Expand a count to see dates.",
     ],
   },
   {
     title: "Review and fix issues",
     text: [
       "Choose the number to check at the top of the schedule. Problems and warnings are grouped by cause, so one cause can cover many shifts. Problems, such as a shift during approved time off, must be fixed before you can finalize. Warnings, such as overtime or an unmet preference, can be accepted there or in the review, with a note if you like. An accepted warning comes back when its facts change.",
-      "Choose a cause to see it lit up on the board and what you can do about it. The checks refresh as you edit.",
+      "Choose a cause to highlight it on the board and see what you can do. Checks refresh as you edit schedules with up to 5,000 shifts. For larger schedules, choose Recheck after editing.",
     ],
   },
   {
@@ -351,7 +347,7 @@ export const howTo = [
     text: [
       "Choose Review and finalize when the schedule is ready. Fix what must be fixed, accept the rest with a note if you like, then finalize.",
       "Under Schedules before and after, choose the previous and next final rosters where available. Review rest, overlaps and split workweeks separately from the draft checks.",
-      "More schedule actions → Changes since publication compares staffing with the last roster staff received. Print the changes before recording a new publication date on a final roster. Only recording publication replaces this comparison.",
+      "More schedule actions → Changes since publication compares the schedule with the last roster staff received. Reopening clears the date but keeps that roster. Print changes before recording a new publication. Clearing the date by hand also removes the comparison.",
       "Reopen as draft saves the previous final assignments. After editing, choose More schedule actions and Changes since last final to print a list of affected people and newly open shifts.",
     ],
   },
@@ -359,22 +355,23 @@ export const howTo = [
     title: "Cover a last-minute call-off",
     text: [
       "Choose Call-off above the schedule, or right-click the shift, and pick who is out. In Time off, Details on a request offers Cover… on each affected shift. You see the day without them and who to call, in order. Press Yes, No answer or No for each person. Yes gives them the shift. Reopen a final schedule first.",
-      "Any problem is shown beside the name, and Yes accepts it. You are asked again only if a new one appears. Approved time off and staff restrictions still block people.",
-      "Record any time off separately in Time off. Review the changes before finalizing again.",
+      "Yes accepts the warnings shown beside the name. A new warning needs your confirmation. Approved time off and staff restrictions still block assignments.",
+      "For active staff, select Also record approved sick time off to save the absence with the shift change. Undo leaves the approval in place. To put the person back on the shift, change the approval in Time off first.",
     ],
   },
   {
     title: "Print or export",
     text: [
-      "Print opens on the wall page: everyone on one landscape page, in black and white, for 1, 2, 4 or 6 weeks. Choose Each person for a calendar for everyone or for the people you pick. Both come in Letter or A4. The preview shows the same pages the printer and the PDF get.",
-      "Other layouts has the weekly grid, a summary and the full shift log. For the weekly grid, choose Larger or Fit week under Text & fit, and check wrapped names and the estimated pages. Very long weeks continue on another sheet. Export saves an Excel workbook (.xlsx) or PDF using the schedule exactly as currently saved.",
-      "Staff copy excludes notes and internal IDs. Choose Manager detail for internal records. Check the preview before sharing. Use Excel for names outside the PDF font’s supported Latin scripts.",
+      "Print opens on Wall page. Choose 1, 2, 4 or 6 weeks on landscape Letter or A4. Long rosters and shift keys can span several pages. Choose Each person to print calendars for everyone or just the people you select. The preview, printer and PDF use the same pages.",
+      "In Weekly grid, choose Standard, Larger or Fit week under Text & fit. Check wrapped names and the page estimate. In Summary & log, choose Summary for a table or Full log for manager records with notes and IDs.",
+      "In Excel & PDF, choose Staff copy to leave out notes and internal IDs or Manager detail for internal records. Check the preview before sharing. Use Excel for names the PDF font cannot print.",
+      "Phone calendar saves a calendar file for one person or the full roster. Staff can scan a QR code to add a single shift.",
     ],
   },
   {
     title: "Back up and restore",
     text: [
-      "Use Backup to save a single verified copy of all your staff, rules, and schedules. Saving a backup after finalizing each period—and storing it on a department network drive—protects your work if a computer fails.",
+      "After finalizing each period, use Backup to save a verified copy of your staff, rules, and schedules. Keep a copy on an approved device or network drive away from this computer. If the drive can’t lock files, save to an approved local folder first, then copy the finished backup to the drive.",
       "Restoring from a backup replaces your current data after automatically saving a safety copy first, then restarts Shift Happens.",
     ],
   },
@@ -393,22 +390,23 @@ export const howTo = [
     ],
   },
   {
-    title: "Change the look, the layout or the welcome guide",
+    title: "Change the look, the sidebar or the welcome guide",
     text: [
-      `Shift Happens includes ${THEMES.length} color themes—covering classic, low-glare clinical, warm paper, focused dark, high-contrast WCAG AAA, and colorblind-safe palettes. Switch anytime from the theme button at the bottom of the menu on the left, or in Appearance.`,
-      "Appearance also lets you customize automatic day, dusk, and night shift lighting hours and switch navigation rail density (Compact, Wide, or Auto-hide) with Ctrl+B.",
-      "To see the first-time walkthrough or your setup progress again, open Help and choose Welcome guide.",
+      `Shift Happens includes ${THEMES.length} themes: Follow Windows, Slate Dark, Crisp Light, Warm Paper, High Contrast Dark, High Contrast Light, and Colorblind Safe. Switch anytime from the Theme button in the sidebar footer or in Appearance.`,
+      "Press Ctrl+B or use the sidebar button in the top-left header to toggle between compact and expanded sidebar width.",
+      "To see the workspace tour or your setup progress again, open Help and choose Welcome guide.",
     ],
   },
 ] as const;
 
-/** The one shortcut list: Help, the Welcome guide (first six) and the "?"
- * overlay all show it, so a shortcut is described in one place. */
+/** The one shortcut list shared by Help and the printed quick reference. */
 export const shortcutCategories = [
   "Navigation",
   "Inbox triage",
   "Board editing",
   "Selection and swaps",
+  "Time off & setup grids",
+  "Forms & setup",
   "Views and tools",
 ] as const;
 
@@ -420,7 +418,7 @@ export const shortcuts: readonly {
   {
     keys: "Ctrl+K",
     action:
-      "Type a change on an open schedule, or find a screen, action, theme or help guide",
+      "Type a change on an open schedule, or jump to a person, schedule, screen, action, or help guide",
     category: "Navigation",
   },
   {
@@ -429,23 +427,18 @@ export const shortcuts: readonly {
     category: "Navigation",
   },
   {
-    keys: "Ctrl+S",
-    action: "Save unsaved changes in Rules, Shifts, People and setup forms",
-    category: "Board editing",
-  },
-  {
-    keys: "Ctrl+Z",
-    action: "Undo the last shift edit or swap (Schedule)",
-    category: "Board editing",
-  },
-  {
     keys: "Ctrl+B",
-    action: "Cycle navigation rail (Compact / Wide / Auto-hide)",
+    action: "Collapse or expand the navigation sidebar",
+    category: "Navigation",
+  },
+  {
+    keys: "Alt+Left / Alt+Right",
+    action: "Navigate back or forward",
     category: "Navigation",
   },
   {
     keys: "?",
-    action: "Show or hide these keyboard shortcuts",
+    action: "Open Keyboard shortcuts in Help",
     category: "Navigation",
   },
   {
@@ -454,14 +447,32 @@ export const shortcuts: readonly {
     category: "Navigation",
   },
   {
-    keys: "Ctrl+P",
-    action: "Open Print & share studio for the active schedule",
-    category: "Views and tools",
+    keys: "PageUp / PageDown",
+    action: "Jump 6 results at a time inside the Command palette",
+    category: "Navigation",
   },
   {
-    keys: "/",
-    action: "Focus the staff or position filter on Schedule",
+    keys: "Tab / Shift+Tab",
+    action:
+      "Move between controls or enter and leave the board at the last focused shift",
     category: "Navigation",
+  },
+  {
+    keys: "Ctrl+S",
+    action:
+      "Save unsaved changes in Rules, Shifts, Weekly needs, and People forms",
+    category: "Forms & setup",
+  },
+  {
+    keys: "Ctrl+Z",
+    action:
+      "Undo the last shift edit, swap, or draft rebuild (Schedule / Draft)",
+    category: "Board editing",
+  },
+  {
+    keys: "Ctrl+Y or Ctrl+Shift+Z",
+    action: "Redo a shift edit or swap (Schedule)",
+    category: "Board editing",
   },
   {
     keys: "Shift+Enter",
@@ -469,8 +480,24 @@ export const shortcuts: readonly {
     category: "Board editing",
   },
   {
-    keys: "Ctrl+Y or Ctrl+Shift+Z",
-    action: "Redo a shift edit or swap (Schedule)",
+    keys: "R / S / L / O",
+    action:
+      "On a focused shift (Staff view): Reassign, Swap, Lock/Unlock, or Mark open",
+    category: "Board editing",
+  },
+  {
+    keys: "B",
+    action: "Start or stop stamping open shifts onto people (Staff view)",
+    category: "Board editing",
+  },
+  {
+    keys: "1–9",
+    action: "Pick up that open shift while stamping",
+    category: "Board editing",
+  },
+  {
+    keys: "A–Z",
+    action: "Jump to a matching item inside an open shift context menu",
     category: "Board editing",
   },
   {
@@ -494,6 +521,48 @@ export const shortcuts: readonly {
     category: "Inbox triage",
   },
   {
+    keys: "Shift+Left / Right, Enter",
+    action:
+      "Select a range of days in a person's row on Time off, then enter availability or PTO",
+    category: "Time off & setup grids",
+  },
+  {
+    keys: "F2",
+    action: "Edit the focused day or cell on Time off",
+    category: "Time off & setup grids",
+  },
+  {
+    keys: "Ctrl+Home / Ctrl+End",
+    action: "Jump to the first or last cell in the Time off calendar",
+    category: "Time off & setup grids",
+  },
+  {
+    keys: "Arrow keys, Home / End, PgUp / PgDn",
+    action: "Navigate cells across Role Matrix and Weekly needs tables",
+    category: "Time off & setup grids",
+  },
+  {
+    keys: "Ctrl/Shift+Click",
+    action: "Multi-select shifts for batch Lock, Unlock, or Mark open",
+    category: "Selection and swaps",
+  },
+  {
+    keys: "Escape",
+    action:
+      "Close the open dialog or drawer, go back to everyone, cancel a swap, or stop stamping",
+    category: "Selection and swaps",
+  },
+  {
+    keys: "Ctrl+P",
+    action: "Open Print for the active schedule",
+    category: "Views and tools",
+  },
+  {
+    keys: "/",
+    action: "Focus the staff or position filter (Schedule Staff view)",
+    category: "Views and tools",
+  },
+  {
     keys: "F",
     action: "Show or hide the free staff panel (Schedule)",
     category: "Views and tools",
@@ -512,43 +581,6 @@ export const shortcuts: readonly {
     keys: "PgUp / PgDn",
     action: "Change periods while focused on the schedule grid",
     category: "Views and tools",
-  },
-  {
-    keys: "R / S / L / O",
-    action: "On a focused shift: Reassign, Swap, Lock/Unlock, or Mark open",
-    category: "Board editing",
-  },
-  {
-    keys: "B",
-    action: "Start or stop stamping open shifts onto people (Staff view)",
-    category: "Board editing",
-  },
-  {
-    keys: "1–9",
-    action: "Pick up that open shift while stamping",
-    category: "Board editing",
-  },
-  {
-    keys: "Ctrl/Shift+Click",
-    action: "Multi-select shifts for batch Lock, Unlock, or Mark open",
-    category: "Selection and swaps",
-  },
-  {
-    keys: "Escape",
-    action:
-      "Close the open dialog or drawer, go back to everyone, cancel a swap, or stop stamping",
-    category: "Selection and swaps",
-  },
-  {
-    keys: "Tab / Shift+Tab",
-    action:
-      "Move between controls or enter and leave the board at the last focused shift",
-    category: "Navigation",
-  },
-  {
-    keys: "Alt+Left / Alt+Right",
-    action: "Navigate back or forward",
-    category: "Navigation",
   },
 ];
 

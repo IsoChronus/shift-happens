@@ -15,9 +15,16 @@ import { useDraftSwitch } from "../hooks/useDraftSwitch";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
 import { useRecordMutation } from "../hooks/useRecordMutation";
-import { pendingDrafts, useWindowDraft } from "../hooks/useWindowDraft";
+import {
+  hasPendingWrite,
+  pendingDrafts,
+  useDraftSave,
+  usePendingDrafts,
+  useWindowDraft,
+  useWriteGuard,
+} from "../hooks/useWindowDraft";
 import { useAnnouncement } from "../lib/announce";
-import { weekSpanLabel } from "../lib/board";
+import { rangeWithYear } from "../lib/calendar";
 import {
   archiveEmployee,
   deleteEmployee,
@@ -30,14 +37,15 @@ import {
   type ResetPreview,
 } from "../lib/employees";
 import { getSettings, readCommandResult } from "../lib/ipc";
-import { policyFromSettings } from "../lib/schedulingPolicy";
+import { policyFromSettings, staffMinimums } from "../lib/schedulingPolicy";
 import { listPositions } from "../lib/positionsCoverage";
 import { errorText, mutationFeedback } from "../lib/recordFeedback";
-import { isActive, type RecordFilter } from "../lib/records";
+import { isActive, matchesFilter } from "../lib/records";
 import { getScheduleDashboard } from "../lib/schedules";
 import { listShiftTemplates } from "../lib/shiftTemplates";
 import { staffLabels, staffSearchIndex } from "../lib/staffLabels";
 import { plural } from "../lib/text";
+import { useStableHandler } from "../schedule/useStableHandler";
 import {
   Confirmation,
   DirtySwitchDialog,
@@ -46,9 +54,10 @@ import {
 } from "../RecordControls";
 import { AddPersonDialog } from "./AddPersonDialog";
 import type { Fact } from "./facts";
-import { availabilityLabel, minimumDetail } from "./format";
+import { minimumDetail } from "./format";
 import { PeopleFilterMenu } from "./PeopleFilterMenu";
 import {
+  activeFilterCount,
   countPeople,
   everyone,
   isFiltered,
@@ -57,11 +66,11 @@ import {
   type PeopleFilters,
 } from "./peopleFilters";
 import { PeopleList } from "./PeopleList";
-import { deletionSummary, minimumForSchedule } from "./personRules";
+import { deletionSummary } from "./personRules";
 import { PersonSheet, type PersonSheetHandle } from "./PersonSheet";
 import { RoleMatrix } from "./RoleMatrix";
 import { RosterImport } from "./RosterImport";
-import { typeWords } from "./sentences";
+import { availabilitySentence, typeWords } from "./sentences";
 
 /** What the `tab` of a link opens on the sheet. */
 const linkedFacts: Readonly<Record<string, Fact>> = {
@@ -80,24 +89,23 @@ interface Selection {
 type Question =
   | { kind: "archive"; employee: Employee }
   | { kind: "delete"; employee: Employee; preview: EmployeeDeletion }
-  | { kind: "reset"; preview: ResetPreview };
+  | { kind: "reset"; employee: Employee; preview: ResetPreview };
 
 export function Employees() {
   const [params] = useSearchParams();
   const { key } = useLocation();
-  // A new link starts with its own filters and person. So does the same link
-  // to a person again, because someone else may be open by then.
-  return (
-    <People
-      key={params.has("employee") ? `${params} ${key}` : params.toString()}
-      searchParams={params}
-    />
-  );
+  return <People searchParams={params} locationKey={key} />;
 }
 
-function People({ searchParams }: { searchParams: URLSearchParams }) {
+function People({
+  searchParams,
+  locationKey,
+}: {
+  searchParams: URLSearchParams;
+  locationKey: string;
+}) {
   const dashboard = useCommandQuery("schedule", () =>
-    getScheduleDashboard(false, true),
+    getScheduleDashboard("staff"),
   );
   const schedule = dashboard.data?.shown?.schedule ?? null;
   const minutes =
@@ -109,12 +117,10 @@ function People({ searchParams }: { searchParams: URLSearchParams }) {
   );
   const positions = useCommandQuery("positions", () => listPositions("all"));
   const settings = useCommandQuery("people-settings", () => getSettings());
-  const workweekStart = useMemo(
+  const policy = useMemo(
     () =>
-      settings.data
-        ? policyFromSettings(settings.data).workweekStart
-        : "sunday",
-    [settings.data],
+      settings.currentData ? policyFromSettings(settings.currentData) : null,
+    [settings.currentData],
   );
 
   const [view, setView] = useState<"people" | "matrix">("people");
@@ -122,70 +128,113 @@ function People({ searchParams }: { searchParams: URLSearchParams }) {
   const [sortBy, setSortBy] = useState<"name" | "shortfall" | "type">("name");
   const [filters, setFilters] = useState<PeopleFilters>(() => {
     const g = searchParams.get("group");
+    const status = searchParams.get("show");
     const holidayGroup =
       g === "a" || g === "b" || g === "none" ? g : everyone.holidayGroup;
     return {
       ...everyone,
       holidayGroup,
       status:
-        searchParams.get("show") === "archived" ? "archived" : everyone.status,
+        status === "active" || status === "archived" ? status : everyone.status,
     };
   });
-  // The role matrix shows active people only, so it never reads a list that
-  // can hold none of them, and the status filter waits for the list.
   const inMatrix = view === "matrix";
+  const effectiveSortBy = inMatrix && sortBy === "shortfall" ? "name" : sortBy;
   const applied = inMatrix ? { ...filters, status: everyone.status } : filters;
-  const listFilter: RecordFilter =
-    inMatrix && (filters.status === "inactive" || filters.status === "archived")
-      ? "current"
-      : filters.status;
-  const list = useCommandQuery(listFilter, () =>
-    listEmployees(listFilter, null, ""),
+  const listFilter = inMatrix ? "active" : filters.status;
+  // Resolve names across the directory before applying a status filter.
+  // Both editors save the complete record, including notes.
+  const list = useCommandQuery("all", () => listEmployees("all", null, ""));
+  const [savedPeople, setSavedPeople] = useState<ReadonlyMap<string, Employee>>(
+    () => new Map(),
   );
-  const { label } = useMemo(() => staffLabels(list.data ?? []), [list.data]);
+  const remember = useCallback((saved: Employee) => {
+    setSavedPeople((previous) => {
+      if ((previous.get(saved.id)?.revision ?? 0) >= saved.revision)
+        return previous;
+      return new Map(previous).set(saved.id, saved);
+    });
+  }, []);
+  const directory = useMemo(() => {
+    if (!list.data || !savedPeople.size) return list.data;
+    return list.data.map((person) => {
+      const saved = savedPeople.get(person.id);
+      return saved && saved.revision > person.revision ? saved : person;
+    });
+  }, [list.data, savedPeople]);
+  const employees = useMemo(
+    () =>
+      listFilter === "all"
+        ? directory
+        : (directory?.filter((person) => matchesFilter(person, listFilter)) ??
+          null),
+    [directory, listFilter],
+  );
+
+  const [selection, setSelection] = useState<Selection | null>(null);
+  const selected = selection?.employee;
+  const selectedId = selected?.id ?? null;
+  const latest = useMemo(
+    () =>
+      selectedId
+        ? directory?.find((person) => person.id === selectedId)
+        : undefined,
+    [directory, selectedId],
+  );
+  // A new profile or an open edit may differ from the last directory read.
+  const extra =
+    selected && latest?.revision !== selected.revision ? selected : null;
+  const profiles = useMemo(() => {
+    const people = directory ?? [];
+    return extra ? [...people, extra] : people;
+  }, [directory, extra]);
+  const days = dashboard.currentData?.employee_days;
+  const showMinimums = !inMatrix;
+  const minimums = useMemo(() => {
+    if (!showMinimums || !days || !schedule || !policy) return null;
+    return staffMinimums(profiles, schedule, policy, days);
+  }, [showMinimums, days, schedule, policy, profiles]);
+  const { label } = useMemo(() => staffLabels(profiles), [profiles]);
   const find = useMemo(
-    () => staffSearchIndex(list.data ?? [], label),
-    [list.data, label],
+    () => staffSearchIndex(employees ?? [], label),
+    [employees, label],
   );
   const visible = useMemo(() => {
-    const filtered = find(search).filter(
-      (person) =>
-        (!inMatrix || isActive(person)) && matchesPeople(person, filters),
+    const filtered = find(search).filter((person) =>
+      matchesPeople(person, filters),
     );
-    if (sortBy === "name") return filtered;
+    if (effectiveSortBy === "name") return filtered;
     const typeOrder = { full_time: 0, part_time: 1, prn: 2 };
     return [...filtered].sort((a, b) => {
-      if (sortBy === "type") {
+      if (effectiveSortBy === "type") {
         return (
           typeOrder[a.employment_type] - typeOrder[b.employment_type] ||
           label(a.id, a.display_name).localeCompare(label(b.id, b.display_name))
         );
       }
       const gap = (p: Employee) => {
-        if (!schedule || !minutes || !isActive(p)) return 0;
-        const min = minimumForSchedule(p, schedule);
-        if (!min || "shifts" in min) return 0;
-        return Math.max(0, min.minutes - (minutes[p.id] ?? 0));
+        const minimum = minimums?.get(p.id);
+        return minimum?.hours ? minimum.shortfall : 0;
       };
       return (
         gap(b) - gap(a) ||
         label(a.id, a.display_name).localeCompare(label(b.id, b.display_name))
       );
     });
-  }, [find, search, filters, inMatrix, sortBy, schedule, minutes, label]);
-  const counts = useMemo(() => {
-    if (!list.data || list.stale) return null;
-    return countPeople(inMatrix ? list.data.filter(isActive) : list.data);
-  }, [list.data, list.stale, inMatrix]);
+  }, [find, search, filters, effectiveSortBy, minimums, label]);
+  const counts = useMemo(
+    () => (employees ? countPeople(employees) : null),
+    [employees],
+  );
   // A save that finishes after you left and came back shows in the list.
   useOtherScreenChanges(() => {
     list.reload();
     dashboard.reload();
+    settings.reload();
     templates.reload();
     positions.reload();
   });
 
-  const [selection, setSelection] = useState<Selection | null>(null);
   const [adding, setAdding] = useState(false);
   const [importing, setImporting] = useState(false);
   const [imported, setImported] = useState(0);
@@ -213,105 +262,117 @@ function People({ searchParams }: { searchParams: URLSearchParams }) {
   const [factDirty, setFactDirty] = useState(false);
   const edits = useDraftSwitch();
   const dirty = factDirty || edits.dirty;
-  const selectedId = selection?.employee.id ?? null;
   const selectedName = selection
     ? label(selection.employee.id, selection.employee.display_name)
     : "";
+  const details = `the details of ${selectedName}`;
+  useWriteGuard(mutation.busy, details, feedback?.failed);
   useWindowDraft(
     dirty,
-    edits.dirty
-      ? `a restriction or set schedule for ${selectedName}`
-      : `the details of ${selectedName}`,
+    edits.dirty ? `a restriction or set schedule for ${selectedName}` : details,
   );
   /** What waits for an answer about unsaved edits. */
   const [held, setHeld] = useState<(() => void) | null>(null);
-  const [saving, setSaving] = useState(false);
-  const blocker = useBlocker(
-    ({ currentLocation, nextLocation }) =>
+  const awaitingAnswer = useRef(false);
+  const blocker = useBlocker(({ currentLocation, nextLocation }) => {
+    const block =
       !!pendingDrafts() &&
       (currentLocation.pathname !== nextLocation.pathname ||
         nextLocation.search !== currentLocation.search ||
         // The same link to a person again replaces the sheet too.
-        new URLSearchParams(nextLocation.search).has("employee")),
-  );
+        new URLSearchParams(nextLocation.search).has("employee"));
+    awaitingAnswer.current = block || held !== null;
+    return block;
+  });
   const blocked = blocker.state === "blocked";
+  const canSaveFact =
+    factDirty && !edits.dirty && !adding && !importing && !question && !busy;
 
   function leave(action: () => void) {
-    if (dirty) setHeld(() => action);
-    else action();
+    if (!dirty && !hasPendingWrite()) return action();
+    awaitingAnswer.current = true;
+    setHeld(() => action);
   }
   function stay() {
+    if (!awaitingAnswer.current) return;
+    awaitingAnswer.current = false;
     setHeld(null);
     blocker.reset?.();
   }
-  function discard() {
-    const action = held;
+  function resume(discard: boolean) {
+    if (!awaitingAnswer.current) return;
+    awaitingAnswer.current = false;
     setHeld(null);
-    if (blocked) {
-      blocker.proceed();
-      return;
-    }
-    sheet.current?.reset();
-    action?.();
+    if (discard) sheet.current?.reset();
+    if (blocked) return blocker.proceed();
+    held?.();
   }
   async function saveAndContinue() {
-    const action = held;
-    setSaving(true);
-    const saved = await sheet.current?.save();
-    setSaving(false);
-    if (!saved) stay();
-    else if (blocked) blocker.proceed();
-    else {
-      setHeld(null);
-      action?.();
-    }
+    if (!(await sheet.current?.save())) stay();
   }
 
-  // Follow `?employee=<id>&tab=restrictions` from other screens once. A later
-  // filter change must never replace an open edit.
-  const [linkedId, setLinkedId] = useState(searchParams.get("employee"));
-  const [started, setStarted] = useState(false);
-  if (!started && list.data && !list.loading && !list.error && !list.stale) {
+  // Follow `?employee=<id>&tab=restrictions` and filter params whenever a new
+  // link arrives, without clobbering manual filter changes later.
+  const linkKey = `${searchParams.toString()}:${searchParams.has("employee") ? locationKey : ""}`;
+  const [handledLink, setHandledLink] = useState<string | null>(null);
+  const started = handledLink !== null;
+  if (handledLink !== linkKey && directory && list.currentData) {
+    const linkedId = searchParams.get("employee");
     const tab = searchParams.get("tab");
+    const groupParam = searchParams.get("group");
+    const statusParam = searchParams.get("show");
+    const nextGroup =
+      groupParam === "a" || groupParam === "b" || groupParam === "none"
+        ? groupParam
+        : null;
+    const nextStatus =
+      statusParam === "active" || statusParam === "archived"
+        ? statusParam
+        : null;
     const found = linkedId
-      ? list.data.find((person) => person.id === linkedId)
-      : (list.data.find(isActive) ?? list.data[0]);
-    // A link does not always know whether its person is archived, so look
-    // through everyone before saying they are gone.
-    if (linkedId && !found && filters.status !== "all")
-      setFilters((now) => ({ ...now, status: "all" }));
-    else {
-      setStarted(true);
-      setLinkedId(null);
-      if (found)
-        setSelection({
-          employee: found,
-          chosen: linkedId !== null,
-          opened: (linkedId && tab && linkedFacts[tab]) || null,
-          showShifts: linkedId !== null && tab === "schedule",
-        });
-      else if (linkedId)
-        setFeedback({
-          failed: true,
-          stale: false,
-          message:
-            "The linked person is no longer in the staff list. Choose someone else.",
-        });
+      ? directory.find((person) => person.id === linkedId)
+      : handledLink === null
+        ? (visible.find(isActive) ?? visible[0])
+        : undefined;
+    if (nextGroup || nextStatus) {
+      setFilters((now) => ({
+        ...now,
+        ...(nextGroup ? { holidayGroup: nextGroup } : {}),
+        ...(nextStatus ? { status: nextStatus } : {}),
+      }));
     }
+    // A link may not know that its person is now archived.
+    if (linkedId && (!found || !matchesFilter(found, filters.status)))
+      setFilters((now) => ({ ...now, status: "all" }));
+    if (linkedId && inMatrix) setView("people");
+    setHandledLink(linkKey);
+    if (found)
+      setSelection({
+        employee: found,
+        chosen: linkedId !== null,
+        opened: (linkedId && tab && linkedFacts[tab]) || null,
+        showShifts: linkedId !== null && tab === "schedule",
+      });
+    else if (linkedId)
+      setFeedback({
+        failed: true,
+        stale: false,
+        message:
+          "The linked person is no longer in the staff list. Choose someone else.",
+      });
   }
-  // A link followed on this page itself builds the page again, which takes
-  // away whatever had focus.
   const linked = searchParams.has("employee");
   useEffect(() => {
     if (started && linked && document.activeElement === document.body)
       (heading.current ?? pageHeading.current)?.focus({ preventScroll: true });
-  }, [started, linked]);
+  }, [started, linked, handledLink]);
   // Role matrix saves land in the list. A sheet without edits follows them.
-  const latest =
-    selection && !dirty
-      ? list.data?.find((person) => person.id === selection.employee.id)
-      : undefined;
-  if (selection && latest && latest.revision > selection.employee.revision)
+  if (
+    selection &&
+    !dirty &&
+    latest &&
+    latest.revision > selection.employee.revision
+  )
     setSelection({ ...selection, employee: latest });
 
   function open(employee: Employee) {
@@ -331,22 +392,24 @@ function People({ searchParams }: { searchParams: URLSearchParams }) {
     });
   }
   // Stable, so typing in the search box draws only the rows that change.
-  const chooseLatest = useRef(choose);
-  useEffect(() => {
-    chooseLatest.current = choose;
-  });
-  const onChoose = useCallback(
-    (employee: Employee) => chooseLatest.current(employee),
-    [],
-  );
+  const onChoose = useStableHandler(choose);
   const show = useCallback((employee: Employee) => {
     setSelection((now) =>
-      now?.employee.id === employee.id ? { ...now, employee } : now,
+      now?.employee.id === employee.id &&
+      now.employee.revision <= employee.revision
+        ? { ...now, employee }
+        : now,
     );
   }, []);
   function update(employee: Employee) {
     show(employee);
-    list.reload();
+    remember(employee);
+    // The desktop orders the directory by display name.
+    if (
+      selected?.id !== employee.id ||
+      selected.display_name !== employee.display_name
+    )
+      list.reload();
   }
   function back() {
     setSelection((now) => now && { ...now, chosen: false });
@@ -358,13 +421,15 @@ function People({ searchParams }: { searchParams: URLSearchParams }) {
   }
   function clearFilters() {
     setSearch("");
-    setFilters(everyone);
+    // Clearing matrix filters leaves the People status choice intact.
+    setFilters(inMatrix ? { ...everyone, status: filters.status } : everyone);
   }
   function openMatrix() {
     leave(() => {
       setFeedback(null);
       // The sheet is built again on the way back and would open the same fact.
       setSelection((now) => now && { ...now, opened: null, showShifts: false });
+      setSortBy((current) => (current === "shortfall" ? "name" : current));
       setView("matrix");
       focusAfterRender(() => pageHeading.current);
     });
@@ -416,7 +481,7 @@ function People({ searchParams }: { searchParams: URLSearchParams }) {
     void read(async () => {
       const result = await previewEmploymentDefaults(employee);
       if (result.status === "success" || result.status === "no_change")
-        setQuestion({ kind: "reset", preview: result.data });
+        setQuestion({ kind: "reset", employee, preview: result.data });
       else mutationFeedback(result, undefined, setFeedback, "");
     });
   }
@@ -453,7 +518,7 @@ function People({ searchParams }: { searchParams: URLSearchParams }) {
   }
   function remove(employee: Employee) {
     void run(() => deleteEmployee(employee, true), {
-      success: `${employee.display_name} deleted.`,
+      success: `${label(employee.id, employee.display_name)} deleted.`,
       onSuccess: () => {
         setQuestion(null);
         setSelection(null);
@@ -496,13 +561,70 @@ function People({ searchParams }: { searchParams: URLSearchParams }) {
       counts={counts}
       disabled={busy}
       activeOnly={inMatrix}
-      showHolidayGroup={inMatrix}
+      showHolidayGroup
       onChange={(next) =>
         setFilters(inMatrix ? { ...next, status: filters.status } : next)
       }
     />
   );
-  const narrowed = search.trim() !== "" || isFiltered(applied);
+  const activeFilterChips: { key: string; label: string; clear: () => void }[] =
+    [];
+  if (!inMatrix && filters.status !== everyone.status) {
+    const statusLabels: Record<typeof filters.status, string> = {
+      current: "Current",
+      active: "Active",
+      inactive: "Inactive",
+      archived: "Archived",
+      all: "All staff",
+    };
+    activeFilterChips.push({
+      key: "status",
+      label: statusLabels[filters.status],
+      clear: () => setFilters((now) => ({ ...now, status: everyone.status })),
+    });
+  }
+  if (filters.type !== "all") {
+    activeFilterChips.push({
+      key: "type",
+      label: typeWords[filters.type],
+      clear: () => setFilters((now) => ({ ...now, type: "all" })),
+    });
+  }
+  if (filters.holidayGroup !== "all") {
+    activeFilterChips.push({
+      key: "holidayGroup",
+      label:
+        filters.holidayGroup === "none"
+          ? "No holiday group"
+          : `Group ${filters.holidayGroup.toUpperCase()}`,
+      clear: () => setFilters((now) => ({ ...now, holidayGroup: "all" })),
+    });
+  }
+  if (filters.nights) {
+    activeFilterChips.push({
+      key: "nights",
+      label: "Works nights",
+      clear: () => setFilters((now) => ({ ...now, nights: false })),
+    });
+  }
+  if (filters.weekends) {
+    activeFilterChips.push({
+      key: "weekends",
+      label: "Works weekends",
+      clear: () => setFilters((now) => ({ ...now, weekends: false })),
+    });
+  }
+  if (filters.entered) {
+    activeFilterChips.push({
+      key: "entered",
+      label: "Explicit availability only",
+      clear: () => setFilters((now) => ({ ...now, entered: false })),
+    });
+  }
+  const narrowed =
+    search.trim() !== "" ||
+    activeFilterCount(applied, inMatrix) > 0 ||
+    isFiltered(applied);
   const status = (
     <p className="people-count">
       <span role="status">
@@ -531,6 +653,14 @@ function People({ searchParams }: { searchParams: URLSearchParams }) {
     />
   );
 
+  const rosterEmpty =
+    !inMatrix &&
+    employees !== null &&
+    counts !== null &&
+    counts.total === 0 &&
+    !narrowed &&
+    !list.error;
+
   return (
     <section
       aria-labelledby="page-title"
@@ -539,15 +669,18 @@ function People({ searchParams }: { searchParams: URLSearchParams }) {
       {view === "matrix" ? (
         <>
           <header className="view-head">
+            <PeopleTabs />
             <button
               type="button"
               className="btn btn-quiet"
-              onClick={() => {
-                setView("people");
-                focusAfterRender(() => pageHeading.current);
-              }}
+              onClick={() =>
+                leave(() => {
+                  setView("people");
+                  focusAfterRender(() => pageHeading.current);
+                })
+              }
             >
-              ← People
+              ← Staff list
             </button>
             <h1 id="page-title" ref={pageHeading} tabIndex={-1}>
               Who can work what
@@ -558,210 +691,273 @@ function People({ searchParams }: { searchParams: URLSearchParams }) {
           </header>
           {status}
           {listError}
-          {list.data !== null && !list.stale ? (
+          {employees !== null ? (
             <RoleMatrix
               employees={visible}
-              allEmployees={list.data}
+              allEmployees={employees}
               label={label}
-              onSelectEmployee={(employee) => {
-                setView("people");
-                // The table shows active people whatever the status filter
-                // says, and the list beside the sheet has to hold this one.
-                setFilters((now) => ({ ...now, status: listFilter }));
-                open(employee);
-                focusAfterRender(() => heading.current);
+              narrowed={narrowed}
+              onClearFilters={() => {
+                clearFilters();
+                focusAfterRender(() => searchBox.current);
               }}
-              onEmployeesChanged={list.reload}
-              reloading={list.loading}
+              onAddPerson={() => leave(() => setAdding(true))}
+              onSelectEmployee={(employee) =>
+                leave(() => {
+                  setView("people");
+                  // The table shows active people whatever the status filter
+                  // says, and the list beside the sheet has to hold this one.
+                  setFilters((now) =>
+                    matchesFilter(employee, now.status)
+                      ? now
+                      : { ...now, status: everyone.status },
+                  );
+                  open(employee);
+                  focusAfterRender(() => heading.current);
+                })
+              }
+              positions={positions}
+              onEmployeeSaved={remember}
+              onReload={list.reload}
+              staffReady={!!list.currentData}
             />
           ) : (
             list.loading && <LoadingLine text="Loading people…" />
           )}
         </>
       ) : (
-        <div
-          className={`people-panes${selection && (selection.chosen || dirty) ? " has-person" : ""}`}
-        >
-          <div className="people-pane" ref={pane}>
-            <div className="people-top">
-              <h1
-                id="page-title"
-                ref={pageHeading}
-                tabIndex={-1}
-                className="visually-hidden"
-              >
-                People
-              </h1>
-              <PeopleTabs />
-              <span className="push" />
-              <button
-                type="button"
-                className="btn btn-sm btn-quiet"
-                disabled={busy}
-                onClick={openMatrix}
-              >
-                Who can work what
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-quiet"
-                disabled={busy}
-                onClick={() =>
-                  leave(() => {
-                    setImported(0);
-                    setImporting(true);
-                  })
-                }
-              >
-                Import…
-              </button>
-              <button
-                ref={addButton}
-                type="button"
-                className="btn btn-sm btn-primary"
-                disabled={busy}
-                onClick={() => leave(() => setAdding(true))}
-              >
-                Add
-              </button>
+        <div className="people-shell">
+          <header className="people-header">
+            <h1
+              id="page-title"
+              ref={pageHeading}
+              tabIndex={-1}
+              className="visually-hidden"
+            >
+              People
+            </h1>
+            <PeopleTabs />
+            <span className="push" />
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              disabled={busy}
+              onClick={openMatrix}
+            >
+              Who can work what
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              disabled={busy}
+              onClick={() =>
+                leave(() => {
+                  setImported(0);
+                  setImporting(true);
+                })
+              }
+            >
+              Import…
+            </button>
+            <button
+              ref={addButton}
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={busy}
+              onClick={() => leave(() => setAdding(true))}
+            >
+              Add person
+            </button>
+          </header>
+          {rosterEmpty ? (
+            <div className="people-empty-full">
+              {importNotice}
+              {notice}
+              <div className="empty">
+                <h2>No staff added yet</h2>
+                <p>
+                  Add people one by one, or import a roster spreadsheet to get
+                  started.
+                </p>
+                <div className="cluster" style={{ justifyContent: "center" }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={busy}
+                    onClick={() => leave(() => setAdding(true))}
+                  >
+                    Add person
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={busy}
+                    onClick={() =>
+                      leave(() => {
+                        setImported(0);
+                        setImporting(true);
+                      })
+                    }
+                  >
+                    Import roster…
+                  </button>
+                </div>
+              </div>
             </div>
-            <div className="people-controls">
-              {finder}
-              {filterMenu}
-              <label className="people-sort">
-                <span className="visually-hidden">Sort people by</span>
-                <select
-                  aria-label="Sort people by"
-                  value={sortBy}
-                  disabled={busy}
-                  onChange={(e) =>
-                    setSortBy(e.target.value as "name" | "shortfall" | "type")
-                  }
-                >
-                  <option value="name">Sort: Name</option>
-                  <option value="shortfall">Sort: Hours short</option>
-                  <option value="type">Sort: Type</option>
-                </select>
-              </label>
-            </div>
-            <div className="people-meta-row">
-              {counts && counts.total > 0 && (
-                <div
-                  className="pill-row people-group-pills"
-                  role="group"
-                  aria-label="Filter by holiday group"
-                >
-                  {(
-                    [
-                      ["all", "All", counts.total],
-                      ["a", "Grp A", counts.groupA],
-                      ["b", "Grp B", counts.groupB],
-                      ["none", "None", counts.groupNone],
-                    ] as const
-                  ).map(([val, text, n]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      className="pill"
-                      aria-pressed={filters.holidayGroup === val}
+          ) : (
+            <div
+              className={`people-panes${selection && (selection.chosen || dirty) ? " has-person" : ""}`}
+            >
+              <div className="people-pane" ref={pane}>
+                <div className="people-controls">
+                  {finder}
+                  {filterMenu}
+                  <label className="people-sort">
+                    <span className="visually-hidden">Sort people by</span>
+                    <select
+                      aria-label="Sort people by"
+                      value={sortBy}
                       disabled={busy}
-                      onClick={() =>
-                        setFilters((now) => ({ ...now, holidayGroup: val }))
+                      onChange={(e) =>
+                        setSortBy(
+                          e.target.value as "name" | "shortfall" | "type",
+                        )
                       }
                     >
-                      {text} ({n})
-                    </button>
-                  ))}
+                      <option value="name">Sort: Name</option>
+                      <option value="shortfall">Sort: Hours short</option>
+                      <option value="type">Sort: Type</option>
+                    </select>
+                  </label>
                 </div>
-              )}
-              {status}
-            </div>
-            {importNotice}
-            {!selection && notice}
-            {listError}
-            {dashboard.error && (
-              <LoadError
-                message={`Hours aren’t shown. ${dashboard.error}`}
-                onRetry={dashboard.reload}
-              />
-            )}
-            {list.data === null || list.stale ? (
-              list.loading && <LoadingLine text="Loading people…" />
-            ) : visible.length > 0 ? (
-              <PeopleList
-                people={visible}
-                label={label}
-                selectedId={selectedId}
-                schedule={schedule}
-                span={
-                  schedule
-                    ? weekSpanLabel(schedule.start_date, schedule.end_date)
-                    : ""
-                }
-                minutes={minutes}
-                disabled={busy}
-                onChoose={onChoose}
-              />
-            ) : (
-              <p className="people-none">
-                {narrowed
-                  ? "Nobody matches."
-                  : "Nobody here yet. Add people one by one, or import a roster."}
-              </p>
-            )}
-          </div>
-          <div className="people-sheet">
-            {selection ? (
-              <PersonSheet
-                key={selection.employee.id}
-                ref={sheet}
-                employee={selection.employee}
-                label={selectedName}
-                headingRef={heading}
-                schedule={dashboard.data ? schedule : undefined}
-                minutes={minutes ? (minutes[selection.employee.id] ?? 0) : null}
-                templates={templates}
-                positions={positions}
-                workweekStart={workweekStart}
-                opened={selection.opened}
-                showShifts={selection.showShifts}
-                edits={edits}
-                busy={busy}
-                notice={notice}
-                menu={
-                  <PersonMenu
-                    employee={selection.employee}
-                    onReset={() => askReset(selection.employee)}
-                    onArchive={() => {
-                      pressed.current =
-                        document.activeElement instanceof HTMLElement
-                          ? document.activeElement
-                          : null;
-                      setQuestion({
-                        kind: "archive",
-                        employee: selection.employee,
-                      });
-                    }}
-                    onDelete={() => askDelete(selection.employee)}
+                {activeFilterChips.length > 0 && (
+                  <div
+                    className="pill-row people-active-chips"
+                    aria-label="Active filters"
+                  >
+                    {activeFilterChips.map((chip) => (
+                      <button
+                        key={chip.key}
+                        type="button"
+                        className="pill is-on"
+                        disabled={busy}
+                        aria-label={`Remove filter: ${chip.label}`}
+                        onClick={chip.clear}
+                      >
+                        {chip.label} ×
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div className="people-meta-row">{status}</div>
+                {importNotice}
+                {!selection && notice}
+                {listError}
+                {dashboard.error && (
+                  <LoadError
+                    message={`Hours aren’t shown. ${dashboard.error}`}
+                    onRetry={dashboard.reload}
                   />
-                }
-                onDirtyChange={setFactDirty}
-                onLeave={leave}
-                onEmployee={update}
-                onBack={back}
-              />
-            ) : (
-              started &&
-              counts !== null &&
-              counts.total > 0 && (
-                <p className="people-none">Choose someone from the list.</p>
-              )
-            )}
-          </div>
+                )}
+                {settings.error && (
+                  <LoadError
+                    message={`Minimums could not be checked. ${settings.error}`}
+                    onRetry={settings.reload}
+                  />
+                )}
+                {employees === null ? (
+                  list.loading && <LoadingLine text="Loading people…" />
+                ) : visible.length > 0 ? (
+                  <PeopleList
+                    people={visible}
+                    label={label}
+                    selectedId={selectedId}
+                    minimums={minimums}
+                    span={
+                      schedule
+                        ? rangeWithYear(schedule.start_date, schedule.end_date)
+                        : ""
+                    }
+                    minutes={minutes}
+                    disabled={busy}
+                    onChoose={onChoose}
+                  />
+                ) : (
+                  <p className="people-none">
+                    {narrowed
+                      ? "Nobody matches."
+                      : "Nobody here yet. Add people one by one, or import a roster."}
+                  </p>
+                )}
+              </div>
+              {/* A restriction or set schedule has its own revision. While the
+                  preview reads its counts, disable child saves, including Ctrl+S. */}
+              <fieldset
+                className="people-sheet"
+                aria-label={selectedName || undefined}
+                disabled={reading}
+              >
+                {selection ? (
+                  <PersonSheet
+                    key={
+                      linked
+                        ? `${selection.employee.id}:${locationKey}`
+                        : selection.employee.id
+                    }
+                    ref={sheet}
+                    employee={selection.employee}
+                    label={selectedName}
+                    headingRef={heading}
+                    schedule={dashboard.data ? schedule : undefined}
+                    minutes={
+                      minutes ? (minutes[selection.employee.id] ?? 0) : null
+                    }
+                    templates={templates}
+                    positions={positions}
+                    minimum={minimums?.get(selection.employee.id)}
+                    policy={policy}
+                    opened={selection.opened}
+                    showShifts={selection.showShifts}
+                    edits={edits}
+                    busy={busy || edits.saving}
+                    notice={notice}
+                    menu={
+                      <PersonMenu
+                        employee={selection.employee}
+                        onReset={() => askReset(selection.employee)}
+                        onArchive={() => {
+                          pressed.current =
+                            document.activeElement instanceof HTMLElement
+                              ? document.activeElement
+                              : null;
+                          setQuestion({
+                            kind: "archive",
+                            employee: selection.employee,
+                          });
+                        }}
+                        onDelete={() => askDelete(selection.employee)}
+                      />
+                    }
+                    onDirtyChange={setFactDirty}
+                    onLeave={leave}
+                    onEmployee={update}
+                    onBack={back}
+                  />
+                ) : (
+                  started &&
+                  counts !== null &&
+                  counts.total > 0 && (
+                    <p className="people-none">Choose someone from the list.</p>
+                  )
+                )}
+              </fieldset>
+            </div>
+          )}
         </div>
       )}
       {adding && (
         <AddPersonDialog
+          directory={list.loading ? undefined : list.error ? null : directory}
           onClose={() => setAdding(false)}
           onAdded={(employee) => {
             setAdding(false);
@@ -786,12 +982,11 @@ function People({ searchParams }: { searchParams: URLSearchParams }) {
       {question && (
         <PersonQuestion
           question={question}
-          name={label(
+          name={
             question.kind === "reset"
-              ? (selectedId ?? "")
-              : question.employee.id,
-            selection?.employee.display_name ?? "",
-          )}
+              ? selectedName
+              : label(question.employee.id, question.employee.display_name)
+          }
           dirty={dirty}
           busy={busy}
           onArchive={archive}
@@ -808,20 +1003,39 @@ function People({ searchParams }: { searchParams: URLSearchParams }) {
         />
       )}
       {(blocked || held) && (
-        <DirtySwitchDialog
-          subject={blocked ? pendingDrafts() : selectedName}
-          busy={saving}
-          onSaveAndContinue={
-            factDirty && !edits.dirty && !adding && !importing
-              ? () => void saveAndContinue()
-              : undefined
-          }
-          onDiscard={discard}
-          onCancel={stay}
+        <PeopleSwitch
+          resume={resume}
+          stay={stay}
+          save={canSaveFact ? () => void saveAndContinue() : undefined}
         />
       )}
     </section>
   );
+}
+
+// A save started on the sheet can finish before the prompt even mounts.
+// Resume the latest switch once, whichever button started the save.
+function PeopleSwitch({
+  resume,
+  stay,
+  save,
+}: {
+  resume: (discard: boolean) => void;
+  stay: () => void;
+  save: (() => void) | undefined;
+}) {
+  const subject = usePendingDrafts(() => resume(false), stay);
+  const { saving, save: draftSave, error } = useDraftSave();
+  return subject ? (
+    <DirtySwitchDialog
+      subject={subject}
+      busy={saving}
+      error={error}
+      onSaveAndContinue={save ?? draftSave}
+      onDiscard={() => resume(true)}
+      onCancel={stay}
+    />
+  ) : null;
 }
 
 function PeopleSearch({
@@ -866,7 +1080,11 @@ function PersonMenu({
           <button type="button" className="menu-item" onClick={onReset}>
             Reset to {typeWords[employee.employment_type]} defaults…
           </button>
-          <button type="button" className="menu-item" onClick={onArchive}>
+          <button
+            type="button"
+            className="menu-item is-danger"
+            onClick={onArchive}
+          >
             Archive…
           </button>
           <hr className="menu-sep" />
@@ -912,9 +1130,8 @@ function PersonQuestion({
         >
           {dirty && <p>This also discards your unsaved change to them.</p>}
           <p>
-            {question.employee.display_name} won&rsquo;t be available for new
-            schedules. Archiving can&rsquo;t be undone. Past schedules keep
-            their copy.
+            {name} won&rsquo;t be available for new schedules. Archiving
+            can&rsquo;t be undone. Past schedules keep their copy.
           </p>
         </Confirmation>
       );
@@ -929,7 +1146,8 @@ function PersonQuestion({
           onConfirm={() => onDelete(question.employee)}
           onCancel={onCancel}
         >
-          <p>{deletionSummary(question.preview)}</p>
+          {dirty && <p>This also discards your unsaved change to them.</p>}
+          <p>{deletionSummary(question.preview, name)}</p>
         </Confirmation>
       );
     case "reset": {
@@ -955,12 +1173,14 @@ function PersonQuestion({
             <div>
               <dt>Current availability rule</dt>
               <dd>
-                {availabilityLabel(before.requires_explicit_availability)}
+                {availabilitySentence({ ...question.employee, ...before })}
               </dd>
             </div>
             <div>
               <dt>New availability rule</dt>
-              <dd>{availabilityLabel(after.requires_explicit_availability)}</dd>
+              <dd>
+                {availabilitySentence({ ...question.employee, ...after })}
+              </dd>
             </div>
           </dl>
           <p>

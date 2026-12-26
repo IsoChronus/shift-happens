@@ -1,9 +1,10 @@
 import { useSyncExternalStore } from "react";
+import { createSubscribers } from "./appEvents";
 import { readPreference, writePreference } from "./preferences";
 
 const LIGHTER_LOAD_KEY = "shifthappens.lighterLoadIds";
 
-const listeners = new Set<() => void>();
+const { subscribe, notify } = createSubscribers();
 
 function parseStored(): readonly string[] {
   try {
@@ -18,40 +19,19 @@ function parseStored(): readonly string[] {
   }
 }
 
-let cachedIds: readonly string[] = parseStored();
-let cachedSet: ReadonlySet<string> = new Set(cachedIds);
-
-function emit() {
-  for (const listener of listeners) listener();
-}
-
-export function getLighterLoadIds(): ReadonlySet<string> {
-  return cachedSet;
-}
+let cachedSet: ReadonlySet<string> = new Set(parseStored());
 
 export function toggleLighterLoad(employeeId: string): boolean {
   const next = new Set(cachedSet);
   const added = !next.has(employeeId);
   if (added) next.add(employeeId);
   else next.delete(employeeId);
-  cachedIds = [...next];
   cachedSet = next;
-  writePreference(LIGHTER_LOAD_KEY, JSON.stringify(cachedIds));
-  emit();
+  writePreference(LIGHTER_LOAD_KEY, JSON.stringify([...next]));
+  notify();
   return added;
 }
 
-export function clearLighterLoad(employeeId: string) {
-  if (!cachedSet.has(employeeId)) return;
-  toggleLighterLoad(employeeId);
-}
-
 export function useLighterLoadIds(): ReadonlySet<string> {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => cachedSet,
-  );
+  return useSyncExternalStore(subscribe, () => cachedSet);
 }

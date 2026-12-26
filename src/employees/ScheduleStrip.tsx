@@ -1,12 +1,21 @@
-import { useMemo, useState, type KeyboardEvent } from "react";
+import { groupBy } from "../lib/grouping";
+import { memo, useMemo, useState, type KeyboardEvent } from "react";
 import { Link } from "react-router";
+import {
+  entryDatesInWindow,
+  entryHoursOnDate,
+} from "../availability/intervalPreview";
 import {
   availabilityLabels,
   ptoLabels,
   type AvailabilityEntry,
   type PtoEntry,
 } from "../lib/availabilityPto";
-import { positionLabel, positionWithSlot, shiftClock } from "../lib/board";
+import {
+  positionDescriptionWithSlot,
+  positionLabel,
+  boardShiftClock,
+} from "../lib/board";
 import {
   shortMonths,
   shortWeekdays,
@@ -15,9 +24,9 @@ import {
 } from "../lib/calendar";
 import type { Weekday } from "../lib/ipc";
 import { parseLocalDate } from "../lib/localDate";
+import { scheduleDays } from "../lib/periods";
 import { scheduleHref, type Assignment, type Schedule } from "../lib/schedules";
 import { timeOfDayClass, timeOfDayOf } from "../lib/timeOfDay";
-import { scheduleDays } from "./scheduleStats";
 import { dayText } from "./sentences";
 
 interface TimeOff {
@@ -27,46 +36,37 @@ interface TimeOff {
 
 /** Everything that keeps them away on one date, the firmest first. An entry
  * for part of the day never hides one for the whole day. */
-function awayOn(date: string, { availability, pto }: TimeOff) {
-  const covers = (entry: { start_date: string; end_date: string }) =>
-    entry.start_date <= date && entry.end_date >= date;
-  const away = (
+function awayByDate(dates: readonly string[], { availability, pto }: TimeOff) {
+  const datesFor = entryDatesInWindow(dates);
+  const byDate = new Map<string, { hatch: string; labels: Set<string> }>();
+  function add(
     entry: AvailabilityEntry | PtoEntry,
     label: string,
     hatch: string,
-  ) => ({
-    hatch: entry.is_full_day ? hatch : "",
-    text: entry.is_full_day
-      ? label
-      : `${label} ${entry.start_time}–${entry.end_time}`,
-  });
-  const leave = (status: "approved" | "requested", hatch: string) =>
-    pto
-      .filter((entry) => entry.status === status && covers(entry))
-      .map((entry) => away(entry, `${ptoLabels[status]} time off`, hatch));
-  const entries = [
-    ...leave("approved", "hatch-off"),
-    ...availability
-      .filter(
-        (entry) =>
-          (entry.entry_type === "unavailable" ||
-            entry.entry_type === "hard_block") &&
-          covers(entry),
-      )
-      .map((entry) =>
-        away(entry, availabilityLabels[entry.entry_type], "hatch-off"),
-      ),
-    ...leave("requested", "hatch-asked"),
-  ];
-  if (!entries.length) return null;
-  return {
-    hatch: entries.find((entry) => entry.hatch)?.hatch ?? "",
-    text: [...new Set(entries.map((entry) => entry.text))].join(", "),
-  };
+  ) {
+    for (const date of datesFor(entry)) {
+      const day = byDate.get(date) ?? { hatch: "", labels: new Set<string>() };
+      if (entry.is_full_day && !day.hatch) day.hatch = hatch;
+      day.labels.add(
+        entry.is_full_day ? label : `${label} ${entryHoursOnDate(entry, date)}`,
+      );
+      byDate.set(date, day);
+    }
+  }
+  for (const entry of pto)
+    if (entry.status === "approved")
+      add(entry, `${ptoLabels.approved} time off`, "hatch-off");
+  for (const entry of availability)
+    if (entry.entry_type === "unavailable" || entry.entry_type === "hard_block")
+      add(entry, availabilityLabels[entry.entry_type], "hatch-off");
+  for (const entry of pto)
+    if (entry.status === "requested")
+      add(entry, `${ptoLabels.requested} time off`, "hatch-asked");
+  return byDate;
 }
 
 /** One small box for each day of the schedule. A shift opens on the board. */
-export function ScheduleStrip({
+export const ScheduleStrip = memo(function ScheduleStrip({
   schedule,
   shifts,
   timeOff,
@@ -79,20 +79,19 @@ export function ScheduleStrip({
   workweekStart?: Weekday;
 }) {
   const days = useMemo(() => {
-    const byDate = new Map<string, Assignment[]>();
-    for (const shift of shifts ?? []) {
-      const day = byDate.get(shift.schedule_date) ?? [];
-      day.push(shift);
-      byDate.set(shift.schedule_date, day);
-    }
-    return scheduleDays(schedule).map((date) => ({
+    const byDate = groupBy(shifts ?? [], (shift) => shift.schedule_date);
+    const dates = scheduleDays(schedule.start_date, schedule.end_date);
+    const away = timeOff && awayByDate(dates, timeOff);
+    return dates.map((date) => ({
       date,
       shifts: byDate.get(date) ?? [],
-      away: timeOff ? awayOn(date, timeOff) : null,
+      away: away?.get(date),
     }));
   }, [schedule, shifts, timeOff]);
   const [current, setCurrent] = useState<string | null>(null);
-  const links = days.filter((day) => day.shifts.length).map((day) => day.date);
+  const spansYears =
+    schedule.start_date.slice(0, 4) !== schedule.end_date.slice(0, 4);
+  const links = days.flatMap((day) => day.shifts.map((shift) => shift.id));
   // One stop for Tab. The arrow keys go from shift to shift.
   const stop = current && links.includes(current) ? current : links[0];
 
@@ -154,12 +153,22 @@ export function ScheduleStrip({
           const monthIdx = Number(date.slice(5, 7)) - 1;
           const prevMonth = idx > 0 ? days[idx - 1]!.date.slice(0, 7) : null;
           const isMonthBoundary = idx === 0 || date.slice(0, 7) !== prevMonth;
+          const showYear =
+            isMonthBoundary && (monthIdx === 0 || (idx === 0 && spansYears));
+          const hasPartialAway = Boolean(
+            away && !away.hatch && away.labels.size > 0,
+          );
+          const hasAwayConflict = Boolean(
+            first && away && away.labels.size > 0,
+          );
           const words = [
             dayText(date),
             ...worked.map(
-              (shift) => `${positionWithSlot(shift)} ${shiftClock(shift)}`,
+              (shift) =>
+                `${positionDescriptionWithSlot(shift)} ${boardShiftClock(shift)}`,
             ),
-            ...(away ? [away.text] : []),
+            ...(away?.labels ?? []),
+            ...(hasAwayConflict ? ["overlaps time off"] : []),
             ...(first || away || !shifts ? [] : ["no shift"]),
           ].join(", ");
           const number = (
@@ -167,34 +176,63 @@ export function ScheduleStrip({
               className={`person-day-number${isMonthBoundary ? " is-month-start" : ""}`}
               aria-hidden="true"
             >
-              {isMonthBoundary
-                ? `${shortMonths[monthIdx] ?? ""} ${dayNum}`
-                : dayNum}
+              {showYear
+                ? `${shortMonths[monthIdx] ?? ""} ${dayNum} '${date.slice(2, 4)}`
+                : isMonthBoundary
+                  ? `${shortMonths[monthIdx] ?? ""} ${dayNum}`
+                  : dayNum}
             </span>
           );
           return (
             <li key={date}>
-              {first ? (
+              {worked.length === 1 && first ? (
                 <Link
                   to={`${scheduleHref(schedule.id)}&assignment=${encodeURIComponent(first.id)}`}
-                  className={`person-day is-worked ${timeOfDayClass[timeOfDayOf(first)]}`}
+                  className={`person-day is-worked ${timeOfDayClass[timeOfDayOf(first)]}${hasAwayConflict ? " is-away-conflict" : ""}`}
                   title={words}
                   aria-label={words}
-                  tabIndex={date === stop ? 0 : -1}
-                  onFocus={() => setCurrent(date)}
+                  tabIndex={first.id === stop ? 0 : -1}
+                  onFocus={() => setCurrent(first.id)}
                 >
                   {number}
-                  <b>
-                    {positionLabel(first)}
-                    {worked.length > 1 ? ` +${worked.length - 1}` : ""}
-                  </b>
+                  <b>{positionLabel(first)}</b>
                 </Link>
-              ) : (
-                <span
-                  className={`person-day${away?.hatch ? ` ${away.hatch}` : ""}`}
+              ) : worked.length > 1 ? (
+                <div
+                  className={`person-day is-multi-worked${hasAwayConflict ? " is-away-conflict" : ""}`}
                   title={words}
                 >
                   {number}
+                  <div className="person-day-multi">
+                    {worked.map((shift) => {
+                      const shiftWords = `${dayText(date)}, ${positionDescriptionWithSlot(shift)} ${boardShiftClock(shift)}${hasAwayConflict ? ", overlaps time off" : ""}`;
+                      return (
+                        <Link
+                          key={shift.id}
+                          to={`${scheduleHref(schedule.id)}&assignment=${encodeURIComponent(shift.id)}`}
+                          className={`person-day-chip ${timeOfDayClass[timeOfDayOf(shift)]}`}
+                          title={shiftWords}
+                          aria-label={shiftWords}
+                          tabIndex={shift.id === stop ? 0 : -1}
+                          onFocus={() => setCurrent(shift.id)}
+                        >
+                          {positionLabel(shift)}
+                        </Link>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <span
+                  className={`person-day${away?.hatch ? ` ${away.hatch}` : hasPartialAway ? " is-partial-off" : ""}`}
+                  title={words}
+                >
+                  {number}
+                  {hasPartialAway && (
+                    <span className="person-day-partial-dot" aria-hidden="true">
+                      Part off
+                    </span>
+                  )}
                   <span className="visually-hidden">{words}</span>
                 </span>
               )}
@@ -204,4 +242,4 @@ export function ScheduleStrip({
       </ol>
     </div>
   );
-}
+});

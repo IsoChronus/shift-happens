@@ -4,12 +4,12 @@ import { assignmentsInRange } from "../lib/board";
 import type { Weekday } from "../lib/ipc";
 import {
   addLocalDays,
-  displayLocalDate,
   moveDate,
   formatLocalDate,
   localDateOrdinal,
   localWeekday,
   parseLocalDate,
+  windowDate,
 } from "../lib/localDate";
 import type { Assignment } from "../lib/schedules";
 import { weekdayOffset } from "../lib/calendar";
@@ -17,6 +17,7 @@ import { anchoredTwoWeekRange } from "../lib/schedulingPolicy";
 
 import type { PeriodWeeks } from "../lib/periods";
 import {
+  boardWeekStart,
   boardWeeks,
   turnedPage,
   type NeighborSchedules,
@@ -51,6 +52,7 @@ export function useBoardNavigation({
   focusRequest,
   focusShift,
   previewAnchor,
+  previewKey,
   stripWeeks,
   neighbors,
 }: {
@@ -65,6 +67,9 @@ export function useBoardNavigation({
   focusRequest: number;
   focusShift: Assignment | undefined;
   previewAnchor: string | undefined;
+  /** Stable identifier for the previewed target (e.g. shift id) so hovering
+   * off and back onto candidates for the same shift keeps manual week paging. */
+  previewKey?: string | undefined;
   /** The new layout's length, whose strip can lead into the neighboring
    * schedules. Null for the classic layout's numbered pages. */
   stripWeeks: PeriodWeeks | null;
@@ -86,18 +91,29 @@ export function useBoardNavigation({
   const [dayOpen, setDayOpen] = useState(false);
   // A day left open closes when Handoff is left. On duty stays chosen.
   if (view !== "handoff" && dayOpen) setDayOpen(false);
+  const focusDate = focusShift?.schedule_date;
+  const [anchor, setAnchor] = useState(() =>
+    focusDate && focusDate >= startDate && focusDate <= endDate
+      ? focusDate
+      : today >= startDate && today <= endDate
+        ? today
+        : startDate,
+  );
   const onClock = view === "handoff" && clockMode;
   const visibleEnd = useMemo(() => {
     if (!onClock) return endDate;
-    // Final-day shifts can start or finish tomorrow. Midnight ends are exclusive.
     const tomorrow = moveDate(endDate, 1);
+    // A +1d cursor can be in an empty part of the timeline. Keep its
+    // calendar date even when no shift carries over from the final day.
+    if (anchor === tomorrow) return anchor;
+    // Final-day shifts can start or finish tomorrow. Midnight ends are exclusive.
     return tomorrow &&
       assignmentsInRange(assignments, endDate, endDate).some(
         (a) => a.actual_end_datetime > tomorrow + "T00:00:00",
       )
       ? tomorrow
       : endDate;
-  }, [assignments, endDate, onClock]);
+  }, [assignments, endDate, onClock, anchor]);
 
   const range = useMemo(() => {
     const start = parseLocalDate(startDate);
@@ -156,16 +172,22 @@ export function useBoardNavigation({
     return p >= 0 && p < range.pages ? p : null;
   };
 
-  const focusDate = focusShift?.schedule_date;
-  const [anchor, setAnchor] = useState(() =>
-    focusDate && focusDate >= startDate && focusDate <= endDate
-      ? focusDate
-      : today >= startDate && today <= endDate
-        ? today
-        : startDate,
-  );
-  // Changing between the operational day and the clock can change the
-  // selected shift's date. Don't follow it again on manual date navigation.
+  // Moving within a week shouldn't rebuild the visible weeks and all their rows.
+  const parsedAnchor = parseLocalDate(anchor);
+  const anchorWeek =
+    stripWeeks !== null && parsedAnchor.ok
+      ? windowDate(
+          anchor,
+          -weekdayOffset(
+            parsedAnchor.value,
+            boardWeekStart(
+              stripWeeks,
+              effectiveWorkweekStart,
+              twoWeekAnchorDate,
+            ),
+          ),
+        )
+      : anchor;
   const strip = useMemo(
     () =>
       stripWeeks === null
@@ -176,7 +198,7 @@ export function useBoardNavigation({
             weekStart: effectiveWorkweekStart,
             payPeriodStart: twoWeekAnchorDate,
             weeks: stripWeeks,
-            anchor,
+            anchor: anchorWeek,
             neighbors,
           }),
     [
@@ -185,7 +207,7 @@ export function useBoardNavigation({
       visibleEnd,
       effectiveWorkweekStart,
       twoWeekAnchorDate,
-      anchor,
+      anchorWeek,
       neighbors,
     ],
   );
@@ -193,9 +215,20 @@ export function useBoardNavigation({
     if (anchor > visibleEnd) setAnchor(visibleEnd);
     else if (anchor < startDate) setAnchor(startDate);
   }
+  // Changing between the operational day and the clock can change the
+  // selected shift's date. Don't follow it again on manual date navigation.
   const focusKey = `${focusRequest}:${selectedId}:${focusDate}`;
   const [wasOnClock, setWasOnClock] = useState(onClock);
   const [followed, setFollowed] = useState(focusKey);
+  function changeClockMode(next: boolean, cursorDate?: string) {
+    setClockMode(next);
+    if (cursorDate) {
+      // The handoff cursor already translated the date. Following the
+      // inspector again here could move it a second time.
+      setWasOnClock(next);
+      setAnchor(cursorDate);
+    }
+  }
   if (focusKey !== followed || onClock !== wasOnClock) {
     setWasOnClock(onClock);
     setFollowed(focusKey);
@@ -228,10 +261,15 @@ export function useBoardNavigation({
     }
   }
 
-  const [followedPreview, setFollowedPreview] = useState(previewAnchor);
-  if (previewAnchor !== followedPreview) {
-    setFollowedPreview(previewAnchor);
-    if (previewAnchor) setAnchor(previewAnchor);
+  const previewIdentity = previewAnchor
+    ? `${previewKey ?? ""}|${previewAnchor}`
+    : "";
+  const [followedPreview, setFollowedPreview] = useState(previewIdentity);
+  if (previewIdentity && previewIdentity !== followedPreview) {
+    setFollowedPreview(previewIdentity);
+    setAnchor(previewAnchor!);
+  } else if (!previewKey && !previewAnchor && followedPreview) {
+    setFollowedPreview("");
   }
   const shownPage = strip
     ? strip.from
@@ -263,33 +301,6 @@ export function useBoardNavigation({
     const first = turnedPage(strip, step);
     if (first) showWeek(first);
   };
-
-  const pageOptions = useMemo(() => {
-    if (!range) return [];
-    const unit =
-      horizonDays === 7
-        ? "Week"
-        : horizonDays === 14
-          ? "Period"
-          : horizonDays === 28
-            ? "4-Week"
-            : "6-Week";
-    const list: { index: number; label: string }[] = [];
-    for (let p = 0; p < range.pages; p += 1) {
-      const firstDay = addLocalDays(range.originDate, p * horizonDays);
-      const lastDay = addLocalDays(
-        range.originDate,
-        p * horizonDays + horizonDays - 1,
-      );
-      const a = firstDay.ok ? formatLocalDate(firstDay.value) : range.start;
-      const b = lastDay.ok ? formatLocalDate(lastDay.value) : range.end;
-      list.push({
-        index: p,
-        label: `${unit} ${p + 1} · ${displayLocalDate(a)} to ${displayLocalDate(b)}`,
-      });
-    }
-    return list;
-  }, [range, horizonDays]);
 
   const todayInRange = today >= startDate && today <= visibleEnd;
 
@@ -346,13 +357,12 @@ export function useBoardNavigation({
     shownPage,
     jumpToPage,
     movePage,
-    pageOptions,
     anchor,
     setAnchor,
     strip,
     showWeek,
     clockMode,
-    setClockMode,
+    setClockMode: changeClockMode,
     dayOpen,
     setDayOpen,
     days,
