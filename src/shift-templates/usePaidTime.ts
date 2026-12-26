@@ -9,7 +9,7 @@ import {
 import { previewShiftTimeAuthoritative } from "../lib/shiftTemplates";
 import type { ShiftTimes } from "./shiftDraft";
 
-export const breakRule = `Shifts of ${hoursText(LUNCH_THRESHOLD_MINUTES)} hours or more include a ${formatHours(UNPAID_LUNCH_MINUTES)} unpaid break. Shorter shifts have none.`;
+export const breakRule = `Shifts of ${hoursText(LUNCH_THRESHOLD_MINUTES)} hours or more include a ${UNPAID_LUNCH_MINUTES}-minute unpaid break. Shorter shifts have none.`;
 
 /** Paid hours for times that aren't saved yet, or null while they can't be
  * used. The desktop's own answer replaces the immediate one. */
