@@ -8,17 +8,20 @@ import {
   type RefObject,
   type SetStateAction,
 } from "react";
+import { REVIEW_PAGE_SIZE, useReviewPages } from "../hooks/useReviewPages";
 import { useLocalToday } from "../hooks/useLocalToday";
 import { announce, useAnnouncement } from "../lib/announce";
 import { isOpen, type AssignmentIndex } from "../lib/board";
 import {
   hoursChange,
   rankCandidates,
+  shownWarningIds,
   type RankedCandidate,
 } from "../lib/candidateRanking";
 import { isTypingTarget } from "../lib/dialogFocus";
 import { formatHours, hoursText } from "../lib/duration";
 import type { TimeOfDay } from "../lib/employees";
+import { shiftBeforeDate } from "../lib/localDateTime";
 import type { EditorOutcome } from "../lib/scheduleEditor";
 import type { Assignment, Schedule } from "../lib/schedules";
 import type { SchedulingPolicy } from "../lib/schedulingPolicy";
@@ -40,26 +43,24 @@ interface Session {
   /** The shift picked up last. Once it is filled, the next open one is up. */
   readonly picked: string | null;
   /** Filled since the start. They stay in the bar, checked off. */
-  readonly placed: readonly string[];
+  readonly placed: ReadonlySet<string>;
 }
 
-/** Only the first nine have a number key. */
+/** Only the first nine openings on the visible page have a number key. */
 const NUMBERED = 9;
 const canPlace = (row: Assignment) => isOpen(row) && !row.locked;
 const matchesBand = (row: Assignment, band: "all" | TimeOfDay) =>
   band === "all" || timeOfDayOf(row) === band;
 
-/** The open shift that follows this one in the active time-of-day filter, going round at the end. */
-function openAfter(
-  { openRows, indexOf }: AssignmentIndex,
-  id: string,
-  band: "all" | TimeOfDay = "all",
-) {
-  const open = openRows.filter(
-    (row) => canPlace(row) && row.id !== id && matchesBand(row, band),
-  );
-  const at = indexOf(id);
-  return open.find((row) => indexOf(row.id) > at) ?? open[0] ?? null;
+/** Continue across pages and wrap once, skipping shifts already filled. */
+function openAfter(list: readonly Assignment[], row: Assignment) {
+  const at = list.indexOf(row);
+  if (at < 0) return null;
+  for (let step = 1; step < list.length; step++) {
+    const next = list[(at + step) % list.length]!;
+    if (canPlace(next)) return next;
+  }
+  return null;
 }
 
 /** How many people could take the shift, and how many of them cleanly. */
@@ -110,20 +111,27 @@ function stepsToMark(event: KeyboardEvent) {
   const { target } = event;
   if (
     !step ||
+    event.isComposing ||
     event.ctrlKey ||
     event.metaKey ||
     event.altKey ||
     event.shiftKey ||
     !(target instanceof Element)
   )
-    return false;
-  const marks = [...document.querySelectorAll<HTMLElement>("button.sb-mark")];
+    return;
+  const marks = [
+    ...document.querySelectorAll<HTMLElement>(
+      'button.sb-mark:enabled:not([aria-disabled="true"])',
+    ),
+  ];
+  if (!marks.length) return;
   const at = marks.findIndex((mark) => mark === target);
-  if (at < 0) return false;
+  if (at < 0) return;
   event.preventDefault();
   event.stopPropagation();
-  marks[at + step]?.focus();
-  return true;
+  const next = (at + step + marks.length) % marks.length;
+  marks[next]?.focus({ preventScroll: true });
+  marks[next]?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
 /**
@@ -191,32 +199,54 @@ export function useStamps({
   }
 
   const roster = plan?.roster;
+  const placed = isOn ? session.placed : null;
+  const { list, locked, openCount } = useMemo(() => {
+    const list: Assignment[] = [];
+    const locked: Assignment[] = [];
+    let openCount = 0;
+    if (roster && placed) {
+      const rows = placed.size ? roster.rows : roster.openRows;
+      for (const row of rows) {
+        if (!matchesBand(row, bandFilter)) continue;
+        if (isOpen(row)) {
+          if (row.locked) {
+            locked.push(row);
+            continue;
+          }
+          openCount++;
+        } else if (!placed.has(row.id)) continue;
+        list.push(row);
+      }
+    }
+    return { list, locked: lockedSentence(locked), openCount };
+  }, [roster, placed, bandFilter]);
+
   const picked = isOn && session.picked ? roster?.get(session.picked) : null;
+  const at = picked ? list.indexOf(picked) : -1;
+  const { visible: visibleList, top: pager } = useReviewPages(
+    list,
+    Math.floor(Math.max(0, at) / REVIEW_PAGE_SIZE),
+    (page) => {
+      const first = list[page * REVIEW_PAGE_SIZE];
+      if (!isOn || !first) return;
+      // A page of checked-off shifts is still available for review.
+      setSession({ ...session, picked: first.id });
+      onShowDay();
+    },
+    "shifts",
+    busy,
+  );
+  const shortcuts = useMemo(
+    () => visibleList.filter(canPlace).slice(0, NUMBERED),
+    [visibleList],
+  );
   const shift =
-    !isOn || !roster
-      ? null
-      : picked && canPlace(picked) && matchesBand(picked, bandFilter)
-        ? picked
-        : (openAfter(roster, session.picked ?? "", bandFilter) ??
-          (picked && canPlace(picked) ? picked : null));
-  const list = useMemo(
-    () =>
-      isOn && roster
-        ? roster.rows.filter(
-            (row) =>
-              canPlace(row) ||
-              (!isOpen(row) && session.placed.includes(row.id)),
-          )
-        : [],
-    [isOn, roster, session],
+    picked && at >= 0 && canPlace(picked) ? picked : (shortcuts[0] ?? null);
+  const next = useMemo(
+    () => (shift ? openAfter(list, shift) : null),
+    [list, shift],
   );
-  const visibleList = useMemo(
-    () =>
-      bandFilter === "all"
-        ? list
-        : list.filter((row) => row === shift || matchesBand(row, bandFilter)),
-    [list, bandFilter, shift],
-  );
+
   function setBandFilter(nextBand: "all" | TimeOfDay) {
     setBandFilterRaw(nextBand);
     if (isOn && roster && session) {
@@ -225,10 +255,8 @@ export function useStamps({
         const firstInBand = roster.openRows.find(
           (row) => canPlace(row) && matchesBand(row, nextBand),
         );
-        if (firstInBand) {
-          setSession({ ...session, picked: firstInBand.id });
-          onShowDay();
-        }
+        setSession({ ...session, picked: firstInBand?.id ?? null });
+        if (firstInBand) onShowDay();
       }
     }
   }
@@ -255,11 +283,7 @@ export function useStamps({
 
   const place = useStableHandler((person: RankedCandidate) => {
     if (!shift || !ready || busy) return;
-    onPlace(
-      shift,
-      person.employeeId,
-      person.candidate.warnings.map((warning) => warning.warning_id),
-    );
+    onPlace(shift, person.employeeId, shownWarningIds(person.candidate));
   });
   // Until the check is back nobody is lit, so nobody looks like a choice.
   const view = useMemo<BoardFocus | null>(() => {
@@ -285,9 +309,6 @@ export function useStamps({
     return () => setBoardFocus((shown) => (shown === view ? null : shown));
   }, [view, setBoardFocus]);
 
-  const locked = lockedSentence(
-    isOn && roster ? roster.openRows.filter((row) => row.locked) : [],
-  );
   const nobody = shift && ready && lit?.length === 0;
   let message: string | null = null;
   if (!isOn || !roster) message = null;
@@ -301,20 +322,23 @@ export function useStamps({
       ready && lit
         ? [countSentence(lit), locked].filter(Boolean).join(" ")
         : null;
+  else if (openCount) message = "Every shift on this page is filled.";
   else if (locked) message = locked;
+  else if (bandFilter !== "all") message = `No open ${bandFilter} shifts.`;
   else
-    message = session.placed.length
+    message = session.placed.size
       ? "Every shift is filled."
       : "This schedule has no open shifts.";
   useAnnouncement(message, "polite", shift?.id);
 
   const bar = useRef<HTMLDivElement>(null);
+  const pickedButton = useRef<HTMLButtonElement>(null);
   /** The last input was a key, so focus goes along with the work. */
   const byKeys = useRef(false);
   /** The best choice still has to come into view, or also take the focus. */
   const seekBest = useRef<"show" | "focus" | null>(null);
   const inBar = () =>
-    bar.current?.querySelector<HTMLElement>('[aria-pressed="true"]') ??
+    pickedButton.current ??
     bar.current?.querySelector<HTMLElement>("[data-stamps-done]");
   /** Go on at the shift that is up now, then at the best choice for it. */
   function goOn() {
@@ -342,10 +366,11 @@ export function useStamps({
     const open = roster.openRows.filter(canPlace);
     const first =
       open.find((row) => row.id === wanted) ??
-      open.find((row) => row.schedule_date >= today) ??
+      open.find((row) => !shiftBeforeDate(row, today)) ??
       open[0];
     onStart();
-    setSession({ board, picked: first?.id ?? null, placed: [] });
+    setBandFilterRaw("all");
+    setSession({ board, picked: first?.id ?? null, placed: new Set() });
     onShowDay();
     seekBest.current = "show";
     focusAfterRender(inBar);
@@ -371,13 +396,12 @@ export function useStamps({
   function pick(id: string) {
     const row = roster?.get(id);
     if (!isOn || !row || !canPlace(row)) return false;
+    if (!matchesBand(row, bandFilter)) setBandFilterRaw("all");
     setSession({ ...session, picked: id });
     onShowDay();
     goOn();
     return true;
   }
-  const next =
-    isOn && roster && shift ? openAfter(roster, shift.id, bandFilter) : null;
 
   /** Takes over after a save that filled an open shift, or undid that. */
   const saved = useStableHandler(
@@ -388,13 +412,13 @@ export function useStamps({
       const opened = assignment.open_shift;
       if (opened === before.open_shift) return false;
       if (opened && command.kind !== "replay") return false;
-      const others = session.placed.filter((other) => other !== id);
-      setSession({
-        ...session,
-        picked: id,
-        placed: opened ? others : [...others, id],
-      });
-      const following = opened ? null : openAfter(roster, id, bandFilter);
+      const updated = new Set(session.placed);
+      if (opened) {
+        updated.delete(id);
+        if (!matchesBand(before, bandFilter)) setBandFilterRaw("all");
+      } else updated.add(id);
+      const following = opened ? null : openAfter(list, before);
+      setSession({ ...session, picked: following?.id ?? id, placed: updated });
       if (following)
         setFeedback(
           (current) =>
@@ -410,6 +434,7 @@ export function useStamps({
     if (
       event.defaultPrevented ||
       event.repeat ||
+      event.isComposing ||
       event.ctrlKey ||
       event.metaKey ||
       event.altKey ||
@@ -419,13 +444,18 @@ export function useStamps({
     )
       return;
     if (event.key.toLowerCase() === "b") {
+      if (
+        !isOn &&
+        event.target instanceof Element &&
+        event.target.closest(".ws-tool-bar")
+      )
+        return;
       event.preventDefault();
       toggle();
       return;
     }
-    const unfilled = visibleList.filter((item) => item.open_shift);
     const row = /^[1-9]$/.test(event.key)
-      ? unfilled[Number(event.key) - 1]
+      ? shortcuts[Number(event.key) - 1]
       : null;
     if (row && pick(row.id)) event.preventDefault();
   });
@@ -440,15 +470,7 @@ export function useStamps({
     if (!isOn) return;
     function onKeyDown(event: KeyboardEvent) {
       byKeys.current = true;
-      if (stepsToMark(event)) return;
-      // Focus moves on by itself, so a held Enter would place shift after shift.
-      if (
-        event.repeat &&
-        event.key === "Enter" &&
-        event.target instanceof Element &&
-        event.target.closest(".stamp-bar, .sb-mark")
-      )
-        event.preventDefault();
+      stepsToMark(event);
     }
     const onPointerDown = () => {
       byKeys.current = false;
@@ -466,13 +488,14 @@ export function useStamps({
   return {
     isOn,
     bar,
-    /** The open shifts in schedule order, with the ones filled meanwhile. */
-    list,
-    /** The subset matching the active Day/Eve/Night band filter. */
+    pickedButton,
+    openCount,
+    pager,
+    /** The active page of the filtered shifts, including those just filled. */
     visibleList,
     bandFilter,
     setBandFilter,
-    numbered: NUMBERED,
+    shortcuts,
     /** The one that is picked up. */
     shift,
     /** Top zero-warning candidate for the active stamp, when ready. */

@@ -1,30 +1,19 @@
-import { useEffect, useState, type KeyboardEvent } from "react";
+import { useEffect, useState } from "react";
 import { CheckIcon } from "../components/icons";
-import { positionLabel, shiftClock, type AssignmentIndex } from "../lib/board";
+import { useRovingButtons } from "../hooks/useRovingButtons";
+import {
+  boardShiftClock,
+  employeeLabel,
+  positionLabel,
+  positionTitleWithSlot,
+  type AssignmentIndex,
+} from "../lib/board";
 import type { TimeOfDay } from "../lib/employees";
 import { dayTitle } from "../lib/handoffWeeks";
 import type { Assignment } from "../lib/schedules";
 import { timeOfDayClass, timeOfDayOf } from "../lib/timeOfDay";
 import type { BoardFocus } from "../schedule/boardFocus";
 import type { useStamps } from "./useStamps";
-
-/** The arrow keys go along the shifts, and Tab goes past them. */
-function onListKey(event: KeyboardEvent<HTMLElement>) {
-  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
-  const shifts = [
-    ...event.currentTarget.querySelectorAll<HTMLButtonElement>("button"),
-  ];
-  const at = shifts.findIndex((button) => button === event.target);
-  const next = {
-    ArrowLeft: shifts.at(at - 1),
-    ArrowRight: shifts[at + 1] ?? shifts[0],
-    Home: shifts[0],
-    End: shifts.at(-1),
-  }[event.key];
-  if (!next) return;
-  event.preventDefault();
-  next.focus();
-}
 
 function markKey(target: unknown) {
   return target instanceof Element
@@ -53,8 +42,7 @@ const BAND_FILTERS: readonly (readonly ["all" | TimeOfDay, string])[] = [
   ["night", "Night"],
 ];
 
-/** Magnetic Brush Tray (Surface 7 Bold): groups open shifts by Day/Eve/Night,
- * dynamically maps 1-9 to remaining unfilled shifts, and offers 1-click clean fill. */
+/** Choose a shift from the active time of day and fill it from the board. */
 export function StampBar({
   stamps,
   roster,
@@ -69,11 +57,13 @@ export function StampBar({
 }) {
   const {
     bar,
-    list,
+    pickedButton,
+    openCount,
+    pager,
     visibleList,
     bandFilter,
     setBandFilter,
-    numbered,
+    shortcuts,
     shift,
     bestClean,
     placeBestClean,
@@ -81,31 +71,22 @@ export function StampBar({
     problem,
     skip,
   } = stamps;
+  const list = useRovingButtons<HTMLDivElement>("horizontal", { wrap: true });
   const aimedAt = useAimedAt(stamps.marks);
-  const picked = shift?.id;
   useEffect(() => {
-    if (picked)
-      bar.current
-        ?.querySelector('[aria-pressed="true"]')
-        ?.scrollIntoView({ block: "nearest" });
-  }, [bar, picked]);
-
-  // Dynamic 1-9 key mapping strictly for visible unfilled shifts (matching useStamps).
-  const unfilledKeys = new Map<string, string>();
-  let keyNum = 1;
-  for (const row of visibleList) {
-    if (row.open_shift && keyNum <= numbered) {
-      unfilledKeys.set(row.id, String(keyNum));
-      keyNum += 1;
-    }
-  }
-  const openCount = list.filter((r) => r.open_shift).length;
+    pickedButton.current?.scrollIntoView({
+      block: "nearest",
+      inline: "nearest",
+    });
+  }, [pickedButton, shift?.id, bandFilter]);
 
   return (
     <section ref={bar} className="ask-bar stamp-bar" aria-label="Stamp shifts">
-      {list.length > 0 && (
+      {(roster.openRows.length > 0 ||
+        visibleList.length > 0 ||
+        bandFilter !== "all") && (
         <div className="stamp-tray-head">
-          <b aria-hidden="true">Stamp brush ({openCount} open)</b>
+          <b aria-hidden="true">Stamp ({openCount} to fill)</b>
           <div
             className="segmented stamp-band-filter"
             role="group"
@@ -122,48 +103,56 @@ export function StampBar({
               </button>
             ))}
           </div>
+          {pager}
         </div>
       )}
       {visibleList.length > 0 && (
         <div
+          {...list}
           className="stamp-list"
           role="group"
           aria-label="Open shifts"
-          onKeyDown={onListKey}
         >
           {visibleList.map((row) => {
             const tod = timeOfDayOf(row);
+            const code = positionLabel(row);
+            const title = positionTitleWithSlot(row);
             const text = (
               <>
                 <span
                   className={`tod-swatch ${timeOfDayClass[tod]}`}
                   aria-hidden="true"
                 />
-                <b>{positionLabel(row)}</b> {dayTitle(row.schedule_date)},{" "}
-                {shiftClock(row)}
+                <b>{code}</b> {dayTitle(row.schedule_date)},{" "}
+                {boardShiftClock(row)}
               </>
             );
-            const key = unfilledKeys.get(row.id);
-            if (!row.open_shift)
+            if (!row.open_shift) {
+              const name = employeeLabel(row);
               return (
                 <span
                   key={row.id}
                   className="stamp is-placed"
-                  title={`${roster.label(row.assigned_employee_id ?? "", "")} has it`}
+                  title={`${title} · ${name} has it`}
                 >
                   <CheckIcon />
                   <span>{text}</span>
-                  <span className="visually-hidden">, filled</span>
+                  <span className="visually-hidden">, filled by {name}</span>
                 </span>
               );
+            }
+            const number = shortcuts.indexOf(row);
+            const key = number < 0 ? undefined : String(number + 1);
             return (
               <button
                 key={row.id}
+                ref={row === shift ? pickedButton : undefined}
                 type="button"
                 className="stamp"
                 aria-pressed={row === shift}
                 aria-keyshortcuts={key}
-                tabIndex={row === shift ? 0 : -1}
+                title={title === code ? undefined : title}
+                tabIndex={-1}
                 onClick={() => stamps.pick(row.id)}
               >
                 {key && (
