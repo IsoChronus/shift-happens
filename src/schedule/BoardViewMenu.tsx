@@ -33,15 +33,15 @@ const shownShifts = [
   ["issues", "Flagged"],
 ] as const;
 
-/** Board view options shown in the dedicated View popover in BoardTopBar. */
+/** Passive board display & filtering options shown in BoardTopBar's View menu.
+ * Analytical lenses (`Prefs`, `Coverage`) are owned solely by the Lens bar,
+ * and active modes (`Stamp`) live on the Open Shifts bar. */
 export function BoardViewMenu({
   preferences,
-  stamping,
-  onToggleStamps,
 }: {
   preferences: ReturnType<typeof useBoardPreferences>;
-  stamping: boolean;
-  onToggleStamps: (() => void) | undefined;
+  stamping?: boolean | undefined;
+  onToggleStamps?: (() => void) | undefined;
 }) {
   const { view } = preferences;
   const staff = view === "employees";
@@ -61,34 +61,11 @@ export function BoardViewMenu({
           </button>
         ))}
       </div>
-      {onToggleStamps && (
-        <Check
-          checked={stamping}
-          onChange={onToggleStamps}
-          sub="Pick up an open shift and place it with one click"
-        >
-          Stamp open shifts <kbd>B</kbd>
-        </Check>
-      )}
       <Check
         checked={preferences.hideEmpty}
         onChange={preferences.setHideEmpty}
       >
         Hide rows with no shifts
-      </Check>
-      {staff && (
-        <Check
-          checked={preferences.showOverlay}
-          onChange={preferences.setShowOverlay}
-        >
-          Show days people can or prefer to work
-        </Check>
-      )}
-      <Check
-        checked={preferences.fillByTime}
-        onChange={preferences.setFillByTime}
-      >
-        Count day, evening and night apart
       </Check>
       <Check
         checked={preferences.density === "compact"}
