@@ -4,7 +4,7 @@ use crate::{
         LOCAL_DATE_FORMAT, LOCAL_DATETIME_FORMAT, LOCAL_TIME_FORMAT, LOCAL_WORKPLACE_TIME_POLICY,
         LocalDate, Weekday,
     },
-    metadata::{MAX_IPC_INTEGER, MetadataClock, clock_timestamp, parse_metadata_instant},
+    metadata::{MAX_IPC_INTEGER, MetadataClock, clock_timestamp, verify_metadata},
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
@@ -371,18 +371,22 @@ pub async fn read_in_transaction(tx: &mut Transaction<'_, Sqlite>) -> AppResult<
                 .setting(def.key)
             })?;
         let view = (|| -> AppResult<SettingView> {
-            let value_type: String = row.try_get("value_type")?;
+            let value_type: &str = row.try_get("value_type")?;
             let revision: i64 = row.try_get("revision")?;
             if value_type != def.value_type.as_str() || !(1..=MAX_IPC_INTEGER).contains(&revision) {
                 return Err(invalid(def));
             }
-            parse_metadata_instant(&row.try_get::<String, _>("created_at")?)?;
-            parse_metadata_instant(&row.try_get::<String, _>("updated_at")?)?;
-            let stored: Option<String> = row.try_get("value")?;
+            verify_metadata(
+                row.try_get("created_at")?,
+                row.try_get("updated_at")?,
+                &None,
+                revision,
+            )?;
+            let stored: Option<&str> = row.try_get("value")?;
             Ok(SettingView {
                 key: def.key,
                 value_type: def.value_type,
-                value: def.parse(stored.as_deref())?,
+                value: def.parse(stored)?,
                 default_value: def.parse(def.default)?,
                 nullable: def.nullable,
                 editable: def.editable,
@@ -512,11 +516,13 @@ pub async fn update_manager_setting(
                 "Reload this setting before saving.",
             ));
         }
-        let view = read_in_transaction(&mut tx)
-            .await?
-            .into_iter()
-            .find(|v| v.key == def.key)
-            .ok_or_else(|| invalid(def))?;
+        // The write stores the validated value verbatim. Only the value and
+        // revision change in the view already read under this write lock.
+        let view = SettingView {
+            value: request.value,
+            revision: next,
+            ..current
+        };
         tx.commit().await?;
         Ok((view, true))
     }
