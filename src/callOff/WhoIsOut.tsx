@@ -1,11 +1,16 @@
 import { useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { CloseIcon } from "../components/icons";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import {
+  assignmentsInRange,
   boardShiftClock,
+  isOpen,
   employeeLabel,
   positionLabel,
+  positionTitleWithSlot,
   type AssignmentIndex,
 } from "../lib/board";
+import { firstEscape } from "../lib/dialogFocus";
 import { dayTitle } from "../lib/handoffWeeks";
 import { moveDate } from "../lib/localDate";
 import type { Assignment } from "../lib/schedules";
@@ -36,7 +41,7 @@ function ShiftCard({
       onClick={() => onPick(shift)}
     >
       <b>{withDay ? dayTitle(shift.schedule_date) : employeeLabel(shift)}</b>
-      <small>
+      <small title={positionTitleWithSlot(shift)}>
         {positionLabel(shift)} {boardShiftClock(shift)}
       </small>
     </button>
@@ -70,11 +75,8 @@ export function WhoIsOut({
   const pickedShifts = useMemo(
     () =>
       pickedDate
-        ? rows.filter(
-            (r) =>
-              r.schedule_date === pickedDate &&
-              !r.open_shift &&
-              r.assigned_employee_id,
+        ? assignmentsInRange(rows, pickedDate, pickedDate).filter(
+            (r) => !isOpen(r),
           )
         : [],
     [rows, pickedDate],
@@ -123,12 +125,12 @@ export function WhoIsOut({
         </div>
         <button
           type="button"
-          className="btn btn-quiet"
+          className="btn btn-quiet btn-sm"
           aria-label="Close the call-off"
-          title="Close"
+          title="Close (Esc)"
           onClick={onClose}
         >
-          ✕
+          <CloseIcon />
         </button>
       </header>
       {notice}
@@ -147,7 +149,7 @@ export function WhoIsOut({
                 setAllOf(null);
               }}
               onKeyDown={(e) => {
-                if (e.key !== "Escape" || !search) return;
+                if (!firstEscape(e.nativeEvent) || !search) return;
                 e.preventDefault();
                 setSearch("");
               }}

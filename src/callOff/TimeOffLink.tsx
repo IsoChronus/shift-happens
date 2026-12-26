@@ -1,4 +1,5 @@
 import { Link } from "react-router";
+import { calendarHref } from "../lib/availabilityPto";
 
 /** Links to Time off pre-filled with the absent employee and optional dates. */
 export function TimeOffLink({
@@ -12,12 +13,15 @@ export function TimeOffLink({
   startDate?: string | undefined;
   endDate?: string | undefined;
 }) {
-  const params = new URLSearchParams({ employee: employeeId });
-  if (startDate) params.set("start", startDate);
-  if (endDate) params.set("end", endDate);
   return (
-    <Link to={`/availability-pto?${params.toString()}`}>
-      Add time off for {name}
+    <Link
+      to={calendarHref({
+        employee_id: employeeId,
+        start_date: startDate,
+        end_date: endDate,
+      })}
+    >
+      {startDate && !endDate ? "View" : "Add"} time off for {name}
     </Link>
   );
 }

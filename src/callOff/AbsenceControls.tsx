@@ -1,4 +1,10 @@
-import { positionLabel, type AssignmentIndex } from "../lib/board";
+import {
+  boardShiftClock,
+  isOpen,
+  positionTitleWithSlot,
+  positionWithSlot,
+  type AssignmentIndex,
+} from "../lib/board";
 import { dayTitle } from "../lib/handoffWeeks";
 import type { Assignment } from "../lib/schedules";
 import {
@@ -43,7 +49,8 @@ export function AbsenceControls({
         shift.assigned_employee_id!,
         shift.employee_display_name_snapshot ?? "",
       );
-    return shift.locked ? "Locked" : "Open";
+    if (shift.locked) return "Locked";
+    return isOpen(shift) ? "Open" : "Still assigned";
   }
   return (
     <div className="co-controls">
@@ -101,9 +108,11 @@ export function AbsenceControls({
               type="button"
               className={`btn btn-sm${needsCover(shift, absence.person) ? " is-needed" : ""}`}
               aria-pressed={shift.id === target?.id}
+              title={positionTitleWithSlot(shift)}
               onClick={() => onSelect(shift)}
             >
-              <b>{positionLabel(shift)}</b> {dayTitle(shift.schedule_date)}
+              <b>{positionWithSlot(shift)}</b> {dayTitle(shift.schedule_date)}{" "}
+              {boardShiftClock(shift)}
               <small>{status(shift)}</small>
             </button>
           ))}
