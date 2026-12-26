@@ -7,7 +7,7 @@ import {
   RecordNameField,
 } from "../RecordControls";
 import { useRecordMutation } from "../hooks/useRecordMutation";
-import { useDialogDraft } from "../hooks/useWindowDraft";
+import { useDialogDraft, useWriteGuard } from "../hooks/useWindowDraft";
 import type { TimeOfDay } from "../lib/employees";
 import {
   createShiftTemplate,
@@ -40,9 +40,11 @@ export function AddShift({
   const { busy, feedback, run } = useRecordMutation();
   const paid = usePaidTime(data);
   const timeOfDay = data.time_of_day ?? guessTimeOfDay(data);
+  const subject = data.name.trim() || "this new shift";
+  useWriteGuard(busy, subject, feedback?.failed);
   const { requestClose, confirmation } = useDialogDraft(
-    JSON.stringify(data) !== JSON.stringify(blank),
-    data.name.trim() || "this new shift",
+    !busy && JSON.stringify(data) !== JSON.stringify(blank),
+    subject,
     onClose,
   );
   const change = (patch: Partial<typeof blank>) =>
@@ -79,50 +81,46 @@ export function AddShift({
             errorsOnly
             onReload={onClose}
           />
-          <RecordNameField
-            autoFocus
-            value={data.name}
-            onChange={(name) => change({ name })}
-          />
-          <DisplayLabelField
-            value={data.display_label}
-            onChange={(display_label) => change({ display_label })}
-          />
-          <div className="fields-2">
-            <label>
-              Start time
+          <fieldset disabled={busy} aria-label="Shift details">
+            <RecordNameField
+              autoFocus
+              value={data.name}
+              onChange={(name) => change({ name })}
+            />
+            <DisplayLabelField
+              value={data.display_label}
+              onChange={(display_label) => change({ display_label })}
+            />
+            <div className="fields-2">
               <TimeInput
+                label="Start time"
                 value={data.start_time}
-                showPresets
                 onChange={(time) => change({ start_time: time ?? "" })}
               />
-            </label>
-            <label>
-              End time
               <TimeInput
+                label="End time"
                 value={data.end_time}
                 start={data.start_time}
-                showPresets
                 onChange={(time) => change({ end_time: time ?? "" })}
               />
-            </label>
-          </div>
-          <p className="fine-print">
-            {paid && <b>{paidText(paid)}. </b>}
-            {breakRule}
-          </p>
-          <div className="field-group">
-            <span className="field-label">Time of day</span>
-            <TimeOfDayChoice
-              value={timeOfDay}
-              disabled={busy}
-              onChange={(time_of_day) => change({ time_of_day })}
-            />
-            <span className="field-help">
-              Sets the shift&rsquo;s group and color.
-              {timeOfDay === "night" && " It counts as a night shift."}
-            </span>
-          </div>
+            </div>
+            <p className="fine-print">
+              {paid && <b>{paidText(paid)}. </b>}
+              {breakRule}
+            </p>
+            <div className="field-group">
+              <span className="field-label">Time of day</span>
+              <TimeOfDayChoice
+                value={timeOfDay}
+                disabled={busy}
+                onChange={(time_of_day) => change({ time_of_day })}
+              />
+              <span className="field-help">
+                Sets the shift&rsquo;s group and color.
+                {timeOfDay === "night" && " It counts as a night shift."}
+              </span>
+            </div>
+          </fieldset>
           <div className="dialog-actions">
             <button
               type="button"

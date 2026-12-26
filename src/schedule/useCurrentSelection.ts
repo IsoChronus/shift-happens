@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { guardWrite } from "../hooks/useWindowDraft";
 import { unreachableResult } from "../lib/ipc";
 import { errorText, type Feedback } from "../lib/recordFeedback";
 import { clearCurrentSchedule, setCurrentSchedule } from "../lib/schedules";
@@ -31,9 +32,15 @@ export function useCurrentSelection(
     setBusy(true);
     const clear = scheduleId === null;
     try {
-      const result = await (clear
-        ? clearCurrentSchedule(settingRevision)
-        : setCurrentSchedule(scheduleId, settingRevision));
+      const result = await guardWrite(
+        "the current schedule selection",
+        () =>
+          clear
+            ? clearCurrentSchedule(settingRevision)
+            : setCurrentSchedule(scheduleId, settingRevision),
+        "page",
+        "saved",
+      );
       switch (result.status) {
         case "success":
           report(
