@@ -27,7 +27,7 @@ export function Stepper({
   range: readonly [number, number];
   /** The value with its unit, for a screen reader. */
   spoken: string;
-  /** What the two buttons do, such as "One hour less rest". */
+  /** What the two buttons do, including the unit of the step. */
   less: string;
   more: string;
   invalid: boolean;
