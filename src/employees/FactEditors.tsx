@@ -2,17 +2,19 @@ import { useId } from "react";
 import { ActiveStatusField, NotesInput } from "../components/RecordFields";
 import { useLocalToday } from "../hooks/useLocalToday";
 import type { EmployeeData } from "../lib/employees";
+import { localWeekday, parseLocalDate } from "../lib/localDate";
 import { TIMES_OF_DAY } from "../lib/timeOfDay";
 import { HoursInput } from "./HoursInput";
 import {
   anchorGuidance,
   defaultPaidMinutes,
+  employeeRuleLimit,
   minimumRuleOf,
   upcomingWeekendSaturdays,
   withMinimumRule,
   type MinimumRule,
 } from "./personRules";
-import { dayText, typeChoices } from "./sentences";
+import { availabilitySentence, dayText, typeChoices } from "./sentences";
 
 /** Each editor shows one fact of the record and hands back what changed. */
 export interface FactEditorProps {
@@ -177,7 +179,7 @@ export function HoursFields({ data, change, disabled }: FactEditorProps) {
           disabled={disabled}
           onClick={() => applyTypical("ft40")}
         >
-          Full-time 40h/wk
+          Full-time (40 h/wk)
         </button>
         <button
           type="button"
@@ -186,7 +188,7 @@ export function HoursFields({ data, change, disabled }: FactEditorProps) {
           disabled={disabled}
           onClick={() => applyTypical("ft36")}
         >
-          3×12 (36h/wk)
+          3×12 (36 h/wk)
         </button>
         <button
           type="button"
@@ -195,7 +197,7 @@ export function HoursFields({ data, change, disabled }: FactEditorProps) {
           disabled={disabled}
           onClick={() => applyTypical("pt24")}
         >
-          Part-time 24h/wk
+          Part-time (24 h/wk, max 32 h)
         </button>
         <button
           type="button"
@@ -204,7 +206,7 @@ export function HoursFields({ data, change, disabled }: FactEditorProps) {
           disabled={disabled}
           onClick={() => applyTypical("prn")}
         >
-          PRN (2 shifts/2wk)
+          PRN (2 shifts / 2 wk)
         </button>
       </div>
       <p className="field-help">
@@ -223,6 +225,7 @@ export function HoursFields({ data, change, disabled }: FactEditorProps) {
           {rule === "hours" ? (
             <HoursInput
               label="Hours"
+              disabled={disabled}
               minutes={data.minimum_paid_minutes}
               onChange={(minimum_paid_minutes) =>
                 change({ minimum_paid_minutes })
@@ -233,8 +236,9 @@ export function HoursFields({ data, change, disabled }: FactEditorProps) {
               Shifts
               <input
                 type="number"
+                disabled={disabled}
                 min={1}
-                max={1000000}
+                max={employeeRuleLimit}
                 step={1}
                 required
                 value={data.minimum_assignment_count || ""}
@@ -282,6 +286,7 @@ export function HoursFields({ data, change, disabled }: FactEditorProps) {
         <div className="person-fields">
           <HoursInput
             label="Hours"
+            disabled={disabled}
             minutes={data.maximum_paid_minutes}
             onChange={(maximum_paid_minutes) =>
               change({ maximum_paid_minutes })
@@ -354,10 +359,7 @@ export function WorksFields({ data, change, disabled }: FactEditorProps) {
         />
       </fieldset>
       {!data.can_work_weekdays && (
-        <p className="field-help">
-          On weekdays they are scheduled only when they are entered as available
-          for the whole shift.
-        </p>
+        <p className="field-help">{availabilitySentence(data)}.</p>
       )}
       <fieldset className="person-checks" disabled={disabled}>
         <legend>Trained for</legend>
@@ -421,6 +423,14 @@ export function WeekendFields({ data, change, disabled }: FactEditorProps) {
   const weekends = rotating
     ? upcomingWeekendSaturdays(today, data.weekend_rotation_anchor_date)
     : [];
+  const parsedAnchor = data.weekend_rotation_anchor_date
+    ? parseLocalDate(data.weekend_rotation_anchor_date)
+    : null;
+  const anchorWeekday = parsedAnchor?.ok
+    ? localWeekday(parsedAnchor.value)
+    : null;
+  const isWeekdayError =
+    anchorWeekday !== null && anchorWeekday !== 0 && anchorWeekday !== 6;
   return (
     <>
       {weekendsOff && (
@@ -453,9 +463,11 @@ export function WeekendFields({ data, change, disabled }: FactEditorProps) {
               A weekend they work
               <input
                 type="date"
+                disabled={disabled}
                 min="0001-01-01"
                 max="9999-12-31"
                 required
+                aria-invalid={isWeekdayError || undefined}
                 aria-describedby={helpId}
                 value={data.weekend_rotation_anchor_date ?? ""}
                 onChange={(e) =>
@@ -466,7 +478,10 @@ export function WeekendFields({ data, change, disabled }: FactEditorProps) {
               />
             </label>
           </div>
-          <p id={helpId} className="field-help">
+          <p
+            id={helpId}
+            className={isWeekdayError ? "field-error" : "field-help"}
+          >
             {anchorGuidance(data.weekend_rotation_anchor_date)}
           </p>
           {weekends.length > 0 && (

@@ -1,4 +1,5 @@
 import type { KeyboardEvent, ReactNode } from "react";
+import { firstEscape, isSaveShortcut } from "../lib/dialogFocus";
 
 /** One fact: its name, the sentence or the editor in its place, and what can
  * be done about it. */
@@ -25,37 +26,31 @@ export function FactRow({
 /** The field of one fact, with Save and Cancel for that fact alone. */
 export function FactForm({
   title,
-  dirty,
   busy,
   onSave,
   onCancel,
   children,
 }: {
   title: string;
-  dirty: boolean;
+  dirty?: boolean;
   busy: boolean;
   onSave: () => void;
   onCancel: () => void;
   children: ReactNode;
 }) {
   function onKeyDown(event: KeyboardEvent<HTMLFormElement>) {
-    if (event.defaultPrevented || event.repeat) return;
-    if (event.key === "Escape" && !dirty && !busy) {
+    if (firstEscape(event.nativeEvent) && !busy) {
       event.preventDefault();
       event.stopPropagation();
       onCancel();
-    } else if (
-      (event.ctrlKey || event.metaKey) &&
-      !event.altKey &&
-      !event.shiftKey &&
-      event.key.toLowerCase() === "s"
-    ) {
+    } else if (isSaveShortcut(event.nativeEvent)) {
       event.preventDefault();
-      event.currentTarget.requestSubmit();
+      if (!event.repeat) event.currentTarget.requestSubmit();
     }
   }
   return (
     <form
+      noValidate
       className="person-form"
       aria-label={title}
       aria-busy={busy}

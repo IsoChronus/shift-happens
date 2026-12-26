@@ -9,10 +9,12 @@ import { useAnnouncement } from "../lib/announce";
  */
 export function HoursInput({
   label,
+  disabled,
   minutes,
   onChange,
 }: {
   label: string;
+  disabled: boolean;
   minutes: number | null;
   onChange: (minutes: number | null) => void;
 }) {
@@ -41,12 +43,14 @@ export function HoursInput({
       {label}
       <input
         ref={input}
+        disabled={disabled}
         type="text"
-        inputMode="decimal"
+        inputMode="text"
         placeholder="7.5 or 7:30"
         required
         aria-invalid={touched && error ? true : undefined}
         value={text}
+        onInvalid={() => setTouched(true)}
         onBlur={() => setTouched(true)}
         onChange={(e) => {
           setText(e.target.value);
