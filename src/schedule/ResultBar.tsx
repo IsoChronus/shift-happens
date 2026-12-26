@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { CloseIcon } from "../components/icons";
+import { useKeepUndoBarsOpen } from "../lib/theme";
 import type { EditFeedback } from "./useAssignmentEdits";
 
 /** Long enough to read a short message twice. Longer ones stay longer. */
@@ -6,9 +8,8 @@ const SHORTEST_MS = 8000;
 const PER_LETTER_MS = 90;
 
 /**
- * What the last edit did, in one sentence, with Undo beside it. It goes away
- * by itself, but not while it is pointed at or focused, and an error stays
- * until it is dismissed. The workspace announces the message.
+ * What the last edit did, in one sentence, with Undo beside it. It pauses
+ * while hovered, focused, busy saving, or when "Keep undo bars open" is enabled.
  */
 export function ResultBar({
   feedback,
@@ -37,11 +38,12 @@ export function ResultBar({
   onDismiss: () => void;
 }) {
   const { message, failed, stale, undoSteps = 0 } = feedback;
+  const keepOpen = useKeepUndoBarsOpen();
   const [held, setHeld] = useState(false);
   // A removed element fires no mouseleave or blur.
   if (hidden && held) setHeld(false);
   useEffect(() => {
-    if (failed || held) return;
+    if (failed || held || busy || (keepOpen && undoSteps > 0)) return;
     const timer = window.setTimeout(
       onTimeout,
       Math.max(
@@ -51,19 +53,26 @@ export function ResultBar({
     );
     return () => window.clearTimeout(timer);
     // Each message counts its own time, also when the text is the same.
-  }, [feedback, failed, message, then, held, onTimeout]);
+  }, [
+    feedback,
+    failed,
+    busy,
+    keepOpen,
+    undoSteps,
+    message,
+    then,
+    held,
+    onTimeout,
+  ]);
   if (hidden) return null;
   return (
     <div
+      role="region"
+      aria-label="Edit result"
       className={`result-bar ws-result-bar${failed ? " is-error" : ""}${inSheet ? " in-sheet" : ""}`}
       onMouseEnter={() => setHeld(true)}
-      // Keyboard focus holds it too, so a tabbed-to button cannot vanish.
-      onMouseLeave={(e) =>
-        setHeld(e.currentTarget.querySelector(":focus-visible") !== null)
-      }
-      onFocus={(e) => {
-        if (e.target.matches(":focus-visible")) setHeld(true);
-      }}
+      onMouseLeave={(e) => setHeld(e.currentTarget.matches(":focus-within"))}
+      onFocus={() => setHeld(true)}
       onBlur={(e) => {
         if (
           !e.currentTarget.contains(e.relatedTarget) &&
@@ -79,7 +88,7 @@ export function ResultBar({
       {undoSteps > 0 && canUndo && (
         <button
           type="button"
-          aria-disabled={busy}
+          aria-disabled={busy || undefined}
           onClick={() => {
             if (!busy) onUndo(undoSteps);
           }}
@@ -96,7 +105,7 @@ export function ResultBar({
       {failed && stale && (
         <button
           type="button"
-          aria-disabled={busy}
+          aria-disabled={busy || undefined}
           onClick={() => {
             if (!busy) onReload();
           }}
@@ -111,7 +120,7 @@ export function ResultBar({
         title="Dismiss"
         onClick={onDismiss}
       >
-        ✕
+        <CloseIcon />
       </button>
     </div>
   );

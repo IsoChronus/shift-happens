@@ -1,10 +1,11 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useState, type ReactNode } from "react";
+import { useKeepUndoBarsOpen } from "../lib/theme";
 
 /** Long enough to read the sentence twice. The cards keep their own Undo. */
 const SHOWN_MS = 12000;
 
 /** What was just answered, with Undo. It goes away by itself, but not while
- * it is pointed at or focused. Give each answer its own key. */
+ * it is pointed at, focused, busy saving, or when "Keep undo bars open" is on. */
 export function AnswerBar({
   children,
   busy,
@@ -17,18 +18,20 @@ export function AnswerBar({
   onUndo: (() => void) | null;
   onClose: (byHand: boolean) => void;
 }) {
+  const keepOpen = useKeepUndoBarsOpen();
   const [held, setHeld] = useState(false);
+  const expire = useEffectEvent(() => onClose(false));
   useEffect(() => {
-    if (held) return;
-    const timer = window.setTimeout(() => onClose(false), SHOWN_MS);
+    if (held || busy || (keepOpen && onUndo !== null)) return;
+    const timer = window.setTimeout(() => expire(), SHOWN_MS);
     return () => window.clearTimeout(timer);
-  }, [held, onClose]);
+  }, [held, busy, keepOpen, onUndo]);
   return (
     <div
       className="result-bar off-answer"
       onMouseEnter={() => setHeld(true)}
       onMouseLeave={(event) =>
-        setHeld(event.currentTarget.querySelector(":focus-visible") !== null)
+        setHeld(event.currentTarget.matches(":focus-within"))
       }
       onFocus={() => setHeld(true)}
       onBlur={(event) => {
