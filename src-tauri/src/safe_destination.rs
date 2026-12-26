@@ -234,7 +234,7 @@ pub fn require_no_sidecars(path: &Path) -> AppResult<()> {
             Ok(_) => {
                 return Err(file_error(
                     ErrorCode::BackupDestinationInUse,
-                    "A SQLite sidecar exists at this backup name. Choose another destination or close its other user.",
+                    "A temporary database file already exists for this backup name. Choose another filename or close the other program using it.",
                     &sidecar,
                 ));
             }
@@ -244,7 +244,7 @@ pub fn require_no_sidecars(path: &Path) -> AppResult<()> {
     Ok(())
 }
 
-fn validate_path(path: &Path) -> AppResult<()> {
+pub(crate) fn validate_path(path: &Path) -> AppResult<()> {
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(invalid_path());
     }
@@ -268,7 +268,12 @@ fn validate_path(path: &Path) -> AppResult<()> {
                 if name.contains(':') || name.ends_with(['.', ' ']) {
                     return Err(invalid_path());
                 }
-                let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+                let stem = name
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end()
+                    .to_ascii_uppercase();
                 if matches!(
                     stem.as_str(),
                     "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
@@ -286,6 +291,12 @@ fn validate_path(path: &Path) -> AppResult<()> {
     }
     Ok(())
 }
+const KNOWN_EXTENSIONS: &[&str] = &[
+    "sqlite", "db", "xlsx", "xls", "pdf", "ics", "csv", "txt", "doc", "docx", "rtf", "json", "xml",
+    "html", "htm", "zip", "png", "jpg", "jpeg", "gif", "webp", "svg", "exe", "bat", "cmd", "ps1",
+    "msi", "dll", "lnk", "tmp", "bak",
+];
+
 fn normalize_extension(path: &Path, extension: &str) -> AppResult<PathBuf> {
     if !matches!(extension, "sqlite" | "xlsx" | "pdf" | "ics" | "csv") {
         return Err(invalid_path());
@@ -295,11 +306,23 @@ fn normalize_extension(path: &Path, extension: &str) -> AppResult<PathBuf> {
         Some(actual) if actual.eq_ignore_ascii_case(extension) => {
             Ok(path.with_extension(extension))
         }
-        Some(_) => Err(file_error(
-            ErrorCode::InvalidDestinationExtension,
-            "The filename has a different extension. Choose the requested file type.",
-            path,
-        )),
+        Some(actual)
+            if KNOWN_EXTENSIONS
+                .iter()
+                .any(|known| actual.eq_ignore_ascii_case(known)) =>
+        {
+            Err(file_error(
+                ErrorCode::InvalidDestinationExtension,
+                "The filename uses a different file extension. Choose the requested file type.",
+                path,
+            ))
+        }
+        Some(_) => {
+            let mut appended = path.as_os_str().to_os_string();
+            appended.push(".");
+            appended.push(extension);
+            Ok(PathBuf::from(appended))
+        }
     }
 }
 fn observe(path: &Path) -> AppResult<Observation> {
@@ -356,7 +379,7 @@ fn protect(source: &Path, observation: &Observation) -> AppResult<()> {
         {
             return Err(file_error(
                 ErrorCode::ProtectedDatabaseDestination,
-                "The live database and its sidecars cannot be output destinations. Choose another file.",
+                "The active Shift Happens data files cannot be overwritten as an export destination. Choose a different file.",
                 &observation.final_path,
             ));
         }
