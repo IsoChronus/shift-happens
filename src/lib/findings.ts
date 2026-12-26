@@ -86,6 +86,36 @@ const MISSING_FACTS = new Map([
   ["two_week_maximum_anchor", PAY_PERIOD_START],
 ]);
 
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Clinical labels for structured context keys so internal identifiers never show. */
+const FACT_LABELS: Readonly<Record<string, string>> = {
+  distinct_operational_days: "Days worked",
+  shift_count: "Shifts",
+  period_start: "Period start",
+  period_end_exclusive: "Period end",
+  run_start: "Run starts",
+  run_end: "Run ends",
+  available_coverage: "Entered availability",
+  assignment_start: "Shift starts",
+  assignment_end: "Shift ends",
+  source_intervals: "Overlapping shifts",
+  actual_start: "Starts",
+  actual_end: "Ends",
+  snapped_start: "Adjusted start",
+  snapped_end: "Adjusted end",
+  intersection_start: "Overlap starts",
+  intersection_end: "Overlap ends",
+  gap_minutes: "Rest gap",
+  required_rest_minutes: "Minimum rest",
+  deficit_minutes: "Rest short by",
+  missing_fact: "Missing",
+  complete: "Whole period",
+  complete_period: "Whole period",
+  omitted_coverage_interval_count: "More available times",
+};
+
 /** How many entries a rule left out of a long list. */
 const isOmittedCount = (key: string) =>
   key.startsWith("omitted_") && key.endsWith("_count");
@@ -94,6 +124,7 @@ const isHidden = (key: string, value: unknown) =>
   key.endsWith("_ids") ||
   key === "policy_revisions" ||
   key === "omitted_source_id_count" ||
+  (typeof value === "string" && UUID_RE.test(value)) ||
   // Always true, beside the fact that is missing.
   key === "hard_safety_unevaluable" ||
   // The amounts say hours themselves, and a whole period is the usual case.
@@ -104,13 +135,11 @@ const isMinutes = (key: string, siblings: Context) =>
   key.endsWith("_minutes") ||
   (METRIC_AMOUNTS.has(key) && siblings.metric === "paid_minutes");
 
-/** "required_rest_minutes" → "Required rest", "metric" → "Metric". */
+/** "required_rest_minutes" → "Minimum rest", "metric" → "Metric". */
 function factLabel(key: string): string {
-  if (key === "omitted_coverage_interval_count") return "More available times";
+  const mapped = FACT_LABELS[key];
+  if (mapped) return mapped;
   if (isOmittedCount(key)) return "More not listed";
-  if (key === "period_end_exclusive") return "Period end";
-  if (key === "missing_fact") return "Missing";
-  if (key === "complete" || key === "complete_period") return "Whole period";
   const words = key.replace(/_minutes$/, "").replaceAll("_", " ");
   return capitalize(words);
 }
