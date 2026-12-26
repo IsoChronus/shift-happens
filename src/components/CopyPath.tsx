@@ -19,22 +19,41 @@ export function CopyButton({
   text,
   label,
   copied,
+  announcement = copied,
+  className = "btn btn-sm",
+  title,
 }: {
   text: string;
   label: string;
   copied: string;
+  announcement?: string;
+  className?: string;
+  title?: string;
 }) {
   const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
+  const [attempt, setAttempt] = useState(0);
+  const [held, setHeld] = useState(false);
+  const [prevText, setPrevText] = useState(text);
+
+  if (text !== prevText) {
+    setPrevText(text);
+    setStatus("idle");
+  }
+
   useEffect(() => {
-    if (status !== "copied") return;
-    const timer = window.setTimeout(() => setStatus("idle"), 2000);
+    if (status !== "copied" || held) return;
+    const timer = window.setTimeout(() => setStatus("idle"), 4000);
     return () => window.clearTimeout(timer);
-  }, [status]);
+  }, [status, attempt, held]);
+
   useAnnouncement(
-    status === "copied" ? copied : status === "failed" ? COPY_FAILED : "",
+    status === "copied" ? announcement : status === "failed" ? COPY_FAILED : "",
+    "polite",
+    attempt,
   );
 
   async function copy() {
+    setAttempt((n) => n + 1);
     try {
       await navigator.clipboard.writeText(text);
       setStatus("copied");
@@ -43,21 +62,42 @@ export function CopyButton({
     }
   }
 
+  const fallbackRows = Math.min(6, Math.max(2, text.split("\n").length));
+
   return (
     <>
-      <button type="button" className="btn btn-sm" onClick={() => void copy()}>
+      <button
+        type="button"
+        className={className}
+        title={title}
+        onMouseEnter={() => setHeld(true)}
+        onMouseLeave={() => setHeld(false)}
+        onFocus={() => setHeld(true)}
+        onBlur={() => setHeld(false)}
+        onClick={() => void copy()}
+      >
         {status === "copied" ? copied : label}
       </button>
       {status === "failed" && (
-        <label>
-          {COPY_FAILED}
+        <div className="copy-fallback">
+          <div className="copy-fallback-head">
+            <span>{COPY_FAILED}</span>
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              onClick={() => setStatus("idle")}
+            >
+              Dismiss
+            </button>
+          </div>
           <textarea
             readOnly
+            aria-label={label}
             value={text}
-            rows={text.split("\n").length}
+            rows={fallbackRows}
             onFocus={(event) => event.target.select()}
           />
-        </label>
+        </div>
       )}
     </>
   );
