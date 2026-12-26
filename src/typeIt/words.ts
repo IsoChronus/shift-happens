@@ -64,9 +64,13 @@ export function monthAndDay(key: string): readonly [string, string] | null {
 
 function* pieces(text: string, quote: string | null): Generator<Token> {
   for (const [word] of text.matchAll(/[^\s,;·]+/gu)) {
+    // Strip outer punctuation before checking ISO dates like "2027-01-05." or "(2027-01-05)".
+    const trimmed = word
+      .replace(/^["“”'‘([]+/u, "")
+      .replace(/["“”'‘’)\].!?:]+$/u, "");
     // A full date keeps its dashes. Everything else splits at them.
-    const parts = /^\d{4}-\d{2}-\d{2}$/.test(word)
-      ? [word]
+    const parts = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+      ? [trimmed]
       : word.split(/([-‐-―−])/u);
     let glued = false;
     for (const part of parts) {
