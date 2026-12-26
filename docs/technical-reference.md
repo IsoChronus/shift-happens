@@ -1531,6 +1531,9 @@ Located under `src-tauri/target/x86_64-pc-windows-msvc/release/`:
 - `payload/ShiftHappens.exe` (exact executable extracted from the installer)
 - `bundle/nsis/ShiftHappens_<version>_x64-setup.exe` (NSIS installer)
 - `SHA256SUMS.txt` and `SOURCE-IDENTITY.json`
+- `SOURCE-INVENTORY.json` for a `-SourceManifest` build only. A Git build
+  removes any previous inventory copy from the release directory. The
+  reviewed source inventory stays outside the checkout.
 
 ### GitHub Releases
 

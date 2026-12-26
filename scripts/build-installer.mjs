@@ -9,14 +9,8 @@
 // Arguments are passed to `tauri build --bundles nsis` unchanged (the release
 // script adds --target, signing options and Cargo runner arguments after --).
 import { spawnSync } from "node:child_process";
-import {
-  existsSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-} from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync, renameSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -40,42 +34,49 @@ const fail = (message) => {
 
 // Tauri's output folder: <Cargo target dir>[/<--target triple>]/<release|debug>.
 // Arguments after a bare -- belong to Cargo, not to Tauri.
-const tauriArgs = args.includes("--")
-  ? args.slice(0, args.indexOf("--"))
-  : args;
-let triple;
-tauriArgs.forEach((arg, index) => {
-  if (arg === "--target" || arg === "-t") triple = tauriArgs[index + 1];
-  else if (arg.startsWith("--target=")) triple = arg.slice("--target=".length);
-});
-const profile =
-  tauriArgs.includes("--debug") || tauriArgs.includes("-d")
-    ? "debug"
-    : "release";
-// Ask Cargo for its target directory, as Tauri does (CARGO_TARGET_DIR and
-// Cargo configuration can move it).
-const metadata = spawnSync(
-  "cargo",
-  [
-    "metadata",
-    "--no-deps",
-    "--format-version",
-    "1",
-    "--manifest-path",
-    join(root, "src-tauri", "Cargo.toml"),
-  ],
-  { cwd: root, encoding: "utf8" },
-);
-if (metadata.error || metadata.status !== 0) {
-  fail(`cargo metadata failed. ${metadata.error?.message ?? metadata.stderr}`);
+const separator = args.indexOf("--");
+const tauriArgs = separator < 0 ? args : args.slice(0, separator);
+const cargoArgs = separator < 0 ? [] : args.slice(separator + 1);
+function option(values, flag) {
+  const index = values.findIndex((v) => v === flag || v.startsWith(flag + "="));
+  if (index < 0) return undefined;
+  return values[index] === flag
+    ? values[index + 1]
+    : values[index].slice(flag.length + 1);
 }
-const targetDirectory = JSON.parse(metadata.stdout).target_directory;
-const bundle = join(
-  targetDirectory,
-  ...(triple ? [triple] : []),
-  profile,
-  "bundle",
-  "nsis",
+const triple = option(tauriArgs, "--target") ?? option(tauriArgs, "-t");
+const debug = tauriArgs.includes("--debug") || tauriArgs.includes("-d");
+const profile = option(cargoArgs, "--profile") ?? (debug ? "dev" : "release");
+// Match the CLI's working directory for .cargo configuration and relative paths.
+const tauriDir = join(root, "src-tauri");
+function cargoTargetDirectory() {
+  const explicit = option(cargoArgs, "--target-dir");
+  if (explicit) return resolve(tauriDir, explicit);
+  const metadata = spawnSync(
+    "cargo",
+    ["metadata", "--no-deps", "--format-version", "1"],
+    { cwd: tauriDir, encoding: "utf8" },
+  );
+  if (metadata.error || metadata.status !== 0) {
+    fail(
+      `cargo metadata failed. ${metadata.error?.message ?? metadata.stderr}`,
+    );
+  }
+  return JSON.parse(metadata.stdout).target_directory;
+}
+const targetDirectory = cargoTargetDirectory();
+// Without an explicit triple, Cargo can still select the Windows target
+// through build.target. Only consider files produced by this invocation.
+const targets = triple ? [triple] : ["", "x86_64-pc-windows-msvc"];
+const candidates = targets.map((target) =>
+  join(
+    targetDirectory,
+    target,
+    profile === "dev" ? "debug" : profile,
+    "bundle",
+    "nsis",
+    tauriName,
+  ),
 );
 
 const startedAt = Date.now();
@@ -93,16 +94,15 @@ const build = spawnSync(
 if (build.error) fail(build.error.message);
 if (build.status !== 0) process.exit(build.status ?? 1);
 
-const built = join(bundle, tauriName);
-const renamed = join(bundle, installerName);
-if (!existsSync(built)) fail(`Tauri did not produce ${built}`);
-// A copy left by an earlier build must not pass for this build's installer.
-if (statSync(built).mtimeMs < startedAt - 2000) {
-  fail(`${built} is older than this build`);
+const fresh = candidates.filter(
+  (file) => existsSync(file) && statSync(file).mtimeMs >= startedAt - 2000,
+);
+if (fresh.length !== 1) {
+  fail(`Expected one new installer in ${candidates.join(" or ")}`);
 }
-if (built !== renamed) {
-  // Re-running replaces only a previous copy of the exact release name.
-  if (existsSync(renamed)) rmSync(renamed);
-  renameSync(built, renamed);
-}
+const [built] = fresh;
+const renamed = join(dirname(built), installerName);
+// Rename replaces an existing file. Deleting it first would lose the last
+// installer if Windows refuses to move the new build.
+if (built !== renamed) renameSync(built, renamed);
 console.log(`Installer: ${renamed}`);

@@ -135,7 +135,8 @@ function Read-Engine([string] $Executable) {
 }
 
 $root = Split-Path -Parent $PSScriptRoot
-Push-Location $root
+$previousTargetDirectory = $env:CARGO_TARGET_DIR
+Push-Location -LiteralPath $root
 try {
     if ($env:OS -ne 'Windows_NT') { throw 'Run this release path on Windows with the MSVC build tools.' }
     if ($SourceManifest -and $CaptureSourceManifest) { throw 'Capture a source inventory separately from building its candidate.' }
@@ -244,7 +245,9 @@ try {
     # Debug desktop development is the other supported build combination.
     $cargo = @('--manifest-path', 'src-tauri/Cargo.toml', '--locked', '--target', $target)
     $release = @('--release', '--features', 'tauri/custom-protocol', '--bins', '--lib')
-    if ($env:CARGO_TARGET_DIR) { throw 'Unset CARGO_TARGET_DIR so artifact paths are unambiguous.' }
+    # Cargo config files and CARGO_BUILD_TARGET_DIR can also redirect builds.
+    # Compile and inspect the exact directory the release workflow publishes.
+    $env:CARGO_TARGET_DIR = Join-Path $root 'src-tauri/target'
     # The manager confirmed the calendar/checkmark assets are project-owned;
     # their source/ownership and bundled font/template licenses are in
     # docs/technical-reference.md.
@@ -273,22 +276,23 @@ try {
     [void] (Get-Item 'src-tauri/installer/LICENSE-MIT')
     [void] (Get-Item 'src-tauri/installer/LICENSE-APACHE')
 
-    Invoke-Native 'npm.cmd' @('ci', '--ignore-scripts')
+    # The explicit npm audit below enforces the release threshold.
+    Invoke-Native 'npm.cmd' @('ci', '--ignore-scripts', '--no-audit')
     Invoke-Native 'cargo' (@('fetch') + $cargo)
     Invoke-Native 'npm.cmd' @('run', 'format:check')
-    Invoke-Native 'npm.cmd' @('run', 'typecheck')
+    # Includes both TypeScript checks. Release Clippy and the installer embed
+    # these same frontend assets, including on a clean checkout without dist.
+    Invoke-Native 'npm.cmd' @('run', 'build')
     Invoke-Native 'npm.cmd' @('run', 'lint')
     Invoke-Native 'npm.cmd' @('run', 'rust:fmt')
     Invoke-Native 'cargo' (@('clippy') + $cargo + @('--bins', '--lib', '--', '-D', 'warnings'))
-    # A clean source directory has no generated dist. The custom-protocol
-    # context used by release Clippy embeds those production frontend assets.
-    Invoke-Native 'npm.cmd' @('run', 'build')
     Invoke-Native 'cargo' (@('clippy') + $cargo + $release + @('--', '-D', 'warnings'))
     Invoke-Native 'cargo' (@('build') + $cargo + @('--bins', '--lib'))
-    Invoke-Native 'cargo' (@('tree') + $cargo + @('--features', 'tauri/custom-protocol', '-i', 'libsqlite3-sys'))
-    foreach ($library in @('rust_xlsxwriter', 'calamine', 'pdf-writer', 'lopdf', 'skrifa')) {
-        Invoke-Native 'cargo' (@('tree') + $cargo + @('--features', 'tauri/custom-protocol', '-i', $library))
-    }
+    Invoke-Native 'cargo' (@('tree') + $cargo + @(
+        '--features', 'tauri/custom-protocol',
+        '-i', 'libsqlite3-sys', '-i', 'rust_xlsxwriter', '-i', 'calamine',
+        '-i', 'pdf-writer', '-i', 'lopdf', '-i', 'skrifa'
+    ))
     # Audit the exact Windows release graph, including its build dependencies.
     # All advisory categories and warnings are denied, with no ignored
     # advisories/packages. Missing tools, unavailable fresh advisory data, or
@@ -296,15 +300,19 @@ try {
     Invoke-Native 'cargo' @('deny', '--manifest-path', 'src-tauri/Cargo.toml', '--locked', '--config', 'src-tauri/deny.toml', '--target', $target, '--features', 'tauri/custom-protocol', '--log-level', 'info', 'check', '--deny', 'warnings', 'advisories')
     Invoke-Native 'npm.cmd' @('audit', '--audit-level=high')
     $installerArgs = @('run', 'tauri:installer', '--', '--target', $target)
+    # Only omit the hook we already ran. Standalone installers still build
+    # their own frontend, and a different hook must still run in full.
+    if ($config.build.beforeBuildCommand -ceq 'npm run build') {
+        $installerArgs += @('--config', (Join-Path $PSScriptRoot 'prebuilt-frontend.json'))
+    }
     if ($SigningConfig) {
         $installerArgs += @('--config', $signingPath)
     } else { $installerArgs += '--no-sign' }
-    # Tauri reuses beforeBuildCommand = npm run build and adds custom-protocol.
     # Runner args enforce the already reviewed Cargo lockfile.
     Invoke-Native 'npm.cmd' ($installerArgs + @('--', '--locked'))
     Confirm-SourceState $expectedSource $root $sourceIdentity $sourceManifestPath
 
-    $outputDirectory = Join-Path $root "src-tauri/target/$target/release"
+    $outputDirectory = Join-Path $env:CARGO_TARGET_DIR "$target/release"
     # tauri build renames the Cargo binary to mainBinaryName, and the installer
     # carries it under that name.
     $binaryName = "$($config.mainBinaryName).exe"
@@ -339,11 +347,11 @@ try {
     Write-Host "SQLx and backup SQLite: $($inventory.engine.version) / $($inventory.engine.source_id)"
     # The binary checks the WAL-reset safety gate through both real bindings.
     # Compare its compiled inventory to the exact source bytes SQLx embeds.
-    $migrations = @(Get-ChildItem 'src-tauri/migrations/*.sql' | Sort-Object Name)
+    $migrations = @(Get-ChildItem -LiteralPath 'src-tauri/migrations' -File -Filter '*.sql' | Sort-Object Name)
     if ($migrations.Count -ne $inventory.migrations.Count) { throw 'The compiled migration inventory differs from source.' }
     for ($i = 0; $i -lt $migrations.Count; $i++) {
         $migrationVersion = [long] ($migrations[$i].BaseName.Split('_')[0])
-        $checksum = (Get-FileHash $migrations[$i].FullName -Algorithm SHA384).Hash.ToLowerInvariant()
+        $checksum = (Get-FileHash -LiteralPath $migrations[$i].FullName -Algorithm SHA384).Hash.ToLowerInvariant()
         if ($migrationVersion -ne $inventory.migrations[$i].version -or $checksum -ne $inventory.migrations[$i].checksum) {
             throw "An embedded migration is stale or different: $($migrations[$i].Name)"
         }
@@ -351,7 +359,7 @@ try {
 
     # Inspect the effective, rendered template from this build; the native UI
     # must also be inspected during direct install/uninstall qualification.
-    $rendered = Get-Content -Raw (Join-Path $outputDirectory 'nsis/x64/installer.nsi')
+    $rendered = Get-Content -Raw -LiteralPath (Join-Path $outputDirectory 'nsis/x64/installer.nsi')
     if ($rendered -match 'DeleteAppDataCheckbox|RmDir\s+/r\s+"\$(APPDATA|LOCALAPPDATA)') {
         throw 'The effective uninstaller can delete app data.'
     }
@@ -369,15 +377,25 @@ try {
         $relative = $artifact.Substring($outputDirectory.Length + 1).Replace('\', '/')
         "$($hash.Hash.ToLowerInvariant())  $relative"
     }
-    $hashes | Set-Content -Encoding ASCII (Join-Path $outputDirectory 'SHA256SUMS.txt')
-    $sourceIdentity | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $outputDirectory 'SOURCE-IDENTITY.json')
-    if ($sourceManifestPath) { [IO.File]::WriteAllBytes((Join-Path $outputDirectory 'SOURCE-INVENTORY.json'), $sourceManifestBytes) }
+    # Both modes reuse the release directory. A Git candidate must not carry
+    # the inventory of an earlier manifest build. The input is always external.
+    $inventoryCopy = Join-Path $outputDirectory 'SOURCE-INVENTORY.json'
+    if ($sourceManifestPath) {
+        [IO.File]::WriteAllBytes($inventoryCopy, $sourceManifestBytes)
+    } else {
+        [IO.File]::Delete($inventoryCopy)
+    }
+    $hashes | Set-Content -Encoding ASCII -LiteralPath (Join-Path $outputDirectory 'SHA256SUMS.txt')
+    $sourceIdentity | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $outputDirectory 'SOURCE-IDENTITY.json')
     $hashes | Write-Host
-    Write-Host "Internal candidate: $installer"
+    Write-Host "Release candidate: $installer"
     Write-Host 'Build gates completed. Direct Windows qualification is still required: fresh/empty/current/pending/blocked startup, preserved backup ordering and failures, committed WAL/hot journal behavior, initializer rollback, ACL isolation, manager finalization/export/backup, both install locations, second-instance focus, install-over, all uninstall paths, reinstall, shortcuts/icons and WebView2 installation.'
     Write-Host 'Tests and generated upgrade/classification fixtures were not run or created, as required by AGENTS.md. This script does not certify those outcomes or publish the candidate.'
-    if (-not $SigningConfig) { Write-Host 'Unsigned internal candidate. Public distribution requires separately verified signing; signing does not guarantee immediate SmartScreen reputation.' }
+    if (-not $SigningConfig) { Write-Host 'Unsigned candidate. Windows SmartScreen may warn users when they open these files.' }
 } catch {
     [Console]::Error.WriteLine($_.Exception.Message)
     exit $script:FailureExitCode
-} finally { Pop-Location }
+} finally {
+    $env:CARGO_TARGET_DIR = $previousTargetDirectory
+    Pop-Location
+}

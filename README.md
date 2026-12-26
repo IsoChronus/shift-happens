@@ -150,7 +150,7 @@ still typing saves by itself, and the window then closes without an answer.
 
 ### Prerequisites (Windows)
 
-- Node.js 24 LTS (`22.22` or newer) and npm
+- Node.js 24 LTS (minimum `22.22.0`) and npm 10 or newer
 - Rust `1.94` or newer (stable MSVC toolchain)
 - Microsoft C++ Build Tools (**Desktop development with C++**) and the Windows
   SDK
@@ -183,7 +183,10 @@ changes reload immediately; Rust changes rebuild and reopen the window.
 | `npm run tauri:installer` | Per-user Windows installer (`ShiftHappens_<ver>_x64-setup.exe`) |
 | `npm run release:windows` | Full release build with all checks and SHA-256 sums\*           |
 
-\* Requires a clean Git checkout, `cargo-deny` 0.20.2, and the full 7-Zip CLI.
+\* For a local release, use a clean checkout on a Windows drive, the exact
+npm version in `package.json` (`packageManager`), the native
+`x86_64-pc-windows-msvc` Rust toolchain, `cargo-deny` 0.20.2 and the full 7-Zip CLI.
+Close Shift Happens before starting.
 Pushing a `v<version>` tag matching `package.json` runs the GitHub Actions
 release workflow automatically. See the
 [technical reference](docs/technical-reference.md#windows-installer-and-local-release)
