@@ -11,10 +11,16 @@
 ;   the old uninstaller from its own folder (GetPreviousInstallDir).
 ; - Already Installed page: new upgrade/downgrade wording with a note on what a
 ;   clean install removes, and a task dialog when the previous version cannot be
-;   removed (ShowUninstallFailed). Texts: the sh* LangStrings after the languages.
+;   removed (ShowUninstallFailed). Uninstall hands off to the registered
+;   uninstaller. Reinstall and overwrite use the existing location. Passive
+;   and update modes do not read interactive controls.
 ; - Section Install, when the previous main binary name differs (0.1.x:
 ;   shift-happens.exe): checks whether it is running before copying, and moves
 ;   existing desktop and taskbar-pin shortcuts from it to the new binary.
+; - Leaves a running copy and any unsaved edits open when setup stops.
+; - Treats a zero WebView2 version as missing, extracts the bootstrapper in
+;   a private temporary folder and checks extraction and launch errors.
+; - Stops on errors writing or removing required program files.
 ; Rebase this exact template deliberately when upgrading the Tauri CLI.
 
 Unicode true
@@ -204,8 +210,11 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 ; 4. Custom page to ask user if he wants to reinstall/uninstall
 ;    only if a previous installation was detected
 Var ReinstallPageCheck
+Var KeepInstallDir
 Page custom PageReinstall PageLeaveReinstall
 Function PageReinstall
+  StrCpy $KeepInstallDir 0
+  StrCpy $WixMode 0
   ; Uninstall previous WiX installation if exists.
   ;
   ; A WiX installer stores the installation info in registry
@@ -278,14 +287,16 @@ Function PageReinstall
     Abort
   ${EndIf}
 
-  ; Skip showing the page if passive
+  ; Skip showing the page in passive and update modes.
   ;
   ; Note that we don't call this earlier at the beginning
   ; of this function because we need to populate some variables
   ; related to current installed version if detected and whether
   ; we are downgrading or not.
   ${If} $PassiveMode = 1
+  ${OrIf} $UpdateMode = 1
     Call PageLeaveReinstall
+    Abort
   ${Else}
     nsDialogs::Create 1018
     Pop $R4
@@ -351,42 +362,94 @@ Function PageReinstallUpdateSelection
     StrCpy $ReinstallPageCheck 2
   ${EndIf}
 FunctionEnd
+; Restart Manager's shutdown bypasses the app's unsaved-edits prompt.
+; Query only. $0 through $2 are scratch here and in the install sections.
+!macro RequireAppClosed path
+  ${If} ${FileExists} "${path}"
+    Push $R0
+    !insertmacro RestartManager_StartSession $R0
+    ${If} $R0 == ""
+      StrCpy $0 "error"
+    ${Else}
+      !insertmacro RestartManager_RegisterFile $R0 "${path}"
+      ${If} $0 == 0
+        ; With zero slots, ERROR_MORE_DATA means the file is in use.
+        System::Call 'RSTRTMGR::RmGetList(i R0, *i .r1, *i 0, p 0, *i .r2) i .r0'
+      ${EndIf}
+      Push $0
+      !insertmacro RestartManager_EndSession $R0
+      Pop $0
+    ${EndIf}
+    Pop $R0
+    ${If} $0 != 0
+      ${If} ${Silent}
+      ${OrIf} $PassiveMode = 1
+      ${OrIf} $UpdateMode = 1
+        SetErrorLevel 2
+        Quit
+      ${EndIf}
+      ${If} $0 == ${ERROR_MORE_DATA}
+        StrCpy $0 "$(shAppInUse)"
+      ${Else}
+        StrCpy $0 "$(shAppCheckFailed)"
+      ${EndIf}
+      MessageBox MB_ICONEXCLAMATION|MB_OK "$0"
+      Abort "$0"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+; Older uninstallers can still force the app to close. Check before handing
+; off, while the maintenance page is visible. Leave the old folder in $4.
+Function RequirePreviousAppClosed
+  Call GetPreviousInstallDir
+  ${If} $4 == ""
+    Call ShowUninstallFailed
+    Abort
+  ${EndIf}
+  ReadRegStr $OldMainBinaryName SHCTX "${UNINSTKEY}" "MainBinaryName"
+  ${IfThen} $OldMainBinaryName == "" ${|} StrCpy $OldMainBinaryName "${MAINBINARYNAME}.exe" ${|}
+  !insertmacro RequireAppClosed "$4\$OldMainBinaryName"
+FunctionEnd
+
 Function PageLeaveReinstall
-  ${NSD_GetState} $R2 $R1
-
-  ; If migrating from Wix, always uninstall
-  ${If} $WixMode = 1
-    Goto reinst_uninstall
+  ; Passive and updater launches did not create radio buttons. A previous
+  ; NSIS installation can be updated in place. WiX still needs removal.
+  ${If} $PassiveMode = 1
+  ${OrIf} $UpdateMode = 1
+    ${IfThen} $WixMode = 1 ${|} Goto reinst_uninstall ${|}
+    Goto reinst_overwrite
   ${EndIf}
 
-  ; In update mode, always proceeds without uninstalling
-  ${If} $UpdateMode = 1
-    Goto reinst_done
+  ${If} $R0 = 0
+    ; Only a deliberate selection of Uninstall should remove this version.
+    ; Let the uninstaller copy itself to TEMP so it can remove its own file.
+    ${NSD_GetState} $R3 $R1
+    ${If} $R1 = ${BST_CHECKED}
+      ${If} $WixMode = 1
+        ReadRegStr $R1 HKLM "$R6" "UninstallString"
+      ${Else}
+        Call RequirePreviousAppClosed
+        ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
+      ${EndIf}
+      ClearErrors
+      Exec '$R1'
+      ${If} ${Errors}
+        Call ShowUninstallFailed
+        Abort
+      ${EndIf}
+      Quit
+    ${EndIf}
+  ${Else}
+    ; The first choice for a different version is a clean install.
+    ${NSD_GetState} $R2 $R1
+    ${IfThen} $R1 = ${BST_CHECKED} ${|} Goto reinst_uninstall ${|}
   ${EndIf}
+  ${IfThen} $WixMode = 1 ${|} Goto reinst_uninstall ${|}
 
-  ; $R0 holds whether same(0)/upgrading(1)/downgrading(-1) version
-  ; $R1 holds the radio buttons state:
-  ;   1 => first choice was selected
-  ;   0 => second choice was selected
-  ${If} $R0 = 0 ; Same version, proceed
-    ${If} $R1 = 1              ; User chose to add/reinstall
-      Goto reinst_done
-    ${Else}                    ; User chose to uninstall
-      Goto reinst_uninstall
-    ${EndIf}
-  ${ElseIf} $R0 = 1 ; Upgrading
-    ${If} $R1 = 1              ; User chose to uninstall
-      Goto reinst_uninstall
-    ${Else}
-      Goto reinst_done         ; User chose NOT to uninstall
-    ${EndIf}
-  ${ElseIf} $R0 = -1 ; Downgrading
-    ${If} $R1 = 1              ; User chose to uninstall
-      Goto reinst_uninstall
-    ${Else}
-      Goto reinst_done         ; User chose NOT to uninstall
-    ${EndIf}
-  ${EndIf}
+  reinst_overwrite:
+    Call KeepPreviousInstallDir
+    Return
 
   reinst_uninstall:
     ; The NSIS uninstaller runs in place from the folder given by `_?=`, so take
@@ -394,11 +457,7 @@ Function PageLeaveReinstall
     ; after the publisher: after a publisher change it is missing, and the
     ; uninstaller refuses the empty `_?=` ("Error launching installer").
     ${If} $WixMode <> 1
-      Call GetPreviousInstallDir
-      ${If} $4 == ""
-        Call ShowUninstallFailed
-        Abort
-      ${EndIf}
+      Call RequirePreviousAppClosed
     ${EndIf}
 
     HideWindow
@@ -406,21 +465,28 @@ Function PageLeaveReinstall
 
     ${If} $WixMode = 1
       ReadRegStr $R1 HKLM "$R6" "UninstallString"
+      StrCpy $4 "$INSTDIR\${MAINBINARYNAME}.exe"
       ExecWait '$R1' $0
     ${Else}
       ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
-      ${IfThen} $UpdateMode = 1 ${|} StrCpy $R1 "$R1 /UPDATE" ${|} ; append /UPDATE
-      ${IfThen} $PassiveMode = 1 ${|} StrCpy $R1 "$R1 /P" ${|} ; append /P
+      ; _?= leaves the running uninstaller in place. Only clean up the
+      ; exact registered executable after it exits successfully.
+      StrCpy $5 "$4\uninstall.exe"
+      ${If} $R1 != '"$5"'
+      ${AndIf} $R1 != "$5"
+        StrCpy $5 ""
+      ${EndIf}
       StrCpy $R1 "$R1 _?=$4" ; append uninstall directory
+      StrCpy $4 "$4\$OldMainBinaryName"
+      ClearErrors
       ExecWait '$R1' $0
     ${EndIf}
 
+    ${IfThen} ${Errors} ${|} StrCpy $0 2 ${|} ; ExecWait failed, set fake exit code
     BringToFront
 
-    ${IfThen} ${Errors} ${|} StrCpy $0 2 ${|} ; ExecWait failed, set fake exit code
-
     ${If} $0 <> 0
-    ${OrIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    ${OrIf} ${FileExists} "$4"
       ; User cancelled wix uninstaller? return to select un/reinstall page
       ${If} $WixMode = 1
       ${AndIf} $0 = 1602
@@ -436,7 +502,17 @@ Function PageLeaveReinstall
       Call ShowUninstallFailed
       Abort
     ${EndIf}
-  reinst_done:
+    ${If} $WixMode <> 1
+    ${AndIf} $5 != ""
+      ClearErrors
+      Delete "$5"
+      ${If} ${Errors}
+        Call ShowUninstallFailed
+        Abort
+      ${EndIf}
+      ${GetParent} "$5" $5
+      RMDir "$5"
+    ${EndIf}
 FunctionEnd
 
 ; Sets $4 to the folder of the existing install, from the UninstallString of
@@ -454,6 +530,15 @@ Function GetPreviousInstallDir
   ${EndIf}
   ${GetParent} $4 $4
   Pop $5
+FunctionEnd
+
+; Copying elsewhere would orphan the old program and its shortcuts.
+Function KeepPreviousInstallDir
+  Call GetPreviousInstallDir
+  ${If} $4 != ""
+    StrCpy $INSTDIR $4
+    StrCpy $KeepInstallDir 1
+  ${EndIf}
 FunctionEnd
 
 ; Says the previous version could not be removed: a task dialog (comctl32 v6,
@@ -479,8 +564,12 @@ Function ShowUninstallFailed
   Pop $0
 FunctionEnd
 
-; 5. Choose install directory page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+; 5. Only a new or clean installation needs a directory choice.
+Function SkipFixedDirectory
+  ${IfThen} $KeepInstallDir = 1 ${|} Abort ${|}
+  Call SkipIfPassive
+FunctionEnd
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipFixedDirectory
 !insertmacro MUI_PAGE_DIRECTORY
 
 ; 6. Start menu shortcut page
@@ -537,6 +626,20 @@ LangString shCleanInstallNote ${LANG_ENGLISH} "Removes the installed program, it
 LangString shOverwriteInstall ${LANG_ENGLISH} "Overwrite existing installation (keep settings and data)"
 LangString shUninstallFailedHeading ${LANG_ENGLISH} "Could not remove the previous version."
 LangString shUninstallFailedBody ${LANG_ENGLISH} "Please close ${PRODUCTNAME} if it is currently running, or uninstall it manually through Windows Settings before trying again."
+LangString shInstallFilesFailed ${LANG_ENGLISH} "Could not install all program files. Check the folder permissions and free disk space, then run setup again."
+LangString shRemoveFileFailed ${LANG_ENGLISH} "Could not remove a program file. Close ${PRODUCTNAME} and try again."
+LangString shAppInUse ${LANG_ENGLISH} "Save your work and close ${PRODUCTNAME}, then try again."
+LangString shAppCheckFailed ${LANG_ENGLISH} "Setup could not check whether ${PRODUCTNAME} is running. Close the app and try again."
+
+; Don't continue to remove the uninstall registration while a required
+; program file remains locked. Delete succeeds if the file is already gone.
+!macro RemoveProgramFile path
+  ClearErrors
+  Delete "${path}"
+  ${If} ${Errors}
+    Abort "$(shRemoveFileFailed) $\n${path}"
+  ${EndIf}
+!macroend
 
 Function .onInit
   ${GetOptions} $CMDLINE "/P" $PassiveMode
@@ -586,6 +689,9 @@ Function .onInit
     !insertmacro MULTIUSER_INIT
   !endif
 
+  ; /S skips PageLeaveReinstall. Honor /D only on a fresh installation.
+  ${IfThen} ${Silent} ${|} Call KeepPreviousInstallDir ${|}
+
   ; Abort downgrades if they are disabled, in the modes that skip the reinstall page choice:
   ; silent, passive and update
   !if "${ALLOWDOWNGRADES}" == "false"
@@ -621,18 +727,22 @@ Section WebView2
     ReadRegStr $4 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
   ${EndIf}
   ${If} $4 == ""
+  ${OrIf} $4 == "0.0.0.0"
     ReadRegStr $4 HKCU "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
   ${EndIf}
 
   ${If} $4 == ""
+  ${OrIf} $4 == "0.0.0.0"
     ; Webview2 installation
     ;
     ; Skip if updating
     ${If} $UpdateMode <> 1
+      InitPluginsDir
+      ClearErrors
       !if "${INSTALLWEBVIEW2MODE}" == "downloadBootstrapper"
-        Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
         DetailPrint "$(webview2Downloading)"
-        NSISdl::download "https://go.microsoft.com/fwlink/p/?LinkId=2124703" "$TEMP\MicrosoftEdgeWebview2Setup.exe"
+        StrCpy $6 "$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe"
+        NSISdl::download "https://go.microsoft.com/fwlink/p/?LinkId=2124703" "$6"
         Pop $0
         ${If} $0 == "success"
           DetailPrint "$(webview2DownloadSuccess)"
@@ -640,38 +750,33 @@ Section WebView2
           DetailPrint "$(webview2DownloadError)"
           Abort "$(webview2AbortError)"
         ${EndIf}
-        StrCpy $6 "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        Goto install_webview2
+      !else if "${INSTALLWEBVIEW2MODE}" == "embedBootstrapper"
+        StrCpy $6 "$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe"
+        File "/oname=$6" "${WEBVIEW2BOOTSTRAPPERPATH}"
+      !else if "${INSTALLWEBVIEW2MODE}" == "offlineInstaller"
+        StrCpy $6 "$PLUGINSDIR\MicrosoftEdgeWebView2RuntimeInstaller.exe"
+        File "/oname=$6" "${WEBVIEW2INSTALLERPATH}"
+      !else
+        Goto webview2_done
       !endif
 
-      !if "${INSTALLWEBVIEW2MODE}" == "embedBootstrapper"
-        Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        File "/oname=$TEMP\MicrosoftEdgeWebview2Setup.exe" "${WEBVIEW2BOOTSTRAPPERPATH}"
-        DetailPrint "$(installingWebview2)"
-        StrCpy $6 "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        Goto install_webview2
-      !endif
-
-      !if "${INSTALLWEBVIEW2MODE}" == "offlineInstaller"
-        Delete "$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe"
-        File "/oname=$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe" "${WEBVIEW2INSTALLERPATH}"
-        DetailPrint "$(installingWebview2)"
-        StrCpy $6 "$TEMP\MicrosoftEdgeWebView2RuntimeInstaller.exe"
-        Goto install_webview2
-      !endif
-
-      Goto webview2_done
-
-      install_webview2:
-        DetailPrint "$(installingWebview2)"
-        ; $6 holds the path to the webview2 installer
-        ExecWait "$6 ${WEBVIEW2INSTALLERARGS} /install" $1
-        ${If} $1 = 0
-          DetailPrint "$(webview2InstallSuccess)"
-        ${Else}
-          DetailPrint "$(webview2InstallError)"
-          Abort "$(webview2AbortError)"
-        ${EndIf}
+      ; File sets the error flag if an extraction error is ignored.
+      ${If} ${Errors}
+        Abort "$(webview2AbortError)"
+      ${EndIf}
+      DetailPrint "$(installingWebview2)"
+      ; $6 holds the path to the webview2 installer
+      ClearErrors
+      ExecWait '"$6" ${WEBVIEW2INSTALLERARGS} /install' $1
+      ${If} ${Errors}
+        Abort "$(webview2AbortError)"
+      ${EndIf}
+      ${If} $1 = 0
+        DetailPrint "$(webview2InstallSuccess)"
+      ${Else}
+        DetailPrint "$(webview2InstallError)"
+        Abort "$(webview2AbortError)"
+      ${EndIf}
       webview2_done:
     ${EndIf}
   ${Else}
@@ -691,7 +796,11 @@ Section WebView2
           ${If} $R1 != ""
             ; Chromium updater docs: https://source.chromium.org/chromium/chromium/src/+/main:docs/updater/user_manual.md
             ; Modified from "HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft EdgeWebView\ModifyPath"
+            ClearErrors
             ExecWait `"$R1" /install appguid=${WEBVIEW2APPGUID}&needsadmin=true` $1
+            ${If} ${Errors}
+              Abort "$(webview2AbortError)"
+            ${EndIf}
             ${If} $1 = 0
               DetailPrint "$(webview2InstallSuccess)"
             ${Else}
@@ -706,26 +815,30 @@ Section WebView2
 SectionEnd
 
 Section Install
+  ClearErrors
   SetOutPath $INSTDIR
+  ${If} ${Errors}
+    Abort "$(shInstallFilesFailed)"
+  ${EndIf}
 
   !ifmacrodef NSIS_HOOK_PREINSTALL
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro RequireAppClosed "$INSTDIR\${MAINBINARYNAME}.exe"
 
   ; The previous version may have a different main binary name (0.1.x installed
   ; shift-happens.exe). Check that one too: otherwise an open old copy is missed,
-  ; the Delete of it below fails silently, and it stays behind. Read here rather
+  ; the Delete of it below fails after the copy. Read here rather
   ; than below; nothing in between writes MainBinaryName.
   ReadRegStr $OldMainBinaryName SHCTX "${UNINSTKEY}" "MainBinaryName"
   ${If} $OldMainBinaryName != ""
   ${AndIf} $OldMainBinaryName != "${MAINBINARYNAME}.exe"
-  ${AndIf} ${FileExists} "$INSTDIR\$OldMainBinaryName"
-    !insertmacro CheckIfAppIsRunning "$INSTDIR\$OldMainBinaryName" "${PRODUCTNAME}"
+    !insertmacro RequireAppClosed "$INSTDIR\$OldMainBinaryName"
   ${EndIf}
 
   ; Copy main executable
+  ClearErrors
   File "${MAINBINARYSRCPATH}"
 
   ; Copy resources
@@ -740,6 +853,10 @@ Section Install
   {{#each binaries}}
     File /a "/oname={{this}}" "{{no-escape @key}}"
   {{/each}}
+  ; File sets the error flag when the user ignores an extraction error.
+  ${If} ${Errors}
+    Abort "$(shInstallFilesFailed)"
+  ${EndIf}
 
   ; Create file associations
   {{#each file_associations as |association| ~}}
@@ -757,7 +874,12 @@ Section Install
   {{/each}}
 
   ; Create uninstaller
+  ClearErrors
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  ${If} ${Errors}
+  ${OrIfNot} ${FileExists} "$INSTDIR\uninstall.exe"
+    Abort "$(shInstallFilesFailed)"
+  ${EndIf}
 
   ; Save $INSTDIR in registry for future installations
   WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" $INSTDIR
@@ -771,7 +893,7 @@ Section Install
   ; Remove old main binary if it doesn't match new main binary name
   ${If} $OldMainBinaryName != ""
   ${AndIf} $OldMainBinaryName != "${MAINBINARYNAME}.exe"
-    Delete "$INSTDIR\$OldMainBinaryName"
+    !insertmacro RemoveProgramFile "$INSTDIR\$OldMainBinaryName"
 
     ; Point existing desktop and taskbar-pin shortcuts at the new name. Otherwise
     ; the pin is never fixed, and the desktop one only if the finish page's
@@ -878,20 +1000,19 @@ Section Uninstall
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro RequireAppClosed "$INSTDIR\${MAINBINARYNAME}.exe"
 
-  ; Delete the app directory and its content from disk
-  ; Copy main executable
-  Delete "$INSTDIR\${MAINBINARYNAME}.exe"
+  ; Remove required files before deleting shortcuts or registration.
+  !insertmacro RemoveProgramFile "$INSTDIR\${MAINBINARYNAME}.exe"
 
   ; Delete resources
   {{#each resources}}
-    Delete "$INSTDIR\\{{this.[1]}}"
+    !insertmacro RemoveProgramFile "$INSTDIR\\{{this.[1]}}"
   {{/each}}
 
   ; Delete external binaries
   {{#each binaries}}
-    Delete "$INSTDIR\\{{this}}"
+    !insertmacro RemoveProgramFile "$INSTDIR\\{{this}}"
   {{/each}}
 
   ; Delete app associations
@@ -910,8 +1031,11 @@ Section Uninstall
   {{/each}}
 
 
-  ; Delete uninstaller
-  Delete "$INSTDIR\uninstall.exe"
+  ; Normal uninstalls run from TEMP. With _?= the waiting installer
+  ; removes this executable after the process exits.
+  ${If} $EXEPATH != "$INSTDIR\uninstall.exe"
+    !insertmacro RemoveProgramFile "$INSTDIR\uninstall.exe"
+  ${EndIf}
 
   {{#each resources_ancestors}}
   RMDir /REBOOTOK "$INSTDIR\\{{this}}"

@@ -40,7 +40,7 @@
     "icon": ["icons/icon.ico", "icons/icon.png"],
     "resources": ["assets/fonts/OFL.txt"],
     "windows": {
-      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
+      "webviewInstallMode": { "type": "embedBootstrapper", "silent": true },
       "nsis": {
         "template": "installer/installer.nsi",
         "installMode": "currentUser",

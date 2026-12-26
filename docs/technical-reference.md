@@ -1455,8 +1455,9 @@ In debug builds only, `--initialize-development` initializes a new disposable
 
 - **Bundler:** NSIS (`currentUser`), installing by default to
   `%LOCALAPPDATA%\Shift Happens` with Start Menu and desktop shortcuts.
-- **WebView2:** Uses silent `downloadBootstrapper` (requires internet only on
-  machines missing WebView2).
+- **WebView2** uses silent `embedBootstrapper`. Tauri includes Microsoft's
+  setup program in the installer. Only computers missing WebView2 need
+  internet access during installation.
 - **File names:** The installer is `ShiftHappens_<version>_x64-setup.exe` and
   installs the program as `ShiftHappens.exe` (`mainBinaryName`). Tauri 2.12
   names the installer after the product name (`Shift Happens_…`) and has no
@@ -1466,11 +1467,17 @@ In debug builds only, `--initialize-development` initializes a new disposable
   and the release workflow uploads the file as it is, so local builds and
   GitHub releases use the same name.
 - **Installer template:** `src-tauri/installer/installer.nsi` is Tauri CLI
-  2.12.2's stock template with four narrow patches. Rebase them when upgrading
+  2.12.2's stock template with local patches. Rebase them when upgrading
   the Tauri CLI.
   - **Data preservation on uninstall:** The **Delete the application data**
     uninstaller checkbox and its deletion block are removed, so uninstalling
     never removes the database or backups.
+  - **Required files:** A WebView2 version of `0.0.0.0` counts as missing.
+    Setup checks that the runtime installer started and exited successfully.
+    A failed extraction stops setup. If uninstall cannot delete program files
+    it stops before removing the Windows uninstall entry. During a clean
+    install the previous uninstaller runs in place, so setup removes its
+    registered executable after the process exits.
   - **Finding the previous install:** To remove the previous version, the
     installer runs its uninstaller from the folder recorded in the app's
     uninstall entry, which is named after the product. The stock template took
@@ -1478,35 +1485,53 @@ In debug builds only, `--initialize-development` initializes a new disposable
     after a publisher change (such as the one in 0.1.1), so removing the old
     version failed. When that key is missing, the installer also uses the
     uninstall entry's folder as the default install location.
-  - **Already Installed page:** When upgrading or downgrading, the choices read
+  - **Already Installed page:** For the same version, **Uninstall** starts
+    the registered uninstaller and exits setup. Reinstall and overwrite
+    reuse the existing folder. Passive, silent and updater launches replace
+    an existing NSIS install without prompting for a maintenance choice.
+    Silent setup uses `/D` only for a fresh install.
+    When upgrading or downgrading, the choices read
     **Clean install (remove previous version first)** and **Overwrite existing
     installation (keep settings and data)**. A red note under the first says it
     removes the program, its shortcuts, and taskbar pins, but keeps schedules
     and backups. If the previous version can't be removed, a Windows dialog asks
     you to close the app or uninstall it through Windows Settings.
-  - **Old program name:** When the previous version used another program name
-    (0.1.x installed `shift-happens.exe`), the installer checks whether it is
-    running before copying files, so an open old copy is closed and removed
-    instead of left behind. It also points an existing desktop shortcut and
-    taskbar pin that still open the old program at `ShiftHappens.exe`, in every
-    install mode. It never creates a shortcut there, and the finish page's
-    desktop shortcut checkbox works as before.
+  - **Open windows** keep their unsaved edits. Before replacing or removing
+    program files, setup asks Windows Restart Manager whether the installed
+    app is in use. If so, save your work, close the app and try again.
+    Silent, passive and update modes stop with exit code 2.
+  - **Overwrite upgrades** also check whether the old `shift-happens.exe` is
+    running. Setup copies `ShiftHappens.exe`, removes the old executable and
+    redirects existing desktop shortcuts and taskbar pins that targeted it.
+    The finish page offers a desktop shortcut. Silent and passive installs
+    create one unless `/NS` or `/UPDATE` suppresses it. A migration from WiX
+    always creates the shortcut in silent or passive mode.
 
 ### Local release build (`scripts/release-windows.ps1`)
 
-Requires a native Windows drive (not a UNC/WSL path), a clean Git checkout,
-Node/npm, Rust/MSVC, Windows SDK, WebView2, `cargo-deny` 0.20.2, and the full
-7-Zip CLI (`7z.exe`). Close any running instances first:
+Use a local Windows drive, Node.js 22.22.0 or newer and the exact npm
+version in `package.json` (`packageManager`, currently `npm@11.19.0`).
+The build requires the native `x86_64-pc-windows-msvc` Rust toolchain,
+Windows SDK, WebView2, `cargo-deny` 0.20.2 and the full 7-Zip CLI (`7z.exe`).
+Close Shift Happens and run this command from a clean Git checkout.
 
 ```powershell
 npm run release:windows
 ```
 
+The release script sets `CARGO_TARGET_DIR` to the checkout's
+`src-tauri/target` for the build. This keeps compilation, installer packaging,
+inspection and release uploads in the same location even with a user-level
+Cargo configuration. It restores the previous environment on exit.
+
 The script runs fail-fast:
 
 1. Verifies clean Git state (or an explicit `-SourceManifest` snapshot captured
    via `-CaptureSourceManifest` when Git metadata isn't available).
-2. Runs frontend format, typecheck, lint, and production build.
+2. Checks frontend formatting, runs `npm run build` (both TypeScript checks
+   and Vite) and runs ESLint. Release Clippy and the installer use this same
+   build. The release script passes `scripts/prebuilt-frontend.json` to Tauri
+   to avoid repeating the build. Standalone installers still run it themselves.
 3. Runs Rust `fmt`, debug + release `clippy`, and `cargo-deny` against the
    Windows release dependency graph (`src-tauri/deny.toml`, zero ignored
    advisories; Unix-only `Cargo.lock` entries for Tauri's GTK stack are outside

@@ -20,15 +20,16 @@ is no server, cloud account, or internet connection required.
 Download the latest Windows installer (`ShiftHappens_<version>_x64-setup.exe`)
 or portable app (`ShiftHappens_<version>_x64-portable.exe`) from the
 [Releases page](https://github.com/IsoChronus/shift-happens/releases).
+Save your work and close Shift Happens before installing an update.
+Both versions need Microsoft Edge WebView2. If it is missing, the installer
+downloads it. For the portable app, install WebView2 first.
 
-The first time you open Shift Happens, select **Start new** to set up your
-local storage with ready-to-use shifts, positions, weekly needs and
-holidays. If you are moving from another computer, select
-**Restore backup** instead and choose your saved backup file. After
-**Start new**, an interactive **Welcome Guide** then opens
-automatically to help you pick a comfortable color theme, see how the workspace
-is organized, and complete your setup checklist. You can replay the Welcome
-Guide anytime from **Help**.
+The first time you open Shift Happens, select **Start new workspace** to
+start with built-in shifts, positions, weekly needs and holidays. The
+**Welcome guide** opens automatically to help you choose a theme, find your
+way around and complete the setup checklist. You can reopen it from **Help**.
+If you are moving from another computer, select **Restore backup** on first
+launch and choose your saved backup file.
 
 If you close the window or press Alt+F4 with unsaved edits, choose **Keep editing**
 to return to your work or **Discard and close** to exit. A shift note you were
