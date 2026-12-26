@@ -1,11 +1,19 @@
 import { useAnnouncement } from "../lib/announce";
-import { positionLabel, positionWithSlot, shiftClock } from "../lib/board";
-import type { RankedCandidate } from "../lib/candidateRanking";
-import { hoursText } from "../lib/duration";
+import {
+  positionLabel,
+  positionTitleWithSlot,
+  positionWithSlot,
+  boardShiftClock,
+  shiftKind,
+} from "../lib/board";
+import {
+  noFreeCandidates,
+  type RankedCandidate,
+} from "../lib/candidateRanking";
+import { formatHours } from "../lib/duration";
 import { focusNearestHeading } from "../lib/focusNearestHeading";
 import { dayTitle } from "../lib/handoffWeeks";
 import type { Assignment } from "../lib/schedules";
-import { timeOfDayOf } from "../lib/timeOfDay";
 
 /** "2 ready, 2 with a trade-off." */
 function answer(ranked: readonly RankedCandidate[]) {
@@ -19,7 +27,7 @@ function answer(ranked: readonly RankedCandidate[]) {
       : `${ready} ready.`;
   return caution
     ? `Nobody is free without a trade-off, ${caution} with one.`
-    : "Nobody can take it.";
+    : noFreeCandidates(ranked);
 }
 
 /** Above the board while it shows who can take an open shift. */
@@ -49,12 +57,12 @@ export function GapBar({
   return (
     <section className="ask-bar gap-bar" aria-labelledby="gap-title">
       <h2 id="gap-title" tabIndex={-1}>
-        Who can take the {timeOfDayOf(row)} shift on{" "}
-        {dayTitle(row.schedule_date)}?
+        Who can take the {shiftKind(row)} shift on {dayTitle(row.schedule_date)}
+        ?
       </h2>
       <p>
-        {positionLabel(row)} {shiftClock(row)},{" "}
-        {hoursText(row.shift_paid_minutes_snapshot)} paid hours.{" "}
+        {positionLabel(row)} {boardShiftClock(row)},{" "}
+        {formatHours(row.shift_paid_minutes_snapshot)} paid.{" "}
         {error
           ? "Could not check who can work it."
           : (counts ?? "Checking who can work it…")}
@@ -78,10 +86,11 @@ export function GapBar({
             <button
               key={shift.id}
               type="button"
+              title={positionTitleWithSlot(shift)}
               className="btn btn-sm"
               onClick={() => onChoose(shift)}
             >
-              {positionWithSlot(shift)} {shiftClock(shift)}
+              {positionWithSlot(shift)} {boardShiftClock(shift)}
             </button>
           ))}
         </span>

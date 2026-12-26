@@ -1,5 +1,9 @@
 import { useMemo } from "react";
-import { positionLabel, type AssignmentIndex } from "../lib/board";
+import {
+  boardShiftClock,
+  positionDescriptionWithSlot,
+  type AssignmentIndex,
+} from "../lib/board";
 import { hoursChange, type RankedCandidate } from "../lib/candidateRanking";
 import { formatHours } from "../lib/duration";
 import { dayTitle } from "../lib/handoffWeeks";
@@ -16,7 +20,7 @@ import {
 const groups = [
   ["ready", "Ready to take it"],
   ["caution", "Possible, with a trade-off"],
-  ["off", "Not possible"],
+  ["off", "Overlaps and restrictions"],
 ] as const;
 
 /** Few words for the space beside a name: every trade-off, but only the first
@@ -50,7 +54,7 @@ export function useGapFocus({
     const day: BoardFocus = { source: "gap", date, period: timeOfDayOf(row) };
     if (!ranked) return day;
 
-    const place = `${positionLabel(row)} on ${dayTitle(date)}`;
+    const place = `${positionDescriptionWithSlot(row)} on ${dayTitle(date)}, ${boardShiftClock(row)}`;
     const marks = new Map<string, BoardCellMark>();
     const reasons = new Map<string, BoardReason>();
     for (const person of ranked) {
