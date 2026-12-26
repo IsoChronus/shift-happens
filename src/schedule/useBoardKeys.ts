@@ -5,6 +5,7 @@ import {
   type KeyboardEvent,
   type RefObject,
 } from "react";
+import { isTypingTarget } from "../lib/dialogFocus";
 
 const enabled = "button[data-board-key]:enabled";
 
@@ -125,6 +126,7 @@ export function useBoardKeys(
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (
       event.defaultPrevented ||
+      event.nativeEvent.isComposing ||
       event.ctrlKey ||
       event.altKey ||
       event.metaKey ||
@@ -133,6 +135,7 @@ export function useBoardKeys(
       return;
     const key = event.key;
     if (key === "PageUp" || key === "PageDown") {
+      if (isTypingTarget(event.target)) return;
       event.preventDefault();
       // The key came from the board, even if a closed menu or dialog handed
       // focus back unseen. The new page removes the focused card.

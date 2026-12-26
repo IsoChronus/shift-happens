@@ -1,4 +1,5 @@
 import { useEffect, useEffectEvent } from "react";
+import { firstEscape, hasPrimaryModifier } from "../lib/dialogFocus";
 
 /** Window shortcuts for the open plan. Grid navigation stays with the board. */
 export function usePlanShortcuts({
@@ -23,25 +24,24 @@ export function usePlanShortcuts({
   const shortcut = useEffectEvent((event: KeyboardEvent) => {
     const escape = canDismiss ? closeInspector : clearResult;
     if (
-      event.key === "Escape" &&
       escape &&
-      !event.defaultPrevented &&
-      !document.querySelector("dialog[open],:popover-open")
+      firstEscape(event) &&
+      !document.querySelector("dialog[open], :popover-open, .board-ctx-menu")
     ) {
       event.preventDefault();
       escape();
       return;
     }
-    const dialogs = document.querySelectorAll("dialog[open]").length;
     if (
-      event.altKey ||
-      event.metaKey ||
-      !event.ctrlKey ||
+      !hasPrimaryModifier(event) ||
       event.defaultPrevented ||
-      event.repeat ||
-      dialogs > (undoInSheet ? 1 : 0)
+      event.isComposing ||
+      event.repeat
     )
       return;
+    if (document.querySelector(":popover-open, .board-ctx-menu")) return;
+    const dialogs = document.querySelectorAll("dialog[open]").length;
+    if (dialogs > (undoInSheet ? 1 : 0)) return;
     const key = event.key.toLowerCase();
     if (key === "p" && !event.shiftKey && dialogs === 0) {
       event.preventDefault();
@@ -59,7 +59,10 @@ export function usePlanShortcuts({
     if (key === "z" && !event.shiftKey) {
       event.preventDefault();
       undo();
-    } else if (key === "y" || (key === "z" && event.shiftKey)) {
+    } else if (
+      (key === "y" && !event.shiftKey) ||
+      (key === "z" && event.shiftKey)
+    ) {
       event.preventDefault();
       redo();
     }
