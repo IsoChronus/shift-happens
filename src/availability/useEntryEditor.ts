@@ -1,5 +1,6 @@
 import { useCallback, useState } from "react";
 import { useRecordMutation } from "../hooks/useRecordMutation";
+import { useWriteGuard } from "../hooks/useWindowDraft";
 import {
   archiveEntry,
   entryData,
@@ -12,6 +13,7 @@ import {
   type Occurrence,
   type PtoEntry,
 } from "../lib/availabilityPto";
+import { entryPeriod } from "./intervalPreview";
 
 export function newEntry(
   kind: "availability" | "pto",
@@ -43,6 +45,8 @@ export function useEntryEditor(refresh: (entry?: Entry) => void) {
   } | null>(null);
   const [confirmation, setConfirmation] = useState<Entry | null>(null);
   const mutation = useRecordMutation();
+  // Keep write protection active for both quick actions and drawer saves.
+  useWriteGuard(mutation.busy, "time off changes", mutation.feedback?.failed);
   const { run, setFeedback } = mutation;
   const open = useCallback(
     (row: Entry | null, data: EntryDraft) => {
@@ -75,6 +79,7 @@ export function useEntryEditor(refresh: (entry?: Entry) => void) {
     data: EntryDraft,
     dates?: readonly string[],
     following?: readonly Occurrence[],
+    onSaved?: () => void,
   ) {
     const series = following ?? dates;
     const label = "entry_type" in data ? "Availability" : "Time off";
@@ -83,9 +88,9 @@ export function useEntryEditor(refresh: (entry?: Entry) => void) {
         ? `${following ? "Updated" : "Saved"} availability for ${series.length} ${series.length === 1 ? "date" : "dates"}.`
         : `${label} entry saved.`,
       onSuccess: (saved) => {
-        if (!series) return show(saved);
         close();
-        refresh();
+        refresh(series ? undefined : saved);
+        if (onSaved) requestAnimationFrame(onSaved);
       },
     });
   }
@@ -150,7 +155,7 @@ export function usePtoDecision(
     if (!last) return;
     const restored = { ...entryData(last.entry), status: "requested" as const };
     void run(() => updatePto(last.entry, restored), {
-      success: `Restored the time off request for ${last.employeeName}.`,
+      success: `Restored the time off request for ${last.employeeName}, ${entryPeriod(last.entry)}.`,
       onSuccess: () => {
         setLast(null);
         refresh();
