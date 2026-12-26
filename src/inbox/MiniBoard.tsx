@@ -1,5 +1,11 @@
+import { appendToGroup } from "../lib/grouping";
 import { Link } from "react-router";
-import { isOpen, positionLabel, shiftClock } from "../lib/board";
+import {
+  isOpen,
+  positionLabel,
+  positionTitleWithSlot,
+  boardShiftClock,
+} from "../lib/board";
 import { isWeekendOperationalDate } from "../lib/schedulingPolicy";
 import { scheduleHref, type Assignment } from "../lib/schedules";
 import { timeOfDayClass, timeOfDayOf } from "../lib/timeOfDay";
@@ -22,32 +28,55 @@ function Cards({
   marked: ReadonlySet<string>;
 }) {
   // The changed shift is never the one that doesn't fit.
-  const shown = [...shifts]
-    .sort((a, b) => Number(marked.has(b.id)) - Number(marked.has(a.id)))
+  const shown = shifts
+    .filter((shift) => marked.has(shift.id))
     .slice(0, CARDS_PER_CELL);
-  const more = shifts.length - shown.length;
+  for (const shift of shifts) {
+    if (shown.length === CARDS_PER_CELL) break;
+    if (!marked.has(shift.id)) shown.push(shift);
+  }
+  const hiddenShifts = shifts.filter(
+    (shift) => !shown.some((visible) => visible.id === shift.id),
+  );
+  const more = hiddenShifts.length;
+  const firstHidden = hiddenShifts[0];
   return (
     <div className="mini-cell">
       {shown.map((shift) => {
         const open = isOpen(shift);
         const changed = marked.has(shift.id);
         const code = positionLabel(shift);
+        const clock = boardShiftClock(shift);
+        const fullTitle = positionTitleWithSlot(shift);
         const href = `${scheduleHref(scheduleId)}&assignment=${encodeURIComponent(shift.id)}`;
         return (
           <Link
             key={shift.id}
             to={href}
             className={`tod-card mini-card-link ${open ? "is-open" : timeOfDayClass[timeOfDayOf(shift)]}${changed ? " is-marked" : ""}`}
-            title={`Open ${code}, ${shiftClock(shift)} on the schedule`}
+            title={`Open ${fullTitle}, ${clock} on the schedule`}
           >
             <b>{code}</b>
-            {changed && (
-              <span className="visually-hidden"> (the shift you changed)</span>
-            )}
+            <span className="visually-hidden">
+              {" "}
+              ({fullTitle}, {clock}
+              {changed ? ", the shift you changed" : ""})
+            </span>
           </Link>
         );
       })}
-      {more > 0 && <small aria-label={`${more} more`}>+{more}</small>}
+      {more > 0 && firstHidden && (
+        <Link
+          className="mini-more-link"
+          to={`${scheduleHref(scheduleId)}&assignment=${encodeURIComponent(firstHidden.id)}`}
+          title={hiddenShifts
+            .map((s) => `${positionTitleWithSlot(s)} ${boardShiftClock(s)}`)
+            .join(" · ")}
+          aria-label={`Open ${more} more ${more === 1 ? "shift" : "shifts"} on this day`}
+        >
+          +{more}
+        </Link>
+      )}
     </div>
   );
 }
@@ -70,15 +99,21 @@ export function MiniBoard({
   marked: ReadonlySet<string>;
   gap: { readonly personId: string | null; readonly date: string } | null;
 }) {
-  const open = shifts.filter(isOpen);
-  const cell = (
-    row: string | null,
-    date: string,
-    onDay: readonly Assignment[],
-  ) => {
+  const rows = new Map<string | null, Map<string, Assignment[]>>();
+  rows.set(null, new Map());
+  for (const person of people) rows.set(person.id, new Map());
+  let open = 0;
+  for (const shift of shifts) {
+    const id = isOpen(shift) ? null : shift.assigned_employee_id;
+    if (id === null) open++;
+    const row = rows.get(id);
+    if (row) appendToGroup(row, shift.schedule_date, shift);
+  }
+  const cell = (row: string | null, date: string) => {
+    const onDay = rows.get(row)?.get(date) ?? [];
     const emptied = gap?.date === date && gap.personId === row;
     const classes = [
-      isWeekendOperationalDate(date) && !onDay.length ? "is-weekend" : "",
+      isWeekendOperationalDate(date) ? "is-weekend" : "",
       emptied ? "is-gap" : "",
     ];
     return (
@@ -99,11 +134,17 @@ export function MiniBoard({
       <thead>
         <tr>
           <td className="mini-names" />
-          {days.map((date) => {
-            const [weekday, , day] = dayText(date).split(" ");
+          {days.map((date, idx) => {
+            const [weekday, month, day] = dayText(date).split(" ");
+            const showMonth =
+              idx === 0 || date.slice(5, 7) !== days[idx - 1]!.slice(5, 7);
             return (
               <th key={date} scope="col" aria-label={dayText(date)}>
-                {weekday} <b>{day}</b>
+                {weekday}{" "}
+                {showMonth && month && (
+                  <span className="mini-month">{month} </span>
+                )}
+                <b>{day}</b>
               </th>
             );
           })}
@@ -112,31 +153,14 @@ export function MiniBoard({
       <tbody>
         <tr className="mini-open">
           <th scope="row">
-            Open shifts <span className="mini-count">{open.length}</span>
+            Open shifts <span className="mini-count">{open}</span>
           </th>
-          {days.map((date) =>
-            cell(
-              null,
-              date,
-              open.filter((shift) => shift.schedule_date === date),
-            ),
-          )}
+          {days.map((date) => cell(null, date))}
         </tr>
         {people.map((person) => (
           <tr key={person.id}>
             <th scope="row">{person.name}</th>
-            {days.map((date) =>
-              cell(
-                person.id,
-                date,
-                shifts.filter(
-                  (shift) =>
-                    !isOpen(shift) &&
-                    shift.assigned_employee_id === person.id &&
-                    shift.schedule_date === date,
-                ),
-              ),
-            )}
+            {days.map((date) => cell(person.id, date))}
           </tr>
         ))}
       </tbody>
