@@ -20,12 +20,14 @@ export function useRevealOnMount(ref: RefObject<HTMLElement | null>) {
     const element = ref.current;
     if (!element) return;
     const box = element.getBoundingClientRect();
-    const scroller = element.closest(".main-content, .sheet-body");
+    const scroller = element.closest(
+      ".setup-pane, .people-sheet, .sheet-body, .dialog, .main-content",
+    );
     const view = scroller?.getBoundingClientRect() ?? {
       top: 0,
       bottom: window.innerHeight,
     };
-    if (box.top < view.bottom - 48 && box.bottom > view.top) return;
+    if (box.top < view.bottom - 88 && box.bottom > view.top) return;
     scrollIntoViewGently(element);
   }, [ref]);
 }

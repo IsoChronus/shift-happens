@@ -41,8 +41,11 @@ function regionFor(politeness: Politeness): HTMLElement {
 }
 
 function host(): HTMLElement {
+  // The window close prompt can open on top of a later sibling, such as Help.
+  const focused =
+    document.activeElement?.closest<HTMLDialogElement>("dialog:modal");
+  if (focused) return focused;
   const modals = document.querySelectorAll<HTMLDialogElement>("dialog:modal");
-  // Nested modals open later in document order, so the last one is on top.
   return modals[modals.length - 1] ?? document.body;
 }
 
@@ -145,4 +148,10 @@ export function useAnnouncement(
     last.current = { message, politeness };
     announce(message, politeness);
   }, [message, politeness, key]);
+  useEffect(() => {
+    return () => {
+      if (last.current) withdraw(last.current.message, last.current.politeness);
+      last.current = null;
+    };
+  }, []);
 }

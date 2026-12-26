@@ -28,9 +28,11 @@ export function useTablistKeys<T extends string>(
   return (event: KeyboardEvent<HTMLElement>) => {
     if (
       event.defaultPrevented ||
+      event.nativeEvent.isComposing ||
       event.altKey ||
       event.ctrlKey ||
       event.metaKey ||
+      event.shiftKey ||
       !["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)
     )
       return;
@@ -39,7 +41,11 @@ export function useTablistKeys<T extends string>(
     );
     const enabled = buttons.flatMap((button, index) => {
       const tab = tabs[index];
-      return button.disabled || tab === undefined ? [] : [{ button, tab }];
+      return button.disabled ||
+        button.getAttribute("aria-disabled") === "true" ||
+        tab === undefined
+        ? []
+        : [{ button, tab }];
     });
     const focused = enabled.findIndex(({ button }) => button === event.target);
     const idx =

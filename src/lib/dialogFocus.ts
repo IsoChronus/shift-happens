@@ -1,5 +1,42 @@
 import type { KeyboardEvent } from "react";
 
+export function hasPrimaryModifier(
+  event: Pick<globalThis.KeyboardEvent, "ctrlKey" | "metaKey" | "altKey">,
+) {
+  return (event.ctrlKey || event.metaKey) && !event.altKey;
+}
+
+export function isSaveShortcut(event: globalThis.KeyboardEvent) {
+  return (
+    !event.defaultPrevented &&
+    !event.isComposing &&
+    hasPrimaryModifier(event) &&
+    !event.shiftKey &&
+    event.key.toLowerCase() === "s"
+  );
+}
+
+export function isShortcutsKey(event: globalThis.KeyboardEvent) {
+  return (
+    !event.defaultPrevented &&
+    !event.isComposing &&
+    event.key === "?" &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey
+  );
+}
+
+/** Let one press dismiss one layer. Holding Escape must not trigger the
+ * browser's own search clear after a tooltip consumed the first press. */
+export function firstEscape(event: globalThis.KeyboardEvent): boolean {
+  if (event.key !== "Escape" || event.defaultPrevented || event.isComposing)
+    return false;
+  if (!event.repeat) return true;
+  event.preventDefault();
+  return false;
+}
+
 // Elements Tab can stop on in these dialogs. A summary is a stop only as its
 // details' toggle, which `tabIndex` reports.
 const CANDIDATES =
@@ -69,11 +106,11 @@ export function isFieldTarget(target: EventTarget | null): boolean {
   return target instanceof Element && target.closest(FIELDS) !== null;
 }
 
-/** Whether a key press belongs to a field or an open dialog, so a one-key
- * page shortcut should leave it alone. */
+/** Page shortcuts leave form fields, dialogs and open popovers alone. */
 export function isTypingTarget(target: EventTarget | null): boolean {
   return (
     isFieldTarget(target) ||
-    (target instanceof Element && target.closest("dialog[open]") !== null)
+    (target instanceof Element &&
+      target.closest("dialog[open], :popover-open") !== null)
   );
 }

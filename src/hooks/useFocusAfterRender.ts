@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, type RefObject } from "react";
 
 type Target = () => HTMLElement | null | undefined;
 
@@ -25,4 +25,17 @@ export function useFocusAfterRender() {
   return useCallback((target: Target, onlyIfLost = false) => {
     pending.current = { target, onlyIfLost };
   }, []);
+}
+
+/** An asynchronous update can remove a button several renders after a click.
+ * Its ref detaches while we can still tell whether it has focus. */
+export function useFocusOnRemoval(fallback: RefObject<HTMLElement | null>) {
+  const focusAfterRender = useFocusAfterRender();
+  return useCallback(
+    (button: HTMLButtonElement) => () => {
+      if (document.activeElement === button)
+        focusAfterRender(() => fallback.current, true);
+    },
+    [fallback, focusAfterRender],
+  );
 }

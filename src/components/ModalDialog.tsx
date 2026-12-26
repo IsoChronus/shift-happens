@@ -13,32 +13,53 @@ export function ModalDialog({
   busy,
   onClose,
   onKeyDown,
-  className = "dialog",
+  className,
+  variant = "dialog",
   closedby = "any",
+  nonDismissible = false,
   portal = false,
   isolateKeys = false,
+  dataRestarting = false,
   children,
   ...name
 }: DialogName & {
   busy: boolean;
-  onClose: () => void;
+  onClose?: (() => void) | undefined;
   onKeyDown?: ((event: KeyboardEvent<HTMLDialogElement>) => void) | undefined;
-  className?: string;
-  closedby?: "any" | "closerequest";
-  portal?: boolean;
-  isolateKeys?: boolean;
+  className?: string | undefined;
+  variant?: "dialog" | "sheet" | undefined;
+  closedby?: "any" | "closerequest" | "none" | undefined;
+  /** Prevents Escape and backdrop clicks from closing (e.g. during restart). */
+  nonDismissible?: boolean | undefined;
+  portal?: boolean | undefined;
+  isolateKeys?: boolean | undefined;
+  /** Marks a process-restarting dialog so WindowCloseGuard keeps it visible. */
+  dataRestarting?: boolean | undefined;
   children: ReactNode;
 }) {
   const dialog = useModalDialog();
+  const locked = busy || nonDismissible || !onClose;
+  const resolvedClass = className ?? (variant === "sheet" ? "sheet" : "dialog");
   const content = (
     <dialog
       {...name}
       tabIndex={-1}
-      closedby={busy ? "none" : closedby}
+      closedby={locked ? "none" : closedby}
+      data-restarting={dataRestarting ? "" : undefined}
       ref={dialog}
-      className={className}
+      className={resolvedClass}
       onKeyDown={(event) => {
         if (isolateKeys) event.stopPropagation();
+        // One press can clear a search or close a dialog. A held key must
+        // not close the next dialog, including via the browser's cancel.
+        if (
+          event.key === "Escape" &&
+          event.repeat &&
+          !event.nativeEvent.isComposing
+        ) {
+          event.preventDefault();
+          return;
+        }
         trapDialogFocus(event);
         onKeyDown?.(event);
       }}
@@ -47,7 +68,7 @@ export function ModalDialog({
         event.stopPropagation();
         event.preventDefault();
         // A repeated Escape can't be prevented. The close event handles it.
-        if (!busy && event.cancelable) onClose();
+        if (!locked && event.cancelable) onClose?.();
       }}
       onClose={(event) => {
         event.stopPropagation();
@@ -56,7 +77,7 @@ export function ModalDialog({
         // The browser closed the dialog itself. Reopen it, because only the
         // owner may dismiss it.
         openModal(modal);
-        if (!busy) onClose();
+        if (!locked) onClose?.();
       }}
     >
       {children}

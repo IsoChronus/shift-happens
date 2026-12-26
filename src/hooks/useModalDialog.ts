@@ -13,10 +13,16 @@ export function openModal(modal: HTMLDialogElement) {
   if (!modal.querySelector("[autofocus]")) modal.focus({ preventScroll: true });
 }
 
+function canRestoreFocus(element: Element | null): element is HTMLElement {
+  if (!(element instanceof HTMLElement) || !element.isConnected) return false;
+  if (element.matches(":disabled") || element.closest("[inert]")) return false;
+  return element.checkVisibility({ visibilityProperty: true });
+}
+
 /**
  * Shows the returned dialog as a native modal while the component is
  * mounted. Unmounting closes it and returns focus to the element that had it
- * before, if that element is still on the page.
+ * before, falling back to `<main>` if that trigger disappeared or became hidden.
  */
 export function useModalDialog() {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -26,8 +32,11 @@ export function useModalDialog() {
     if (modal) openModal(modal);
     return () => {
       modal?.close();
-      if (previous instanceof HTMLElement && previous.isConnected)
-        previous.focus();
+      if (canRestoreFocus(previous)) {
+        previous.focus({ preventScroll: true });
+      } else {
+        document.querySelector("main")?.focus({ preventScroll: true });
+      }
     };
   }, []);
   return dialog;

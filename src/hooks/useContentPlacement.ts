@@ -1,15 +1,32 @@
 import { useEffectEvent, useLayoutEffect, type RefObject } from "react";
 
-/** The button or link of the app shell under a point, even while an open
- * dialog makes the shell ignore the pointer. */
+/** The navigation link of the app shell under a point, even while an open
+ * dialog makes the shell ignore the pointer. Utility buttons (Rail, Theme,
+ * Help) are skipped so clicking them never tears down the open studio. */
 function shellControlAt(x: number, y: number) {
-  const controls = document.querySelectorAll<HTMLElement>(
-    ".app-shell :is(a[href], button)",
-  );
+  const controls = document.querySelectorAll<HTMLElement>(".app-shell a[href]");
   return [...controls].find((control) => {
     if (control.closest(".main-content")) return false;
+    const rail = control.closest<HTMLElement>(".app-rail");
+    if (rail) {
+      const railBox = rail.getBoundingClientRect();
+      if (
+        x < railBox.left ||
+        x >= railBox.right ||
+        y < railBox.top ||
+        y >= railBox.bottom
+      )
+        return false;
+    }
     const box = control.getBoundingClientRect();
-    return x >= box.left && x < box.right && y >= box.top && y < box.bottom;
+    return (
+      box.width > 0 &&
+      box.height > 0 &&
+      x >= box.left &&
+      x < box.right &&
+      y >= box.top &&
+      y < box.bottom
+    );
   });
 }
 
