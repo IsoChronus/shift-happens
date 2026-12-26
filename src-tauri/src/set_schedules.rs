@@ -60,7 +60,11 @@ async fn read(tx: &mut Transaction<'_, Sqlite>, employee_id: &str) -> AppResult<
             revision: 0,
         });
     };
-    let mut days = vec![None; usize::try_from(repeat_weeks * 7).map_err(|_| corrupt())?];
+    if !(1..=2).contains(&repeat_weeks) {
+        return Err(corrupt());
+    }
+    crate::metadata::validate_revision(revision).map_err(|_| corrupt())?;
+    let mut days = vec![None; (repeat_weeks * 7) as usize];
     let rows: Vec<(i64, String)> = sqlx::query_as(
         "SELECT day, shift_template_id FROM set_schedule_shifts WHERE employee_id=? ORDER BY day",
     )
@@ -141,9 +145,15 @@ pub async fn update(pool: &SqlitePool, request: Update) -> AppResult<SetSchedule
             ));
         }
     }
-    // A shift already in the pattern may stay after it is made inactive.
-    let mut checked: BTreeSet<&str> = current.days.iter().flatten().map(String::as_str).collect();
-    for id in days.iter().flatten() {
+    // Compare both patterns over a full cycle. A retired shift may stay on
+    // its saved days, including both occurrences of a weekly shift.
+    let mut checked = BTreeSet::new();
+    let previous = current.days.iter().cycle();
+    for (next, old) in days.iter().cycle().zip(previous).take(14) {
+        let Some(id) = next else { continue };
+        if next == old {
+            continue;
+        }
         if checked.insert(id.as_str()) {
             let template = read_template(&mut tx, id).await?;
             if template.archived_at.is_some() || template.data.active_status != ActiveStatus::Active
@@ -155,8 +165,12 @@ pub async fn update(pool: &SqlitePool, request: Update) -> AppResult<SetSchedule
             }
         }
     }
+    let revision = if current.revision == 0 {
+        1
+    } else {
+        crate::metadata::next_revision(current.revision)?
+    };
     delete(&mut tx, &employee.id).await?;
-    let revision = current.revision + 1;
     sqlx::query("INSERT INTO set_schedules (employee_id, repeat_weeks, revision) VALUES (?,?,?)")
         .bind(&employee.id)
         .bind(repeat_weeks)
