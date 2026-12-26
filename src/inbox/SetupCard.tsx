@@ -12,20 +12,38 @@ export function SetupCard({
   if (!items) return null;
   const next = nextSetupItem(items);
   const done = items.filter((item) => item.state === "ok").length;
+  const tierClass = !next
+    ? "is-tier-ok"
+    : next.state === "blocking"
+      ? "is-tier-danger"
+      : "is-tier-warn";
+  const tagClass = !next
+    ? "tag-ok"
+    : next.state === "blocking"
+      ? "tag-danger"
+      : "tag-warn";
   return (
-    <section className="inbox-card is-tier-warn" aria-labelledby="inbox-setup">
+    <section
+      className={`inbox-card ${tierClass}`}
+      aria-labelledby="inbox-setup"
+    >
       <h3 id="inbox-setup">Getting started</h3>
       <div
         className={`inbox-row${selectedKey === "setup" ? " is-selected" : ""}`}
         data-inbox-row="setup"
         role="group"
-        aria-labelledby="inbox-setup"
+        aria-labelledby="inbox-setup-row"
         tabIndex={-1}
       >
         <div className="inbox-row-text">
-          <p>
-            <b>{next ? "Finish setting up" : "No schedule is planned"}</b>
-          </p>
+          <div className="inbox-row-titleline">
+            <p id="inbox-setup-row">
+              <b>{next ? "Finish setting up" : "No schedule is planned"}</b>
+            </p>
+            <span className={`tag ${tagClass}`}>
+              {next ? `${done}/${items.length} ready` : "Ready"}
+            </span>
+          </div>
           <small>
             {next
               ? `${done} of ${items.length} steps done. ${next.detail}`
