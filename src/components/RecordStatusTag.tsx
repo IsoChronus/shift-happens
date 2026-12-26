@@ -17,6 +17,7 @@ export function UnsavedIndicator() {
   return (
     <span
       className="dirty-dot"
+      role="img"
       title="Unsaved changes"
       aria-label="Unsaved changes"
     />
