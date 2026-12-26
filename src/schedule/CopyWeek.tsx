@@ -1,17 +1,21 @@
 import { formatLocalTimestamp } from "../lib/fileDetails";
 import { slotLabel } from "../lib/board";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
-import { useDialogDraft } from "../hooks/useWindowDraft";
+import { useDialogDraft, useWriteGuard } from "../hooks/useWindowDraft";
 import { DirtySwitchDialog } from "../RecordControls";
 import { useMemo, useRef, useState } from "react";
 import { useAnnouncement } from "../lib/announce";
-import { clockAt } from "../lib/handoffWeeks";
-import { plural } from "../lib/text";
+import { scheduleClock } from "../lib/handoffWeeks";
+import { nameError, plural } from "../lib/text";
 import { desktopInvoke, readCommandResult } from "../lib/ipc";
 import { errorText } from "../lib/recordFeedback";
 import { exclusionLabels } from "../lib/generation";
 import { editorFindingLabel } from "../lib/editorText";
-import { planChoiceDetails, type Schedule } from "../lib/schedules";
+import {
+  canCopyWeek,
+  planChoiceDetails,
+  type Schedule,
+} from "../lib/schedules";
 import {
   displayLocalDate,
   localWeekday,
@@ -49,7 +53,7 @@ function weekdayOf(date: string) {
 const labels: Readonly<Record<string, string>> = {
   ...exclusionLabels,
   source_open: "Already open",
-  new_slot: "New destination slot",
+  new_slot: "Added shift slot",
   coverage_changed: "Position or shift changed",
 };
 
@@ -68,23 +72,22 @@ export function CopyWeek({
   const [createdId, setCreatedId] = useState("");
   const sources = useMemo(() => {
     const details = planChoiceDetails(plans);
-    return plans
-      .filter((p) => moveDate(p.end_date, -6) >= p.start_date)
-      .map((p) => ({
-        ...p,
-        label: `${planLabel(p)} · ${p.status === "final" ? "Final" : "Draft"} · ${details.get(p.id) ?? formatLocalTimestamp(p.created_at)}`,
-      }));
+    return plans.filter(canCopyWeek).map((p) => ({
+      ...p,
+      label: `${planLabel(p)} · ${p.status === "final" ? "Final" : "Draft"} · ${details.get(p.id) ?? formatLocalTimestamp(p.created_at)}`,
+    }));
   }, [plans]);
   const [sourceId, setSourceId] = useState("");
-  const first = sources.find((p) => p.id === openId) ?? sources[0];
-  const source = sources.find((p) => p.id === sourceId) ?? first;
+  const first = openId ? sources.find((p) => p.id === openId) : sources[0];
+  const source = sourceId ? sources.find((p) => p.id === sourceId) : first;
   const [from, setFrom] = useState(source?.start_date ?? "");
   const [start, setStart] = useState(moveDate(from, 7));
   const [name, setName] = useState("");
   const defaultName = start
     ? "Week of " + displayLocalDate(start)
     : "New draft";
-  const [busy, setBusy] = useState(false);
+  const [action, setAction] = useState<"preview" | "create" | null>(null);
+  const busy = action !== null;
   const [startTouched, setStartTouched] = useState(false);
   const [startEdited, setStartEdited] = useState(false);
   const [error, setError] = useState("");
@@ -92,6 +95,7 @@ export function CopyWeek({
   const [exceptions, setExceptions] = useState(true);
   const previewButton = useRef<HTMLButtonElement>(null);
   const focusAfterRender = useFocusAfterRender();
+  useWriteGuard(action === "create", "the week copy", !!error);
   const { requestClose, confirmation } = useDialogDraft(
     !createdId &&
       (!!name.trim() ||
@@ -105,16 +109,18 @@ export function CopyWeek({
     setError("");
     setPreview(null);
   }
+  const effectiveName = name.trim() || defaultName;
+  const draftNameError = name.trim() ? nameError(name, "Draft name") : "";
   async function review(save: boolean) {
-    if (busy || !source) return;
+    if (busy || !source || draftNameError) return;
     const request = {
       source_id: source.id,
       source_revision: source.revision,
       source_start: from,
       destination_start: start,
-      name: name.trim() || defaultName,
+      name: effectiveName,
     };
-    setBusy(true);
+    setAction(save && preview ? "create" : "preview");
     setError("");
     try {
       if (save && preview) {
@@ -125,7 +131,6 @@ export function CopyWeek({
         );
         // Retire the draft before the router checks for unsaved edits.
         setCreatedId(plan.id);
-        onCreated?.();
       } else {
         const result = readCommandResult(
           await desktopInvoke<Preview>("preview_week_copy", { request }),
@@ -139,7 +144,7 @@ export function CopyWeek({
       // Create goes away with the preview.
       if (save) focusAfterRender(() => previewButton.current);
     } finally {
-      setBusy(false);
+      setAction(null);
     }
   }
   const open = useMemo(
@@ -158,7 +163,13 @@ export function CopyWeek({
     fromWeekday !== null &&
     startWeekday !== null &&
     fromWeekday !== startWeekday;
-  useAnnouncement(busy ? "Checking the new week…" : null);
+  useAnnouncement(
+    action === "create"
+      ? "Creating draft…"
+      : action === "preview"
+        ? "Checking the new week…"
+        : null,
+  );
   useAnnouncement(error || null, "assertive");
   // Announced once the date is left, as other field errors are.
   useAnnouncement(
@@ -182,15 +193,26 @@ export function CopyWeek({
     "polite",
     preview,
   );
-  if (createdId) return <OpenCreated id={createdId} onClose={onClose} />;
+  if (createdId)
+    return (
+      <OpenCreated id={createdId} onCreated={onCreated} onClose={onClose} />
+    );
   const footer = source ? (
     <div className="cluster" style={{ width: "100%" }}>
+      <button
+        type="button"
+        className="btn"
+        disabled={busy}
+        onClick={requestClose}
+      >
+        Cancel
+      </button>
       {/* Both stay focusable while they work, so focus is not lost. */}
       <button
         ref={previewButton}
         type="button"
         className={preview ? "btn" : "btn btn-primary"}
-        disabled={!from || !start || weekdayMismatch}
+        disabled={!from || !start || weekdayMismatch || !!draftNameError}
         aria-disabled={busy}
         onClick={() => void review(false)}
       >
@@ -200,13 +222,18 @@ export function CopyWeek({
         <button
           type="button"
           className="btn btn-primary"
+          disabled={!!draftNameError}
           aria-disabled={busy}
           onClick={() => void review(true)}
         >
-          Create draft
+          {action === "create" ? "Creating draft…" : "Create draft"}
         </button>
       )}
-      {busy && <span className="summary-line">Checking the new week…</span>}
+      {busy && (
+        <span className="summary-line">
+          {action === "create" ? "Creating draft…" : "Checking the new week…"}
+        </span>
+      )}
     </div>
   ) : undefined;
   return (
@@ -254,11 +281,15 @@ export function CopyWeek({
               <input
                 value={name}
                 placeholder={defaultName}
+                aria-invalid={draftNameError ? true : undefined}
                 onChange={(e) => {
                   setName(e.target.value);
-                  reset();
+                  setError("");
                 }}
               />
+              {draftNameError && (
+                <span className="field-error">{draftNameError}</span>
+              )}
             </label>
             <label>
               Copy from
@@ -348,7 +379,7 @@ export function CopyWeek({
                   </strong>
                 </div>
                 <div className="kpi-tile">
-                  <span className="kpi-label">Unmatched slots</span>
+                  <span className="kpi-label">Unmatched shifts</span>
                   <strong className="kpi-value">{preview.unmatched}</strong>
                 </div>
                 {preview.extras > 0 && (
@@ -381,7 +412,7 @@ export function CopyWeek({
                     "Date",
                     "Position",
                     "Actual time",
-                    "Source employee",
+                    "Source staff",
                     "Decision",
                   ]}
                   rows={shown}
@@ -391,14 +422,7 @@ export function CopyWeek({
                       <td>
                         {slotLabel(r.position, r.slot_index, r.required_count)}
                       </td>
-                      <td>
-                        {clockAt(r.start)}–{clockAt(r.end)}
-                        {r.start.slice(0, 10) !== r.date
-                          ? " · starts next day"
-                          : r.end.slice(0, 10) !== r.date
-                            ? " · overnight"
-                            : ""}
-                      </td>
+                      <td>{scheduleClock(r.date, r.start, r.end)}</td>
                       <td>{r.employee ?? "—"}</td>
                       <td>
                         <span
