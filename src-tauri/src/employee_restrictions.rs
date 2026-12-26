@@ -271,7 +271,7 @@ impl RestrictionIndex {
         candidate: LocalInterval,
         material: &mut crate::rule_facts::MaterialFacts,
     ) -> AppResult<()> {
-        let first = candidate.start().date().subtract_days(1)?;
+        let first = candidate.start().date().carry_in_start();
         let first_start = first.midnight();
         if let Some(employee) = self.employees.get(employee_id) {
             for (id, blocked) in &employee.categories {
@@ -329,6 +329,10 @@ impl RestrictionIndex {
             let weekday = Weekday::parse(row.data.weekday.as_deref().ok_or_else(invalid)?)?;
             let start_time = LocalTime::parse(row.data.start_time.as_deref().ok_or_else(invalid)?)?;
             let end_time = LocalTime::parse(row.data.end_time.as_deref().ok_or_else(invalid)?)?;
+            // The weekly grid stores a full day as 0000–2359. The schema
+            // requires distinct HHMM values, so expand that pair to [00:00, 24:00).
+            let whole_day = start_time.minutes_since_midnight() == 0
+                && end_time.minutes_since_midnight() == 1439;
             let mut recurring_id = None;
             for &(first, last) in source_days {
                 let distance = (weekday as i64 - first.weekday() as i64).rem_euclid(7);
@@ -338,13 +342,21 @@ impl RestrictionIndex {
                 let mut date = first.add_days(distance)?;
                 loop {
                     budget.reserve_occurrence()?;
-                    let interval = LocalInterval::new(
-                        LocalDateTime::from_date_time(date, start_time, 0)?,
+                    let end = if whole_day {
+                        // No valid shift can start at 23:59 on the last supported date.
+                        date.add_days(1)
+                            .map(LocalDate::midnight)
+                            .or_else(|_| LocalDateTime::from_date_time(date, end_time, 0))?
+                    } else {
                         LocalDateTime::from_date_time(
                             date,
                             end_time,
                             i64::from(end_time < start_time),
-                        )?,
+                        )?
+                    };
+                    let interval = LocalInterval::new(
+                        LocalDateTime::from_date_time(date, start_time, 0)?,
+                        end,
                     )?;
                     target.occurrences.push(Occurrence {
                         id: Arc::clone(
@@ -380,7 +392,7 @@ impl RestrictionIndex {
         candidate: LocalInterval,
     ) -> AppResult<impl Iterator<Item = &str>> {
         let (start, last) = touched_days(candidate)?;
-        let first = start.subtract_days(1)?;
+        let first = start.carry_in_start();
         let index = self.windows.partition_point(|&(_, end)| end < last);
         if self
             .windows

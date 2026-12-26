@@ -170,6 +170,12 @@ impl LocalDate {
         )
     }
 
+    /// Earliest source date for an overnight shift, restriction or absence
+    /// touching this day. No earlier source exists on 0001-01-01.
+    pub(crate) fn carry_in_start(self) -> Self {
+        self.subtract_days(1).unwrap_or(self)
+    }
+
     pub fn weekday(self) -> Weekday {
         match self.0.weekday() {
             time::Weekday::Sunday => Weekday::Sunday,

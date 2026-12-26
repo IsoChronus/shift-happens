@@ -140,7 +140,7 @@ impl EvaluationWindows {
         let mut source_days: Vec<(LocalDate, LocalDate)> = Vec::new();
         for &window in &actual {
             let (first, last) = touched_days(window)?;
-            let first = first.subtract_days(1)?;
+            let first = first.carry_in_start();
             if let Some(previous) = source_days.last_mut()
                 && first.days_since(previous.1) <= 1
             {
