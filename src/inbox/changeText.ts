@@ -1,12 +1,20 @@
+import { displayFriendlyDate, moveDate } from "../lib/localDate";
 import type { ChangedShift, RecentChange } from "../lib/recentChanges";
 import { dayText } from "./words";
 
 type NameOf = (employeeId: string | null) => string;
 
-const shiftOn = (shift: ChangedShift) =>
-  `${shift.code} on ${dayText(shift.date)}`;
+function shiftDay({ date, startsNextDay }: ChangedShift) {
+  const day = displayFriendlyDate(date);
+  return startsNextDay ? `${day} (starts ${dayText(moveDate(date, 1))})` : day;
+}
 
-/** "You marked M on Fri Jan 15 open." */
+const shiftOn = (shift: ChangedShift) => `${shift.code} on ${shiftDay(shift)}`;
+
+const sameDay = (a: ChangedShift, b: ChangedShift) =>
+  a.date === b.date && Boolean(a.startsNextDay) === Boolean(b.startsNextDay);
+
+/** "You marked M on Fri, Jan 15, 2027 open." */
 export function changeSentence(
   { kind, shift, other }: RecentChange,
   nameOf: NameOf,
@@ -18,11 +26,15 @@ export function changeSentence(
       return `You gave ${shiftOn(shift)} to ${nameOf(shift.personId)}.`;
     case "swapped":
       return other
-        ? `You swapped ${shiftOn(shift)} with ${shiftOn(other)}.`
+        ? sameDay(shift, other)
+          ? `You swapped ${shiftOn(shift)} with ${other.code}.`
+          : `You swapped ${shiftOn(shift)} with ${shiftOn(other)}.`
         : `You swapped ${shiftOn(shift)}.`;
     case "paired":
       return other
-        ? `You gave ${shiftOn(shift)} to ${nameOf(shift.personId)} and ${shiftOn(other)} to ${nameOf(other.personId)}.`
+        ? sameDay(shift, other)
+          ? `You gave ${shiftOn(shift)} to ${nameOf(shift.personId)} and ${other.code} to ${nameOf(other.personId)}.`
+          : `You gave ${shiftOn(shift)} to ${nameOf(shift.personId)} and ${shiftOn(other)} to ${nameOf(other.personId)}.`
         : `You gave ${shiftOn(shift)} to ${nameOf(shift.personId)}.`;
     case "added":
       return shift.personId
@@ -41,21 +53,26 @@ export function changeSentence(
   }
 }
 
-/** "Marked open, Wed Jan 13", beside a card with the shift's code. */
+/** "Marked open, Wed, Jan 13, 2027", beside a card with the shift's code. */
 export function changeLine(
   { kind, shift, other }: RecentChange,
   nameOf: NameOf,
 ): string {
-  const day = dayText(shift.date);
+  const day = shiftDay(shift);
   switch (kind) {
     case "opened":
       return `Marked open, ${day}`;
     case "assigned":
-    case "paired":
       return `Given to ${nameOf(shift.personId)}, ${day}`;
+    case "paired":
+      return other
+        ? `Given to ${nameOf(shift.personId)}, paired with ${sameDay(shift, other) ? other.code : shiftOn(other)} (${nameOf(other.personId)}), ${day}`
+        : `Given to ${nameOf(shift.personId)}, ${day}`;
     case "swapped":
       return other
-        ? `${day}, swapped with ${shiftOn(other)}`
+        ? sameDay(shift, other)
+          ? `${day}, swapped with ${other.code}`
+          : `${day}, swapped with ${shiftOn(other)}`
         : `Swapped, ${day}`;
     case "added":
       return shift.personId

@@ -4,9 +4,8 @@ import {
   minutesToHoursInput,
   parseHoursInput,
 } from "../lib/duration";
-import { dayTitle } from "../lib/handoffWeeks";
 import type { SettingValue, SettingView } from "../lib/ipc";
-import { parseLocalDate } from "../lib/localDate";
+import { displayFriendlyDate, parseLocalDate } from "../lib/localDate";
 import { plural } from "../lib/text";
 
 /** The rules a manager can change, in the order the page shows and saves them. */
@@ -80,7 +79,7 @@ export function ruleWords(key: RuleKey, value: SettingValue | null): string {
     case "weekday":
       return weekdayLabels[value.value];
     case "date":
-      return dayTitle(value.value);
+      return displayFriendlyDate(value.value);
     default:
       return String(value.value);
   }

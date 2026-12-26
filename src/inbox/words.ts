@@ -1,12 +1,13 @@
-import { MONTH_NAMES, shortMonths, weekdayNames } from "../lib/calendar";
 import {
-  localDateOrdinal,
-  localWeekday,
-  parseLocalDate,
-} from "../lib/localDate";
-import { dayText } from "../employees/sentences";
+  dayTitle as dayText,
+  monthDay,
+  MONTH_NAMES,
+  rangeWithYear,
+  weekdayNames,
+} from "../lib/calendar";
+import { daysBetween, localWeekday, parseLocalDate } from "../lib/localDate";
 
-export { dayText };
+export { daysBetween, dayText, monthDay };
 
 /** "Thursday, December 24" */
 export function longDay(date: string) {
@@ -16,26 +17,10 @@ export function longDay(date: string) {
   return `${weekdayNames[localWeekday(parsed.value)]}, ${MONTH_NAMES[month - 1]} ${day}`;
 }
 
-/** "Dec 6" */
-export function monthDay(date: string) {
-  const parsed = parseLocalDate(date);
-  if (!parsed.ok) return date;
-  return `${shortMonths[parsed.value.month - 1]} ${parsed.value.day}`;
-}
-
 /** "Sunday" */
 export function weekdayText(date: string) {
   const parsed = parseLocalDate(date);
   return parsed.ok ? weekdayNames[localWeekday(parsed.value)]! : date;
-}
-
-/** Days from one date to a later one; negative when `to` is earlier. */
-export function daysBetween(from: string, to: string) {
-  const a = parseLocalDate(from);
-  const b = parseLocalDate(to);
-  return a.ok && b.ok
-    ? localDateOrdinal(b.value) - localDateOrdinal(a.value)
-    : 0;
 }
 
 /** "Tue Jan 5", or "Fri Jan 22 – Mon Jan 25" */
@@ -56,12 +41,21 @@ export const andList = (items: readonly string[]) => listOf(items, "and");
 export const orList = (items: readonly string[]) => listOf(items, "or");
 
 /** Sorted dates, naming a month once: "Jan 21 and 22", "Jan 30 and Feb 1".
- * A long list becomes "Jan 21 to Feb 4". */
+ * Only consecutive dates form a continuous range. */
 export function datesText(dates: readonly string[]) {
   const days = [...new Set(dates)].sort();
-  if (days.length === 1) return dayText(days[0]!);
+  if (!days.length) return "";
+  const first = days[0]!;
+  const last = days.at(-1)!;
+  if (days.length === 1) return dayText(first);
+  const crossesYear = first.slice(0, 4) !== last.slice(0, 4);
+  const label = (date: string) =>
+    crossesYear ? rangeWithYear(date, date) : monthDay(date);
   if (days.length > 4)
-    return `${monthDay(days[0]!)} to ${monthDay(days.at(-1)!)}`;
+    return daysBetween(first, last) + 1 === days.length
+      ? `${label(first)} to ${label(last)}`
+      : `across ${days.length} dates between ${label(first)} and ${label(last)}`;
+  if (crossesYear) return andList(days.map(label));
   return andList(
     days.map((date, i) =>
       i > 0 && days[i - 1]!.slice(0, 7) === date.slice(0, 7)
