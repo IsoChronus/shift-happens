@@ -536,6 +536,7 @@ manager can:
 | 0017 | `0017_extra_shifts_and_import_names.sql` | Extra shifts with no coverage line; saved rosters keep shift facts; `import_name_links` remembers imported names |
 | 0018 | `0018_position_codes.sql`                | Built-in Buyer, Midnight / Night Shift, Project and ORTHO & OR get the display labels B, M, P and OR             |
 | 0019 | `0019_accepted_findings.sql`             | Warnings accepted for one schedule, each with an optional note; deleted with the schedule                        |
+| 0020 | `0020_removed_shift_positions.sql`       | `published_slots` and `reopened_roster` retain the position ID and name of a removed extra shift                 |
 
 ### Settings
 
