@@ -1,5 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { ModalDialog } from "../components/ModalDialog";
+import { useReviewPages } from "../hooks/useReviewPages";
+
 export function ReviewDialog({
   title,
   subtitle,
@@ -55,32 +57,11 @@ export function ReviewTable<T>({
   render: (row: T) => ReactNode;
 }) {
   const [page, setPage] = useState(0);
-  const last = Math.max(0, Math.ceil(rows.length / 50) - 1);
-  const current = Math.min(page, last);
+  const pages = useReviewPages(rows, page, setPage, "rows");
   return (
     <div className="review-results">
-      {last > 0 && (
-        <div className="cluster">
-          <button
-            className="btn btn-sm"
-            aria-disabled={current === 0}
-            onClick={() => setPage(Math.max(0, current - 1))}
-          >
-            Previous
-          </button>
-          <span>
-            Page {current + 1} of {last + 1}
-          </span>
-          <button
-            className="btn btn-sm"
-            aria-disabled={current === last}
-            onClick={() => setPage(Math.min(last, current + 1))}
-          >
-            Next
-          </button>
-        </div>
-      )}
-      <div className="table-wrap" key={current}>
+      {pages.top}
+      <div className="table-wrap" key={pages.page}>
         <table className="data-table">
           <thead>
             <tr>
@@ -92,12 +73,13 @@ export function ReviewTable<T>({
             </tr>
           </thead>
           <tbody>
-            {rows.slice(current * 50, current * 50 + 50).map((row, i) => (
+            {pages.visible.map((row, i) => (
               <tr key={i}>{render(row)}</tr>
             ))}
           </tbody>
         </table>
       </div>
+      {pages.bottom}
     </div>
   );
 }
