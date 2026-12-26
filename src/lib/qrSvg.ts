@@ -118,8 +118,8 @@ function rsGenerator(degree: number): Uint8Array {
   return poly;
 }
 
-function rsRemainder(data: Uint8Array, ecCount: number): Uint8Array {
-  const gen = rsGenerator(ecCount);
+function rsRemainder(data: Uint8Array, gen: Uint8Array): Uint8Array {
+  const ecCount = gen.length - 1;
   const res = new Uint8Array(ecCount);
   for (const byte of data) {
     const factor = byte ^ res[0]!;
@@ -176,6 +176,7 @@ function encodeCodewords(bytes: Uint8Array, spec: VersionSpec): Uint8Array {
   // Split blocks, compute RS ECC, and interleave.
   const dataBlocks: Uint8Array[] = [];
   const ecBlocks: Uint8Array[] = [];
+  const generator = rsGenerator(spec.ecPerBlock);
   let offset = 0;
   let maxDataLen = 0;
   for (const [count, len] of spec.groups) {
@@ -184,7 +185,7 @@ function encodeCodewords(bytes: Uint8Array, spec: VersionSpec): Uint8Array {
       const slice = data.slice(offset, offset + len);
       offset += len;
       dataBlocks.push(slice);
-      ecBlocks.push(rsRemainder(slice, spec.ecPerBlock));
+      ecBlocks.push(rsRemainder(slice, generator));
     }
   }
   const out: number[] = [];
@@ -240,7 +241,6 @@ function maskMatches(mask: number, r: number, c: number): boolean {
 
 export interface QrMatrix {
   readonly size: number;
-  readonly modules: readonly boolean[];
   readonly path: string;
 }
 
@@ -292,7 +292,6 @@ function buildMatrix(spec: VersionSpec, codewords: Uint8Array): QrMatrix {
   }
 
   // Dark module & reserve format areas
-  setFn(4 * spec.version + 9, 8, true);
   for (let i = 0; i <= 8; i++) {
     if (!fixed[8 * n + i]) setFn(8, i, false);
     if (!fixed[i * n + 8]) setFn(i, 8, false);
@@ -301,6 +300,9 @@ function buildMatrix(spec: VersionSpec, codewords: Uint8Array): QrMatrix {
     setFn(8, i, false);
     setFn(i, 8, false);
   }
+
+  // Only seven format bits sit below this fixed dark module.
+  setFn(n - 8, 8, true);
 
   // Version info for v7+
   if (spec.version >= 7) {
@@ -337,7 +339,6 @@ function buildMatrix(spec: VersionSpec, codewords: Uint8Array): QrMatrix {
   }
 
   // Evaluate 8 masks and pick the lowest penalty score
-  let bestMask = 0;
   let bestScore = Infinity;
   let bestGrid = new Uint8Array(n * n);
   for (let mask = 0; mask < 8; mask++) {
@@ -364,50 +365,48 @@ function buildMatrix(spec: VersionSpec, codewords: Uint8Array): QrMatrix {
     const score = penalty(cand, n);
     if (score < bestScore) {
       bestScore = score;
-      bestMask = mask;
       bestGrid = cand;
     }
   }
-  void bestMask;
 
   // Build compact SVG path with 4-module quiet zone
   const quiet = 4;
   const parts: string[] = [];
-  const modules: boolean[] = Array.from({ length: n * n }, () => false);
   for (let r = 0; r < n; r++) {
     for (let c = 0; c < n; c++) {
-      const on = bestGrid[r * n + c] === 1;
-      modules[r * n + c] = on;
-      if (on) parts.push(`M${c + quiet},${r + quiet}h1v1h-1z`);
+      if (!bestGrid[r * n + c]) continue;
+      const start = c;
+      while (c + 1 < n && bestGrid[r * n + c + 1]) c++;
+      const width = c - start + 1;
+      parts.push(`M${start + quiet},${r + quiet}h${width}v1h-${width}z`);
     }
   }
-  return { size: n + quiet * 2, modules, path: parts.join("") };
+  return { size: n + quiet * 2, path: parts.join("") };
 }
 
 function penalty(grid: Uint8Array, n: number): number {
   let score = 0;
-  // Rule 1: adjacent runs >= 5
-  for (let r = 0; r < n; r++) {
-    let run = 1;
-    for (let c = 1; c < n; c++) {
-      if (grid[r * n + c] === grid[r * n + c - 1]) run++;
-      else {
-        if (run >= 5) score += 3 + (run - 5);
-        run = 1;
+  // Score runs and finder-like patterns in both directions. The quiet
+  // zone contributes four light modules at each end for pattern matching.
+  function line(start: number, stride: number) {
+    let run = 0;
+    let previous = -1;
+    let bits = 0;
+    for (let i = 0; i < n + 4; i++) {
+      const bit = i < n ? grid[start + i * stride]! : 0;
+      if (i < n) {
+        run = bit === previous ? run + 1 : 1;
+        if (run === 5) score += 3;
+        else if (run > 5) score++;
+        previous = bit;
       }
+      bits = ((bits << 1) | bit) & 0x7ff;
+      if (bits === 0b10111010000 || bits === 0b00001011101) score += 40;
     }
-    if (run >= 5) score += 3 + (run - 5);
   }
-  for (let c = 0; c < n; c++) {
-    let run = 1;
-    for (let r = 1; r < n; r++) {
-      if (grid[r * n + c] === grid[(r - 1) * n + c]) run++;
-      else {
-        if (run >= 5) score += 3 + (run - 5);
-        run = 1;
-      }
-    }
-    if (run >= 5) score += 3 + (run - 5);
+  for (let i = 0; i < n; i++) {
+    line(i * n, 1);
+    line(i, n);
   }
   // Rule 2: 2x2 blocks
   for (let r = 0; r < n - 1; r++) {
