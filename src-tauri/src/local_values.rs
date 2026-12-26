@@ -1,6 +1,7 @@
 //! Workplace civil values. No timezone conversion or implicit overnight repair.
 use crate::error::{AppError, AppResult, ErrorCode};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write;
 use time::{Date, Duration, Month, PrimitiveDateTime, Time};
 
 pub const LOCAL_DATE_FORMAT: &str = "YYYY-MM-DD";
@@ -133,12 +134,20 @@ impl LocalDate {
     }
 
     pub fn format(self) -> String {
-        format!(
+        let mut text = String::with_capacity(LOCAL_DATE_FORMAT.len());
+        self.write_to(&mut text);
+        text
+    }
+
+    fn write_to(self, text: &mut String) {
+        write!(
+            text,
             "{:04}-{:02}-{:02}",
             self.0.year(),
             u8::from(self.0.month()),
             self.0.day()
         )
+        .expect("writing to a String cannot fail");
     }
 
     pub fn midnight(self) -> LocalDateTime {
@@ -238,13 +247,17 @@ impl LocalDateTime {
         )))
     }
     pub fn format(self) -> String {
-        format!(
-            "{}T{:02}:{:02}:{:02}",
-            LocalDate(self.0.date()).format(),
+        let mut text = String::with_capacity(LOCAL_DATETIME_FORMAT.len());
+        self.date().write_to(&mut text);
+        write!(
+            text,
+            "T{:02}:{:02}:{:02}",
             self.0.hour(),
             self.0.minute(),
             self.0.second()
         )
+        .expect("writing to a String cannot fail");
+        text
     }
 }
 
