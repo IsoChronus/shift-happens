@@ -96,7 +96,11 @@ export function IntervalPreview({
       ) : (
         <div className="pc-interval-visual">
           <p>{summary}</p>
-          <IntervalBar preview={preview.data} />
+          <IntervalBar
+            preview={preview.data}
+            startOffset={startOffset}
+            endOffset={endOffset}
+          />
         </div>
       )}
     </div>
@@ -115,7 +119,15 @@ function daySegment(startMinute: number, minutes: number) {
   return { left: dayPercent(left), width: dayPercent(width) };
 }
 
-function IntervalBar({ preview }: { preview: CoverageIntervalPreview }) {
+function IntervalBar({
+  preview,
+  startOffset,
+  endOffset,
+}: {
+  preview: CoverageIntervalPreview;
+  startOffset: number;
+  endOffset: number;
+}) {
   const start = parseLocalDateTime(preview.actual_start);
   const end = parseLocalDateTime(preview.actual_end);
   if (!start.ok || !end.ok) return null;
@@ -126,8 +138,9 @@ function IntervalBar({ preview }: { preview: CoverageIntervalPreview }) {
   const sameDay = startDate === endDate;
   // An end at midnight closes the first day, so it draws no second day.
   const oneDay = sameDay || eMin === 0;
-  const startLabel = `${dayLabels[preview.actual_start_weekday].slice(0, 3)}, ${displayLocalDate(startDate)}`;
-  const endLabel = `${dayLabels[preview.actual_end_weekday].slice(0, 3)}, ${displayLocalDate(endDate)}`;
+  const suffix = (offset: number) => (offset > 0 ? ` (+${offset}d)` : "");
+  const startLabel = `${dayLabels[preview.actual_start_weekday].slice(0, 3)}, ${displayLocalDate(startDate)}${suffix(startOffset)}`;
+  const endLabel = `${dayLabels[preview.actual_end_weekday].slice(0, 3)}, ${displayLocalDate(endDate)}${suffix(endOffset)}`;
   return (
     <div
       className={`pc-interval-days${oneDay ? " is-single" : ""}`}
@@ -151,7 +164,7 @@ function IntervalBar({ preview }: { preview: CoverageIntervalPreview }) {
       </div>
       {!oneDay && (
         <div className="pc-interval-day">
-          <span className="pc-interval-day-label">{endLabel} (+1d)</span>
+          <span className="pc-interval-day-label">{endLabel}</span>
           <span className="pc-interval-track">
             <span className="pc-interval-seg" style={daySegment(0, eMin)} />
           </span>
