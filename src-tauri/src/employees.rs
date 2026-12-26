@@ -27,7 +27,9 @@ pub enum EmploymentType {
     PartTime,
     Prn,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, sqlx::Type,
+)]
 #[serde(rename_all = "snake_case")]
 #[sqlx(rename_all = "snake_case")]
 pub enum HolidayGroup {
@@ -35,7 +37,9 @@ pub enum HolidayGroup {
     B,
     None,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, sqlx::Type,
+)]
 #[serde(rename_all = "snake_case")]
 #[sqlx(rename_all = "snake_case")]
 pub enum TimeOfDay {
@@ -631,10 +635,11 @@ pub struct EmployeeDeletion {
     pub pto_count: i64,
     pub restriction_count: i64,
     pub set_schedule_count: i64,
+    pub import_name_count: i64,
 }
 /// Records that describe only this employee go with them: (count, delete) per table.
 /// Set shifts precede the set schedule they reference.
-const EMPLOYEE_OWNED_TABLES: [(&str, &str); 7] = [
+const EMPLOYEE_OWNED_TABLES: [(&str, &str); 8] = [
     (
         "SELECT count(*) FROM availability_entries WHERE employee_id=?",
         "DELETE FROM availability_entries WHERE employee_id=?",
@@ -662,6 +667,10 @@ const EMPLOYEE_OWNED_TABLES: [(&str, &str); 7] = [
     (
         "SELECT count(*) FROM set_schedules WHERE employee_id=?",
         "DELETE FROM set_schedules WHERE employee_id=?",
+    ),
+    (
+        "SELECT count(*) FROM import_name_links WHERE employee_id=?",
+        "DELETE FROM import_name_links WHERE employee_id=?",
     ),
 ];
 /// Deletes an employee with no schedule history. Anyone on a schedule that was
@@ -719,6 +728,7 @@ pub async fn delete_employee(
             restriction_count: counts[2] + counts[3] + counts[4],
             // A cleared set schedule keeps an empty row, which isn't one.
             set_schedule_count: counts[6].min(counts[5]),
+            import_name_count: counts[7],
         };
         if !request.confirmed {
             tx.rollback().await?;
