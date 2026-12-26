@@ -1,18 +1,19 @@
 import {
   mondayFirst as weekdays,
   MONTH_NAMES as months,
+  sundayFirst,
   weekdayLabels,
 } from "../lib/calendar";
 import { useId } from "react";
-import { useCommandQuery } from "../hooks/useCommandQuery";
+import type { DateKind, HolidayData, RotationPreview } from "../lib/holidays";
 import {
-  previewHolidayDate,
-  type DateKind,
-  type HolidayData,
-  type RotationPreview,
-} from "../lib/holidays";
-import { displayFriendlyDate } from "../lib/localDate";
-import { groupLabel } from "./labels";
+  daysInMonth,
+  displayFriendlyDate,
+  formatLocalDate,
+  localWeekday,
+  parseLocalDate,
+} from "../lib/localDate";
+import { groupLabel, requiredGroup } from "./labels";
 import { useAnnouncement } from "../lib/announce";
 
 const dateRules: readonly {
@@ -39,6 +40,58 @@ const dateRules: readonly {
 ];
 const occurrences = ["First", "Second", "Third", "Fourth"];
 
+/** Resolve a holiday date rule synchronously for instant, flicker-free previews. */
+function resolveHolidayDate(data: HolidayData, year: number): string | null {
+  switch (data.date_kind) {
+    case "fixed": {
+      const m = data.month;
+      const d = data.day_of_month;
+      if (
+        m === null ||
+        d === null ||
+        !Number.isInteger(m) ||
+        m < 1 ||
+        m > 12 ||
+        !Number.isInteger(d) ||
+        d < 1 ||
+        d > daysInMonth(2025, m)
+      )
+        return null;
+      return formatLocalDate({ year, month: m, day: d });
+    }
+    case "nth_weekday": {
+      const m = data.month;
+      const nth = data.nth;
+      if (m === null || !data.weekday || nth === null || nth < 1 || nth > 4)
+        return null;
+      const targetDow = sundayFirst.indexOf(data.weekday);
+      if (targetDow < 0) return null;
+      const firstDow = localWeekday({ year, month: m, day: 1 });
+      const offset = (targetDow - firstDow + 7) % 7;
+      const day = 1 + offset + (nth - 1) * 7;
+      return day <= daysInMonth(year, m)
+        ? formatLocalDate({ year, month: m, day })
+        : null;
+    }
+    case "last_weekday": {
+      const m = data.month;
+      if (m === null || !data.weekday) return null;
+      const targetDow = sundayFirst.indexOf(data.weekday);
+      if (targetDow < 0) return null;
+      const lastDay = daysInMonth(year, m);
+      const lastDow = localWeekday({ year, month: m, day: lastDay });
+      const back = (lastDow - targetDow + 7) % 7;
+      return formatLocalDate({ year, month: m, day: lastDay - back });
+    }
+    case "exact_date": {
+      if (!data.exact_date) return null;
+      const parsed = parseLocalDate(data.exact_date);
+      if (!parsed.ok) return null;
+      return parsed.value.year === year ? data.exact_date : null;
+    }
+  }
+}
+
 /** The holiday's date rule, with the date it falls on in the chosen year. */
 export function HolidayDateFields({
   data,
@@ -55,37 +108,28 @@ export function HolidayDateFields({
   onChange: (data: HolidayData) => void;
 }) {
   const helpId = useId();
-  const workingGroup =
-    rotation && data.holiday_set === "a"
-      ? groupLabel(rotation.set_a_group)
-      : rotation && data.holiday_set === "b"
-        ? groupLabel(rotation.set_b_group)
-        : null;
-  // Keep unrelated fields out of both the request and its refresh key.
-  const rule: HolidayData = {
-    name: "Holiday preview",
-    holiday_set: "none",
-    date_kind: data.date_kind,
-    month: data.month,
-    day_of_month: data.day_of_month,
-    weekday: data.weekday,
-    nth: data.nth,
-    exact_date: data.exact_date,
-    coverage_behavior: "normal",
-    custom_coverage_template_id: null,
-    active_status: "active",
-    notes: null,
-  };
-  const { currentData, error } = useCommandQuery(
-    JSON.stringify([rule, year]),
-    () => previewHolidayDate(rule, year),
-    250,
-  );
-  useAnnouncement(error);
+  const workingGroup = requiredGroup(data, rotation);
+  // Annual dates must also exist in a non-leap year, as in validate_rule.
+  const maxDay = daysInMonth(2025, data.month ?? 1);
+  const day = data.day_of_month;
+  const invalidDay =
+    data.date_kind === "fixed" &&
+    (day === null || !Number.isInteger(day) || day < 1 || day > maxDay);
+  const invalidExact =
+    data.date_kind === "exact_date" &&
+    (!data.exact_date || !parseLocalDate(data.exact_date).ok);
+  const resolvedDate =
+    invalidDay || invalidExact ? null : resolveHolidayDate(data, year);
+  const error = invalidDay
+    ? `Enter a whole day from 1 to ${maxDay} for ${months[(data.month ?? 1) - 1]}.`
+    : invalidExact
+      ? "Enter a valid calendar date."
+      : "";
+  useAnnouncement(error, "assertive");
   function changeKind(kind: DateKind) {
     // Pressing the current rule again must keep the date already entered.
     if (kind === data.date_kind) return;
-    // Going back to the saved rule restores its date.
+    // Going back to the saved rule restores its saved date.
     if (kind === initial.date_kind) {
       const { month, day_of_month, weekday, nth, exact_date } = initial;
       onChange({
@@ -99,16 +143,45 @@ export function HolidayDateFields({
       });
       return;
     }
+    // Preserve the entered month/day/weekday when switching rule kinds instead
+    // of wiping them back to Jan 1.
+    const parsedExact =
+      data.exact_date && parseLocalDate(data.exact_date).ok
+        ? parseLocalDate(data.exact_date)
+        : null;
+    const keptMonth =
+      data.month ?? (parsedExact?.ok ? parsedExact.value.month : 1);
+    const maxForKept = daysInMonth(2025, keptMonth);
+    const keptDay = Math.min(
+      maxForKept,
+      Math.max(
+        1,
+        data.day_of_month ?? (parsedExact?.ok ? parsedExact.value.day : 1),
+      ),
+    );
+    const keptWeekday =
+      data.weekday ??
+      (parsedExact?.ok
+        ? sundayFirst[localWeekday(parsedExact.value)]
+        : sundayFirst[
+            localWeekday({ year, month: keptMonth, day: keptDay })
+          ]) ??
+      "monday";
+    const keptNth =
+      data.nth ?? Math.min(4, Math.max(1, Math.ceil(keptDay / 7)));
     onChange({
       ...data,
       date_kind: kind,
-      month: kind === "exact_date" ? null : 1,
-      day_of_month: kind === "fixed" ? 1 : null,
+      month: kind === "exact_date" ? null : keptMonth,
+      day_of_month: kind === "fixed" ? keptDay : null,
       weekday:
-        kind === "nth_weekday" || kind === "last_weekday" ? "monday" : null,
-      nth: kind === "nth_weekday" ? 1 : null,
+        kind === "nth_weekday" || kind === "last_weekday" ? keptWeekday : null,
+      nth: kind === "nth_weekday" ? keptNth : null,
       exact_date:
-        kind === "exact_date" ? `${String(year).padStart(4, "0")}-01-01` : null,
+        kind === "exact_date"
+          ? (data.exact_date ??
+            formatLocalDate({ year, month: keptMonth, day: keptDay }))
+          : null,
     });
   }
   return (
@@ -142,9 +215,18 @@ export function HolidayDateFields({
             Month
             <select
               value={data.month ?? ""}
-              onChange={(e) =>
-                onChange({ ...data, month: Number(e.target.value) })
-              }
+              onChange={(e) => {
+                const nextMonth = Number(e.target.value);
+                const nextMax = daysInMonth(2025, nextMonth);
+                onChange({
+                  ...data,
+                  month: nextMonth,
+                  day_of_month:
+                    data.day_of_month !== null
+                      ? Math.min(data.day_of_month, nextMax)
+                      : null,
+                });
+              }}
             >
               {months.map((m, i) => (
                 <option key={m} value={i + 1}>
@@ -161,7 +243,7 @@ export function HolidayDateFields({
               required
               type="number"
               min="1"
-              max="31"
+              max={maxDay}
               step="1"
               value={data.day_of_month ?? ""}
               onChange={(e) =>
@@ -235,28 +317,24 @@ export function HolidayDateFields({
           <p>{error}</p>
         </div>
       ) : (
-        <div className="panel-quiet hol-date-preview" role="status">
+        <div className="panel-quiet hol-date-preview">
           <p>
-            {!currentData ? (
-              <>Calculating the date in {year}…</>
-            ) : currentData.resolved_date ? (
+            {resolvedDate ? (
               <>
                 In {year}:{" "}
                 <strong className="display">
-                  {displayFriendlyDate(currentData.resolved_date)}
+                  {displayFriendlyDate(resolvedDate)}
                 </strong>
-                {workingGroup && (
+                {workingGroup && workingGroup !== "none" && (
                   <>
                     {" "}
                     ·{" "}
                     <span
                       className={
-                        data.holiday_set === "a"
-                          ? "tag tag-set-a"
-                          : "tag tag-set-b"
+                        workingGroup === "a" ? "tag tag-set-a" : "tag tag-set-b"
                       }
                     >
-                      Worked by Group {workingGroup}
+                      Worked by Group {groupLabel(workingGroup)}
                     </span>
                   </>
                 )}
