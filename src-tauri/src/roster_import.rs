@@ -13,7 +13,7 @@ use crate::{
 use calamine::{DataRef, Reader, SheetType, SheetVisible, Xlsx};
 use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, SqlitePool, Transaction};
-use std::{collections::HashSet, io::Cursor};
+use std::{borrow::Cow, collections::HashSet, io::Cursor};
 
 const MAX: usize = 1000;
 /// Excel keeps 15 significant digits, so larger numbers may not be what was typed.
@@ -47,7 +47,10 @@ fn workbook(bytes: Vec<u8>) -> AppResult<Sheet> {
         .ok_or_else(invalid)?;
     let mut cells = book.worksheet_cells_reader(&name).map_err(|_| invalid())?;
     let mut rows = Sheet::new();
-    while let Some(cell) = cells.next_cell_with_formula().map_err(|_| invalid())? {
+    while let Some(cell) = cells
+        .next_cell_with_formula_metadata()
+        .map_err(|_| invalid())?
+    {
         let (r, c) = (cell.pos.0 as usize, cell.pos.1 as usize);
         if cell.formula.is_some() {
             return Err(invalid_employee(
@@ -58,11 +61,11 @@ fn workbook(bytes: Vec<u8>) -> AppResult<Sheet> {
         // way. Dates and decimals are stored differently from how they show.
         let value = match cell.value {
             DataRef::Empty => continue,
-            DataRef::String(s) => Some(s),
-            DataRef::SharedString(s) => Some(s.to_owned()),
-            DataRef::Int(n) => Some(n.to_string()),
+            DataRef::String(s) => Some(Cow::Owned(s)),
+            DataRef::SharedString(s) => Some(Cow::Borrowed(s)),
+            DataRef::Int(n) => Some(Cow::Owned(n.to_string())),
             DataRef::Float(n) if n.fract() == 0.0 && n.abs() < WHOLE_LIMIT => {
-                Some((n as i64).to_string())
+                Some(Cow::Owned((n as i64).to_string()))
             }
             _ => None,
         };
@@ -82,7 +85,7 @@ fn workbook(bytes: Vec<u8>) -> AppResult<Sheet> {
         rows.resize_with(rows.len().max(r + 1), Vec::new);
         let row = &mut rows[r];
         row.resize(row.len().max(c + 1), String::new());
-        row[c] = value;
+        row[c] = value.into_owned();
     }
     Ok(rows)
 }
