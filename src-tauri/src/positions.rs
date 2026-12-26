@@ -1,7 +1,7 @@
 use crate::{
     error::{AppError, AppResult, CommandResult, ErrorCode},
     metadata::{
-        MetadataClock, advance_source_metadata, check_revision, clock_timestamp,
+        MAX_IPC_INTEGER, MetadataClock, advance_source_metadata, check_revision, clock_timestamp,
         validate_sort_order, verify_metadata,
     },
     records::{
@@ -243,6 +243,14 @@ pub async fn swap_order(
     check_revision(&first.id, rows[i].revision, first.expected_revision)?;
     check_revision(&second.id, rows[i + 1].revision, second.expected_revision)?;
     let mut orders: Vec<_> = rows.iter().map(|p| p.data.sort_order).collect();
+    // A tied group can sit at either end of the supported integer range.
+    // Reserve room for its neighbors before propagating ties outwards.
+    for (index, order) in orders.iter_mut().enumerate().skip(i).take(2) {
+        validate_sort_order(*order)?;
+        let min = -MAX_IPC_INTEGER + index as i64;
+        let max = MAX_IPC_INTEGER - (rows.len() - 1 - index) as i64;
+        *order = (*order).clamp(min, max);
+    }
     rows.swap(i, i + 1);
     // Leave space for the swapped rows if either sits in a group of ties.
     for j in (1..=i).rev() {
@@ -289,6 +297,10 @@ pub async fn archive_position(
     })
     .await
 }
+const MIDNIGHT_SEED: &str = "position_midnight_night_shift";
+const MIDNIGHT: &str = "Midnight";
+const LEGACY_MIDNIGHT: &str = "Midnight / Night Shift";
+
 /// Seed key, name, and the code the department's schedule uses when the name
 /// is longer. Migration 0018 gives existing installations the same codes.
 const POSITION_SEEDS: &[(&str, &str, Option<&str>)] = &[
@@ -300,23 +312,98 @@ const POSITION_SEEDS: &[(&str, &str, Option<&str>)] = &[
     ("position_t8", "T8", None),
     ("position_t12", "T12", None),
     ("position_ortho_or", "ORTHO & OR", Some("OR")),
-    ("position_midnight_night_shift", "Midnight", Some("M")),
+    (MIDNIGHT_SEED, MIDNIGHT, Some("M")),
     ("position_buyer", "Buyer", Some("B")),
     ("position_project", "Project", Some("P")),
 ];
-/// The department's code for a built-in position that kept its built-in name.
-/// Shifts saved before the positions had codes stored none.
-pub(crate) fn built_in_code(seed_key: &str, name: &str) -> Option<&'static str> {
-    // Earlier versions seeded this position under a longer name.
-    let name = match (seed_key, name) {
-        ("position_midnight_night_shift", "Midnight / Night Shift") => "Midnight",
-        _ => name,
-    };
+
+/// The original name and short code used by the department's schedules.
+fn seeded_code(seed_key: &str) -> Option<(&'static str, &'static str)> {
     POSITION_SEEDS
         .iter()
-        .find(|(key, built_in, _)| (*key, *built_in) == (seed_key, name))
-        .and_then(|(_, _, code)| *code)
+        .find(|(key, _, _)| *key == seed_key)
+        .and_then(|(_, name, code)| code.map(|code| (*name, code)))
 }
+
+/// Older workspaces and saved shifts can retain the original longer name.
+pub(crate) fn position_name<'a>(seed_key: Option<&str>, name: &'a str) -> &'a str {
+    match (seed_key, name) {
+        (Some(MIDNIGHT_SEED), LEGACY_MIDNIGHT) => MIDNIGHT,
+        _ => name,
+    }
+}
+
+/// Resolve a built-in position only while it keeps its original name.
+fn built_in(seed_key: &str, name: &str) -> Option<(&'static str, &'static str)> {
+    let (original, code) = seeded_code(seed_key)?;
+    (position_name(Some(seed_key), name) == original).then_some((original, code))
+}
+
+/// Shifts saved before the positions had codes stored none.
+fn built_in_code(seed_key: &str, name: &str) -> Option<&'static str> {
+    built_in(seed_key, name).map(|(_, code)| code)
+}
+
+/// Accept sheets from either generation of the built-in Midnight position.
+pub(crate) fn import_names(p: &Position) -> impl Iterator<Item = &str> {
+    let key = p.seed_key.as_deref();
+    let name = p.data.name.as_str();
+    let alternate = match (key, name) {
+        (Some(MIDNIGHT_SEED), LEGACY_MIDNIGHT) => Some(MIDNIGHT),
+        (Some(MIDNIGHT_SEED), MIDNIGHT) => Some(LEGACY_MIDNIGHT),
+        _ => None,
+    };
+    std::iter::once(name)
+        .chain(p.data.display_label.as_deref())
+        .chain(key.and_then(|key| built_in_code(key, name)))
+        .chain(alternate)
+}
+
+/// Only a built-in code shown without qualification needs a tooltip.
+pub(crate) fn position_title(
+    seed_key: Option<&str>,
+    name: &str,
+    label: &str,
+) -> Option<&'static str> {
+    let (title, code) = built_in(seed_key?, name)?;
+    (label == code).then_some(title)
+}
+
+/// Use the same label for a configured position and its saved snapshots.
+pub(crate) fn position_label<'a>(
+    seed_key: Option<&str>,
+    name: &'a str,
+    display_label: Option<&'a str>,
+) -> &'a str {
+    display_label
+        .or_else(|| built_in_code(seed_key?, name))
+        .unwrap_or(name)
+}
+
+/// Two positions may use the same code even when their full names differ.
+pub(crate) fn code_and_name(label: &str, name: &str) -> String {
+    if label == name {
+        name.to_owned()
+    } else {
+        format!("{label} ({name})")
+    }
+}
+
+/// Resolve a query's owned labels without copying the name or the saved code.
+pub(crate) fn apply_position_label(
+    name: &mut String,
+    seed_key: Option<String>,
+    display_label: Option<String>,
+) {
+    if let Some(label) = display_label {
+        *name = label;
+    } else if let Some(key) = seed_key
+        && let Some(code) = built_in_code(&key, name)
+    {
+        code.clone_into(name);
+    }
+}
+
 pub async fn seed_positions(
     tx: &mut Transaction<'_, Sqlite>,
     clock: &dyn MetadataClock,
@@ -328,18 +415,7 @@ pub async fn seed_positions(
     )
     .await?;
     for (index, (key, name, label)) in POSITION_SEEDS.iter().enumerate() {
-        if let Some(existing_id) = retained.get(*key) {
-            if *key == "position_midnight_night_shift" {
-                let mut row = read_position(tx, existing_id).await?;
-                if row.archived_at.is_none() && row.data.name == "Midnight / Night Shift" {
-                    row.data.name = (*name).to_owned();
-                    if row.data.display_label.is_none() {
-                        row.data.display_label = label.map(str::to_owned);
-                    }
-                    advance_source_metadata(&mut row.revision, &mut row.updated_at, clock)?;
-                    write_position(tx, &row, false).await?;
-                }
-            }
+        if retained.contains_key(*key) {
             continue;
         }
         let row = Position {

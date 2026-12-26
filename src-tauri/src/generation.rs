@@ -28,12 +28,12 @@ mod candidate;
 mod ingredients;
 mod rebuild;
 mod workload;
-pub(crate) use candidate::{Candidate, EvaluationMode, Preference, evaluate};
+pub(crate) use candidate::{Candidate, EvaluationMode, Preference, evaluate, manual_blocker};
 use candidate::{Eligibility, evaluate_workload, slot_rules};
 pub(crate) use ingredients::{Ingredients, Surroundings};
 pub(crate) use rebuild::restored_problems;
 pub use rebuild::{RebuildRequest, RebuildResult, RestoredProblem, rebuild_schedule};
-pub(crate) use workload::Workload;
+pub(crate) use workload::{Added, Workload};
 
 pub const GENERATION_WARNING_LIMIT: usize = 10_000;
 #[derive(Deserialize)]
@@ -50,6 +50,8 @@ pub struct GenerateScheduleRequest {
 pub struct GenerationReadinessRequest {
     pub start_date: String,
     pub end_date: String,
+    #[serde(default)]
+    pub summary_only: bool,
 }
 fn range(start: &str, end: &str) -> AppResult<(LocalDate, LocalDate)> {
     let start = LocalDate::parse(start)?;
@@ -65,7 +67,6 @@ fn range(start: &str, end: &str) -> AppResult<(LocalDate, LocalDate)> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GenerationCode {
-    CandidateEligibilityDataIncomplete,
     GenerationWarningOutputLimitExceeded,
     OpenShiftNoQualifyingCandidate,
     OvertimeAvoidanceFailed,
@@ -77,7 +78,6 @@ pub enum GenerationCode {
 impl GenerationCode {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::CandidateEligibilityDataIncomplete => "candidate_eligibility_data_incomplete",
             Self::GenerationWarningOutputLimitExceeded => {
                 "generation_warning_output_limit_exceeded"
             }
@@ -268,13 +268,14 @@ fn warning_material(code: GenerationCode, context: &Value) -> AppResult<Material
 }
 // Every unfilled slot in a dated coverage item sees the same final workloads.
 // Hash the shared facts once, then fork the digest for each slot's own context.
-// `index` names the group's first unfilled slot. The group's slots share one
-// interval and its filled slots come before it, so what it would add to a
-// person's paid minutes holds for every unfilled slot in the group.
+// Identical shifts add the same minutes even when a rebuild leaves a hole
+// before a filled slot. Index ties can only move those minutes between
+// shifts on the same operational date, within the same pay periods.
 fn open_group_facts(
     inputs: &RuleInputs,
     workloads: &[Workload],
     index: usize,
+    mode: EvaluationMode<'_>,
 ) -> AppResult<MaterialFacts> {
     let code = GenerationCode::OpenShiftNoQualifyingCandidate;
     let slot = &inputs.slots[index];
@@ -297,11 +298,17 @@ fn open_group_facts(
         let run = workload.projected_run(slot.date);
         let weekday_availability = !e.can_work_weekdays && ordinary;
         let positive = e.requires_explicit_availability || weekday_availability;
+        let (prior, next, overlap) = workload.neighbors(slot.interval);
+        let added = if overlap {
+            workload.paid(slot, index)?
+        } else {
+            Added::full(slot)
+        };
         facts.text(&employee.id);
         let material = OpenEmployeeFacts {
             // Time shared with a person's own shift is paid once, as in the
             // maximum-hours check that excluded them.
-            candidate_paid_minutes: workload.paid(slot, index)?.of(e.maximum_period),
+            candidate_paid_minutes: added.of(e.maximum_period),
             current_period_paid_minutes: workload.total(slot, e.maximum_period)?.paid,
             day_capability: (s.shift_category_snapshot == TimeOfDay::Day)
                 .then_some(e.can_work_day_shift),
@@ -350,8 +357,8 @@ fn open_group_facts(
             }
         }
         // Neighbors decide overlap, rest and recovery.
-        let (prior, next, _) = workload.neighbors(slot.interval);
-        for neighbor in [prior, next].into_iter().flatten() {
+        let recovery = mode.hidden_recovery(inputs, workload, &employee.id, index, prior)?;
+        for neighbor in [prior, next, recovery].into_iter().flatten() {
             append_json(
                 &mut facts,
                 &mut buffer,
@@ -378,26 +385,30 @@ fn open_warning(
         omitted_source_id_count: 0,
     })
 }
-fn warning(
+fn employee_warning(
     inputs: &RuleInputs,
     index: usize,
-    employee: Option<usize>,
+    employee: usize,
     code: GenerationCode,
     material: Value,
 ) -> AppResult<GenerationWarning> {
     let slot = &inputs.slots[index];
-    let employee_id = employee.map(|i| inputs.employees[i].id.as_str());
+    let employee_id = inputs.employees[employee].id.as_str();
     let context =
         json!({"slot": slot_identity(slot), "employee_id": employee_id, "facts": material});
     let mut facts = warning_material(code, &context)?;
-    let (source_ids, omitted_source_id_count) = match (code, employee_id) {
-        (GenerationCode::RequestedPtoAvoidanceFailed, Some(id)) => inputs
-            .indexes
-            .availability
-            .material_sources(id, slot.interval, RuleCode::RequestedPtoOverlap, &mut facts)?,
-        (GenerationCode::PreferredAvailabilityNotMet, Some(id)) => {
+    let (source_ids, omitted_source_id_count) = match code {
+        GenerationCode::RequestedPtoAvoidanceFailed => {
             inputs.indexes.availability.material_sources(
-                id,
+                employee_id,
+                slot.interval,
+                RuleCode::RequestedPtoOverlap,
+                &mut facts,
+            )?
+        }
+        GenerationCode::PreferredAvailabilityNotMet => {
+            inputs.indexes.availability.material_sources(
+                employee_id,
                 slot.interval,
                 RuleCode::PreferredAvailabilityNotMet,
                 &mut facts,
@@ -413,16 +424,24 @@ fn warning(
         omitted_source_id_count,
     })
 }
+fn count_exclusions(
+    exclusions: &mut BTreeMap<ExclusionReason, i64>,
+    reasons: Vec<ExclusionReason>,
+) -> AppResult<()> {
+    for reason in reasons {
+        let count = exclusions.entry(reason).or_default();
+        *count = add(*count, 1)?;
+    }
+    Ok(())
+}
 fn selected_warnings(
     inputs: &RuleInputs,
     index: usize,
     candidate: &Candidate,
-    exclusions: &BTreeMap<ExclusionReason, i64>,
     warnings: &mut Warnings,
 ) -> AppResult<()> {
     // Alphabetical code order within each already sorted planned slot.
     for code in [
-        GenerationCode::CandidateEligibilityDataIncomplete,
         GenerationCode::OvertimeAvoidanceFailed,
         GenerationCode::PreferredAvailabilityNotMet,
         GenerationCode::PreferredTimeMismatch,
@@ -431,9 +450,6 @@ fn selected_warnings(
     ] {
         let r = &candidate.rank;
         let applies = match code {
-            GenerationCode::CandidateEligibilityDataIncomplete => {
-                exclusions.contains_key(&ExclusionReason::CandidateEligibilityDataIncomplete)
-            }
             GenerationCode::OvertimeAvoidanceFailed => r.overtime > 0,
             GenerationCode::PreferredAvailabilityNotMet => r.availability == Preference::Mismatch,
             GenerationCode::PreferredTimeMismatch => r.time == Preference::Mismatch,
@@ -449,12 +465,11 @@ fn selected_warnings(
             let material = match code {
                 GenerationCode::OvertimeAvoidanceFailed => json!({"period_start": slot.week.start.format(), "period_end_exclusive": slot.week.end_exclusive.format(), "projected_paid_minutes": r.week_paid, "threshold_minutes": inputs.policy.overtime, "excess_minutes": r.overtime}),
                 GenerationCode::PreferredTimeMismatch => json!({"preferred_category": inputs.employees[candidate.employee].data.preferred_time_of_day, "assignment_category": slot.slot.structure().shift_category_snapshot}),
-                GenerationCode::CandidateEligibilityDataIncomplete => json!({"excluded_candidate_count": exclusions.get(&ExclusionReason::CandidateEligibilityDataIncomplete)}),
                 GenerationCode::RequestedPtoAvoidanceFailed => json!({"requested_pto_overlap": true}),
                 GenerationCode::PreferredAvailabilityNotMet => json!({"has_relevant_preference": true, "has_preferred_overlap": false}),
                 _ => json!({"incomplete_fact": "soft_preference"}),
             };
-            warning(inputs, index, Some(candidate.employee), code, material)
+            employee_warning(inputs, index, candidate.employee, code, material)
         })?;
     }
     Ok(())
@@ -473,7 +488,7 @@ struct Selection {
 struct FillGroup {
     slots: std::ops::Range<usize>,
     eligible: usize,
-    eligibility: Vec<Eligibility>,
+    eligibility: Vec<(usize, Eligibility)>,
 }
 
 // Reuse the static checks from the scarcity ranking for one day at a time.
@@ -489,16 +504,22 @@ fn fill_order(inputs: &RuleInputs, day: std::ops::Range<usize>) -> AppResult<Vec
         let keep = inputs.employees.len() <= budget;
         let mut eligibility = Vec::new();
         let mut eligible = 0;
-        for employee in &inputs.employees {
+        for (index, employee) in inputs.employees.iter().enumerate() {
             let result = crate::scheduling_rules::evaluate_slot(
                 slot_rules(&group[0]),
                 employee,
                 &inputs.indexes,
             )?;
-            eligible += usize::from(result.0.is_empty());
+            let allowed = result.0.is_empty();
             if keep {
-                eligibility.push(result);
+                // Keep possible candidates first in their original order.
+                // The rest only contribute to open-shift explanations.
+                eligibility.push((index, result));
+                if allowed && eligible != index {
+                    eligibility.swap(index, eligible);
+                }
             }
+            eligible += usize::from(allowed);
         }
         budget -= eligibility.len();
         let slots = first..first + group.len();
@@ -552,12 +573,18 @@ fn select(inputs: &RuleInputs, start: LocalDate, end: LocalDate) -> AppResult<Se
             let needed = slots.len();
             let mut cached = group.eligibility.into_iter();
             let mut exclusions = BTreeMap::new();
-            for (employee, workload) in workloads.iter().enumerate() {
+            for (ordinal, workload) in workloads.iter().enumerate() {
+                let entry = cached.next();
+                // The cached tail failed fixed rules. Its workload exclusions
+                // matter only if some seats will stay open.
+                if entry.is_some() && ordinal == group.eligible && candidates.len() >= needed {
+                    break;
+                }
                 evaluations = add(evaluations, 1)?;
-                let result = match cached.next() {
-                    Some(eligibility) => evaluate_workload(
+                let result = match entry {
+                    Some((employee, eligibility)) => evaluate_workload(
                         inputs,
-                        workload,
+                        &workloads[employee],
                         index,
                         employee,
                         (start, end),
@@ -568,7 +595,7 @@ fn select(inputs: &RuleInputs, start: LocalDate, end: LocalDate) -> AppResult<Se
                         inputs,
                         workload,
                         index,
-                        employee,
+                        ordinal,
                         start,
                         end,
                         EvaluationMode::Generate,
@@ -581,12 +608,10 @@ fn select(inputs: &RuleInputs, start: LocalDate, end: LocalDate) -> AppResult<Se
                         }
                     }
                     Ok(candidate) => candidates.push(candidate),
-                    Err(reasons) => {
-                        for reason in reasons {
-                            let count = exclusions.entry(reason).or_default();
-                            *count = add(*count, 1)?;
-                        }
+                    Err(reasons) if candidates.len() < needed => {
+                        count_exclusions(&mut exclusions, reasons)?
                     }
+                    Err(_) => {}
                 }
             }
             if candidates.len() > needed {
@@ -597,7 +622,7 @@ fn select(inputs: &RuleInputs, start: LocalDate, end: LocalDate) -> AppResult<Se
             let has_openings = candidates.len() < needed;
             for best in candidates.drain(..) {
                 let index = slots.next().ok_or_else(arithmetic_error)?;
-                selected_warnings(inputs, index, &best, &exclusions, &mut warnings)?;
+                selected_warnings(inputs, index, &best, &mut warnings)?;
                 let employee = best.employee;
                 let workload = &mut workloads[employee];
                 workload.select(&inputs.slots[index], index)?;
@@ -619,27 +644,24 @@ fn select(inputs: &RuleInputs, start: LocalDate, end: LocalDate) -> AppResult<Se
                     else {
                         return Err(arithmetic_error());
                     };
-                    for reason in reasons {
-                        let count = exclusions.entry(reason).or_default();
-                        *count = add(*count, 1)?;
-                    }
+                    count_exclusions(&mut exclusions, reasons)?;
                 }
             }
             // Keep this lazy: emit skips details beyond the warning limit.
             let mut group_facts = None;
             for index in slots {
-                if exclusions.contains_key(&ExclusionReason::CandidateEligibilityDataIncomplete) {
-                    warnings.emit(index, GenerationCode::CandidateEligibilityDataIncomplete, || warning(inputs, index, None, GenerationCode::CandidateEligibilityDataIncomplete, json!({"excluded_candidate_count": exclusions.get(&ExclusionReason::CandidateEligibilityDataIncomplete)})))?;
-                }
                 warnings.emit(
                     index,
                     GenerationCode::OpenShiftNoQualifyingCandidate,
                     || {
                         let facts = match &group_facts {
                             Some(facts) => facts,
-                            None => {
-                                group_facts.insert(open_group_facts(inputs, &workloads, index)?)
-                            }
+                            None => group_facts.insert(open_group_facts(
+                                inputs,
+                                &workloads,
+                                index,
+                                EvaluationMode::Generate,
+                            )?),
                         };
                         open_warning(inputs, index, &exclusions, facts.clone())
                     },
@@ -664,9 +686,10 @@ pub async fn get_generation_readiness(
     let (start, end) = range(&request.start_date, &request.end_date)?;
     let mut tx = pool.begin().await?;
     let result = match generation_inputs::preflight(&mut tx, start, end, None).await {
-        Ok(inputs) => ingredients::read_surroundings(&mut tx, start, end)
+        Ok(inputs) if request.summary_only => Ok((inputs, None)),
+        Ok(inputs) => ingredients::read_surroundings(&mut tx, start, end, inputs.final_day(end))
             .await
-            .map(|surroundings| (inputs, surroundings)),
+            .map(|surroundings| (inputs, Some(surroundings))),
         Err(error) => Err(error),
     };
     tx.rollback().await?;
@@ -707,7 +730,7 @@ pub async fn generate_schedule(
         )
         .await?;
         let (inputs, selection) = tauri::async_runtime::spawn_blocking(move || {
-            let inputs = inputs.expand()?;
+            let inputs = inputs.expand_for_generation()?;
             let selection = select(&inputs.rules, start, end)?;
             Ok::<_, AppError>((inputs, selection))
         })
@@ -730,7 +753,7 @@ pub async fn generate_schedule(
                 Ok(PlannedAssignment {
                     slot: slot.slot,
                     employee: employee
-                        .map(|i| GeneratedEmployee::from_employee(&inputs.rules.employees[i]))
+                        .map(|i| GeneratedEmployee::from_active(&inputs.rules.employees, i))
                         .transpose()?,
                 })
             })

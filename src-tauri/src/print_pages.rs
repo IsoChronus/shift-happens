@@ -7,8 +7,8 @@ use crate::{
     error::{AppError, AppResult, ErrorCode},
     export_pdf::Face,
     export_snapshot::{ExportFormat, PRINT_ROW_LIMIT, row_limit, structural},
-    local_values::{LocalDate, LocalDateTime, Weekday},
-    roster_labels::Labels,
+    local_values::{LocalDate, LocalDateTime, LocalInterval, Weekday},
+    roster_labels::{CapturedPosition, Labels, Source, position_labels},
     text::{NAME_SCALAR_LIMIT, normalize_required_text, stable_text_order_key},
 };
 use serde::{Deserialize, Serialize};
@@ -33,15 +33,16 @@ pub enum PagesKind {
     /// A calendar page for each person.
     People,
 }
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Paper {
+    #[default]
     Letter,
     A4,
 }
 impl Paper {
     /// Width and height in points. The pages are always landscape.
-    fn size(self) -> (f32, f32) {
+    pub(crate) fn size(self) -> (f32, f32) {
         match self {
             Self::Letter => (792., 612.),
             Self::A4 => (841.89, 595.28),
@@ -69,6 +70,15 @@ pub struct PagesRequest {
 
 /// How many weeks can go on a page.
 const WEEKS: [i64; 4] = [1, 2, 4, 6];
+const WEEK: [Weekday; 7] = [
+    Weekday::Monday,
+    Weekday::Tuesday,
+    Weekday::Wednesday,
+    Weekday::Thursday,
+    Weekday::Friday,
+    Weekday::Saturday,
+    Weekday::Sunday,
+];
 
 /// Days that can be shown together.
 #[derive(Serialize)]
@@ -160,6 +170,9 @@ struct Code {
 struct Person {
     id: String,
     name: String,
+    /// Hidden shifts in the same plan that can share time with a calendar.
+    before: Vec<LocalInterval>,
+    after: Vec<LocalInterval>,
 }
 struct Plan {
     id: String,
@@ -181,6 +194,27 @@ struct Roster {
     /// By when they start.
     shifts: Vec<Shift>,
 }
+/// A wall page puts the dates on the left. A calendar puts them after the name.
+struct Facts {
+    range: String,
+    lead: String,
+    detail: Detail,
+    end: String,
+}
+enum Detail {
+    Name(String),
+    Mixed { spans: String, width: f32 },
+}
+/// Accessible sheet labels have room for every draft and final date span.
+impl std::fmt::Display for Facts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.range)?;
+        if let Detail::Mixed { spans, .. } = &self.detail {
+            write!(f, ". {spans}")?;
+        }
+        Ok(())
+    }
+}
 impl Roster {
     fn first(&self) -> LocalDate {
         self.days[0].0
@@ -188,13 +222,12 @@ impl Roster {
     fn last(&self) -> LocalDate {
         self.days[self.days.len() - 1].0
     }
-    fn title(&self) -> String {
-        long_range(self.first(), self.last())
-    }
-    /// What a page's first line says at the right, after `lead`. Two parts: one that
-    /// can be cut, such as "Winter", and ". Draft, printed Dec 24, 2026".
-    fn facts(&self, lead: Option<String>) -> (String, String) {
-        let mut facts = Vec::from_iter(lead);
+    fn facts(&self, face: &Face, kind: PagesKind) -> Facts {
+        let range = long_range(self.first(), self.last());
+        let lead = match kind {
+            PagesKind::Wall => String::new(),
+            PagesKind::People => format!("{range}. "),
+        };
         let printed = format!("printed {}", day_in_year(self.today));
         let plan = &self.plans[0];
         // The stretches of days that have one status each.
@@ -211,7 +244,7 @@ impl Roster {
         }
         if parts.iter().any(|(status, ..)| *status != plan.status) {
             // "Final Dec 20 – 26, draft Dec 27 – Jan 30"
-            let list = parts
+            let spans = parts
                 .iter()
                 .enumerate()
                 .map(|(i, (status, first, last))| {
@@ -224,8 +257,13 @@ impl Roster {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            facts.push(list);
-            return (facts.join(". "), format!(", {printed}"));
+            let width = face.width(&spans, sheet::FACT_SIZE);
+            return Facts {
+                range,
+                lead,
+                detail: Detail::Mixed { spans, width },
+                end: format!(", {printed}"),
+            };
         }
         // A schedule is named after its dates unless someone named it.
         let dates = [
@@ -238,16 +276,21 @@ impl Roster {
             .days
             .iter()
             .all(|(_, plan)| plan.is_none_or(|plan| plan == 0));
+        let mut name = String::new();
         if alone && !dates.contains(&plan.name) {
-            let mut name: String = plan.name.chars().take(48).collect();
+            name.extend(plan.name.chars().take(48));
             if name.len() < plan.name.len() {
                 name = format!("{}…", name.trim_end());
             }
-            facts.push(name);
         }
-        let stop = if facts.is_empty() { "" } else { ". " };
+        let stop = if name.is_empty() { "" } else { ". " };
         let status = plan.status;
-        (facts.join(". "), format!("{stop}{status}, {printed}"))
+        Facts {
+            range,
+            lead,
+            detail: Detail::Name(name),
+            end: format!("{stop}{status}, {printed}"),
+        }
     }
 }
 
@@ -319,9 +362,19 @@ async fn plans(tx: &mut Transaction<'_, Sqlite>, id: &str, days: i64) -> AppResu
         )
         .bind(id)
         .bind(plans[0].last.format())
-        .bind(later(plans[0].last, extra).format())
+        .bind(
+            plans[0]
+                .last
+                .add_days(extra)
+                .map_or_else(|_| "9999-12-31".to_owned(), LocalDate::format),
+        )
         .bind(plans[0].first.format())
-        .bind(later(plans[0].first, -extra).format())
+        .bind(
+            plans[0]
+                .first
+                .subtract_days(extra)
+                .map_or_else(|_| "0001-01-01".to_owned(), LocalDate::format),
+        )
         .fetch_all(&mut **tx)
         .await?;
         for other in others {
@@ -330,7 +383,7 @@ async fn plans(tx: &mut Transaction<'_, Sqlite>, id: &str, days: i64) -> AppResu
     }
     Ok(plans)
 }
-/// A day this many days on, or the calendar's last one.
+/// Move within an already bounded date range.
 fn later(date: LocalDate, days: i64) -> LocalDate {
     date.add_days(days).unwrap_or(date)
 }
@@ -404,10 +457,10 @@ fn first_shown(
 struct ShiftRow {
     schedule_date: String,
     coverage_sort_order_snapshot: i64,
-    position_name_snapshot: String,
-    position_display_snapshot: Option<String>,
-    position_seed_key_snapshot: Option<String>,
+    #[sqlx(flatten)]
+    position: CapturedPosition,
     shift_category_snapshot: String,
+    shift_night_snapshot: bool,
     shift_paid_minutes_snapshot: i64,
     assigned_employee_id: Option<String>,
     employee_name: Option<String>,
@@ -421,69 +474,84 @@ async fn roster(
     plans: Vec<Plan>,
     (first, last): (LocalDate, LocalDate),
     today: LocalDate,
-    week_start: Weekday,
+    choice: &PagesChoice,
 ) -> AppResult<Roster> {
     let days: Vec<_> = (0..=last.days_since(first))
         .map(|n| later(first, n))
         .map(|date| (date, covering(&plans, date)))
         .collect();
-    let mut rows = Vec::new();
-    for (index, plan) in plans.iter().enumerate() {
-        if !days.iter().any(|(_, plan)| *plan == Some(index)) {
-            continue;
-        }
-        // One more than the limit is enough to see that it was passed.
-        let room = PRINT_ROW_LIMIT + 1 - rows.len();
-        rows.extend(
-            sqlx::query_as::<_, ShiftRow>(
-                "SELECT a.schedule_date,a.coverage_sort_order_snapshot,
-                    substr(a.position_name_snapshot,1,400) AS position_name_snapshot,
-                    substr(a.position_display_snapshot,1,400) AS position_display_snapshot,
-                    a.position_seed_key_snapshot,a.shift_category_snapshot,
-                    a.shift_paid_minutes_snapshot,a.assigned_employee_id,
-                    substr(coalesce(nullif(trim(a.employee_display_name_snapshot),''),
-                        nullif(trim(coalesce(a.employee_first_name_snapshot,'')||' '
-                            ||coalesce(a.employee_last_name_snapshot,'')),''),
-                        e.display_name),1,400) AS employee_name,
-                    a.open_shift,a.actual_start_datetime,a.actual_end_datetime
-                 FROM schedule_assignments a LEFT JOIN employees e ON e.id=a.assigned_employee_id
-                 WHERE a.schedule_id=? AND a.schedule_date BETWEEN ? AND ?
-                 ORDER BY a.schedule_date,a.coverage_sort_order_snapshot,
-                    a.coverage_slot_index_snapshot,a.actual_start_datetime,a.id LIMIT ?",
-            )
-            .bind(&plan.id)
-            .bind(first.format())
-            .bind(last.format())
-            .bind(room as i64)
-            .fetch_all(&mut **tx)
-            .await?
-            .into_iter()
-            .map(|row| (index, row)),
-        );
-        if rows.len() > PRINT_ROW_LIMIT {
-            return Err(row_limit(ExportFormat::Print, rows.len(), false));
-        }
+    // Only the winning roster for each date counts toward the print limit.
+    // Keep plan/date order for ties, and use the schedule/date index for each day.
+    let mut selected: Vec<_> = days
+        .iter()
+        .filter_map(|(date, owner)| owner.map(|index| (index, *date)))
+        .collect();
+    selected.sort_unstable();
+    // A visible day can share a code with a position on a hidden day.
+    // Count winning dates, since neighbors can overlap one another.
+    let partial: Vec<_> = selected
+        .chunk_by(|a, b| a.0 == b.0)
+        .filter_map(|dates| {
+            let plan = &plans[dates[0].0];
+            let length = plan.last.days_since(plan.first) + 1;
+            (dates.len() as i64 != length).then_some(plan.id.as_str())
+        })
+        .collect();
+    let selected: Vec<_> = selected
+        .into_iter()
+        .map(|(index, date)| serde_json::json!({"plan": plans[index].id, "date": date.format()}))
+        .collect();
+    let rows = sqlx::query_as::<_, ShiftRow>(
+        "SELECT a.schedule_date,a.coverage_sort_order_snapshot,a.shift_position_id,
+            substr(a.position_name_snapshot,1,400) AS position_name_snapshot,
+            substr(a.position_display_snapshot,1,400) AS position_display_snapshot,
+            a.position_seed_key_snapshot,a.shift_category_snapshot,a.shift_night_snapshot,
+            a.shift_paid_minutes_snapshot,a.assigned_employee_id,
+            substr(coalesce(nullif(trim(a.employee_display_name_snapshot),''),
+                nullif(trim(coalesce(a.employee_first_name_snapshot,'')||' '
+                    ||coalesce(a.employee_last_name_snapshot,'')),''),
+                e.display_name),1,400) AS employee_name,
+            a.open_shift,a.actual_start_datetime,a.actual_end_datetime
+         FROM json_each(?) d CROSS JOIN schedule_assignments a
+         LEFT JOIN employees e ON e.id=a.assigned_employee_id
+         WHERE a.schedule_id=(d.value->>'plan') AND a.schedule_date=(d.value->>'date')
+         ORDER BY d.key,a.coverage_sort_order_snapshot,
+            a.coverage_slot_index_snapshot,a.actual_start_datetime,a.id LIMIT ?",
+    )
+    .bind(serde_json::to_string(&selected).map_err(|_| structural())?)
+    .bind((PRINT_ROW_LIMIT + 1) as i64)
+    .fetch_all(&mut **tx)
+    .await?;
+    if rows.len() > PRINT_ROW_LIMIT {
+        return Err(row_limit(ExportFormat::Print, rows.len(), false));
     }
+    let (codes, code_ids) = {
+        let positions = if rows.is_empty() {
+            Vec::new()
+        } else {
+            CapturedPosition::read(tx, &partial).await?
+        };
+        position_codes(&rows, &positions)
+    };
     let mut roster = Roster {
         today,
-        week_start,
+        week_start: choice.week_start,
         days,
         plans,
         people: Vec::new(),
-        codes: Vec::new(),
+        codes,
         shifts: Vec::new(),
     };
     // Someone renamed between two schedules goes by the later name.
     let mut names = BTreeMap::new();
+    let primary = roster.plans[0].first..=roster.plans[0].last;
+    // Reuse the visible shifts when they cover the entire main schedule.
+    let mut captured = (first <= *primary.start() && last >= *primary.end()).then(BTreeSet::new);
     let mut shifts: Vec<(Option<String>, Shift)> = Vec::new();
-    for (index, row) in rows {
+    for (row, code) in rows.into_iter().zip(code_ids) {
         let date = LocalDate::parse(&row.schedule_date).map_err(|_| structural())?;
-        if covering(&roster.plans, date) != Some(index) {
-            continue;
-        }
         let start = LocalDateTime::parse(&row.actual_start_datetime).map_err(|_| structural())?;
         let end = LocalDateTime::parse(&row.actual_end_datetime).map_err(|_| structural())?;
-        let code = roster.code(&row);
         let person = match (row.open_shift, row.assigned_employee_id) {
             (0, Some(id)) => {
                 let name = clean(row.employee_name.as_deref().unwrap_or(""));
@@ -492,6 +560,11 @@ async fn roster(
                 } else {
                     name
                 };
+                if let Some(all) = &mut captured
+                    && primary.contains(&date)
+                {
+                    all.insert((id.clone(), name.clone()));
+                }
                 match names.get(&id) {
                     Some((seen, _)) if *seen > date => {}
                     _ => {
@@ -533,12 +606,23 @@ async fn roster(
             people.entry(id).or_insert_with(|| clean(&name));
         }
     }
-    let labels = Labels::from_names(people.clone());
+    let labels = match captured {
+        Some(all) => Labels::with_additions(all, &people),
+        None => Labels::with_additions(
+            Labels::read_names(tx, &roster.plans[0].id, Source::Assignments).await?,
+            &people,
+        ),
+    };
     roster.people = people
         .into_iter()
         .map(|(id, mut name)| {
             labels.apply(&id, &mut name);
-            Person { id, name }
+            Person {
+                id,
+                name,
+                before: Vec::new(),
+                after: Vec::new(),
+            }
         })
         .collect();
     roster
@@ -557,47 +641,85 @@ async fn roster(
             ..shift
         })
         .collect();
-    roster.shifts.sort_by_key(|shift| shift.start);
-    Ok(roster)
-}
-impl Roster {
-    /// The place in the list of what this shift is called.
-    fn code(&mut self, row: &ShiftRow) -> usize {
-        let band = match row.shift_category_snapshot.as_str() {
-            "night" => Band::Night,
-            "evening" => Band::Evening,
-            _ => Band::Day,
-        };
-        let name = clean(&row.position_name_snapshot);
-        let text = row
-            .position_display_snapshot
-            .as_deref()
-            .map(clean)
-            .filter(|code| !code.is_empty())
-            .or_else(|| {
-                row.position_seed_key_snapshot
-                    .as_deref()
-                    .and_then(|key| crate::positions::built_in_code(key, &name))
-                    .map(str::to_owned)
-            })
-            .unwrap_or(name);
-        let order = row.coverage_sort_order_snapshot;
-        match self
-            .codes
-            .iter()
-            .position(|code| code.band == band && code.text == text)
-        {
-            Some(index) => {
-                let code = &mut self.codes[index];
-                code.order = code.order.min(order);
-                index
+    roster.shifts.sort_by_key(|shift| (shift.start, shift.date));
+    if matches!(choice.kind, PagesKind::People) {
+        // Hidden days affect only shared pay. They must not add names, dates,
+        // positions or shifts to the printed selection or its row limit.
+        for (edge, before) in [(first, true), (last, false)] {
+            let Some(plan) = covering(&roster.plans, edge).map(|i| &roster.plans[i]) else {
+                continue;
+            };
+            let Ok(date) = (if before {
+                edge.subtract_days(1)
+            } else {
+                edge.add_days(1)
+            }) else {
+                continue;
+            };
+            if date < plan.first || date > plan.last {
+                continue;
             }
-            None => {
-                self.codes.push(Code { text, band, order });
-                self.codes.len() - 1
+            let adjacent: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT assigned_employee_id,actual_start_datetime,actual_end_datetime
+                 FROM schedule_assignments WHERE schedule_id=? AND schedule_date=?
+                   AND assigned_employee_id IS NOT NULL AND open_shift=0",
+            )
+            .bind(&plan.id)
+            .bind(date.format())
+            .fetch_all(&mut **tx)
+            .await?;
+            for (id, start, end) in adjacent {
+                let Some(&index) = places.get(&id) else {
+                    continue;
+                };
+                let interval = LocalInterval::parse(&start, &end).map_err(|_| structural())?;
+                if before && interval.end() > first.midnight() {
+                    roster.people[index].before.push(interval);
+                } else if !before && interval.start().date() == date {
+                    roster.people[index].after.push(interval);
+                }
             }
         }
     }
+    Ok(roster)
+}
+fn position_codes(rows: &[ShiftRow], captured: &[CapturedPosition]) -> (Vec<Code>, Vec<usize>) {
+    let names = position_labels(
+        rows.iter()
+            .map(|row| row.position.key())
+            .chain(captured.iter().map(CapturedPosition::key)),
+        clean,
+    );
+
+    // Group by the final label, so different snapshots of one position can
+    // still share a key entry when they resolve to the same text.
+    let mut ids = BTreeMap::new();
+    let mut codes = Vec::new();
+    let mut indices = Vec::with_capacity(rows.len());
+    for row in rows {
+        // A shift can count as a night independently of its category.
+        let band = match (
+            row.shift_night_snapshot,
+            row.shift_category_snapshot.as_str(),
+        ) {
+            (true, _) | (_, "night") => Band::Night,
+            (_, "evening") => Band::Evening,
+            _ => Band::Day,
+        };
+        let text = &names[&row.position.key()];
+        let order = row.coverage_sort_order_snapshot;
+        let index = *ids.entry((band, text)).or_insert_with(|| {
+            codes.push(Code {
+                text: text.clone(),
+                band,
+                order,
+            });
+            codes.len() - 1
+        });
+        codes[index].order = codes[index].order.min(order);
+        indices.push(index);
+    }
+    (codes, indices)
 }
 
 struct Loaded {
@@ -622,7 +744,7 @@ async fn load(
         .as_ref()
         .and_then(|id| ranges.iter().position(|range| range_id(*range) == *id))
         .unwrap_or_else(|| first_shown(&plans[0], &ranges, choice.weeks, today));
-    let roster = roster(tx, plans, ranges[range], today, choice.week_start).await?;
+    let roster = roster(tx, plans, ranges[range], today, choice).await?;
     Ok(Loaded {
         roster,
         ranges,
@@ -664,34 +786,63 @@ fn lay_out(loaded: Loaded, choice: &PagesChoice) -> AppResult<PrintPages> {
     } = loaded;
     let face = Face::open()?;
     let (width, height) = choice.paper.size();
-    let mut counts = vec![0; roster.people.len()];
+    let mut by_person = vec![Vec::new(); roster.people.len()];
     for shift in &roster.shifts {
         if let Some(person) = shift.person {
-            counts[person] += 1;
+            by_person[person].push(shift);
         }
     }
-    let pages = match choice.kind {
-        PagesKind::Wall => wall::pages(&roster, &face, width, height),
-        PagesKind::People => roster
-            .people
-            .iter()
-            .enumerate()
-            .filter(|(i, person)| match &choice.people {
-                Some(chosen) => chosen.contains(&person.id),
-                None => counts[*i] > 0,
-            })
-            .map(|(i, _)| people::page(&roster, &face, i, width, height))
-            .collect(),
+    let (pages, shifts) = match choice.kind {
+        PagesKind::Wall => (
+            wall::pages(&roster, &face, width, height),
+            roster.shifts.len(),
+        ),
+        PagesKind::People => {
+            let captions = people::captions(&roster, &face, width);
+            let mut shifts = 0;
+            let mut pages = Vec::new();
+            for (i, person) in roster.people.iter().enumerate() {
+                let selected = match &choice.people {
+                    Some(chosen) => chosen.contains(&person.id),
+                    None => !by_person[i].is_empty(),
+                };
+                if selected {
+                    shifts += by_person[i].len();
+                    pages.push(people::page(
+                        &roster,
+                        &face,
+                        i,
+                        &captions,
+                        &by_person[i],
+                        width,
+                        height,
+                    ));
+                }
+            }
+            (pages, shifts)
+        }
     };
-    // Compared as text, so that a page counts as changed when it looks different.
+    // Hash the JSON array one sheet at a time so previewing many calendars
+    // doesn't require another complete copy of the print job.
     let mut digest = DefaultHasher::new();
-    digest.write(&serde_json::to_vec(&pages).map_err(|_| crate::export_xlsx::generation_error())?);
+    let mut buffer = Vec::new();
+    digest.write(b"[");
+    for (i, page) in pages.iter().enumerate() {
+        buffer.clear();
+        if i > 0 {
+            buffer.push(b',');
+        }
+        serde_json::to_writer(&mut buffer, page)
+            .map_err(|_| crate::export_xlsx::generation_error())?;
+        digest.write(&buffer);
+    }
+    digest.write(b"]");
     let plan = &roster.plans[0];
     Ok(PrintPages {
         schedule_id: plan.id.clone(),
         schedule_name: plan.name.clone(),
         revision: plan.revision,
-        shifts: roster.shifts.len(),
+        shifts,
         ranges: ranges
             .into_iter()
             .map(|(first, last)| Range {
@@ -705,7 +856,7 @@ fn lay_out(loaded: Loaded, choice: &PagesChoice) -> AppResult<PrintPages> {
         people: roster
             .people
             .into_iter()
-            .zip(counts)
+            .zip(by_person.iter().map(Vec::len))
             .map(|(person, shifts)| PagePerson {
                 id: person.id,
                 name: person.name,

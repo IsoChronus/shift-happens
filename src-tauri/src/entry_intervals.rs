@@ -69,6 +69,21 @@ impl EntryShape {
             LocalDateTime::from_date_time(date, self.end, self.end_offset)?,
         )
     }
+    /// Ordered, disjoint civil dates, inclusive. An empty list adds no
+    /// filter. An overnight occurrence ending at midnight stops there.
+    pub(crate) fn touches_ranges(&self, ranges: &[(LocalDate, LocalDate)]) -> bool {
+        if ranges.is_empty() {
+            return true;
+        }
+        let next = ranges.partition_point(|&(_, end)| end < self.first);
+        let Some(&(start, _)) = ranges.get(next) else {
+            return false;
+        };
+        start <= self.last
+            || (self.end_offset == 1
+                && self.end.minutes_since_midnight() > 0
+                && start.days_since(self.last) == 1)
+    }
     /// Stream directly into the employee index after reserving the full budget.
     pub(crate) fn expand_into(
         &self,

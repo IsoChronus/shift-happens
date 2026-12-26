@@ -60,7 +60,15 @@ pub(crate) async fn range(
 #[derive(Serialize, FromRow)]
 struct Line {
     id: String,
+    created_at: String,
+    shift_position_id: String,
+    shift_template_id: String,
+    display_label: Option<String>,
     position: String,
+    #[serde(skip)]
+    seed_key: Option<String>,
+    #[serde(skip)]
+    code: Option<String>,
     shift: String,
     start_time: String,
     end_time: String,
@@ -75,6 +83,7 @@ struct Line {
 #[derive(Serialize)]
 pub struct Day {
     date: String,
+    coverage_template_id: String,
     template: String,
     holiday: Option<String>,
     #[serde(skip)]
@@ -112,8 +121,10 @@ async fn read(tx: &mut Transaction<'_, Sqlite>, date: &str) -> AppResult<Day> {
         )
     })?;
     let template = coverage::read_coverage_template(tx, &template_id).await?;
-    let lines = sqlx::query_as::<_, Line>(
-        "SELECT i.id, coalesce(p.display_label,p.name) AS position, coalesce(i.display_label,s.display_label,s.name) AS shift,
+    let mut lines = sqlx::query_as::<_, Line>(
+        "SELECT i.id,i.created_at,i.shift_position_id,i.shift_template_id,i.display_label,
+         p.name AS position, p.seed_key, p.display_label AS code,
+         coalesce(s.display_label,s.name) AS shift,
          s.start_time,s.end_time,i.actual_start_day_offset AS start_offset,i.actual_end_day_offset AS end_offset,
          s.paid_minutes,i.required_count AS base_count,i.revision AS item_revision,s.revision AS shift_revision
          FROM coverage_template_items i JOIN shift_positions p ON p.id=i.shift_position_id
@@ -127,6 +138,13 @@ async fn read(tx: &mut Transaction<'_, Sqlite>, date: &str) -> AppResult<Day> {
     .await?;
     let mut budget = SourceRowBudget::default();
     budget.reserve(lines.len() as i64)?;
+    for line in &mut lines {
+        crate::positions::apply_position_label(
+            &mut line.position,
+            line.seed_key.take(),
+            line.code.take(),
+        );
+    }
     let saved = range(tx, date, date, &mut budget)
         .await?
         .remove(date)
@@ -145,6 +163,7 @@ async fn read(tx: &mut Transaction<'_, Sqlite>, date: &str) -> AppResult<Day> {
     }
     Ok(Day {
         date: date.to_owned(),
+        coverage_template_id: template_id,
         template: template.data.name,
         holiday: holiday.map(|h| h.name.clone()),
         custom,

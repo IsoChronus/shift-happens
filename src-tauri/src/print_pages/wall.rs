@@ -2,7 +2,7 @@
 //! the shift codes. More people than fit continue on a next page, under the same
 //! heading.
 use super::{
-    Band, Code, Roster, Shift, Timing, clock,
+    Band, Code, PRINT_ROW_LIMIT, PagesKind, Roster, Shift, Timing, WEEK, clock,
     sheet::{
         Area, BOLD, BOTTOM, Canvas, Ink, SEMIBOLD, SIDE, SMALLEST, Sheet, TOP, Type, bold, day,
         fit, plain, short_names, short_range, short_weekday, shorten, stand,
@@ -11,6 +11,7 @@ use super::{
 use crate::{
     export_pdf::Face,
     local_values::{LocalDate, Weekday},
+    text::name_key,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -26,6 +27,13 @@ const STACK: usize = 4;
 const KEY_SIZE: f32 = 8.25;
 const KEY_LINE: f32 = 10.;
 const KEY_BOX: f32 = 12.;
+const KEY_PAD: f32 = 3.;
+const GAP_HEADER: f32 = 9.;
+const STACKED_TOTALS: f32 = 24.;
+const WEEKDAY_SIZE: f32 = 8.25;
+const WEEKDAY_GAP: f32 = 3.;
+const TIME_GAP: f32 = 5.;
+const MARKS: [&str; 5] = ["*", "†", "‡", "§", "¶"];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Times {
@@ -128,18 +136,9 @@ struct Hours {
     usual: Timing,
     /// Weekdays that have other times.
     weekdays: Vec<(Weekday, Timing)>,
-    /// Times that follow neither. Those shifts carry a mark.
-    odd: Vec<Timing>,
+    /// Times that follow neither, with their exact labels in the cells and key.
+    odd: Vec<(Timing, String)>,
 }
-const WEEK: [Weekday; 7] = [
-    Weekday::Monday,
-    Weekday::Tuesday,
-    Weekday::Wednesday,
-    Weekday::Thursday,
-    Weekday::Friday,
-    Weekday::Saturday,
-    Weekday::Sunday,
-];
 fn most_common(timings: impl Iterator<Item = Timing>, tied: Option<Timing>) -> Option<Timing> {
     let mut counts = BTreeMap::<Timing, usize>::new();
     for timing in timings {
@@ -155,8 +154,8 @@ fn most_common(timings: impl Iterator<Item = Timing>, tied: Option<Timing>) -> O
         })
 }
 impl Hours {
-    fn new(roster: &Roster, code: usize, times: Times) -> Option<Self> {
-        let all = || roster.shifts.iter().filter(move |shift| shift.code == code);
+    fn new(shifts: &[&Shift], times: Times, mut label: impl FnMut() -> String) -> Option<Self> {
+        let all = || shifts.iter().copied();
         let usual = most_common(all().map(|shift| shift.timing), None)?;
         let weekdays = WEEK
             .into_iter()
@@ -172,11 +171,13 @@ impl Hours {
             odd: Vec::new(),
         };
         // Where the times are in the cells, they need no explanation.
-        let odd: BTreeSet<Timing> = all()
-            .filter(|shift| times == Times::Key && shift.timing != hours.expected(shift.date))
-            .map(|shift| shift.timing)
-            .collect();
-        hours.odd = odd.into_iter().collect();
+        if times == Times::Key {
+            let odd: BTreeSet<Timing> = all()
+                .filter(|shift| shift.timing != hours.expected(shift.date))
+                .map(|shift| shift.timing)
+                .collect();
+            hours.odd = odd.into_iter().map(|time| (time, label())).collect();
+        }
         Some(hours)
     }
     fn expected(&self, date: LocalDate) -> Timing {
@@ -185,14 +186,15 @@ impl Hours {
             .find(|(weekday, _)| *weekday == date.weekday())
             .map_or(self.usual, |(_, timing)| *timing)
     }
-    fn mark(&self, shift: &Shift) -> String {
-        if shift.timing == self.expected(shift.date) {
-            return String::new();
+    fn exception(&self, shift: &Shift) -> Option<&str> {
+        if self.odd.is_empty() || shift.timing == self.expected(shift.date) {
+            return None;
         }
-        self.odd
-            .iter()
-            .position(|timing| *timing == shift.timing)
-            .map_or(String::new(), mark)
+        let i = self
+            .odd
+            .binary_search_by_key(&shift.timing, |(time, _)| *time)
+            .ok()?;
+        Some(&self.odd[i].1)
     }
     /// "1900–0700 (Sat, Sun 1930; Wed 0015 next day)".
     fn text(&self) -> String {
@@ -216,8 +218,7 @@ impl Hours {
         let odd = self
             .odd
             .iter()
-            .enumerate()
-            .map(|(i, timing)| format!("{} {}{}", mark(i), timing.text(), next(*timing)));
+            .map(|(timing, label)| format!("{label} {}{}", timing.text(), next(*timing)));
         let others: Vec<String> = weekdays.chain(odd).collect();
         let usual = format!("{}{}", self.usual.text(), next(self.usual));
         if others.is_empty() {
@@ -227,25 +228,29 @@ impl Hours {
         }
     }
 }
-fn mark(index: usize) -> String {
-    ["*", "†", "‡", "§", "¶"]
-        .get(index)
-        .map_or_else(|| format!("*{}", index + 1), |mark| (*mark).to_owned())
-}
 
 /// Codes that fit a cell. A position without a code of its own goes by its
 /// first letters, and the key says what they stand for.
-fn short_codes(face: &Face, codes: &[Code], width: f32) -> Vec<String> {
-    let fits = |text: &str| face.width(text, SMALLEST) <= width;
+pub(super) fn short_codes(face: &Face, codes: &[Code], size: f32, width: f32) -> Vec<String> {
+    abbreviations(face, codes, size, |_| width)
+}
+fn abbreviations(
+    face: &Face,
+    codes: &[Code],
+    size: f32,
+    available: impl Fn(&str) -> f32,
+) -> Vec<String> {
     let mut used: BTreeSet<String> = codes
         .iter()
-        .filter(|code| fits(&code.text))
-        .map(|code| code.text.clone())
+        .filter(|code| face.width(&code.text, size) <= available(&code.text))
+        .map(|code| name_key(&code.text))
         .collect();
     let mut given = BTreeMap::<&str, String>::new();
     codes
         .iter()
         .map(|code| {
+            let width = available(&code.text);
+            let fits = |text: &str| face.width(text, size) <= width;
             if fits(&code.text) {
                 return code.text.clone();
             }
@@ -266,8 +271,13 @@ fn short_codes(face: &Face, codes: &[Code], width: f32) -> Vec<String> {
                     } else {
                         code.text.chars().collect()
                     };
-                    let mut number = 1;
-                    let short = loop {
+                    let prefix = letters
+                        .iter()
+                        .copied()
+                        .find(|c| c.is_alphabetic())
+                        .unwrap_or('P')
+                        .to_ascii_uppercase();
+                    for number in 1usize..=99 {
                         let end = if number == 1 {
                             String::new()
                         } else {
@@ -276,16 +286,38 @@ fn short_codes(face: &Face, codes: &[Code], width: f32) -> Vec<String> {
                         let start = (1..=letters.len().min(4))
                             .rev()
                             .map(|n| letters[..n].iter().collect::<String>())
-                            .find(|start| fits(&format!("{start}{end}")))
-                            .unwrap_or_default();
-                        let short = format!("{start}{end}");
-                        if !short.is_empty() && !used.contains(&short) {
+                            .find(|start| fits(&format!("{start}{end}")));
+                        if let Some(start) = start {
+                            let short = format!("{start}{end}");
+                            if !short.is_empty() && fits(&short) && used.insert(name_key(&short)) {
+                                return short;
+                            }
+                        }
+                    }
+                    // Narrow-cell fallback: letter + alphanumeric tag that still fits.
+                    let leads = std::iter::once(prefix).chain('A'..='Z');
+                    for first in leads {
+                        for second in ('1'..='9').chain('A'..='Z') {
+                            let short = format!("{first}{second}");
+                            if fits(&short) && used.insert(name_key(&short)) {
+                                return short;
+                            }
+                        }
+                    }
+                    for first in 'A'..='Z' {
+                        let short = first.to_string();
+                        if fits(&short) && used.insert(name_key(&short)) {
+                            return short;
+                        }
+                    }
+                    let mut n = 1usize;
+                    loop {
+                        let short = format!("{prefix}{n}");
+                        if used.insert(name_key(&short)) {
                             break short;
                         }
-                        number += 1;
-                    };
-                    used.insert(short.clone());
-                    short
+                        n += 1;
+                    }
                 })
                 .clone()
         })
@@ -310,6 +342,7 @@ impl Key {
         codes: &[String],
         hours: &[Option<Hours>],
         width: f32,
+        height: f32,
     ) -> Self {
         let mut texts: Vec<(usize, String)> = hours
             .iter()
@@ -335,17 +368,36 @@ impl Key {
             .iter()
             .map(|(i, _)| face.width(&codes[*i], KEY_SIZE) + 8.)
             .fold(20., f32::max);
-        // As many columns as make the key the lowest.
-        let mut best: Option<Self> = None;
+        // Keep the full clock and closing punctuation, even in a narrow column.
+        let clock_width = face.width("0000–0000)", KEY_SIZE);
+        let max_lines = (((height - KEY_PAD) / KEY_LINE) as usize).max(1);
+        let mut best: Option<(usize, Self)> = None;
         for columns in 3..=6 {
             let entry = width / columns as f32;
-            let entries: Vec<Entry> = texts
-                .iter()
-                .map(|(i, text)| Entry {
-                    code: *i,
-                    lines: wrap(face, text, KEY_SIZE, entry - code - 12.),
-                })
-                .collect();
+            let space = entry - code - 12.;
+            if space < clock_width {
+                break;
+            }
+            let mut entries = Vec::with_capacity(texts.len());
+            let mut clipped = 0usize;
+            for (i, text) in &texts {
+                let code = *i;
+                let (lines, splits) = wrap(face, text, KEY_SIZE, space);
+                clipped += splits;
+                if lines.len() <= max_lines {
+                    entries.push(Entry { code, lines });
+                } else {
+                    // A long list of exceptions continues in the next column
+                    // or page, with the same code beside every part.
+                    let mut lines = lines.into_iter();
+                    while !lines.as_slice().is_empty() {
+                        entries.push(Entry {
+                            code,
+                            lines: lines.by_ref().take(max_lines).collect(),
+                        });
+                    }
+                }
+            }
             let mut rows: Vec<(f32, Vec<Entry>)> = Vec::new();
             for entry in entries {
                 match rows.last_mut() {
@@ -355,17 +407,17 @@ impl Key {
             }
             for (height, row) in &mut rows {
                 let lines = row.iter().map(|entry| entry.lines.len()).max().unwrap_or(1);
-                *height = (lines as f32 * KEY_LINE).max(KEY_BOX) + 3.;
+                *height = (lines as f32 * KEY_LINE).max(KEY_BOX) + KEY_PAD;
             }
             let key = Self { rows, code, entry };
-            if best
-                .as_ref()
-                .is_none_or(|best| key.height() < best.height())
-            {
-                best = Some(key);
+            if best.as_ref().is_none_or(|(best_clipped, best_key)| {
+                clipped < *best_clipped
+                    || (clipped == *best_clipped && key.height() < best_key.height())
+            }) {
+                best = Some((clipped, key));
             }
         }
-        best.unwrap_or(Self {
+        best.map(|(_, key)| key).unwrap_or(Self {
             rows: Vec::new(),
             code,
             entry: width,
@@ -375,8 +427,27 @@ impl Key {
         self.rows.iter().map(|(height, _)| height).sum()
     }
 }
-fn wrap(face: &Face, text: &str, size: f32, width: f32) -> Vec<String> {
+fn split_delimiters(word: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (idx, ch) in word.char_indices() {
+        if matches!(ch, '-' | '/' | '–') {
+            let end = idx + ch.len_utf8();
+            if end < word.len() {
+                parts.push(&word[start..end]);
+                start = end;
+            }
+        }
+    }
+    if start < word.len() {
+        parts.push(&word[start..]);
+    }
+    parts
+}
+
+fn wrap(face: &Face, text: &str, size: f32, width: f32) -> (Vec<String>, usize) {
     let mut lines: Vec<String> = Vec::new();
+    let mut clipped = 0usize;
     for word in text.split(' ') {
         if let Some(line) = lines.last_mut() {
             let longer = format!("{line} {word}");
@@ -385,17 +456,44 @@ fn wrap(face: &Face, text: &str, size: f32, width: f32) -> Vec<String> {
                 continue;
             }
         }
-        lines.push(shorten(face, word, size, width));
+        if face.width(word, size) <= width {
+            lines.push(word.to_owned());
+            continue;
+        }
+        let segments = split_delimiters(word);
+        if segments.len() > 1 {
+            let mut current = String::new();
+            for segment in segments {
+                if !current.is_empty() {
+                    let joined = format!("{current}{segment}");
+                    if face.width(&joined, size) <= width {
+                        current = joined;
+                        continue;
+                    }
+                    lines.push(std::mem::take(&mut current));
+                }
+                if face.width(segment, size) <= width {
+                    current.push_str(segment);
+                } else {
+                    clipped += 1;
+                    lines.push(shorten(face, segment, size, width));
+                }
+            }
+            if !current.is_empty() {
+                lines.push(current);
+            }
+        } else {
+            clipped += 1;
+            lines.push(shorten(face, word, size, width));
+        }
     }
-    lines
+    (lines, clipped)
 }
 
+type Cells = BTreeMap<(Option<usize>, LocalDate), Vec<usize>>;
+
 /// The lines of one table: the open shifts first, if it has any, then everyone.
-fn lines(roster: &Roster, names: &[String], days: &[(LocalDate, Option<usize>)]) -> Vec<Line> {
-    let mut found = BTreeMap::<(Option<usize>, LocalDate), Vec<usize>>::new();
-    for (i, shift) in roster.shifts.iter().enumerate() {
-        found.entry((shift.person, shift.date)).or_default().push(i);
-    }
+fn lines(found: &Cells, names: &[String], days: &[(LocalDate, Option<usize>)]) -> Vec<Line> {
     let people = names
         .iter()
         .enumerate()
@@ -409,11 +507,11 @@ fn lines(roster: &Roster, names: &[String], days: &[(LocalDate, Option<usize>)])
                     .any(|(date, _)| found.contains_key(&(None, *date)))
         })
         .flat_map(|(person, label)| {
-            let cells: Vec<Vec<usize>> = days
+            let cells: Vec<&[usize]> = days
                 .iter()
-                .map(|(date, _)| found.get(&(person, *date)).cloned().unwrap_or_default())
+                .map(|(date, _)| found.get(&(person, *date)).map_or(&[][..], Vec::as_slice))
                 .collect();
-            let most = cells.iter().map(Vec::len).max().unwrap_or(0);
+            let most = cells.iter().map(|cell| cell.len()).max().unwrap_or(0);
             (0..most.div_ceil(STACK).max(1))
                 .map(|n| {
                     let cells: Vec<Vec<usize>> = cells
@@ -432,28 +530,43 @@ fn lines(roster: &Roster, names: &[String], days: &[(LocalDate, Option<usize>)])
         })
         .collect()
 }
+struct Table {
+    lines: Vec<Line>,
+    head: f32,
+    totals: f32,
+}
 /// Divides the tables over pages, with rows this high.
-fn divide(tables: &[Vec<Line>], look: &Look, row: f32, top: f32, bottom: f32) -> Vec<Vec<Piece>> {
+fn divide(tables: &[Table], look: &Look, row: f32, top: f32, bottom: f32) -> Vec<Vec<Piece>> {
     let mut pages = vec![Vec::new()];
     let mut y = top;
-    for (table, lines) in tables.iter().enumerate() {
+    for (table, block) in tables.iter().enumerate() {
+        let lines = &block.lines;
         let heights: Vec<f32> = lines.iter().map(|line| line.height(row, look)).collect();
-        let whole = look.head + heights.iter().sum::<f32>() + look.totals;
+        let whole = block.head + heights.iter().sum::<f32>() + block.totals;
         let room = bottom - y;
-        // A table that fits on a page of its own is not cut in two.
-        if y > top && whole > room && (whole <= bottom - top || room < look.head + 6. * row) {
+        let first_need = block.head
+            + heights.first().copied().unwrap_or(0.)
+            + if lines.len() <= 1 { block.totals } else { 0. };
+        // A table that fits on a page of its own is not cut in two, and a
+        // stacked table never starts below another table without room for its
+        // first row (and totals if it has a single row).
+        if y > top
+            && whole > room
+            && (whole <= bottom - top || room < (block.head + 6. * row).max(first_need))
+        {
             pages.push(Vec::new());
             y = top;
         }
         let mut from = 0;
-        while from < lines.len() {
+        // A table with no people or open shifts still has dates and totals.
+        loop {
             let start = y;
-            y += look.head;
+            y += block.head;
             let mut to = from;
             while to < lines.len() {
                 // The totals stay with the last line.
                 let last = to + 1 == lines.len();
-                let need = heights[to] + if last { look.totals } else { 0. };
+                let need = heights[to] + if last { block.totals } else { 0. };
                 if to > from && y + need > bottom + 0.01 {
                     break;
                 }
@@ -470,11 +583,11 @@ fn divide(tables: &[Vec<Line>], look: &Look, row: f32, top: f32, bottom: f32) ->
                 });
             }
             if totals {
-                y += look.totals + 8.;
-            } else {
-                pages.push(Vec::new());
-                y = top;
+                y += block.totals + 8.;
+                break;
             }
+            pages.push(Vec::new());
+            y = top;
             from = to;
         }
     }
@@ -485,6 +598,8 @@ struct Wall<'a> {
     roster: &'a Roster,
     look: Look,
     codes: Vec<String>,
+    /// Filled and needed shifts by day, starting at the first printed date.
+    counts: Vec<(usize, usize)>,
     hours: Vec<Option<Hours>>,
     /// How wide the names and a day are.
     name: f32,
@@ -503,28 +618,121 @@ pub(super) fn pages(roster: &Roster, face: &Face, width: f32, height: f32) -> Ve
     // A name gets a little smaller before it is cut.
     let names = short_names(face, &full, 7.5, name - 6.);
     let day = ((room - name) / look.columns as f32).min(110.);
-    let codes = short_codes(
-        face,
-        &roster.codes,
-        if look.times == Times::Beside {
-            day * 0.4
+    let mut by_code = vec![Vec::new(); roster.codes.len()];
+    let mut cells = Cells::new();
+    let mut counts = vec![(0, 0); roster.days.len()];
+    let mut next_day = BTreeSet::new();
+    for (i, shift) in roster.shifts.iter().enumerate() {
+        by_code[shift.code].push(shift);
+        cells.entry((shift.person, shift.date)).or_default().push(i);
+        let (filled, needed) = &mut counts[shift.date.days_since(roster.first()) as usize];
+        *filled += usize::from(shift.person.is_some());
+        *needed += 1;
+        if look.times != Times::Key && shift.timing.next_day() {
+            next_day.insert(roster.codes[shift.code].text.as_str());
+        }
+    }
+    // A code has one spelling across all cells and the key. Allow for the
+    // weekday beside it wherever a shift starts the following day.
+    let normal = if look.times == Times::Beside {
+        day * 0.4
+    } else {
+        day - 2. * PAD - 6.
+    };
+    let inside = day - 2. * PAD - 0.6 - 3.;
+    let narrow = if next_day.is_empty() {
+        normal
+    } else {
+        let extra = WEEK
+            .into_iter()
+            .map(|day| {
+                let weekday = short_weekday(day, 3);
+                if look.times == Times::Beside {
+                    TIME_GAP + face.width(&format!("{weekday} 0000–0000"), SMALLEST)
+                } else {
+                    WEEKDAY_GAP + face.width(weekday, WEEKDAY_SIZE)
+                }
+            })
+            .fold(0., f32::max);
+        normal.min(inside - extra)
+    };
+    let codes = abbreviations(face, &roster.codes, SMALLEST, |text| {
+        if next_day.contains(text) {
+            narrow
         } else {
-            day - 2. * PAD - 6.
-        },
-    );
-    let hours: Vec<Option<Hours>> = (0..roster.codes.len())
-        .map(|code| Hours::new(roster, code, look.times))
-        .collect();
-    let key = Key::new(roster, face, &codes, &hours, room);
-    let tables: Vec<Vec<Line>> = roster
-        .days
-        .chunks(look.columns)
-        .map(|days| lines(roster, &names, days))
+            normal
+        }
+    });
+    let filled: usize = counts.iter().map(|(filled, _)| filled).sum();
+    // Reserve every printed code, including literal labels such as B*. If a
+    // mark won't fit beside a long code, the key can identify it on its own.
+    let fits = |label: &String| face.width(label, SMALLEST) <= inside;
+    let mut used = if look.times == Times::Key {
+        codes.iter().map(|code| name_key(code)).collect()
+    } else {
+        BTreeSet::new()
+    };
+    let mut fallback = (1..=PRINT_ROW_LIMIT)
+        .map(|n| format!("*{n}"))
+        .take_while(fits)
+        .chain((0..PRINT_ROW_LIMIT).map(|n| n.to_string()));
+    let hours: Vec<Option<Hours>> = by_code
+        .iter()
+        .zip(&codes)
+        .map(|(shifts, code)| {
+            let mut labels = MARKS
+                .into_iter()
+                .map(|mark| format!("{code}{mark}"))
+                .filter(fits)
+                .chain(
+                    (MARKS.len() + 1..=PRINT_ROW_LIMIT)
+                        .map(|n| format!("{code}*{n}"))
+                        .take_while(fits),
+                )
+                .chain(fallback.by_ref());
+            Hours::new(shifts, look.times, || {
+                // Four digits fit the narrowest cell. Each base code and
+                // each distinct exception accounts for at least one shift.
+                labels
+                    .find(|label| used.insert(name_key(label)))
+                    .expect("one fitting label per shift")
+            })
+        })
         .collect();
     let top = TOP + look.title + 7.;
-    // A very long key gets pages of its own.
-    let apart = key.height() > height * 0.3;
-    let bottom = height - BOTTOM - if apart { 0. } else { key.height() + 6. };
+    let key = Key::new(roster, face, &codes, &hours, room, height - BOTTOM - top);
+    let tables: Vec<_> = roster
+        .days
+        .chunks(look.columns)
+        .zip(counts.chunks(look.columns))
+        .map(|(days, counts)| {
+            let gaps = days.iter().any(|(_, plan)| plan.is_none());
+            let stacked = counts.iter().any(|(filled, needed)| {
+                face.width(&format!("{filled}/{needed}"), SMALLEST) > day - 3.
+            });
+            Table {
+                lines: lines(&cells, &names, days),
+                head: look.head + if gaps { GAP_HEADER } else { 0. },
+                totals: if stacked { STACKED_TOTALS } else { look.totals },
+            }
+        })
+        .collect();
+    // A very long key, or one that leaves no room for a table, gets pages of its own.
+    let inline_gap = 9.;
+    let min_table = tables
+        .iter()
+        .map(|t| t.head + look.row.0 + t.totals)
+        .fold(0., f32::max);
+    let apart = !key.rows.is_empty()
+        && (key.height() > height * 0.3
+            || height - BOTTOM - top - key.height() - inline_gap < min_table);
+    let bottom = height
+        - BOTTOM
+        - if apart || key.rows.is_empty() {
+            0.
+        } else {
+            key.height() + inline_gap
+        };
     // As few pages as the lowest rows give, then rows as high as those allow.
     let (lowest, highest) = look.row;
     let fewest = divide(&tables, &look, lowest, top, bottom).len();
@@ -549,20 +757,22 @@ pub(super) fn pages(roster: &Roster, face: &Face, width: f32, height: f32) -> Ve
         Vec::new()
     };
     let count = divided.len() + key_pages.len();
-    let title = roster.title();
+    let facts = roster.facts(face, PagesKind::Wall);
     let begin = |index: usize, look: &Look| {
         let mut canvas = Canvas::new(face);
-        let (facts, mut end) = roster.facts(None);
-        if count > 1 {
-            end = format!("{end}, page {} of {count}", index + 1);
-        }
-        canvas.title(width, look.title, &title, &facts, &end);
+        let page = if count > 1 {
+            format!(", page {} of {count}", index + 1)
+        } else {
+            String::new()
+        };
+        canvas.title(width, look.title, &facts.range, &facts, &page);
         canvas
     };
     let wall = Wall {
         roster,
         look,
         codes,
+        counts,
         hours,
         name,
         day,
@@ -575,15 +785,14 @@ pub(super) fn pages(roster: &Roster, face: &Face, width: f32, height: f32) -> Ve
         for piece in pieces {
             y = wall.table(&mut canvas, piece, &tables[piece.table]);
         }
-        if !apart {
-            wall.key(&mut canvas, &key, &key.rows, y + 9.);
+        if !apart && !key.rows.is_empty() {
+            wall.key(&mut canvas, &key, &key.rows, y + inline_gap);
         }
-        let open = roster.shifts.iter().filter(|shift| shift.person.is_none());
         sheets.push(canvas.finish(format!(
-            "Wall page {} of {count}, {title}. {} people, {} of {} shifts filled.",
+            "Wall page {} of {count}, {facts}. {} people, {} of {} shifts filled.",
             index + 1,
             roster.people.len(),
-            roster.shifts.len() - open.count(),
+            filled,
             roster.shifts.len(),
         )));
     }
@@ -592,7 +801,7 @@ pub(super) fn pages(roster: &Roster, face: &Face, width: f32, height: f32) -> Ve
         let mut canvas = begin(index, &wall.look);
         wall.key(&mut canvas, &key, rows, top);
         sheets.push(canvas.finish(format!(
-            "Wall page {} of {count}, {title}. Key to the shift codes.",
+            "Wall page {} of {count}, {facts}. Key to the shift codes.",
             index + 1
         )));
     }
@@ -601,20 +810,20 @@ pub(super) fn pages(roster: &Roster, face: &Face, width: f32, height: f32) -> Ve
 impl Wall<'_> {
     /// Draws a table, or the part of it that is on this page, and returns where
     /// it ends.
-    fn table(&self, canvas: &mut Canvas, piece: &Piece, lines: &[Line]) -> f32 {
+    fn table(&self, canvas: &mut Canvas, piece: &Piece, table: &Table) -> f32 {
         let look = &self.look;
         let from = piece.table * look.columns;
         let days = &self.roster.days[from..(from + look.columns).min(self.roster.days.len())];
         let left = SIDE + self.name;
         let right = left + days.len() as f32 * self.day;
-        let lines = &lines[piece.lines.clone()];
-        let body = piece.y + look.head;
+        let lines = &table.lines[piece.lines.clone()];
+        let body = piece.y + table.head;
         let end = body
             + lines
                 .iter()
                 .map(|line| line.height(self.row, look))
                 .sum::<f32>();
-        let bottom = end + if piece.totals { look.totals } else { 0. };
+        let bottom = end + if piece.totals { table.totals } else { 0. };
         let column = |i: usize| left + i as f32 * self.day;
         for (i, (date, _)) in days.iter().enumerate() {
             if matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday) {
@@ -640,7 +849,9 @@ impl Wall<'_> {
             }
         }
         canvas.across(SIDE, body, right - SIDE, 1., 0.);
-        canvas.across(SIDE, end, right - SIDE, 1., 0.);
+        if !lines.is_empty() {
+            canvas.across(SIDE, end, right - SIDE, 1., 0.);
+        }
         // A line for each week, and a thicker one where another schedule starts.
         for (i, (date, plan)) in days.iter().enumerate() {
             let place = from + i;
@@ -651,6 +862,16 @@ impl Wall<'_> {
             }
         }
         self.head(canvas, piece.y, days, from);
+        if table.head > look.head {
+            let line = stand(body - GAP_HEADER / 2., 7.5);
+            canvas.text(SIDE, line, plain(7.5), "No schedule");
+            for (i, (_, plan)) in days.iter().enumerate() {
+                if plan.is_none() {
+                    let x = column(i) + (self.day - canvas.face.width("—", 7.5)) / 2.;
+                    canvas.text(x, line, bold(7.5), "—");
+                }
+            }
+        }
         let mut y = body;
         for (i, line) in lines.iter().enumerate() {
             let height = line.height(self.row, look);
@@ -679,7 +900,7 @@ impl Wall<'_> {
             y += height;
         }
         if piece.totals {
-            self.totals(canvas, y, days);
+            self.totals(canvas, y, days, table.totals);
         }
         bottom
     }
@@ -696,13 +917,18 @@ impl Wall<'_> {
             let weekday = short_weekday(date.weekday(), look.letters);
             // The month, where one starts. A narrow first day has no room for
             // it, and the title says it.
-            let text = if date.day() == 1 || (from + i == 0 && self.roster.days.len() <= 14) {
+            let mut text = if date.day() == 1 || (from + i == 0 && self.roster.days.len() <= 14) {
                 day(*date)
             } else {
                 date.day().to_string()
             };
             if one_line {
-                let both = format!("{weekday} {text}");
+                let mut both = format!("{weekday} {text}");
+                // Both months also appear on the left of this table.
+                if date.day() == 1 && canvas.face.width(&both, SMALLEST) > self.day - 3. {
+                    text = date.day().to_string();
+                    both = format!("{weekday} {text}");
+                }
                 let size = fit(canvas.face, &both, 8.25, self.day - 3.);
                 let start = x + (self.day - canvas.face.width(&both, size)) / 2.;
                 let line = stand(y + look.head / 2., size);
@@ -755,31 +981,22 @@ impl Wall<'_> {
     }
     fn shift(&self, canvas: &mut Canvas, area: Area, shift: &Shift) {
         let open = shift.person.is_none();
-        // An open shift is white. Where the key has its code for two parts of the
-        // day, only the shade can say which one it is.
-        let same = |code: &&String| **code == self.codes[shift.code];
-        let shaded =
-            !open || (self.look.times == Times::Key && self.codes.iter().filter(same).count() > 1);
-        let band = if shaded {
-            self.roster.codes[shift.code].band
-        } else {
-            Band::Day
-        };
-        let ink = canvas.shift_box(area, band, open);
+        let ink = canvas.shift_box(area, self.roster.codes[shift.code].band, open);
         let inside = Area {
             x: area.x + 1.5,
             w: area.w - 3.,
             ..area
         };
-        let mark = self.hours[shift.code]
-            .as_ref()
-            .map_or(String::new(), |hours| hours.mark(shift));
-        let code = format!("{}{mark}", self.codes[shift.code]);
+        let code = self.codes[shift.code].as_str();
         let heavy = |size| Type { ink, ..bold(size) };
         let light = |size| Type { ink, ..plain(size) };
         match self.look.times {
             Times::Key => {
-                canvas.centered(inside, heavy((area.h * 0.74).clamp(SMALLEST, 10.5)), &code);
+                let label = self.hours[shift.code]
+                    .as_ref()
+                    .and_then(|hours| hours.exception(shift))
+                    .unwrap_or(code);
+                canvas.centered(inside, heavy((area.h * 0.74).clamp(SMALLEST, 10.5)), label);
             }
             Times::Under => {
                 let half = area.h / 2.;
@@ -795,14 +1012,14 @@ impl Wall<'_> {
                     ""
                 };
                 let size = (area.h * 0.44).min(10.5);
-                let small = (area.h * 0.36).clamp(SMALLEST, 8.25);
+                let small = (area.h * 0.36).clamp(SMALLEST, WEEKDAY_SIZE);
                 let after = canvas.face.width(weekday, small);
-                let gap = if weekday.is_empty() { 0. } else { 3. };
-                let size = fit(canvas.face, &code, size, inside.w - after - gap);
-                let wide = canvas.face.width(&code, size);
+                let gap = if weekday.is_empty() { 0. } else { WEEKDAY_GAP };
+                let size = fit(canvas.face, code, size, inside.w - after - gap);
+                let wide = canvas.face.width(code, size);
                 let x = inside.x + (inside.w - wide - gap - after) / 2.;
                 let line = stand(upper.y + upper.h / 2., size);
-                canvas.text(x, line, heavy(size), &code);
+                canvas.text(x, line, heavy(size), code);
                 canvas.text(x + wide + gap, line, light(small), weekday);
                 let lower = Area {
                     y: area.y + half - area.h * 0.05,
@@ -811,11 +1028,13 @@ impl Wall<'_> {
                 canvas.centered(lower, light(small), &shift.timing.text());
             }
             Times::Beside => {
-                let gap = 5.;
-                let size = (area.h * 0.74).min(10.5);
-                let size = fit(canvas.face, &code, size, inside.w * 0.42);
-                let wide = canvas.face.width(&code, size);
+                let gap = TIME_GAP;
                 let time = shift.times();
+                let room =
+                    (inside.w * 0.42).min(inside.w - gap - canvas.face.width(&time, SMALLEST));
+                let size = (area.h * 0.74).min(10.5);
+                let size = fit(canvas.face, code, size, room);
+                let wide = canvas.face.width(code, size);
                 let small = fit(
                     canvas.face,
                     &time,
@@ -825,30 +1044,33 @@ impl Wall<'_> {
                 let whole = wide + gap + canvas.face.width(&time, small);
                 let x = inside.x + (inside.w - whole) / 2.;
                 let line = stand(area.y + area.h / 2., size);
-                canvas.text(x, line, heavy(size), &code);
+                canvas.text(x, line, heavy(size), code);
                 canvas.text(x + wide + gap, line, light(small), &time);
             }
         }
     }
     /// The shifts that have someone, out of all that day needs.
-    fn totals(&self, canvas: &mut Canvas, y: f32, days: &[(LocalDate, Option<usize>)]) {
-        let look = &self.look;
-        let middle = y + look.totals / 2. + 0.5;
-        canvas.text(SIDE, stand(middle, 8.25), bold(8.25), "Shifts filled");
+    fn totals(
+        &self,
+        canvas: &mut Canvas,
+        y: f32,
+        days: &[(LocalDate, Option<usize>)],
+        height: f32,
+    ) {
+        // When a fraction won't fit, align both numbers across the table.
+        let stacked = height > self.look.totals;
+        let row = if stacked { height / 2. } else { height };
+        let middle = y + row / 2. + 0.5;
+        let label = if stacked { "Filled" } else { "Shifts filled" };
+        canvas.text(SIDE, stand(middle, 8.25), bold(8.25), label);
+        if stacked {
+            canvas.text(SIDE, stand(middle + row, 8.25), bold(8.25), "Needed");
+        }
         for (i, (date, plan)) in days.iter().enumerate() {
             if plan.is_none() {
                 continue;
             }
-            let day = self
-                .roster
-                .shifts
-                .iter()
-                .filter(|shift| shift.date == *date);
-            let (mut filled, mut needed) = (0, 0);
-            for shift in day {
-                needed += 1;
-                filled += usize::from(shift.person.is_some());
-            }
+            let (filled, needed) = self.counts[date.days_since(self.roster.first()) as usize];
             let x = SIDE + self.name + i as f32 * self.day;
             let short = filled < needed;
             let style = if short { bold(8.25) } else { plain(8.25) };
@@ -858,7 +1080,19 @@ impl Wall<'_> {
                 w: self.day - 3.,
                 h: 10.,
             };
-            let text = format!("{filled}/{needed}");
+            let text = if stacked {
+                canvas.centered(
+                    Area {
+                        y: area.y + row,
+                        ..area
+                    },
+                    plain(8.25),
+                    &needed.to_string(),
+                );
+                filled.to_string()
+            } else {
+                format!("{filled}/{needed}")
+            };
             let size = canvas.centered(area, style, &text);
             if short {
                 let wide = canvas.face.width(&text, size);

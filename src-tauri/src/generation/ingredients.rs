@@ -2,7 +2,9 @@
 //! Every figure is read or added up from the same sources generation uses;
 //! nothing here ranks a person or fills a shift.
 use crate::{
+    availability_pto::CARRIES_OVER,
     employees::{Employee, RulePeriod},
+    entry_intervals::coalesce,
     error::AppResult,
     generation_inputs::{PlannedSlot, Policy, add, arithmetic_error},
     local_values::{LocalDate, Weekday},
@@ -37,8 +39,8 @@ struct WeekSupply {
 /// What the active employees' minimums add up to in one week.
 #[derive(Default, Serialize)]
 struct WeeklyMinimums {
-    /// Two-week minimums count for half.
-    paid_minutes: i64,
+    /// Display average only. An odd two-week minimum contributes a half minute.
+    paid_minutes: f64,
     employee_count: usize,
     /// People whose minimum is a number of shifts, which no hours can show.
     shift_minimum_employee_count: usize,
@@ -75,19 +77,19 @@ struct Rules {
 /// Records beside the plan: time off, and the schedule it follows.
 #[derive(Serialize)]
 pub(crate) struct Surroundings {
-    /// Approved time off touching the chosen dates. It blocks a shift.
+    /// Approved time off touching the chosen dates or a shift that runs past them.
     approved_time_off: TimeOff,
-    /// Requests waiting for an answer that touch the chosen dates. Generation
+    /// Pending requests touching those dates or shifts. Generation
     /// works around them where it can, but they block nothing.
     requested_time_off: TimeOff,
-    /// The other waiting requests, wholly before or after the chosen dates.
+    /// Waiting requests outside the plan.
     requested_time_off_elsewhere: TimeOff,
     previous_schedule: Option<PreviousSchedule>,
 }
 
 #[derive(Default, Serialize)]
 struct TimeOff {
-    entry_count: usize,
+    entry_count: i64,
     /// First and last date of these entries, as they were entered.
     start_date: Option<String>,
     end_date: Option<String>,
@@ -111,6 +113,8 @@ struct PreviousSchedule {
 
 #[derive(FromRow)]
 struct TimeOffRow {
+    entry_count: i64,
+    in_window: bool,
     status: String,
     start_date: String,
     end_date: String,
@@ -135,7 +139,7 @@ impl TimeOff {
             ..Self::default()
         };
         for row in rows {
-            found.entry_count += 1;
+            found.entry_count += row.entry_count;
             // ISO dates sort as text.
             if found
                 .start_date
@@ -157,28 +161,65 @@ pub(crate) async fn read_surroundings(
     tx: &mut Transaction<'_, Sqlite>,
     start: LocalDate,
     end: LocalDate,
+    final_day: &[PlannedSlot],
 ) -> AppResult<Surroundings> {
     let first = start.format();
     let last = end.format();
-    let time_off: Vec<TimeOffRow> = sqlx::query_as(
-        "SELECT p.status, p.start_date, p.end_date, p.employee_id, e.display_name
-         FROM pto_entries p JOIN employees e ON e.id = p.employee_id
-         WHERE p.active_status = 'active' AND p.archived_at IS NULL
-           AND e.active_status = 'active' AND e.archived_at IS NULL
-           AND (p.status = 'requested'
-             OR (p.status = 'approved' AND p.start_date <= ?2 AND p.end_date >= ?1))
-         ORDER BY p.start_date, p.id",
-    )
-    .bind(&first)
-    .bind(&last)
-    .fetch_all(&mut **tx)
-    .await?;
+    // Only the last day's shifts can reach the next date. A shift can also
+    // start there, so preserve any gaps instead of counting the entire morning.
+    let late = coalesce(
+        final_day
+            .iter()
+            .map(|s| s.interval)
+            .filter(|i| i.end().date() > end && i.end() > i.end().date().midnight())
+            .collect(),
+    )?;
+    let next: Vec<_> = late
+        .iter()
+        .map(|i| {
+            (
+                i.start().max(i.end().date().midnight()).hhmm(),
+                i.end().hhmm(),
+            )
+        })
+        .collect();
+    let next = serde_json::to_string(&next).map_err(|_| arithmetic_error())?;
+    // A long request history needs only one name and date span per employee
+    // in each of the three summaries. Keep the count of individual entries.
+    let time_off = sqlx::QueryBuilder::<Sqlite>::new("")
+        .push(format!(
+            "WITH leave AS (
+           SELECT status, start_date, end_date, employee_id,
+             CASE WHEN start_date <= ?2 THEN end_date >= ?1 OR
+                    (end_date = date(?1,'-1 day') AND {CARRIES_OVER})
+                  WHEN start_date = date(?2,'+1 day') THEN EXISTS (
+                    SELECT 1 FROM json_each(?3) AS shift
+                    WHERE start_time IS NULL OR
+                      (start_time < shift.value ->> 1 AND
+                       (end_time < start_time OR end_time > shift.value ->> 0)))
+                  ELSE 0 END AS in_window
+           FROM pto_entries WHERE active_status = 'active' AND archived_at IS NULL
+         )
+         SELECT p.employee_id, e.display_name, p.status, p.in_window,
+                COUNT(*) AS entry_count, MIN(p.start_date) AS start_date, MAX(p.end_date) AS end_date
+         FROM leave p JOIN employees e ON e.id = p.employee_id
+         WHERE e.active_status = 'active' AND e.archived_at IS NULL
+           AND (p.status = 'requested' OR (p.status = 'approved' AND p.in_window))
+         GROUP BY p.employee_id, p.status, p.in_window"
+        ))
+        .build_query_as::<TimeOffRow>()
+        .bind(&first)
+        .bind(&last)
+        .bind(next)
+        .fetch_all(&mut **tx)
+        .await?;
     // Picks the schedule first, so that only its shifts are counted. Beside the
     // sort, SQLite would count the shifts of every earlier schedule.
+    // Only its last operational day can carry into the next schedule.
     let previous: Option<PreviousRow> = sqlx::query_as(
         "SELECT s.id, s.name, s.status, s.start_date, s.end_date,
             (SELECT COUNT(*) FROM schedule_assignments a
-             WHERE a.schedule_id = s.id AND a.open_shift = 0
+             WHERE a.schedule_id = s.id AND a.schedule_date = s.end_date AND a.open_shift = 0
                AND a.actual_end_datetime > ?1 || 'T00:00:00') AS late_shift_count
          FROM (SELECT id, name, status, start_date, end_date FROM schedules
                WHERE archived_at IS NULL AND end_date < ?1
@@ -188,12 +229,11 @@ pub(crate) async fn read_surroundings(
     .bind(&first)
     .fetch_optional(&mut **tx)
     .await?;
-    let inside = |row: &&TimeOffRow| row.start_date <= last && row.end_date >= first;
     let requested = || time_off.iter().filter(|row| row.status == "requested");
     Ok(Surroundings {
         approved_time_off: TimeOff::collect(time_off.iter().filter(|row| row.status == "approved")),
-        requested_time_off: TimeOff::collect(requested().filter(inside)),
-        requested_time_off_elsewhere: TimeOff::collect(requested().filter(|row| !inside(row))),
+        requested_time_off: TimeOff::collect(requested().filter(|row| row.in_window)),
+        requested_time_off_elsewhere: TimeOff::collect(requested().filter(|row| !row.in_window)),
         previous_schedule: previous
             .map(|row| {
                 let ended = LocalDate::parse(&row.end_date)?;
@@ -248,7 +288,6 @@ impl Ingredients {
             weeks.push(supply);
         }
         let mut weekly_minimums = WeeklyMinimums::default();
-        let mut two_week_minutes = 0;
         for employee in employees {
             let rules = &employee.data;
             if rules.minimum_period == RulePeriod::None {
@@ -256,18 +295,19 @@ impl Ingredients {
             }
             if let Some(minutes) = rules.minimum_paid_minutes {
                 weekly_minimums.employee_count += 1;
-                let total = if rules.minimum_period == RulePeriod::Week {
-                    &mut weekly_minimums.paid_minutes
+                // At most 1,000 people with at most 1,000,000 minutes each.
+                // Both whole and half minutes are exact at that scale.
+                let weeks = if rules.minimum_period == RulePeriod::Week {
+                    1.0
                 } else {
-                    &mut two_week_minutes
+                    2.0
                 };
-                *total = add(*total, minutes)?;
+                weekly_minimums.paid_minutes += minutes as f64 / weeks;
             }
             if rules.minimum_assignment_count.is_some() {
                 weekly_minimums.shift_minimum_employee_count += 1;
             }
         }
-        weekly_minimums.paid_minutes = add(weekly_minimums.paid_minutes, two_week_minutes / 2)?;
         Ok(Self {
             weeks,
             weekly_minimums,

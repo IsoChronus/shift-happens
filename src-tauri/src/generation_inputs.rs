@@ -18,15 +18,14 @@ use crate::{
     positions::Position,
     schedule_assignments::ValidatedCoverageSlot,
     schedule_sources::{
-        RuleSourceIds, analysis_employee_rows, json_ids, load_counted, load_rule_sources,
-        verify_employee_row,
+        ActiveEmployees, RuleSourceIds, active_employees, json_ids, load_counted, load_rule_sources,
     },
     scheduling_rules::RuleIndexes,
     settings::{self, SettingValue, SettingView},
     shift_templates::ShiftTemplate,
 };
 use serde::Serialize;
-use sqlx::{FromRow, Sqlite, Transaction};
+use sqlx::{Sqlite, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn generation_error(mut error: AppError) -> AppError {
@@ -248,9 +247,15 @@ fn capacity(lines: &[PlannedSlot], staff: usize) -> AppResult<Capacity> {
 
 #[derive(Serialize)]
 pub struct GenerationReadiness {
-    pub capacity: Capacity,
     #[serde(flatten)]
     summary: PreflightSummary,
+    #[serde(flatten)]
+    details: Option<ReadinessDetails>,
+}
+
+#[derive(Serialize)]
+struct ReadinessDetails {
+    capacity: Capacity,
     #[serde(flatten)]
     ingredients: Ingredients,
 }
@@ -267,7 +272,7 @@ pub(crate) struct PreflightSummary {
     pub partial_minimum_periods: Vec<PartialMinimumPeriod>,
 }
 pub(crate) struct RuleInputs {
-    pub employees: Vec<Employee>,
+    pub employees: ActiveEmployees,
     pub slots: Vec<PlannedSlot>,
     pub policy: Policy,
     pub indexes: RuleIndexes,
@@ -293,27 +298,47 @@ impl std::ops::Deref for Inputs {
 pub(crate) struct Preflight(Inputs);
 
 impl Preflight {
-    // Only the readiness screen displays capacity and what goes in. Sweep
-    // compact lines before expansion and keep this work out of generation and
-    // week-copy writes.
+    pub(crate) fn final_day(&self, end: LocalDate) -> &[PlannedSlot] {
+        // Preflight appends compact lines in coverage date order.
+        let slots = &self.0.slots;
+        &slots[slots.partition_point(|s| s.date < end)..]
+    }
+
+    // Setup needs the same preflight checks as a draft. Only the draft
+    // displays capacity, weekly totals and the surrounding records.
     pub(crate) fn into_readiness(
         self,
         start: LocalDate,
         end: LocalDate,
-        surroundings: Surroundings,
+        surroundings: Option<Surroundings>,
     ) -> AppResult<GenerationReadiness> {
+        let details = if let Some(surroundings) = surroundings {
+            Some(ReadinessDetails {
+                capacity: capacity(&self.0.slots, self.0.employees.len())?,
+                ingredients: Ingredients::count(
+                    &self.0.slots,
+                    &self.0.employees,
+                    &self.0.policy,
+                    start,
+                    end,
+                    surroundings,
+                )?,
+            })
+        } else {
+            None
+        };
         Ok(GenerationReadiness {
-            capacity: capacity(&self.0.slots, self.0.employees.len())?,
-            ingredients: Ingredients::count(
-                &self.0.slots,
-                &self.0.employees,
-                &self.0.policy,
-                start,
-                end,
-                surroundings,
-            )?,
             summary: self.0.summary,
+            details,
         })
+    }
+
+    /// Only ranking needs per-day set shifts. Plan on compact lines before
+    /// repeating each line for its required headcount.
+    pub(crate) fn expand_for_generation(mut self) -> AppResult<Inputs> {
+        let rules = &mut self.0.rules;
+        rules.indexes.set_shifts.plan(&rules.slots);
+        self.expand()
     }
 
     pub(crate) fn expand(self) -> AppResult<Inputs> {
@@ -750,25 +775,17 @@ pub(crate) async fn preflight(
         crate::metadata::check_revision("current_schedule_id", current_revision, expected)?;
     }
     sql_reads = add(sql_reads, 1)?;
-    let rows = analysis_employee_rows(tx, None).await?;
-    let count = rows.len() as i64;
-    let employees = rows
-        .iter()
-        .map(Employee::from_row)
-        .collect::<Result<Vec<_>, _>>()?;
-    for (employee, row) in employees.iter().zip(&rows) {
-        verify_employee_row(employee, row)?;
-    }
-    let anchor_required = employees.iter().any(|e| e.data.uses_two_week_period());
-    if policy.anchor.is_none() {
-        let set_two_week = crate::set_schedules::uses_two_week(tx).await?;
-        sql_reads = add(sql_reads, 1)?;
-        if anchor_required || set_two_week {
+    let employees = active_employees(tx).await?;
+    let count = employees.len() as i64;
+    let two_week_totals = employees.iter().any(|e| e.data.uses_two_week_period());
+    if policy.anchor.is_none() && !employees.is_empty() {
+        if two_week_totals || crate::set_schedules::uses_two_week(tx).await? {
             return Err(AppError::new(
                 ErrorCode::TwoWeekAnchorRequired,
                 "Some active employees have two-week rules or set schedules. Set the two-week pay period start in Rules, then try again.",
             ));
         }
+        sql_reads = add(sql_reads, 1)?;
     }
     // No date or source expansion occurs before the mandatory anchor check.
     let mut budget = SourceRowBudget::default();
@@ -852,7 +869,7 @@ pub(crate) async fn preflight(
         tx,
         &mut budget,
         &mut sql_reads,
-        actual_first.subtract_days(1)?,
+        actual_first.carry_in_start(),
         actual_last,
         RuleSourceIds {
             employees: &employee_ids,
@@ -888,10 +905,13 @@ pub(crate) async fn preflight(
         let positions: BTreeMap<_, _> = positions.into_iter().map(|p| (p.id.clone(), p)).collect();
         let shifts: BTreeMap<_, _> = shifts.into_iter().map(|s| (s.id.clone(), s)).collect();
         let holidays: BTreeMap<_, _> = holidays.into_iter().map(|h| (h.id.clone(), h)).collect();
-        let mut slots = Vec::with_capacity(line_count);
+        let mut slots: Vec<PlannedSlot> = Vec::with_capacity(line_count);
         let mut openings = 0;
         let mut windows = Vec::with_capacity(line_count);
         let mut identities = BTreeSet::new();
+        // Reuse a checked weekday line only within this preflight. Holidays
+        // have their own snapshots, and a new headcount needs its own check.
+        let mut weekday_lines = BTreeMap::<(&str, i64), usize>::new();
         for CoverageDay {
             date,
             template_id: id,
@@ -902,7 +922,7 @@ pub(crate) async fn preflight(
             let template = templates.get(&id).ok_or_else(arithmetic_error)?;
             let holiday = holiday_id.as_ref().and_then(|id| holidays.get(id));
             let week = policy.period(date, RulePeriod::Week)?;
-            let two_week = if anchor_required {
+            let two_week = if two_week_totals {
                 Some(policy.period(date, RulePeriod::TwoWeek)?)
             } else {
                 None
@@ -918,36 +938,52 @@ pub(crate) async fn preflight(
             } else {
                 None
             };
+            let can_reuse = holiday.is_none() && date.days_since(start) >= 7;
+            let keep_for_later = holiday.is_none() && end.days_since(date) >= 7;
             for item in items_by_template.get(&id).ok_or_else(arithmetic_error)? {
-                let mut adjusted;
-                let item = match overrides.get(&item.id) {
-                    Some(0) => continue,
-                    Some(&count) => {
+                let count = overrides
+                    .get(&item.id)
+                    .copied()
+                    .unwrap_or(item.data.required_count);
+                if count == 0 {
+                    continue;
+                }
+                let key = (item.id.as_str(), count);
+                let (line, interval) = if can_reuse && let Some(&prior) = weekday_lines.get(&key) {
+                    slots[prior].slot.repeat_on(date, template)
+                } else {
+                    let mut adjusted;
+                    let item = if count == item.data.required_count {
+                        item
+                    } else {
                         adjusted = item.clone();
                         adjusted.data.required_count = count;
                         &adjusted
+                    };
+                    let position =
+                        positions.get(&item.data.shift_position_id).ok_or_else(|| {
+                            fatal(
+                                ErrorCode::CoverageSourceInvalid,
+                                "A coverage position is missing.",
+                                Some(date),
+                                Some(&item.id),
+                            )
+                        })?;
+                    let shift = shifts.get(&item.data.shift_template_id).ok_or_else(|| {
+                        fatal(
+                            ErrorCode::CoverageSourceInvalid,
+                            "A coverage shift is missing.",
+                            Some(date),
+                            Some(&item.id),
+                        )
+                    })?;
+                    if keep_for_later {
+                        weekday_lines.insert(key, slots.len());
                     }
-                    None => item,
-                };
-                let position = positions.get(&item.data.shift_position_id).ok_or_else(|| {
-                    fatal(
-                        ErrorCode::CoverageSourceInvalid,
-                        "A coverage position is missing.",
-                        Some(date),
-                        Some(&item.id),
+                    ValidatedCoverageSlot::from_sources(
+                        date, item, template, position, shift, holiday,
                     )
-                })?;
-                let shift = shifts.get(&item.data.shift_template_id).ok_or_else(|| {
-                    fatal(
-                        ErrorCode::CoverageSourceInvalid,
-                        "A coverage shift is missing.",
-                        Some(date),
-                        Some(&item.id),
-                    )
-                })?;
-                let (line, interval) = ValidatedCoverageSlot::from_sources(
-                    date, item, template, position, shift, holiday,
-                )
+                }
                 .map_err(|mut error| {
                     error.context.id = Some(item.id.clone());
                     error.context.key = Some(date.format());
@@ -955,7 +991,7 @@ pub(crate) async fn preflight(
                 })?;
                 // Each line expands to exactly 1..=required_count, so a repeated
                 // line is the only way to produce a duplicate planned slot.
-                if !identities.insert((date, item.id.clone())) {
+                if !identities.insert((date, item.id.as_str())) {
                     return Err(fatal(
                         ErrorCode::DuplicatePlannedSlot,
                         "A duplicate structural slot was found; nothing was created.",
@@ -981,15 +1017,14 @@ pub(crate) async fn preflight(
             return Err(arithmetic_error());
         }
         let mut expanded = ExpandedIntervalBudget::default();
-        let mut indexes = rule_sources.into_indexes(&windows, &mut expanded)?;
-        indexes.set_shifts.plan(&slots);
+        let indexes = rule_sources.into_indexes(&windows, &mut expanded)?;
         let summary = PreflightSummary {
             adjusted_dates,
             active_employee_count: employees.len(),
             planned_slot_count: planned_count as usize,
             candidate_evaluation_count: evaluations as usize,
             current_setting_revision: current_revision,
-            two_week_anchor_required: anchor_required,
+            two_week_anchor_required: two_week_totals || indexes.set_shifts.requires_anchor(),
             two_week_anchor_date: policy.anchor.map(LocalDate::format),
             partial_minimum_periods: partial_minimum_periods(start, end, &employees, &slots)?,
         };

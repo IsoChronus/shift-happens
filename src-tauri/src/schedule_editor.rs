@@ -1,13 +1,13 @@
 //! Explicit schedule actions; all eligibility authorization happens in the committing view.
 use crate::{
     editor_analysis::{self, Analysis, CandidateStatus},
-    editor_history::{self, Direction, HistoryState},
+    editor_history::{self, Direction, HistoryState, stale_head},
     error::{AppError, AppResult, CommandResult, DIAGNOSTIC_LIMIT, ErrorCode},
     generation::{RestoredProblem, restored_problems},
     metadata::{MetadataClock, check_revision},
     schedule_assignments::{
-        self, Assignment, AssignmentWriteIntent, EditableAssignmentState, EditableTarget,
-        EmployeeTarget, PairTargets, PairWriteContext,
+        self, Assignment, AssignmentView, EditableAssignmentState, EditableTarget, EmployeeTarget,
+        PairWriteContext,
     },
     schedule_write::SCHEDULE_WRITES,
     schedules::{self, Schedule},
@@ -85,6 +85,9 @@ pub struct ActionRequest {
     pub expected_assignment_revision: i64,
     pub expected_schedule_revision: i64,
     pub action: EditorAction,
+    /// A selection locked or unlocked together with the primary shift.
+    #[serde(default)]
+    pub other_lock_revisions: BTreeMap<String, i64>,
     pub acknowledged_warning_ids: Option<Vec<String>>,
 }
 #[derive(Deserialize)]
@@ -141,6 +144,20 @@ pub struct CandidatesRequest {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct OpenCandidatesRequest {
+    pub schedule_id: String,
+    pub expected_revision: i64,
+    pub assignment_ids: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwapTargetsRequest {
+    pub schedule_id: String,
+    pub expected_revision: i64,
+    pub assignment_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HistoryRequest {
     pub schedule_id: String,
 }
@@ -169,15 +186,28 @@ pub struct Candidates {
     pub open: Analysis,
 }
 #[derive(Serialize)]
-pub struct EditorOutcome {
+pub struct EditorOutcome<A = Assignment> {
     pub schedule: Schedule,
-    pub assignment: Assignment,
+    pub assignment: A,
     pub secondary_assignment: Option<Assignment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    other_locks: Vec<LockUpdate>,
     pub history: HistoryState,
     pub analysis: Analysis,
     pub action: Option<EditorAction>,
     pub replay: Option<ReplayContext>,
 }
+// A lock never changes who works the shift, its notes or the shift definition.
+// Return only the fields the board needs to update for the rest of the group.
+#[derive(Serialize)]
+struct LockUpdate {
+    id: String,
+    locked: bool,
+    manually_edited: bool,
+    revision: i64,
+    updated_at: String,
+}
+
 #[derive(Serialize)]
 pub struct ReplayContext {
     pub entry_id: String,
@@ -268,74 +298,148 @@ pub async fn candidates(pool: &SqlitePool, request: CandidatesRequest) -> AppRes
     let mut tx = pool.begin().await?;
     let schedule = schedules::read_schedule(&mut tx, &request.schedule_id).await?;
     schedules::require_draft(&schedule)?;
-    let row =
-        schedule_assignments::read_assignment(&mut tx, &schedule, &request.assignment_id).await?;
-    let sources = editor_analysis::load_change(&mut tx, &schedule, &row.id, None)
+    schedule_assignments::exact_text(&request.assignment_id)?;
+    let sources = editor_analysis::load_change(&mut tx, &schedule, &request.assignment_id, None)
         .await
         .map_err(editor_analysis::editor_error)?;
     // rollback consumes the pooled transaction and releases its connection. The
     // pure candidate loop and interval expansion own data only, on a blocking worker.
     tx.rollback().await?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let replacement = sources.build(&schedule)?;
-        let mut candidates = Vec::new();
-        let open = replacement.evaluate(None, "replace_assignment")?;
-        let mut details_left = DIAGNOSTIC_LIMIT - open.blockers.len() - open.warnings.len();
-        for e in replacement
-            .rules
-            .employees
-            .iter()
-            .filter(|e| editor_analysis::active(e))
-            .filter(|e| request.employee_id.as_ref().is_none_or(|id| id == &e.id))
-        {
-            let mut analysis = replacement.evaluate(Some(&e.id), "replace_assignment")?;
-            // A common rule can apply to hundreds of people. Keep every decision,
-            // code and warning ID, but defer bulky evidence for whole candidates
-            // once the list budget is spent. A single-person read gets all details.
-            let count = analysis.blockers.len() + analysis.warnings.len();
-            let details_deferred = request.employee_id.is_none() && count > details_left;
-            if details_deferred {
-                for finding in analysis.blockers.iter_mut().chain(&mut analysis.warnings) {
-                    finding.context = serde_json::json!({});
-                    finding.omitted_source_id_count += finding.source_ids.len();
-                    finding.source_ids = Vec::new();
-                }
-            } else {
-                details_left = details_left.saturating_sub(count);
-            }
-            candidates.push(Candidate {
-                employee_id: e.id.clone(),
-                display_name: e.data.display_name.clone(),
-                details_deferred,
-                analysis,
-            });
-        }
-        // Stable sort preserves the query's ID order for identical names.
-        candidates.sort_by_cached_key(|c| stable_text_order_key(&c.display_name));
-        Ok(Candidates {
-            schedule_id: schedule.id,
-            assignment_id: row.id,
-            assignment_revision: row.revision,
-            schedule_revision: schedule.revision,
-            setting_revisions: replacement.settings_revisions,
-            candidates,
-            open,
+    analyze_candidates(move || {
+        let revision = sources.target_revision()?;
+        let employee = request.employee_id.as_deref();
+        let replacement = match employee {
+            Some(id) => sources.build_change(&schedule, Some(id), None)?,
+            None => sources.build(&schedule)?,
+        };
+        candidate_list(
+            &replacement,
+            &schedule,
+            request.assignment_id,
+            revision,
+            employee,
+        )
+    })
+    .await
+}
+
+pub async fn open_candidates(
+    pool: &SqlitePool,
+    request: OpenCandidatesRequest,
+) -> AppResult<Vec<Candidates>> {
+    let count = request.assignment_ids.len();
+    // Bound even an empty roster. map_openings also caps the number of
+    // shift/employee pairs once the active staff are known.
+    if !(1..=DIAGNOSTIC_LIMIT).contains(&count) {
+        return Err(AppError::new(
+            ErrorCode::InvalidAssignment,
+            "Choose between 1 and 1,000 open shifts.",
+        ));
+    }
+    let mut tx = pool.begin().await?;
+    let schedule = read_draft(&mut tx, &request.schedule_id, request.expected_revision).await?;
+    let ids = request.assignment_ids.into_iter().collect();
+    let sources = editor_analysis::load_selected(&mut tx, &schedule, &ids)
+        .await
+        .map_err(editor_analysis::editor_error)?;
+    tx.rollback().await?;
+    analyze_candidates(move || {
+        sources.map_openings(&schedule, count, |review, id, revision| {
+            candidate_list(review, &schedule, id, revision, None)
         })
     })
     .await
-    .map_err(|_| {
-        AppError::new(
-            ErrorCode::ConfigurationInvalid,
-            "Candidate analysis could not complete.",
-        )
-    })?
-    .map_err(editor_analysis::editor_error)
+}
+
+/// The selected shift's candidate list already checks who may take it.
+/// For its current holder, check the other direction once across the roster.
+pub async fn swap_target_blockers(
+    pool: &SqlitePool,
+    request: SwapTargetsRequest,
+) -> AppResult<BTreeMap<String, String>> {
+    let mut tx = pool.begin().await?;
+    let schedule = read_draft(&mut tx, &request.schedule_id, request.expected_revision).await?;
+    let sources = editor_analysis::load_roster(&mut tx, &schedule)
+        .await
+        .map_err(editor_analysis::editor_error)?;
+    tx.rollback().await?;
+    analyze_candidates(move || {
+        sources
+            .build(&schedule)?
+            .swap_target_blockers(&request.assignment_id)
+    })
+    .await
+}
+
+async fn analyze_candidates<T: Send + 'static>(
+    analyze: impl FnOnce() -> AppResult<T> + Send + 'static,
+) -> AppResult<T> {
+    tauri::async_runtime::spawn_blocking(analyze)
+        .await
+        .map_err(|_| {
+            AppError::new(
+                ErrorCode::ConfigurationInvalid,
+                "Candidate analysis could not complete.",
+            )
+        })?
+        .map_err(editor_analysis::editor_error)
+}
+
+fn candidate_list(
+    replacement: &editor_analysis::Replacement,
+    schedule: &Schedule,
+    assignment_id: String,
+    assignment_revision: i64,
+    employee_id: Option<&str>,
+) -> AppResult<Candidates> {
+    let mut candidates = Vec::new();
+    let open = replacement.evaluate(None, "replace_assignment", None)?;
+    let mut details_left = DIAGNOSTIC_LIMIT - open.blockers.len() - open.warnings.len();
+    for e in replacement
+        .rules
+        .employees
+        .iter()
+        .filter(|e| employee_id.is_none_or(|id| id == e.id))
+    {
+        let mut analysis = replacement.evaluate(Some(&e.id), "replace_assignment", Some(&open))?;
+        // A common rule can apply to hundreds of people. Keep every decision,
+        // code and warning ID, but defer bulky evidence for whole candidates
+        // once the list budget is spent. A single-person read gets all details.
+        let count = analysis.blockers.len() + analysis.warnings.len();
+        let details_deferred = employee_id.is_none() && count > details_left;
+        if details_deferred {
+            for finding in analysis.blockers.iter_mut().chain(&mut analysis.warnings) {
+                finding.context = serde_json::json!({});
+                finding.omitted_source_id_count += finding.source_ids.len();
+                finding.source_ids = Vec::new();
+            }
+        } else {
+            details_left = details_left.saturating_sub(count);
+        }
+        candidates.push(Candidate {
+            employee_id: e.id.clone(),
+            display_name: e.data.display_name.clone(),
+            details_deferred,
+            analysis,
+        });
+    }
+    // Stable sort preserves the query's ID order for identical names.
+    candidates.sort_by_cached_key(|c| stable_text_order_key(&c.display_name));
+    Ok(Candidates {
+        schedule_id: schedule.id.clone(),
+        assignment_id,
+        assignment_revision,
+        schedule_revision: schedule.revision,
+        setting_revisions: replacement.settings_revisions.clone(),
+        candidates,
+        open,
+    })
 }
 pub async fn history(pool: &SqlitePool, request: HistoryRequest) -> AppResult<EditorSnapshot> {
     let _guard = SCHEDULE_WRITES.lock().await;
     let mut tx = pool.begin().await?;
     let schedule = schedules::read_schedule(&mut tx, &request.schedule_id).await?;
-    editor_history::verify_live(&mut tx, &schedule).await?;
+    editor_history::verify_live(&mut tx, &schedule, []).await?;
     let history = editor_history::state(&schedule.id);
     tx.rollback().await?;
     Ok(EditorSnapshot { schedule, history })
@@ -357,20 +461,44 @@ async fn analyze_change(
         partner.map(|(row, _)| row.id.as_str()),
     )
     .await?;
+    analyze_loaded_change(
+        sources,
+        schedule,
+        target,
+        partner.map(|(_, employee)| employee),
+        operation,
+    )
+    .await
+}
+
+async fn analyze_loaded_change(
+    sources: editor_analysis::Sources,
+    schedule: &Schedule,
+    target: Option<&str>,
+    partner: Option<Option<&str>>,
+    operation: String,
+) -> AppResult<Analysis> {
     let schedule = schedule.clone();
     let target = target.map(str::to_owned);
-    let partner = partner.map(|(_, employee)| employee.map(str::to_owned));
+    let partner = partner.map(|employee| employee.map(str::to_owned));
     tauri::async_runtime::spawn_blocking(move || {
-        let replacement = sources.build(&schedule)?;
-        if let Some(second_target) = partner {
+        let replacement = sources.build_change(
+            &schedule,
+            target.as_deref(),
+            partner.as_ref().and_then(Option::as_deref),
+        )?;
+        let undo_blocker = replacement.undo_blocker()?;
+        let mut analysis = if let Some(second_target) = partner {
             replacement.evaluate_pair_targets(
                 target.as_deref(),
                 second_target.as_deref(),
                 &operation,
-            )
+            )?
         } else {
-            replacement.evaluate(target.as_deref(), &operation)
-        }
+            replacement.evaluate(target.as_deref(), &operation, None)?
+        };
+        analysis.undo_blocker = undo_blocker;
+        Ok(analysis)
     })
     .await
     .map_err(|_| {
@@ -381,23 +509,9 @@ async fn analyze_change(
     })?
 }
 
-fn pair_context<'a>(
-    schedule: &'a Schedule,
-    first: &'a Assignment,
-    second: &'a Assignment,
-) -> PairWriteContext<'a> {
-    PairWriteContext {
-        schedule_id: &schedule.id,
-        first_assignment_id: &first.id,
-        second_assignment_id: &second.id,
-        expected_schedule_revision: schedule.revision,
-        expected_first_revision: first.revision,
-        expected_second_revision: second.revision,
-    }
-}
-
-// The caller holds SCHEDULE_WRITES until this returns. The final reads are
-// part of the write transaction. Only advance history after a durable commit.
+// The caller holds SCHEDULE_WRITES until this returns. The guarded write
+// has advanced the verified schedule's revision and timestamp in place.
+// Only advance history after a durable commit.
 // `before` holds the rows as they were. The next step back restores the people
 // on them, and is not offered for someone who has since been archived.
 async fn finish_write(
@@ -407,7 +521,6 @@ async fn finish_write(
     before: &[&Assignment],
     record: impl FnOnce(&EditorOutcome),
 ) -> AppResult<CommandResult<EditorOutcome>> {
-    outcome.schedule = schedules::read_schedule(&mut tx, &outcome.schedule.id).await?;
     if changed {
         let replaced = before
             .iter()
@@ -434,6 +547,60 @@ pub(crate) async fn read_draft(
     Ok(schedule)
 }
 
+/// A single lock selection has one schedule revision and one undo step, even
+/// if the number of shifts exceeds the number of entries history retains.
+async fn save_locks(
+    mut tx: Transaction<'_, Sqlite>,
+    clock: &dyn MetadataClock,
+    mut schedule: Schedule,
+    before: &[Assignment],
+    after: &mut [Assignment],
+    replay: Option<ReplayContext>,
+) -> AppResult<CommandResult<EditorOutcome>> {
+    schedule_assignments::write_locks(&mut tx, clock, &mut schedule, after).await?;
+    let (first, others) = after.split_first().ok_or_else(stale_head)?;
+    let action = if first.editable.locked {
+        EditorAction::Lock
+    } else {
+        EditorAction::Unlock
+    };
+    let kind = action.kind();
+    let outcome = EditorOutcome {
+        schedule,
+        assignment: first.clone(),
+        secondary_assignment: None,
+        other_locks: others
+            .iter()
+            .map(|row| LockUpdate {
+                id: row.id.clone(),
+                locked: row.editable.locked,
+                manually_edited: row.editable.manually_edited,
+                revision: row.revision,
+                updated_at: row.updated_at.clone(),
+            })
+            .collect(),
+        history: HistoryState::default(),
+        analysis: Analysis::default(),
+        action: replay.is_none().then_some(action),
+        replay,
+    };
+    // No person is replaced by a lock or unlock.
+    finish_write(tx, outcome, true, &[], |outcome| {
+        if let Some(replay) = &outcome.replay {
+            editor_history::replay_after_commit(
+                &outcome.schedule,
+                first,
+                others,
+                replay.direction,
+                &replay.entry_id,
+            );
+        } else {
+            editor_history::record_group_after_commit(&outcome.schedule, before, after, kind, None);
+        }
+    })
+    .await
+}
+
 pub async fn edit(
     pool: &SqlitePool,
     clock: &dyn MetadataClock,
@@ -445,17 +612,62 @@ pub async fn edit(
         request: ActionRequest,
     ) -> AppResult<CommandResult<EditorOutcome>> {
         let ids = acknowledgement(request.acknowledged_warning_ids, DIAGNOSTIC_LIMIT)?;
+        let others = &request.other_lock_revisions;
+        if !others.is_empty() {
+            let limit = crate::generation_snapshot::ASSIGNMENT_LIMIT;
+            if others.len() >= limit {
+                return Err(crate::local_values::input_limit_error(
+                    "assignments",
+                    limit,
+                    others.len() + 1,
+                ));
+            }
+            if !request.action.kind().is_lock()
+                || !ids.is_empty()
+                || request.call_off.is_some()
+                || others.contains_key(&request.assignment_id)
+            {
+                return Err(AppError::new(
+                    ErrorCode::InvalidAssignment,
+                    "Select each shift once for a lock or unlock.",
+                ));
+            }
+        }
         let (_guard, mut tx) = SCHEDULE_WRITES.begin(pool).await?;
-        let schedule = read_draft(
+        let mut schedule = read_draft(
             &mut tx,
             &request.schedule_id,
             request.expected_schedule_revision,
         )
         .await?;
+        if !others.is_empty() {
+            let selected: Vec<_> = std::iter::once(request.assignment_id.as_str())
+                .chain(others.keys().map(String::as_str))
+                .collect();
+            let before =
+                schedule_assignments::read_assignments(&mut tx, &schedule, &selected).await?;
+            let revisions = std::iter::once(request.expected_assignment_revision)
+                .chain(others.values().copied());
+            let mut after = Vec::with_capacity(before.len());
+            for (row, revision) in before.iter().zip(revisions) {
+                check_revision(&row.id, row.revision, revision)?;
+                let edited = row.edited(&mut tx, request.action.target()?).await?;
+                if edited.editable.locked == row.editable.locked {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidAssignment,
+                        "Select only shifts that need this lock change.",
+                    ));
+                }
+                after.push(edited);
+            }
+            schedule_assignments::verify_retained_links(&mut tx, &before).await?;
+            editor_history::verify_live(&mut tx, &schedule, &before).await?;
+            return save_locks(tx, clock, schedule, &before, &mut after, None).await;
+        }
         let row = schedule_assignments::read_assignment(&mut tx, &schedule, &request.assignment_id)
             .await?;
         check_revision(&row.id, row.revision, request.expected_assignment_revision)?;
-        editor_history::verify_live(&mut tx, &schedule).await?;
+        editor_history::verify_live(&mut tx, &schedule, [&row]).await?;
         let target = request.action.target()?;
         if !target.changes(&row.editable)? {
             tx.rollback().await?;
@@ -465,6 +677,7 @@ pub async fn edit(
                     schedule,
                     assignment: row,
                     secondary_assignment: None,
+                    other_locks: Vec::new(),
                     analysis: Analysis::default(),
                     action: Some(request.action),
                     replay: None,
@@ -500,35 +713,31 @@ pub async fn edit(
                     schedule,
                     assignment: row,
                     secondary_assignment: None,
+                    other_locks: Vec::new(),
                     analysis,
                     action: Some(request.action),
                     replay: None,
                 },
             });
         }
-        let (after, changed) = schedule_assignments::write_assignment(
-            &mut tx,
-            clock,
-            AssignmentWriteIntent::Edit {
-                schedule_id: &schedule.id,
-                assignment_id: &row.id,
-                expected_schedule_revision: schedule.revision,
-                expected_assignment_revision: row.revision,
-                target,
-            },
-        )
-        .await?;
+        let mut after = row.edited(&mut tx, target).await?;
         let kind = request.action.kind();
+        let rows = std::slice::from_mut(&mut after);
+        if kind.is_lock() {
+            return save_locks(tx, clock, schedule, std::slice::from_ref(&row), rows, None).await;
+        }
+        schedule_assignments::write_rows(&mut tx, clock, &mut schedule, rows).await?;
         let outcome = EditorOutcome {
             schedule,
             assignment: after,
             secondary_assignment: None,
+            other_locks: Vec::new(),
             history: HistoryState::default(),
             analysis,
             action: Some(request.action),
             replay: None,
         };
-        finish_write(tx, outcome, changed, &[&row], |outcome| {
+        finish_write(tx, outcome, true, &[&row], |outcome| {
             editor_history::record_after_commit(
                 &outcome.schedule,
                 &row,
@@ -549,186 +758,109 @@ pub async fn swap(
     clock: &dyn MetadataClock,
     request: SwapRequest,
 ) -> CommandResult<EditorOutcome> {
-    async fn apply(
-        pool: &SqlitePool,
-        clock: &dyn MetadataClock,
-        request: SwapRequest,
-    ) -> AppResult<CommandResult<EditorOutcome>> {
-        if request.first_assignment_id == request.second_assignment_id {
-            return Err(AppError::new(
-                ErrorCode::InvalidAssignment,
-                "Choose two different shifts to swap.",
-            ));
-        }
-        let ids = acknowledgement(request.acknowledged_warning_ids, DIAGNOSTIC_LIMIT)?;
-        let (_guard, mut tx) = SCHEDULE_WRITES.begin(pool).await?;
-        let schedule = read_draft(
-            &mut tx,
-            &request.schedule_id,
-            request.expected_schedule_revision,
-        )
-        .await?;
-        let first =
-            schedule_assignments::read_assignment(&mut tx, &schedule, &request.first_assignment_id)
-                .await?;
-        check_revision(
-            &first.id,
-            first.revision,
-            request.expected_first_assignment_revision,
-        )?;
-        let second = schedule_assignments::read_assignment(
-            &mut tx,
-            &schedule,
-            &request.second_assignment_id,
-        )
-        .await?;
-        check_revision(
-            &second.id,
-            second.revision,
-            request.expected_second_assignment_revision,
-        )?;
-        editor_history::verify_live(&mut tx, &schedule).await?;
-
-        if first.editable.assigned_employee_id == second.editable.assigned_employee_id
-            && first.editable.open_shift == second.editable.open_shift
-        {
-            tx.rollback().await?;
-            return Ok(response(
-                EditorOutcome {
-                    history: editor_history::state(&schedule.id),
-                    schedule,
-                    assignment: first,
-                    secondary_assignment: Some(second),
-                    analysis: Analysis::default(),
-                    action: None,
-                    replay: None,
-                },
-                false,
-            ));
-        }
-        if first.editable.locked || second.editable.locked {
-            return Err(AppError::new(
-                ErrorCode::AssignmentLocked,
-                "Unlock both assignments before swapping them.",
-            ));
-        }
-
-        let analysis = analyze_change(
-            &mut tx,
-            &schedule,
-            &first,
-            second.editable.assigned_employee_id.as_deref(),
-            Some((&second, first.editable.assigned_employee_id.as_deref())),
-            "swap_assignments".into(),
-        )
-        .await?;
-
-        if !confirmed(&analysis, &ids)? {
-            tx.rollback().await?;
-            return Ok(CommandResult::RequiresConfirmation {
-                data: EditorOutcome {
-                    history: editor_history::state(&schedule.id),
-                    schedule,
-                    assignment: first,
-                    secondary_assignment: Some(second),
-                    analysis,
-                    action: None,
-                    replay: None,
-                },
-            });
-        }
-
-        let (after_first, after_second, changed) = schedule_assignments::write_pair_assignments(
-            &mut tx,
-            clock,
-            pair_context(&schedule, &first, &second),
-            PairTargets::Swap,
-        )
-        .await?;
-        let outcome = EditorOutcome {
-            schedule,
-            assignment: after_first,
-            secondary_assignment: Some(after_second),
-            history: HistoryState::default(),
-            analysis,
-            action: None,
-            replay: None,
-        };
-        finish_write(tx, outcome, changed, &[&first, &second], |outcome| {
-            editor_history::record_after_commit(
-                &outcome.schedule,
-                &first,
-                &outcome.assignment,
-                ActionKind::Swap,
-                outcome
-                    .secondary_assignment
-                    .as_ref()
-                    .map(|after| (&second, after)),
-            )
-        })
-        .await
-    }
-    match apply(pool, clock, request).await {
-        Ok(result) => result,
-        Err(error) => Err(editor_analysis::editor_error(error)).into(),
-    }
+    let ctx = PairWriteContext {
+        schedule_id: &request.schedule_id,
+        expected_schedule_revision: request.expected_schedule_revision,
+        first_assignment_id: &request.first_assignment_id,
+        second_assignment_id: &request.second_assignment_id,
+        expected_first_revision: request.expected_first_assignment_revision,
+        expected_second_revision: request.expected_second_assignment_revision,
+    };
+    edit_two(
+        pool,
+        clock,
+        ctx,
+        PairChange::Swap,
+        request.acknowledged_warning_ids,
+    )
+    .await
 }
-/// Both assignments are analyzed, confirmed, written and recorded as one
-/// change, so a domino chain never stops halfway and one undo reverts it.
+
 pub async fn edit_pair(
     pool: &SqlitePool,
     clock: &dyn MetadataClock,
     request: PairRequest,
 ) -> CommandResult<EditorOutcome> {
-    async fn read_leg(
-        tx: &mut Transaction<'_, Sqlite>,
-        schedule: &Schedule,
-        leg: &PairLeg,
-    ) -> AppResult<Assignment> {
-        let row = schedule_assignments::read_assignment(tx, schedule, &leg.assignment_id).await?;
-        check_revision(&row.id, row.revision, leg.expected_assignment_revision)?;
-        Ok(row)
-    }
-    async fn apply(
-        pool: &SqlitePool,
-        clock: &dyn MetadataClock,
-        request: PairRequest,
-    ) -> AppResult<CommandResult<EditorOutcome>> {
-        let PairRequest {
-            schedule_id,
-            expected_schedule_revision,
-            first: ref first_leg,
-            second: ref second_leg,
-            call_off,
-            acknowledged_warning_ids,
-        } = request;
-        if first_leg.assignment_id == second_leg.assignment_id {
+    let ctx = PairWriteContext {
+        schedule_id: &request.schedule_id,
+        expected_schedule_revision: request.expected_schedule_revision,
+        first_assignment_id: &request.first.assignment_id,
+        second_assignment_id: &request.second.assignment_id,
+        expected_first_revision: request.first.expected_assignment_revision,
+        expected_second_revision: request.second.expected_assignment_revision,
+    };
+    let change = PairChange::Assign {
+        first: &request.first.employee_id,
+        second: &request.second.employee_id,
+        call_off: request.call_off,
+    };
+    edit_two(pool, clock, ctx, change, request.acknowledged_warning_ids).await
+}
+
+enum PairChange<'a> {
+    Swap,
+    Assign {
+        first: &'a str,
+        second: &'a str,
+        call_off: Option<crate::availability_pto::CallOff>,
+    },
+}
+
+/// Both changes are authorized and written against the same two rows in
+/// one immediate transaction. A warning rolls back any call-off approval too.
+async fn edit_two(
+    pool: &SqlitePool,
+    clock: &dyn MetadataClock,
+    ctx: PairWriteContext<'_>,
+    change: PairChange<'_>,
+    acknowledged: Option<Vec<String>>,
+) -> CommandResult<EditorOutcome> {
+    let apply = async {
+        if ctx.first_assignment_id == ctx.second_assignment_id {
             return Err(AppError::new(
                 ErrorCode::InvalidAssignment,
                 "Choose two different shifts.",
             ));
         }
-        require_employee_id(&first_leg.employee_id)?;
-        require_employee_id(&second_leg.employee_id)?;
-        // Each shift is analyzed without the other one, so one employee on
-        // both would hide any overlap between them.
-        if first_leg.employee_id == second_leg.employee_id {
-            return Err(AppError::new(
-                ErrorCode::InvalidAssignment,
-                "Choose a different employee for each shift.",
-            ));
+        if let PairChange::Assign { first, second, .. } = &change {
+            require_employee_id(first)?;
+            require_employee_id(second)?;
+            // Each leg is evaluated with both outgoing shifts vacated.
+            if first == second {
+                return Err(AppError::new(
+                    ErrorCode::InvalidAssignment,
+                    "Choose a different employee for each shift.",
+                ));
+            }
         }
-        let ids = acknowledgement(acknowledged_warning_ids, DIAGNOSTIC_LIMIT)?;
+        let ids = acknowledgement(acknowledged, DIAGNOSTIC_LIMIT)?;
         let (_guard, mut tx) = SCHEDULE_WRITES.begin(pool).await?;
-        let schedule = read_draft(&mut tx, &schedule_id, expected_schedule_revision).await?;
-        let first = read_leg(&mut tx, &schedule, first_leg).await?;
-        let second = read_leg(&mut tx, &schedule, second_leg).await?;
-        editor_history::verify_live(&mut tx, &schedule).await?;
-
-        let holds = |row: &Assignment, leg: &PairLeg| {
-            row.editable.assigned_employee_id.as_deref() == Some(leg.employee_id.as_str())
+        let (mut schedule, first, second) =
+            schedule_assignments::editable_pair(&mut tx, ctx).await?;
+        editor_history::verify_live(&mut tx, &schedule, [&first, &second]).await?;
+        let old_first = first.editable.assigned_employee_id.as_deref();
+        let old_second = second.editable.assigned_employee_id.as_deref();
+        let (left, right, kind, operation, call_off) = match change {
+            PairChange::Swap => (
+                old_second,
+                old_first,
+                ActionKind::Swap,
+                "swap_assignments",
+                None,
+            ),
+            PairChange::Assign {
+                first,
+                second,
+                call_off,
+            } => (
+                Some(first),
+                Some(second),
+                ActionKind::AssignPair,
+                "assign_pair",
+                call_off,
+            ),
         };
-        match (holds(&first, first_leg), holds(&second, second_leg)) {
+        match (left == old_first, right == old_second) {
             (true, true) => {
                 tx.rollback().await?;
                 return Ok(response(
@@ -737,6 +869,7 @@ pub async fn edit_pair(
                         schedule,
                         assignment: first,
                         secondary_assignment: Some(second),
+                        other_locks: Vec::new(),
                         analysis: Analysis::default(),
                         action: None,
                         replay: None,
@@ -744,7 +877,6 @@ pub async fn edit_pair(
                     false,
                 ));
             }
-            // One change belongs in its own history entry.
             (true, false) | (false, true) => {
                 return Err(AppError::new(
                     ErrorCode::InvalidAssignment,
@@ -759,7 +891,6 @@ pub async fn edit_pair(
                 "Unlock both assignments before changing them.",
             ));
         }
-
         if let Some(absence) = call_off {
             absence.record(&mut tx, clock, &first).await?;
         }
@@ -767,12 +898,11 @@ pub async fn edit_pair(
             &mut tx,
             &schedule,
             &first,
-            Some(first_leg.employee_id.as_str()),
-            Some((&second, Some(second_leg.employee_id.as_str()))),
-            "assign_pair".into(),
+            left,
+            Some((&second, right)),
+            operation.into(),
         )
         .await?;
-
         if !confirmed(&analysis, &ids)? {
             tx.rollback().await?;
             return Ok(CommandResult::RequiresConfirmation {
@@ -781,38 +911,40 @@ pub async fn edit_pair(
                     schedule,
                     assignment: first,
                     secondary_assignment: Some(second),
+                    other_locks: Vec::new(),
                     analysis,
                     action: None,
                     replay: None,
                 },
             });
         }
-
-        let (after_first, after_second, changed) = schedule_assignments::write_pair_assignments(
-            &mut tx,
-            clock,
-            pair_context(&schedule, &first, &second),
-            PairTargets::Assign {
-                first: &first_leg.employee_id,
-                second: &second_leg.employee_id,
-            },
-        )
-        .await?;
+        let target = |id: Option<&str>| {
+            EditableTarget::Employee(id.map_or(EmployeeTarget::Open, |id| {
+                EmployeeTarget::Assign(id.to_owned())
+            }))
+        };
+        let mut after = [
+            first.edited(&mut tx, target(left)).await?,
+            second.edited(&mut tx, target(right)).await?,
+        ];
+        schedule_assignments::write_rows(&mut tx, clock, &mut schedule, &mut after).await?;
+        let [assignment, partner] = after;
         let outcome = EditorOutcome {
             schedule,
-            assignment: after_first,
-            secondary_assignment: Some(after_second),
+            assignment,
+            secondary_assignment: Some(partner),
+            other_locks: Vec::new(),
             history: HistoryState::default(),
             analysis,
             action: None,
             replay: None,
         };
-        finish_write(tx, outcome, changed, &[&first, &second], |outcome| {
+        finish_write(tx, outcome, true, &[&first, &second], |outcome| {
             editor_history::record_after_commit(
                 &outcome.schedule,
                 &first,
                 &outcome.assignment,
-                ActionKind::AssignPair,
+                kind,
                 outcome
                     .secondary_assignment
                     .as_ref()
@@ -820,31 +952,22 @@ pub async fn edit_pair(
             )
         })
         .await
-    }
-    match apply(pool, clock, request).await {
+    };
+    match apply.await {
         Ok(result) => result,
         Err(error) => Err(editor_analysis::editor_error(error)).into(),
     }
 }
-fn stale_head() -> AppError {
-    AppError::new(ErrorCode::HistoryStale, "Reload the current history head.")
-}
-
-async fn replay_target<'a>(
-    tx: &mut Transaction<'_, Sqlite>,
-    schedule: &Schedule,
-    change: &'a editor_history::Change,
+fn replay_target(
+    row: Assignment,
+    change: &editor_history::Change,
     direction: Direction,
     expected_revision: i64,
-) -> AppResult<(Assignment, &'a EditableAssignmentState)> {
-    let row = schedule_assignments::read_assignment(tx, schedule, &change.assignment_id).await?;
+) -> AppResult<(Assignment, &EditableAssignmentState)> {
     check_revision(&row.id, row.revision, expected_revision)?;
-    let (expected, target) = match direction {
-        Direction::Undo => (&change.after, &change.before),
-        Direction::Redo => (&change.before, &change.after),
-    };
+    let (expected, target) = change.transition(direction);
     if &row.editable != expected.state() {
-        editor_history::invalidate_after_commit(&schedule.id);
+        editor_history::invalidate_after_commit(&row.schedule_id);
         return Err(AppError::new(
             ErrorCode::HistoryStale,
             "The current editable state differs from this history. Undo and redo were cleared.",
@@ -874,6 +997,17 @@ pub async fn restore_snapshot(
     pool: &SqlitePool,
     clock: &dyn MetadataClock,
     request: SnapshotRequest,
+) -> CommandResult<SnapshotResult> {
+    match apply_snapshot(pool, clock, request).await {
+        Ok(data) if data.applied == 0 => CommandResult::NoChange { data },
+        result => result.into(),
+    }
+}
+
+async fn apply_snapshot(
+    pool: &SqlitePool,
+    clock: &dyn MetadataClock,
+    request: SnapshotRequest,
 ) -> AppResult<SnapshotResult> {
     let total = request.assignments.len();
     let limit = crate::generation_snapshot::ASSIGNMENT_LIMIT;
@@ -891,7 +1025,7 @@ pub async fn restore_snapshot(
         request.expected_schedule_revision,
     )
     .await?;
-    editor_history::verify_live(&mut tx, &schedule).await?;
+    editor_history::verify_live(&mut tx, &schedule, []).await?;
     let sources = editor_analysis::load_roster(&mut tx, &schedule).await?;
     let read = schedule.clone();
     let changes = tauri::async_runtime::spawn_blocking(move || {
@@ -908,15 +1042,16 @@ pub async fn restore_snapshot(
     if applied == 0 {
         tx.rollback().await?;
     } else {
-        let ids: Vec<_> = changes.keys().map(String::as_str).collect();
-        let before = schedule_assignments::read_assignments(&mut tx, &schedule, &ids).await?;
-        let mut after = before.clone();
-        for (row, employee) in after.iter_mut().zip(changes.into_values()) {
-            let target = employee.map_or(EmployeeTarget::Open, EmployeeTarget::Assign);
-            schedule_assignments::employee_state(&mut tx, target, &mut row.editable).await?;
+        let mut before = Vec::with_capacity(applied);
+        let mut after = Vec::with_capacity(applied);
+        for (original, employee) in changes {
+            let mut row = original.clone();
+            row.editable.set_employee(employee);
             row.editable.locked = false;
             row.editable.manually_edited = true;
             row.editable.assignment_source = schedule_assignments::AssignmentSource::Manual;
+            before.push(original);
+            after.push(row);
         }
         schedule_assignments::write_rows(&mut tx, clock, &mut schedule, &mut after).await?;
         let replaced = before
@@ -924,10 +1059,11 @@ pub async fn restore_snapshot(
             .filter_map(|row| row.editable.assigned_employee_id.as_deref());
         let gone = editor_history::gone_employees(&mut tx, replaced).await?;
         tx.commit().await?;
-        editor_history::record_rebuild_after_commit(
+        editor_history::record_group_after_commit(
             &schedule,
             &before,
             &after,
+            ActionKind::Rebuild,
             Some("Restore draft snapshot".into()),
         );
         editor_history::do_without(&schedule.id, &gone);
@@ -939,38 +1075,40 @@ pub async fn restore_snapshot(
     })
 }
 
-/// Step back or forward through a rebuild. It puts back what was saved before,
+/// Step through a group of locks or a rebuild. A rebuild restores the saved state,
 /// except for people who are gone, whose shifts stay open. It asks nothing and
 /// reports the shifts that break a rule by now.
-async fn replay_rebuild(
+async fn replay_group(
     mut tx: Transaction<'_, Sqlite>,
     clock: &dyn MetadataClock,
     mut schedule: Schedule,
     entry: &editor_history::Entry,
+    before: Vec<Assignment>,
     direction: Direction,
     expected_assignment_revision: i64,
 ) -> AppResult<CommandResult<EditorOutcome>> {
-    let ids: Vec<_> = entry.changes().map(|c| c.assignment_id.as_str()).collect();
-    let before = schedule_assignments::read_assignments(&mut tx, &schedule, &ids).await?;
     let first = before.first().ok_or_else(stale_head)?;
     check_revision(&first.id, first.revision, expected_assignment_revision)?;
     // A snapshot can restore a lock on Undo. Redo may release that exact
     // captured lock, but never one applied outside this history.
     for (row, change) in before.iter().zip(entry.changes()) {
-        let expected = match direction {
-            Direction::Undo => &change.after,
-            Direction::Redo => &change.before,
-        };
+        let (expected, _) = change.transition(direction);
         if &row.editable != expected.state() {
             return Err(stale_head());
         }
     }
-    let mut after = before.clone();
-    for (row, change) in after.iter_mut().zip(entry.changes()) {
-        row.restore(match direction {
-            Direction::Undo => &change.before,
-            Direction::Redo => &change.after,
-        })?;
+    let mut after = Vec::with_capacity(before.len());
+    let mut left_open_count = 0;
+    for (row, change) in before.iter().zip(entry.changes()) {
+        let (_, target) = change.transition(direction);
+        if entry.kind.is_lock() {
+            after.push(row.replayed(target, true)?);
+        } else {
+            let mut restored = row.clone();
+            restored.restore(target)?;
+            left_open_count += usize::from(target.left_open);
+            after.push(restored);
+        }
     }
     let mut context = ReplayContext {
         entry_id: entry.id.clone(),
@@ -983,13 +1121,13 @@ async fn replay_rebuild(
         expected_secondary_assignment_revision: None,
         rebuild: None,
     };
+    if entry.kind.is_lock() {
+        return save_locks(tx, clock, schedule, &before, &mut after, Some(context)).await;
+    }
     schedule_assignments::write_rows(&mut tx, clock, &mut schedule, &mut after).await?;
     let problems = restored_problems(&mut tx, &schedule, &after).await?;
-    let left_open = entry.changes().zip(&after);
     context.rebuild = Some(RebuildReplay {
-        left_open_count: left_open
-            .filter(|(change, row)| change.left_open && row.editable.open_shift)
-            .count(),
+        left_open_count,
         problems,
         other_assignments: after.split_off(1),
     });
@@ -997,6 +1135,7 @@ async fn replay_rebuild(
         schedule,
         assignment: after.remove(0),
         secondary_assignment: None,
+        other_locks: Vec::new(),
         history: HistoryState::default(),
         analysis: Analysis::default(),
         action: None,
@@ -1031,16 +1170,11 @@ pub async fn replay(
     ) -> AppResult<CommandResult<EditorOutcome>> {
         let ids = acknowledgement(request.acknowledged_warning_ids, DIAGNOSTIC_LIMIT)?;
         let (_guard, mut tx) = SCHEDULE_WRITES.begin(pool).await?;
-        let schedule = schedules::read_schedule(&mut tx, &request.schedule_id).await?;
+        let mut schedule = schedules::read_schedule(&mut tx, &request.schedule_id).await?;
         schedules::require_draft(&schedule)?;
-        if !editor_history::verify_live(&mut tx, &schedule).await? {
-            return Err(AppError::new(
-                ErrorCode::HistoryStale,
-                "The saved schedule changed outside this history. Undo and redo were cleared.",
-            ));
-        }
-        let entry =
-            editor_history::expected_entry(&schedule.id, request.direction, &request.entry_id)?;
+        let (entry, before) =
+            editor_history::read_replay(&mut tx, &schedule, request.direction, &request.entry_id)
+                .await?;
         check_revision(
             &schedule.id,
             schedule.revision,
@@ -1053,36 +1187,34 @@ pub async fn replay(
         {
             return Err(stale_head());
         }
-        if matches!(entry.kind, ActionKind::Rebuild) {
-            return replay_rebuild(
+        if matches!(entry.kind, ActionKind::Rebuild) || !entry.others.is_empty() {
+            return replay_group(
                 tx,
                 clock,
                 schedule,
                 &entry,
+                before,
                 request.direction,
                 request.expected_assignment_revision,
             )
             .await;
         }
+        let mut before = before.into_iter();
         let (row, target) = replay_target(
-            &mut tx,
-            &schedule,
+            before.next().ok_or_else(stale_head)?,
             &entry.primary,
             request.direction,
             request.expected_assignment_revision,
-        )
-        .await?;
+        )?;
         let partner = if let Some(change) = &entry.secondary {
             let second = replay_target(
-                &mut tx,
-                &schedule,
+                before.next().ok_or_else(stale_head)?,
                 change,
                 request.direction,
                 request
                     .expected_secondary_assignment_revision
                     .ok_or_else(stale_head)?,
-            )
-            .await?;
+            )?;
             if row.editable.locked || second.0.editable.locked {
                 return Err(AppError::new(
                     ErrorCode::AssignmentLocked,
@@ -1135,42 +1267,48 @@ pub async fn replay(
                     schedule,
                     assignment: row,
                     secondary_assignment: partner.map(|(other, _)| other),
+                    other_locks: Vec::new(),
                     analysis,
                     action: None,
                     replay: Some(context),
                 },
             });
         }
-        let (after, secondary_assignment, changed) = if let Some((other, other_target)) = &partner {
-            let (first, second, changed) = schedule_assignments::write_replay_pair(
-                &mut tx,
-                clock,
-                pair_context(&schedule, &row, other),
-                target,
-                other_target,
-            )
-            .await?;
-            (first, Some(second), changed)
+        let mut after = row.replayed(target, entry.kind.is_lock())?;
+        let mut changed = after.editable != row.editable;
+        let secondary_assignment = if let Some((other, other_target)) = &partner {
+            let second = other.replayed(other_target, false)?;
+            changed |= second.editable != other.editable;
+            let mut pair = [after, second];
+            if changed {
+                schedule_assignments::write_rows(&mut tx, clock, &mut schedule, &mut pair).await?;
+            }
+            let [first, second] = pair;
+            after = first;
+            Some(second)
         } else {
-            let (after, changed) = schedule_assignments::write_assignment(
-                &mut tx,
-                clock,
-                AssignmentWriteIntent::Replay {
-                    schedule_id: &schedule.id,
-                    assignment_id: &row.id,
-                    expected_schedule_revision: schedule.revision,
-                    expected_assignment_revision: row.revision,
-                    captured: target,
-                    lock_transition: entry.kind.is_lock(),
-                },
-            )
-            .await?;
-            (after, None, changed)
+            if changed {
+                let rows = std::slice::from_mut(&mut after);
+                if entry.kind.is_lock() {
+                    return save_locks(
+                        tx,
+                        clock,
+                        schedule,
+                        std::slice::from_ref(&row),
+                        rows,
+                        Some(context),
+                    )
+                    .await;
+                }
+                schedule_assignments::write_rows(&mut tx, clock, &mut schedule, rows).await?;
+            }
+            None
         };
         let outcome = EditorOutcome {
             schedule,
             assignment: after,
             secondary_assignment,
+            other_locks: Vec::new(),
             history: HistoryState::default(),
             analysis,
             action: None,
@@ -1223,12 +1361,14 @@ pub struct RemoveShiftRequest {
     pub expected_schedule_revision: i64,
     pub assignment_id: String,
     pub expected_assignment_revision: i64,
+    pub acknowledged_warning_ids: Option<Vec<String>>,
 }
 #[derive(Serialize)]
 pub struct RemovedShift {
     pub schedule: Schedule,
     pub assignment_id: String,
     pub history: HistoryState,
+    pub pay_warnings: Vec<editor_analysis::Finding>,
 }
 /// Undo and redo hold per-shift edits. Adding or removing a shift changes the
 /// schedule's structure, so the history starts over.
@@ -1239,18 +1379,20 @@ fn restart_history(schedule_id: &str) -> (HistoryState, Vec<AppError>) {
         warning.into_iter().collect(),
     )
 }
+pub type AddedShift = EditorOutcome<AssignmentView>;
+
 /// Add a one-off shift to a day of a draft, open or for one employee. It is
 /// the draft's own: generation never makes one and a week copy leaves it out.
 pub async fn add_shift(
     pool: &SqlitePool,
     clock: &dyn MetadataClock,
     request: AddShiftRequest,
-) -> CommandResult<EditorOutcome> {
+) -> CommandResult<AddedShift> {
     async fn apply(
         pool: &SqlitePool,
         clock: &dyn MetadataClock,
         request: AddShiftRequest,
-    ) -> AppResult<CommandResult<EditorOutcome>> {
+    ) -> AppResult<CommandResult<AddedShift>> {
         let ids = acknowledgement(request.acknowledged_warning_ids, DIAGNOSTIC_LIMIT)?;
         if uuid::Uuid::parse_str(&request.assignment_id)
             .map(|id| id.hyphenated().to_string())
@@ -1279,13 +1421,27 @@ pub async fn add_shift(
             request.expected_schedule_revision,
         )
         .await?;
-        editor_history::verify_live(&mut tx, &schedule).await?;
+        editor_history::verify_live(&mut tx, &schedule, []).await?;
         let date = crate::local_values::LocalDate::parse(&request.schedule_date)?;
-        let count: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM schedule_assignments WHERE schedule_id=?")
-                .bind(&schedule.id)
-                .fetch_one(&mut *tx)
-                .await?;
+        // Removed extras still identify distinct shifts in the two rosters.
+        // Reusing their IDs would hide a removal and a new shift in comparisons.
+        let (count, used): (i64, bool) = sqlx::query_as(
+            "SELECT count(*),
+                    EXISTS(SELECT 1 FROM schedule_assignments WHERE id=?2)
+                 OR EXISTS(SELECT 1 FROM published_slots WHERE schedule_id=?1 AND assignment_id=?2)
+                 OR EXISTS(SELECT 1 FROM reopened_roster WHERE schedule_id=?1 AND assignment_id=?2)
+             FROM schedule_assignments WHERE schedule_id=?1",
+        )
+        .bind(&schedule.id)
+        .bind(&request.assignment_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if used {
+            return Err(AppError::new(
+                ErrorCode::InvalidAssignment,
+                "This shift ID is already in use. Start a new shift to get a new ID.",
+            ));
+        }
         if count >= crate::generation_snapshot::ASSIGNMENT_LIMIT as i64 {
             return Err(AppError::new(
                 ErrorCode::InvalidSchedule,
@@ -1346,13 +1502,15 @@ pub async fn add_shift(
         )
         .await?;
         let Some(employee) = employee else {
+            let added = AssignmentView::added_open(&mut tx, row, date).await?;
             tx.commit().await?;
             let (history, warnings) = restart_history(&schedule.id);
             return Ok(CommandResult::Success {
                 data: EditorOutcome {
                     schedule,
-                    assignment: row,
+                    assignment: added,
                     secondary_assignment: None,
+                    other_locks: Vec::new(),
                     history,
                     analysis: Analysis::default(),
                     action: None,
@@ -1361,10 +1519,12 @@ pub async fn add_shift(
                 warnings,
             });
         };
-        let analysis = analyze_change(
-            &mut tx,
+        // Eligibility already needs the whole roster, including this new shift.
+        let sources = editor_analysis::load_change(&mut tx, &schedule, &row.id, None).await?;
+        let mut added = AssignmentView::added(row, date, sources.positions());
+        let analysis = analyze_loaded_change(
+            sources,
             &schedule,
-            &row,
             Some(employee),
             None,
             "replace_assignment".into(),
@@ -1376,34 +1536,37 @@ pub async fn add_shift(
                 data: EditorOutcome {
                     history: editor_history::state(&saved.id),
                     schedule: saved,
-                    assignment: row,
+                    assignment: added,
                     secondary_assignment: None,
+                    other_locks: Vec::new(),
                     analysis,
                     action: None,
                     replay: None,
                 },
             });
         }
-        let (after, _) = schedule_assignments::write_assignment(
+        added.assignment = added
+            .assignment
+            .edited(
+                &mut tx,
+                EditableTarget::Employee(EmployeeTarget::Assign(employee.to_owned())),
+            )
+            .await?;
+        schedule_assignments::write_rows(
             &mut tx,
             clock,
-            AssignmentWriteIntent::Edit {
-                schedule_id: &schedule.id,
-                assignment_id: &row.id,
-                expected_schedule_revision: schedule.revision,
-                expected_assignment_revision: row.revision,
-                target: EditableTarget::Employee(EmployeeTarget::Assign(employee.to_owned())),
-            },
+            &mut schedule,
+            std::slice::from_mut(&mut added.assignment),
         )
         .await?;
-        let schedule = schedules::read_schedule(&mut tx, &schedule.id).await?;
         tx.commit().await?;
         let (history, warnings) = restart_history(&schedule.id);
         Ok(CommandResult::Success {
             data: EditorOutcome {
                 schedule,
-                assignment: after,
+                assignment: added,
                 secondary_assignment: None,
+                other_locks: Vec::new(),
                 history,
                 analysis,
                 action: None,
@@ -1429,6 +1592,7 @@ pub async fn remove_shift(
         clock: &dyn MetadataClock,
         request: RemoveShiftRequest,
     ) -> AppResult<CommandResult<RemovedShift>> {
+        let ids = acknowledgement(request.acknowledged_warning_ids, DIAGNOSTIC_LIMIT)?;
         let (_guard, mut tx) = SCHEDULE_WRITES.begin(pool).await?;
         let mut schedule = read_draft(
             &mut tx,
@@ -1439,6 +1603,33 @@ pub async fn remove_shift(
         let row = schedule_assignments::read_assignment(&mut tx, &schedule, &request.assignment_id)
             .await?;
         check_revision(&row.id, row.revision, request.expected_assignment_revision)?;
+        schedule_assignments::require_removable_extra(&row)?;
+        // Losing this assignment has the same effect on pay as opening it.
+        // Repeat the preview under the write lock before clearing history.
+        let analysis = if row.editable.assigned_employee_id.is_some() {
+            analyze_change(
+                &mut tx,
+                &schedule,
+                &row,
+                None,
+                None,
+                "replace_assignment".into(),
+            )
+            .await?
+        } else {
+            Analysis::default()
+        };
+        if !confirmed(&analysis, &ids)? {
+            tx.rollback().await?;
+            return Ok(CommandResult::RequiresConfirmation {
+                data: RemovedShift {
+                    history: editor_history::state(&schedule.id),
+                    schedule,
+                    assignment_id: row.id,
+                    pay_warnings: analysis.warnings,
+                },
+            });
+        }
         schedule_assignments::delete_extra(&mut tx, clock, &mut schedule, &row).await?;
         tx.commit().await?;
         let (history, warnings) = restart_history(&schedule.id);
@@ -1447,6 +1638,7 @@ pub async fn remove_shift(
                 schedule,
                 assignment_id: row.id,
                 history,
+                pay_warnings: analysis.warnings,
             },
             warnings,
         })

@@ -18,8 +18,8 @@
 //! and a second rebuild finds nothing left to do.
 use super::{
     Candidate, EvaluationMode, ExclusionReason, GenerationCode, GenerationDiagnostics,
-    GenerationWarning, Preference, Warnings, Workload, evaluate, open_group_facts, open_warning,
-    selected_warnings, slot_rules, warning,
+    GenerationWarning, Preference, Warnings, Workload, evaluate, evaluate_workload,
+    open_group_facts, open_warning, selected_warnings, slot_rules,
 };
 use crate::{
     editor_analysis::{self, Roster},
@@ -32,14 +32,14 @@ use crate::{
     },
     local_values::{GENERATION_CANDIDATE_LIMIT, LocalDate, input_limit_error},
     metadata::MetadataClock,
-    schedule_assignments::{self, Assignment, ReviewAssignment},
-    schedule_editor::read_draft,
+    schedule_assignments::{self, Assignment, GeneratedEmployee, ReviewAssignment},
+    schedule_editor::{ActionKind, read_draft},
+    schedule_sources::ActiveEmployees,
     schedule_write::SCHEDULE_WRITES,
-    schedules::{self, Schedule},
+    schedules::Schedule,
     text::stable_text_order_key,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -48,8 +48,8 @@ use std::{
 
 /// The passes end on their own after two or three. This only bounds them.
 const PASS_LIMIT: usize = 20;
-/// Rest, runs of days and pay periods all reach less far than this.
-const NEARBY_DAYS: i64 = 14;
+/// Rest and pay periods fit in two weeks. Runs of workdays can reach further.
+const MIN_TRADE_RADIUS_DAYS: i64 = 14;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -136,11 +136,20 @@ enum Holder {
     Active(usize),
 }
 /// What the rules say about the person now on a shift.
+#[derive(Clone)]
 enum Standing {
     Open,
     Gone,
     Excluded(Vec<ExclusionReason>),
     Allowed(Goals),
+}
+/// Sweeps revisit shifts in the same order. A move can affect either the
+/// holder or any potential replacement, so both answers expire together.
+#[derive(Clone)]
+struct ShiftCheck {
+    at_move: usize,
+    standing: Standing,
+    no_direct_replacement: bool,
 }
 /// The generator's main goals, in its order. Lower is better. Overtime is only
 /// what this shift adds, so the sum over the roster can be compared.
@@ -193,7 +202,7 @@ struct PlannedProblem {
 }
 struct Plan {
     /// The active people, whom `PlannedChange::employee` indexes.
-    employees: Vec<Employee>,
+    employees: ActiveEmployees,
     /// Assignment ID and date of each shift, in schedule order.
     rows: Vec<(String, String)>,
     changes: Vec<PlannedChange>,
@@ -209,9 +218,7 @@ struct Plan {
 struct Draft<'a> {
     inputs: &'a RuleInputs,
     range: (LocalDate, LocalDate),
-    locked: &'a [bool],
-    /// Slots in the order the generator fills them.
-    order: Vec<usize>,
+    rows: &'a [ReviewAssignment],
     /// Each person's place when two candidates rank the same.
     tie: Vec<usize>,
     holders: Vec<Holder>,
@@ -219,13 +226,17 @@ struct Draft<'a> {
     moves: Vec<Option<Move>>,
     held: Vec<BTreeSet<usize>>,
     workloads: Vec<Workload>,
+    /// Only the search sweeps use the fixed rules collected in fill order.
+    eligible: Vec<bool>,
+    move_count: usize,
+    checks: Vec<Option<ShiftCheck>>,
     evaluations: i64,
 }
 impl<'a> Draft<'a> {
     fn new(
         inputs: &'a RuleInputs,
         range: (LocalDate, LocalDate),
-        locked: &'a [bool],
+        rows: &'a [ReviewAssignment],
         holders: Vec<Holder>,
     ) -> AppResult<Self> {
         let mut held = vec![BTreeSet::new(); inputs.employees.len()];
@@ -236,18 +247,20 @@ impl<'a> Draft<'a> {
         }
         let workloads = held
             .iter()
-            .map(|slots| workload(inputs, slots.iter().copied()))
+            .map(|slots| Workload::from_slots(&inputs.slots, slots))
             .collect::<AppResult<_>>()?;
         Ok(Self {
             inputs,
             range,
-            locked,
-            order: fill_order(inputs)?,
-            tie: tie_order(&inputs.employees),
+            rows,
+            tie: Vec::new(),
             moves: holders.iter().map(|_| None).collect(),
             holders,
             held,
             workloads,
+            eligible: Vec::new(),
+            move_count: 0,
+            checks: vec![None; inputs.slots.len()],
             evaluations: 0,
         })
     }
@@ -258,74 +271,94 @@ impl<'a> Draft<'a> {
     fn put_back(&mut self, employee: usize, slot: usize) -> AppResult<()> {
         self.workloads[employee].select(&self.inputs.slots[slot], slot)
     }
+    /// Check the whole workload unless replaying the roster in fill order.
     fn check(
         &mut self,
         index: usize,
         employee: usize,
-        workload: &Workload,
+        so_far: Option<&Workload>,
     ) -> AppResult<Result<Candidate, Vec<ExclusionReason>>> {
         self.evaluations = add(self.evaluations, 1)?;
         evaluate(
             self.inputs,
-            workload,
+            so_far.unwrap_or(&self.workloads[employee]),
             index,
             employee,
             self.range.0,
             self.range.1,
-            EvaluationMode::Generate,
+            EvaluationMode::Rebuild(self.rows),
         )
     }
-    /// As `check`, against everything the person holds now. They must not hold
-    /// the slot itself.
-    fn check_current(
-        &mut self,
-        index: usize,
-        employee: usize,
-    ) -> AppResult<Result<Candidate, Vec<ExclusionReason>>> {
+    /// A cached rejection still counts toward the same trade search limit.
+    /// Problems and warning counts use check() to collect every reason.
+    fn qualifies(&mut self, index: usize, employee: usize) -> AppResult<bool> {
         self.evaluations = add(self.evaluations, 1)?;
-        evaluate(
+        Ok(self.eligible[index * self.inputs.employees.len() + employee])
+    }
+    fn available(&mut self, index: usize, employee: usize) -> AppResult<Option<Candidate>> {
+        if !self.workloads[employee]
+            .same_day(self.inputs.slots[index].date)
+            .is_empty()
+            || !self.qualifies(index, employee)?
+        {
+            return Ok(None);
+        }
+        // The same immutable intervals supply requested PTO and preference
+        // ranks. Only the person's workload changes between comparisons.
+        let availability = self.inputs.indexes.availability.assess(
+            &self.inputs.employees[employee].id,
+            self.inputs.slots[index].interval,
+        )?;
+        Ok(evaluate_workload(
             self.inputs,
             &self.workloads[employee],
             index,
             employee,
-            self.range.0,
-            self.range.1,
-            EvaluationMode::Generate,
-        )
+            self.range,
+            EvaluationMode::Rebuild(self.rows),
+            (Vec::new(), availability),
+        )?
+        .ok())
     }
-    fn goals(&self, index: usize, candidate: &Candidate) -> AppResult<Goals> {
+    fn goals(&self, index: usize, candidate: &Candidate) -> Goals {
         let rank = &candidate.rank;
-        let week = self.workloads[candidate.employee].total(
-            &self.inputs.slots[index],
-            crate::employees::RulePeriod::Week,
-        )?;
-        let already = week
-            .paid
-            .checked_sub(self.inputs.policy.overtime)
-            .ok_or_else(arithmetic_error)?
-            .max(0);
-        Ok(Goals {
+        // Generation rejects overlaps. Of the projected weekly overtime,
+        // at most this shift's full pay was added by this assignment.
+        let paid = self.inputs.slots[index]
+            .slot
+            .structure()
+            .shift_paid_minutes_snapshot;
+        Goals {
             requested_pto: rank.requested_pto,
             set_shift: rank.set_shift,
-            overtime: rank
-                .overtime
-                .checked_sub(already)
-                .ok_or_else(arithmetic_error)?,
+            overtime: rank.overtime.min(paid),
             minimum_met: !rank.below_minimum(),
-        })
+        }
     }
     fn standing(&mut self, index: usize) -> AppResult<Standing> {
-        let employee = match self.holders[index] {
-            Holder::Open => return Ok(Standing::Open),
-            Holder::Gone => return Ok(Standing::Gone),
-            Holder::Active(employee) => employee,
+        if let Some(check) = &self.checks[index]
+            && check.at_move == self.move_count
+        {
+            return Ok(check.standing.clone());
+        }
+        let standing = match self.holders[index] {
+            Holder::Open => Standing::Open,
+            Holder::Gone => Standing::Gone,
+            Holder::Active(employee) => {
+                self.lift(employee, index)?;
+                let result = match self.check(index, employee, None)? {
+                    Ok(candidate) => Standing::Allowed(self.goals(index, &candidate)),
+                    Err(exclusions) => Standing::Excluded(exclusions),
+                };
+                self.put_back(employee, index)?;
+                result
+            }
         };
-        self.lift(employee, index)?;
-        let standing = match self.check_current(index, employee)? {
-            Ok(candidate) => Standing::Allowed(self.goals(index, &candidate)?),
-            Err(exclusions) => Standing::Excluded(exclusions),
-        };
-        self.put_back(employee, index)?;
+        self.checks[index] = Some(ShiftCheck {
+            at_move: self.move_count,
+            standing: standing.clone(),
+            no_direct_replacement: false,
+        });
         Ok(standing)
     }
     /// The generator's first choice among everyone but the present holder, or
@@ -336,10 +369,10 @@ impl<'a> Draft<'a> {
             if self.holders[index] == Holder::Active(employee) {
                 continue;
             }
-            let Ok(candidate) = self.check_current(index, employee)? else {
+            let Some(candidate) = self.available(index, employee)? else {
                 continue;
             };
-            let goals = self.goals(index, &candidate)?;
+            let goals = self.goals(index, &candidate);
             if than.is_some_and(|holder| goals >= *holder) {
                 continue;
             }
@@ -365,8 +398,12 @@ impl<'a> Draft<'a> {
         self.held[employee].insert(index);
         self.put_back(employee, index)?;
         self.holders[index] = Holder::Active(employee);
+        self.move_count += 1;
         self.moves[index].get_or_insert((reason, exclusions));
         Ok(())
+    }
+    fn can_compare_staff(&self) -> bool {
+        self.evaluations + self.inputs.employees.len() as i64 <= GENERATION_CANDIDATE_LIMIT as i64
     }
     /// Fill the slot if it is open or its holder may not work it. Making room
     /// tries every trade, so it stops at the limit all generation shares, and
@@ -374,7 +411,8 @@ impl<'a> Draft<'a> {
     /// earlier trade in the same sweep may have freed them.
     fn repair(&mut self, index: usize, sweep: Sweep) -> AppResult<bool> {
         let make_room = sweep == Sweep::MakeRoom;
-        if make_room && self.evaluations >= GENERATION_CANDIDATE_LIMIT as i64 {
+        // Reserve a complete direct search before attempting a trade.
+        if make_room && !self.can_compare_staff() {
             return Ok(false);
         }
         let (reason, exclusions) = match self.standing(index)? {
@@ -389,9 +427,19 @@ impl<'a> Draft<'a> {
             }
             Standing::Excluded(exclusions) => (RebuildReason::RulesBroken, exclusions),
         };
-        if let Some((employee, _)) = self.best(index, None)? {
-            self.give(index, employee, reason, exclusions)?;
-            return Ok(true);
+        // standing() refreshed this shift's check after any committed move.
+        // A trial lift in room() is put back before another sweep can run.
+        if !self.checks[index]
+            .as_ref()
+            .is_some_and(|c| c.no_direct_replacement)
+        {
+            if let Some((employee, _)) = self.best(index, None)? {
+                self.give(index, employee, reason, exclusions)?;
+                return Ok(true);
+            }
+            if let Some(check) = &mut self.checks[index] {
+                check.no_direct_replacement = true;
+            }
         }
         if !make_room {
             return Ok(false);
@@ -413,19 +461,49 @@ impl<'a> Draft<'a> {
             Holder::Active(employee) => Some(employee),
             Holder::Open | Holder::Gone => None,
         };
+        let slots = &self.inputs.slots;
+        let date = slots[index].date;
+        // If everyone already works this date, trading one of those shifts
+        // cannot cover another opening. A current holder could trade places.
+        if holder.is_none() && self.workloads.iter().all(|w| !w.same_day(date).is_empty()) {
+            return Ok(None);
+        }
         // Nobody holds the slot while its next holder is looked for.
         if let Some(employee) = holder {
             self.lift(employee, index)?;
         }
+        // Editor analysis loads slots in operational date order.
+        let radius = MIN_TRADE_RADIUS_DAYS.max(self.inputs.policy.consecutive);
+        let first = slots.partition_point(|s| s.date.days_since(date) < -radius);
+        let end = slots.partition_point(|s| s.date.days_since(date) <= radius);
         let mut best = None;
         for employee in 0..self.inputs.employees.len() {
-            // A shift traded away cannot cure a missing skill or time off.
-            if let Err(reasons) = self.check_current(index, employee)?
-                && !reasons.iter().all(|reason| depends_on_workload(*reason))
-            {
-                continue;
+            if !self.can_compare_staff() {
+                break;
             }
-            for freed in self.nearby(index, employee) {
+            // A trade releases only one shift. If the person already works
+            // this date, releasing anything else leaves a same-day exclusion.
+            let nearby = match self.workloads[employee].same_day(date) {
+                [freed] if !self.rows[*freed].locked => vec![*freed],
+                [] => {
+                    // A shift traded away cannot cure a missing skill or time off.
+                    if !self.qualifies(index, employee)? {
+                        continue;
+                    }
+                    self.held[employee]
+                        .range(first..end)
+                        .copied()
+                        .filter(|&slot| slot != index && !self.rows[slot].locked)
+                        .collect()
+                }
+                _ => continue,
+            };
+            for freed in nearby {
+                // Finish each comparison across all substitutes or skip it.
+                // This includes the check of the employee giving up the shift.
+                if !self.can_compare_staff() {
+                    break;
+                }
                 self.lift(employee, freed)?;
                 self.trade(index, employee, freed, &mut best)?;
                 self.put_back(employee, freed)?;
@@ -436,16 +514,6 @@ impl<'a> Draft<'a> {
         }
         Ok(best.map(|(_, room)| room))
     }
-    /// The unlocked shifts of a person close enough to the slot to matter.
-    fn nearby(&self, index: usize, employee: usize) -> Vec<usize> {
-        let date = self.inputs.slots[index].date;
-        let near = |&slot: &usize| {
-            slot != index
-                && !self.locked[slot]
-                && self.inputs.slots[slot].date.days_since(date).abs() <= NEARBY_DAYS
-        };
-        self.held[employee].iter().copied().filter(near).collect()
-    }
     /// Keeps the best way for `employee`, who has just let go of `freed`, to
     /// take the slot while someone else takes `freed`.
     fn trade(
@@ -455,18 +523,18 @@ impl<'a> Draft<'a> {
         freed: usize,
         best: &mut Option<(RoomKey, Room)>,
     ) -> AppResult<()> {
-        let Ok(candidate) = self.check_current(index, employee)? else {
+        let Some(candidate) = self.available(index, employee)? else {
             return Ok(());
         };
-        let first = self.goals(index, &candidate)?;
+        let first = self.goals(index, &candidate);
         for substitute in 0..self.inputs.employees.len() {
             if substitute == employee {
                 continue;
             }
-            let Ok(candidate) = self.check_current(freed, substitute)? else {
+            let Some(candidate) = self.available(freed, substitute)? else {
                 continue;
             };
-            let second = self.goals(freed, &candidate)?;
+            let second = self.goals(freed, &candidate);
             let key = (
                 i64::from(first.requested_pto) + i64::from(second.requested_pto),
                 first.set_shift.max(second.set_shift),
@@ -492,21 +560,20 @@ impl<'a> Draft<'a> {
         self.give(index, employee, holder.reason(&goals), Vec::new())?;
         Ok(true)
     }
-    fn rebuild(&mut self) -> AppResult<()> {
-        let unlocked: Vec<_> = self
-            .order
-            .iter()
-            .copied()
-            .filter(|&index| !self.locked[index])
-            .collect();
+    fn rebuild(&mut self, repairable: &[usize], eligible: Vec<bool>) -> AppResult<()> {
+        if repairable.is_empty() {
+            return Ok(());
+        }
+        self.tie = tie_order(&self.inputs.employees);
+        self.eligible = eligible;
         for _ in 0..PASS_LIMIT {
             let mut changed = false;
             for sweep in [Sweep::Certain, Sweep::Direct, Sweep::MakeRoom] {
-                for &index in &unlocked {
+                for &index in repairable {
                     changed |= self.repair(index, sweep)?;
                 }
             }
-            for &index in &unlocked {
+            for &index in repairable {
                 changed |= self.improve(index)?;
             }
             if !changed {
@@ -519,9 +586,9 @@ impl<'a> Draft<'a> {
         self.holders.iter().filter(|h| **h == Holder::Open).count()
     }
     /// Filled shifts, locked or not, whose holder the rules do not allow.
-    fn problems(&mut self) -> AppResult<Vec<PlannedProblem>> {
+    fn problems(&mut self, slots: impl Iterator<Item = usize>) -> AppResult<Vec<PlannedProblem>> {
         let mut problems = Vec::new();
-        for slot in 0..self.holders.len() {
+        for slot in slots {
             let (inactive, exclusions) = match self.standing(slot)? {
                 Standing::Open | Standing::Allowed(_) => continue,
                 Standing::Gone => (true, Vec::new()),
@@ -537,81 +604,69 @@ impl<'a> Draft<'a> {
     }
     /// What the generator would report had it filled the roster this way, shift
     /// by shift. Shifts that break a rule are in `problems` instead.
-    fn warnings(&mut self) -> AppResult<Warnings> {
+    fn warnings(&mut self, order: &[usize]) -> AppResult<Warnings> {
         let mut warnings = Warnings::default();
         let mut so_far: Vec<_> = self.held.iter().map(|_| Workload::default()).collect();
         let mut open = Vec::new();
-        for index in self.order.clone() {
+        for &index in order {
             let holder = match self.holders[index] {
                 Holder::Active(employee) => employee,
                 // Nobody was looked for, or the shift is meant to stay open.
-                Holder::Open if !self.locked[index] => {
+                Holder::Open if !self.rows[index].locked => {
                     open.push(index);
                     continue;
                 }
                 Holder::Open | Holder::Gone => continue,
             };
-            let mut exclusions = BTreeMap::new();
-            let mut chosen = None;
-            for (employee, workload) in so_far.iter().enumerate() {
-                match self.check(index, employee, workload)? {
-                    Ok(candidate) if employee == holder => chosen = Some(candidate),
-                    Ok(_) => {}
-                    Err(reasons) => count(&mut exclusions, reasons)?,
-                }
-            }
-            if let Some(candidate) = chosen {
-                selected_warnings(self.inputs, index, &candidate, &exclusions, &mut warnings)?;
+            // Filled shifts report only their holder's rank. Generation requires
+            // any necessary anchor up front, so missing eligibility data is a
+            // manual-edit exclusion only.
+            if let Ok(candidate) = self.check(index, holder, Some(&so_far[holder]))? {
+                selected_warnings(self.inputs, index, &candidate, &mut warnings)?;
             }
             so_far[holder].select(&self.inputs.slots[index], index)?;
         }
+        let inputs = self.inputs;
         let mut shared = None;
         for index in open {
-            let mut exclusions = BTreeMap::new();
-            for employee in 0..self.inputs.employees.len() {
-                if let Err(reasons) = self.check_current(index, employee)? {
-                    count(&mut exclusions, reasons)?;
-                }
-            }
-            if let Some(count) =
-                exclusions.get(&ExclusionReason::CandidateEligibilityDataIncomplete)
-            {
-                let code = GenerationCode::CandidateEligibilityDataIncomplete;
-                warnings.emit(index, code, || {
-                    let facts = json!({"excluded_candidate_count": count});
-                    warning(self.inputs, index, None, code, facts)
-                })?;
-            }
-            // Openings of one coverage line on one date share these facts.
-            let slot = &self.inputs.slots[index];
-            let line = (slot.date, slot.slot.structure().coverage_item_id.clone());
             warnings.emit(
                 index,
                 GenerationCode::OpenShiftNoQualifyingCandidate,
                 || {
-                    let facts = match &shared {
-                        Some((other, facts)) if line.1.is_some() && *other == line => facts,
+                    // Reuse the final workload checks for identical openings.
+                    // Retained snapshots can differ even on one coverage line.
+                    let slot = &inputs.slots[index];
+                    let s = slot.slot.structure();
+                    let line = s
+                        .coverage_item_id
+                        .as_deref()
+                        .map(|id| (id, slot_rules(slot), s.shift_recovery_snapshot));
+                    let (_, exclusions, facts) = match &shared {
+                        Some(previous @ (other, _, _)) if line.is_some() && *other == line => {
+                            previous
+                        }
                         _ => {
-                            let facts = open_group_facts(self.inputs, &self.workloads, index)?;
-                            &shared.insert((line, facts)).1
+                            let mut exclusions = BTreeMap::new();
+                            for employee in 0..inputs.employees.len() {
+                                if let Err(reasons) = self.check(index, employee, None)? {
+                                    super::count_exclusions(&mut exclusions, reasons)?;
+                                }
+                            }
+                            let facts = open_group_facts(
+                                inputs,
+                                &self.workloads,
+                                index,
+                                EvaluationMode::Rebuild(self.rows),
+                            )?;
+                            shared.insert((line, exclusions, facts))
                         }
                     };
-                    open_warning(self.inputs, index, &exclusions, facts.clone())
+                    open_warning(inputs, index, exclusions, facts.clone())
                 },
             )?;
         }
         warnings.finish(self.range.0, self.range.1)
     }
-}
-fn count(
-    exclusions: &mut BTreeMap<ExclusionReason, i64>,
-    reasons: Vec<ExclusionReason>,
-) -> AppResult<()> {
-    for reason in reasons {
-        let count = exclusions.entry(reason).or_default();
-        *count = add(*count, 1)?;
-    }
-    Ok(())
 }
 fn depends_on_workload(reason: ExclusionReason) -> bool {
     matches!(
@@ -624,33 +679,49 @@ fn depends_on_workload(reason: ExclusionReason) -> bool {
             | ExclusionReason::SameDayAssignment
     )
 }
-fn workload(inputs: &RuleInputs, slots: impl Iterator<Item = usize>) -> AppResult<Workload> {
-    let mut workload = Workload::default();
-    for index in slots {
-        workload.select(&inputs.slots[index], index)?;
-    }
-    Ok(workload)
+struct FillOrder {
+    all: Vec<usize>,
+    repairable: Vec<usize>,
+    eligible: Vec<bool>,
 }
+
 /// By date, and within a date the shifts fewest people qualify for first, as the
 /// generator fills them.
-fn fill_order(inputs: &RuleInputs) -> AppResult<Vec<usize>> {
+fn fill_order(inputs: &RuleInputs, rows: &[ReviewAssignment]) -> AppResult<FillOrder> {
     let mut lines = BTreeMap::new();
     let mut keys = Vec::with_capacity(inputs.slots.len());
+    // One byte per slot and employee, bounded by the preflight pair limit.
+    // Locked shifts still need a fill order for warning replay.
+    let staff = inputs.employees.len();
+    let search = rows.iter().any(|row| !row.locked);
+    let mut eligible = vec![
+        false;
+        if search {
+            inputs.slots.len() * staff
+        } else {
+            0
+        }
+    ];
     for (index, slot) in inputs.slots.iter().enumerate() {
-        let qualified = || {
-            let mut qualified = 0;
-            for employee in &inputs.employees {
-                let rules = slot_rules(slot);
+        let rules = slot_rules(slot);
+        let mut qualified = || {
+            let mut qualified = 0usize;
+            for (i, employee) in inputs.employees.iter().enumerate() {
                 let (exclusions, _) =
                     crate::scheduling_rules::evaluate_slot(rules, employee, &inputs.indexes)?;
-                qualified += usize::from(exclusions.is_empty());
+                if exclusions.is_empty() {
+                    qualified += 1;
+                    if search {
+                        eligible[index * staff + i] = true;
+                    }
+                }
             }
             Ok::<_, AppError>((qualified, index))
         };
         // An extra shift belongs to no coverage line and stands alone.
         let key = match &slot.slot.structure().coverage_item_id {
             None => qualified()?,
-            Some(id) => match lines.entry((slot.date, id)) {
+            Some(id) => match lines.entry((slot.date, id, rules)) {
                 std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(qualified()?),
             },
@@ -658,7 +729,26 @@ fn fill_order(inputs: &RuleInputs) -> AppResult<Vec<usize>> {
         keys.push((slot.date, key, index));
     }
     keys.sort_unstable();
-    Ok(keys.into_iter().map(|(_, _, index)| index).collect())
+    let mut all = Vec::with_capacity(keys.len());
+    let mut repairable = Vec::with_capacity(keys.len());
+    for (_, (qualified, first), index) in keys {
+        all.push(index);
+        // Trades change workloads, never the fixed rules checked above.
+        // Keep every shift in the replay for warnings and paid hours.
+        if qualified > 0 && !rows[index].locked {
+            // The first seat carries the line's fixed checks even if locked.
+            if first != index {
+                let start = first * staff;
+                eligible.copy_within(start..start + staff, index * staff);
+            }
+            repairable.push(index);
+        }
+    }
+    Ok(FillOrder {
+        all,
+        repairable,
+        eligible,
+    })
 }
 fn tie_order(employees: &[Employee]) -> Vec<usize> {
     let mut order: Vec<_> = employees
@@ -697,21 +787,21 @@ fn dates(schedule: &Schedule) -> AppResult<(LocalDate, LocalDate)> {
     ))
 }
 /// Two-week rules can't be checked before the pay period start is set.
-fn lacks_anchor(roster: &Roster, set_two_week: bool) -> bool {
-    let two_week = |e: &Employee| editor_analysis::active(e) && e.data.uses_two_week_period();
+fn lacks_anchor(roster: &Roster) -> bool {
+    let two_week = |e: &Employee| e.data.uses_two_week_period();
     roster.rules.policy.anchor.is_none()
-        && (set_two_week || roster.rules.employees.iter().any(two_week))
+        && (roster.rules.indexes.set_shifts.requires_anchor()
+            || roster.rules.employees.iter().any(two_week))
 }
 
 fn plan(roster: Roster, range: (LocalDate, LocalDate)) -> AppResult<Plan> {
     let Roster {
-        rules: mut inputs,
+        rules: inputs,
         rows,
         source_count,
         sql_read_count,
         expanded_count,
     } = roster;
-    inputs.employees.retain(editor_analysis::active);
     let evaluations = rows.len().saturating_mul(inputs.employees.len());
     if evaluations > GENERATION_CANDIDATE_LIMIT {
         return Err(input_limit_error(
@@ -721,18 +811,20 @@ fn plan(roster: Roster, range: (LocalDate, LocalDate)) -> AppResult<Plan> {
         ));
     }
     let before = holders(&rows, &inputs.employees);
-    let locked: Vec<_> = rows.iter().map(|row| row.locked).collect();
-    let mut draft = Draft::new(&inputs, range, &locked, before.clone())?;
+    let mut draft = Draft::new(&inputs, range, &rows, before.clone())?;
     let open_before = draft.open();
-    let problems_before = draft.problems()?;
-    draft.rebuild()?;
-    let mut problems = draft.problems()?;
+    let order = fill_order(&inputs, &rows)?;
+    let problems_before = draft.problems(0..rows.len())?;
+    draft.rebuild(&order.repairable, order.eligible)?;
+    let mut problems = draft.problems(0..rows.len())?;
     let kept_previous = draft.open() > open_before || problems.len() > problems_before.len();
     if kept_previous {
-        draft = Draft::new(&inputs, range, &locked, before.clone())?;
+        let evaluations = draft.evaluations;
+        draft = Draft::new(&inputs, range, &rows, before.clone())?;
+        draft.evaluations = evaluations;
         problems = problems_before;
     }
-    let warnings = draft.warnings()?;
+    let warnings = draft.warnings(&order.all)?;
     let mut changes = Vec::new();
     for (slot, (holder, first)) in draft.holders.iter().zip(&draft.moves).enumerate() {
         let (Holder::Active(employee), Some((reason, exclusions))) = (holder, first) else {
@@ -780,14 +872,13 @@ fn plan(roster: Roster, range: (LocalDate, LocalDate)) -> AppResult<Plan> {
 async fn prepare(
     tx: &mut Transaction<'_, Sqlite>,
     schedule: Schedule,
-) -> AppResult<(RebuildResult, Vec<Assignment>, Vec<Employee>)> {
+) -> AppResult<(RebuildResult, Vec<Assignment>, Vec<GeneratedEmployee>)> {
     let range = dates(&schedule)?;
     let sources = editor_analysis::load_roster(tx, &schedule).await?;
-    let set_two_week = crate::set_schedules::uses_two_week(tx).await?;
     let read = schedule.clone();
     let plan = tauri::async_runtime::spawn_blocking(move || {
         let roster = sources.build_roster(&read)?;
-        if lacks_anchor(&roster, set_two_week) {
+        if lacks_anchor(&roster) {
             return Err(AppError::new(
                 ErrorCode::TwoWeekAnchorRequired,
                 "Some active employees have two-week rules or set schedules. Set the two-week pay period start in Rules, then try again.",
@@ -808,6 +899,10 @@ async fn prepare(
     let mut changes = Vec::with_capacity(rows.len());
     let mut moved_to = BTreeMap::new();
     for (change, row) in plan.changes.into_iter().zip(&rows) {
+        employees.push(GeneratedEmployee::from_active(
+            &plan.employees,
+            change.employee,
+        )?);
         let employee = &plan.employees[change.employee];
         moved_to.insert(change.slot, employee);
         changes.push(RebuildChange {
@@ -821,7 +916,6 @@ async fn prepare(
             exclusions: change.exclusions,
             has_note: row.editable.notes.is_some(),
         });
-        employees.push(employee.clone());
     }
     let problems: Vec<_> = plan
         .problems
@@ -848,7 +942,8 @@ async fn prepare(
         })
         .collect();
     let result = RebuildResult {
-        history: editor_history::state(&schedule.id),
+        // The caller reads history after rolling back or committing.
+        history: HistoryState::default(),
         schedule,
         kept_previous: plan.kept_previous,
         changed_count: changes.len(),
@@ -859,7 +954,15 @@ async fn prepare(
             .warnings
             .details
             .into_iter()
-            .map(|(_, warning)| warning)
+            .map(|(index, mut warning)| {
+                // Two extras may have identical facts and no coverage slot.
+                // Link to the saved shift without changing the warning digest.
+                // The truncation notice has no row.
+                if let Some((id, _)) = plan.rows.get(index) {
+                    warning.context["assignment_id"] = id.as_str().into();
+                }
+                warning
+            })
             .collect(),
         warning_counts: plan.warnings.counts,
         total_warning_count: plan.warnings.total,
@@ -870,8 +973,7 @@ async fn prepare(
     Ok((result, rows, employees))
 }
 
-/// Which of these shifts, just put back by undo or redo, break a rule as things
-/// stand now. Empty when the rules can't be checked, as the step must still work.
+/// Report current conflicts and unchecked maximums on the shifts just restored.
 pub(crate) async fn restored_problems(
     tx: &mut Transaction<'_, Sqlite>,
     schedule: &Schedule,
@@ -879,26 +981,21 @@ pub(crate) async fn restored_problems(
 ) -> AppResult<Vec<RestoredProblem>> {
     let range = dates(schedule)?;
     let sources = editor_analysis::load_roster(tx, schedule).await?;
-    let set_two_week = crate::set_schedules::uses_two_week(tx).await?;
     let read = schedule.clone();
     let restored: BTreeSet<_> = restored.iter().map(|row| row.id.clone()).collect();
     tauri::async_runtime::spawn_blocking(move || {
-        let roster = sources.build_roster(&read)?;
-        if lacks_anchor(&roster, set_two_week) {
-            return Ok(Vec::new());
-        }
         let Roster {
-            rules: mut inputs,
+            rules: inputs,
             rows,
             ..
-        } = roster;
-        inputs.employees.retain(editor_analysis::active);
-        let locked: Vec<_> = rows.iter().map(|row| row.locked).collect();
+        } = sources.build_roster(&read)?;
         let before = holders(&rows, &inputs.employees);
-        let problems = Draft::new(&inputs, range, &locked, before)?.problems()?;
+        // Keep the whole roster in each workload, but undo and redo never
+        // need to rank every employee for every shift.
+        let slots = (0..rows.len()).filter(|&i| restored.contains(&rows[i].id));
+        let problems = Draft::new(&inputs, range, &rows, before)?.problems(slots)?;
         Ok(problems
             .into_iter()
-            .filter(|problem| restored.contains(&rows[problem.slot].id))
             .map(|problem| RestoredProblem {
                 assignment_id: rows[problem.slot].id.clone(),
                 inactive: problem.inactive,
@@ -923,14 +1020,15 @@ pub async fn rebuild_schedule(
     ) -> AppResult<CommandResult<RebuildResult>> {
         let started = Instant::now();
         let (_guard, mut tx) = SCHEDULE_WRITES.begin(pool).await?;
-        let mut schedule = read_draft(
+        let schedule = read_draft(
             &mut tx,
             &request.schedule_id,
             request.expected_schedule_revision,
         )
         .await?;
-        editor_history::verify_live(&mut tx, &schedule).await?;
-        let (mut result, before, employees) = prepare(&mut tx, schedule.clone()).await?;
+        editor_history::verify_live(&mut tx, &schedule, []).await?;
+        let (mut result, before, employees) = prepare(&mut tx, schedule).await?;
+        let schedule = &mut result.schedule;
         if before.is_empty() {
             tx.rollback().await?;
             result.history = editor_history::state(&schedule.id);
@@ -938,17 +1036,22 @@ pub async fn rebuild_schedule(
             return Ok(CommandResult::NoChange { data: result });
         }
         let mut after = before.clone();
-        for (row, employee) in after.iter_mut().zip(&employees) {
+        for (row, employee) in after.iter_mut().zip(employees) {
             row.rebuild_for(employee)?;
         }
-        schedule_assignments::write_rows(&mut tx, clock, &mut schedule, &mut after).await?;
-        result.schedule = schedules::read_schedule(&mut tx, &schedule.id).await?;
+        schedule_assignments::write_rows(&mut tx, clock, schedule, &mut after).await?;
         let replaced = before
             .iter()
             .filter_map(|row| row.editable.assigned_employee_id.as_deref());
         let gone = editor_history::gone_employees(&mut tx, replaced).await?;
         tx.commit().await?;
-        editor_history::record_rebuild_after_commit(&result.schedule, &before, &after, None);
+        editor_history::record_group_after_commit(
+            schedule,
+            &before,
+            &after,
+            ActionKind::Rebuild,
+            None,
+        );
         editor_history::do_without(&schedule.id, &gone);
         result.history = editor_history::state(&schedule.id);
         result.diagnostics.elapsed_milliseconds = started.elapsed().as_millis();

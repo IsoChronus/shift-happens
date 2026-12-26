@@ -384,7 +384,7 @@ fn holiday_group(row: &Checked, policy: &Policy) -> Option<crate::employees::Hol
         .ok()?
         .required_group(row.holiday_set?)
 }
-fn slot_rules<'a>(row: &'a Checked, policy: &Policy) -> Option<SlotRules<'a>> {
+pub(super) fn slot_rules<'a>(row: &'a Checked, policy: &Policy) -> Option<SlotRules<'a>> {
     // Missing holiday/position facts cannot establish rotation or capability.
     // Unrelated display/slot corruption still permits independent eligibility.
     if row.holiday && row.holiday_set.is_none()

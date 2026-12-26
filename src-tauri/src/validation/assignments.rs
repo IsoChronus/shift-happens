@@ -290,16 +290,19 @@ pub(super) fn check(
     }
     if !raw.absent("shift_color_snapshot")
         && raw.s("shift_color_snapshot").is_none_or(|c| {
-            crate::shift_time::normalize_color(Some(c.to_owned())).ok() != Some(Some(c.to_owned()))
+            crate::shift_time::normalize_color(Some(c.to_owned()))
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(c)
         })
     {
         bad.push("shift_color_snapshot".to_owned());
     }
     if !raw.absent("position_seed_key_snapshot")
-        && raw.s("position_seed_key_snapshot").is_none_or(|s| {
-            crate::text::normalize_optional_label(Some(s.to_owned())).ok()
-                != Some(Some(s.to_owned()))
-        })
+        && raw
+            .s("position_seed_key_snapshot")
+            .is_none_or(|s| crate::text::trimmed_required_text(s).ok() != Some(s))
     {
         bad.push("position_seed_key_snapshot".to_owned());
     }

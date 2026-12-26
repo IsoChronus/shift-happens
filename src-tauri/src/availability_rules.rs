@@ -10,8 +10,8 @@ use crate::{
         AppError, AppResult, DIAGNOSTIC_SOURCE_ID_BYTES, DIAGNOSTIC_SOURCE_ID_LIMIT, ErrorCode,
     },
     local_values::{
-        ANALYSIS_EMPLOYEE_LIMIT, ANALYSIS_SOURCE_LIMIT, ExpandedIntervalBudget, LocalDateTime,
-        LocalInterval, input_limit_error,
+        ANALYSIS_SOURCE_LIMIT, ExpandedIntervalBudget, LocalDateTime, LocalInterval,
+        input_limit_error,
     },
     rule_facts::MaterialFacts,
 };
@@ -39,6 +39,41 @@ enum SourceKind {
     Availability(AvailabilityType),
     Pto(PtoStatus),
 }
+
+/// Validation can keep the parsed shape when it screens out malformed rows.
+/// Other callers perform the same check as the index consumes each source.
+pub(crate) struct CheckedEntry {
+    id: String,
+    employee_id: String,
+    kind: SourceKind,
+    shape: EntryShape,
+    active: bool,
+}
+impl CheckedEntry {
+    pub fn availability(row: AvailabilityEntry) -> AppResult<Self> {
+        let shape = verified_availability_shape(&row)?;
+        Ok(Self {
+            id: row.id,
+            employee_id: row.data.employee_id,
+            kind: SourceKind::Availability(row.data.entry_type),
+            shape,
+            active: row.archived_at.is_none() && row.data.active_status == ActiveStatus::Active,
+        })
+    }
+    pub fn pto(row: PtoEntry) -> AppResult<Self> {
+        let shape = verified_pto_shape(&row)?;
+        Ok(Self {
+            id: row.id,
+            employee_id: row.data.employee_id,
+            kind: SourceKind::Pto(row.data.status),
+            shape,
+            active: row.archived_at.is_none()
+                && row.data.active_status == ActiveStatus::Active
+                && matches!(row.data.status, PtoStatus::Requested | PtoStatus::Approved),
+        })
+    }
+}
+
 #[derive(Debug)]
 struct SourceInterval {
     id: Arc<str>,
@@ -179,7 +214,7 @@ impl AvailabilityPtoIndex {
     ) -> AppResult<&[SourceInterval]> {
         self.windows.require_contains(candidate)?;
         let (first, last) = touched_days(candidate)?;
-        let lookback = first.subtract_days(1)?.midnight();
+        let lookback = first.carry_in_start().midnight();
         let Some(target) = self.employees.get(employee) else {
             return Ok(&[]);
         };
@@ -280,8 +315,8 @@ impl AvailabilityPtoIndex {
         Ok((ids, omitted))
     }
     pub(crate) fn build_for_windows(
-        availability: &[AvailabilityEntry],
-        pto: &[PtoEntry],
+        availability: impl ExactSizeIterator<Item = AppResult<CheckedEntry>>,
+        pto: impl ExactSizeIterator<Item = AppResult<CheckedEntry>>,
         windows: EvaluationWindows,
         budget: &mut ExpandedIntervalBudget,
     ) -> AppResult<Self> {
@@ -296,62 +331,9 @@ impl AvailabilityPtoIndex {
                 count,
             ));
         }
-        let mut employees: BTreeMap<String, EmployeeIntervals> = BTreeMap::new();
-        let mut add_source =
-            |employee_id: &str, id: &str, kind: SourceKind, shape: EntryShape| -> AppResult<()> {
-                if employees.len() >= ANALYSIS_EMPLOYEE_LIMIT
-                    && !employees.contains_key(employee_id)
-                {
-                    return Err(input_limit_error(
-                        "employee_rows",
-                        ANALYSIS_EMPLOYEE_LIMIT,
-                        employees.len() + 1,
-                    ));
-                }
-                let target = employees.entry(employee_id.to_owned()).or_default();
-                let id = Arc::<str>::from(id);
-                shape.expand_into(&windows, budget, |interval| {
-                    target.sources.push(SourceInterval {
-                        id: Arc::clone(&id),
-                        kind,
-                        interval,
-                    });
-                })
-            };
-        // Identities are table-local. Check duplicates even for inactive records.
-        let mut seen = BTreeSet::new();
-        for row in availability {
-            let shape = verified_availability_shape(row)?;
-            if !seen.insert(row.id.as_str()) {
-                return Err(duplicate_source());
-            }
-            if row.archived_at.is_none() && row.data.active_status == ActiveStatus::Active {
-                add_source(
-                    &row.data.employee_id,
-                    &row.id,
-                    SourceKind::Availability(row.data.entry_type),
-                    shape,
-                )?;
-            }
-        }
-        seen.clear();
-        for row in pto {
-            let shape = verified_pto_shape(row)?;
-            if !seen.insert(row.id.as_str()) {
-                return Err(duplicate_source());
-            }
-            if row.archived_at.is_none()
-                && row.data.active_status == ActiveStatus::Active
-                && matches!(row.data.status, PtoStatus::Requested | PtoStatus::Approved)
-            {
-                add_source(
-                    &row.data.employee_id,
-                    &row.id,
-                    SourceKind::Pto(row.data.status),
-                    shape,
-                )?;
-            }
-        }
+        let mut employees = BTreeMap::new();
+        expand_table(availability, &mut employees, &windows, budget)?;
+        expand_table(pto, &mut employees, &windows, budget)?;
         for target in employees.values_mut() {
             target.sources.sort_unstable_by(|a, b| {
                 (a.interval.start(), a.interval.end(), a.kind, &a.id).cmp(&(
@@ -383,6 +365,36 @@ impl AvailabilityPtoIndex {
         Ok(Self { windows, employees })
     }
 }
+
+fn expand_table(
+    entries: impl Iterator<Item = AppResult<CheckedEntry>>,
+    employees: &mut BTreeMap<String, EmployeeIntervals>,
+    windows: &EvaluationWindows,
+    budget: &mut ExpandedIntervalBudget,
+) -> AppResult<()> {
+    // Identities are table-local. Check duplicates even for inactive records.
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        let entry = entry?;
+        let id = Arc::<str>::from(entry.id);
+        if !seen.insert(Arc::clone(&id)) {
+            return Err(duplicate_source());
+        }
+        if !entry.active {
+            continue;
+        }
+        let target = employees.entry(entry.employee_id).or_default();
+        entry.shape.expand_into(windows, budget, |interval| {
+            target.sources.push(SourceInterval {
+                id: Arc::clone(&id),
+                kind: entry.kind,
+                interval,
+            });
+        })?;
+    }
+    Ok(())
+}
+
 /// First coalesced interval ending after `instant`. Coalesced unions are sorted,
 /// disjoint and non-touching, so their ends strictly increase.
 fn first_ending_after(union: &[LocalInterval], instant: LocalDateTime) -> Option<LocalInterval> {

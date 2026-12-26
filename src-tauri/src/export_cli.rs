@@ -44,6 +44,7 @@ async fn run(
             ExportRequest {
                 staff_copy: false,
                 compact_manager,
+                paper: crate::print_pages::Paper::Letter,
                 expected_revision: None,
                 schedule_id: schedule_id.clone(),
                 destination_path: Some(path),

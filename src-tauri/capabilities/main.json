@@ -33,6 +33,8 @@
     "allow-get-schedule-dashboard",
     "allow-get-shortfall-matches",
     "allow-get-assignment-candidates",
+    "allow-get-open-shift-candidates",
+    "allow-get-swap-target-blockers",
     "allow-get-editor-history",
     "allow-edit-schedule-assignment",
     "allow-swap-schedule-assignments",

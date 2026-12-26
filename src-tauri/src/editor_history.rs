@@ -7,12 +7,13 @@ use crate::{
     schedule_editor::ActionKind,
     schedules::Schedule,
 };
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -37,8 +38,6 @@ pub(crate) struct Change {
     pub assignment_id: String,
     pub before: EditableAssignmentState,
     pub after: EditableAssignmentState,
-    /// Its person on one side is gone, so that side is an open shift.
-    pub left_open: bool,
 }
 impl Change {
     fn capture(before: &Assignment, after: &Assignment) -> Self {
@@ -46,19 +45,46 @@ impl Change {
             assignment_id: after.id.clone(),
             before: EditableAssignmentState::capture(before),
             after: EditableAssignmentState::capture(after),
-            left_open: false,
+        }
+    }
+    pub(crate) fn transition(
+        &self,
+        direction: Direction,
+    ) -> (&EditableAssignmentState, &EditableAssignmentState) {
+        match direction {
+            Direction::Undo => (&self.after, &self.before),
+            Direction::Redo => (&self.before, &self.after),
         }
     }
     /// Whether replaying this puts one of these employees back on the shift.
-    fn restores(&self, direction: Direction, employees: &[String]) -> bool {
-        let (from, to) = match direction {
-            Direction::Undo => (&self.after, &self.before),
-            Direction::Redo => (&self.before, &self.after),
-        };
+    fn restores(&self, direction: Direction, employees: &BTreeSet<String>) -> bool {
+        let (from, to) = self.transition(direction);
         let target = &to.state().assigned_employee_id;
         *target != from.state().assigned_employee_id
             && target.as_ref().is_some_and(|id| employees.contains(id))
     }
+}
+/// The board resolves people and shifts against the same roster as its
+/// cards. A position's code, name and even its hours can all be shared.
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+pub enum Summary {
+    Text(String),
+    Parts(Vec<SummaryPart>),
+}
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+pub enum SummaryPart {
+    Text(String),
+    Slot {
+        assignment_id: String,
+    },
+    Employee {
+        assigned_employee_id: String,
+        employee_display_name_snapshot: String,
+        employee_first_name_snapshot: String,
+        employee_last_name_snapshot: String,
+    },
 }
 #[derive(Clone)]
 pub(crate) struct Entry {
@@ -66,9 +92,9 @@ pub(crate) struct Entry {
     pub kind: ActionKind,
     pub primary: Change,
     pub secondary: Option<Change>,
-    /// The other shifts of a rebuild, which is one step however many it changed.
+    /// The remaining shifts of a rebuild, snapshot restore or group of locks.
     pub others: Vec<Change>,
-    pub summary: Option<String>,
+    pub summary: Option<Summary>,
 }
 impl Entry {
     pub(crate) fn changes(&self) -> impl Iterator<Item = &Change> {
@@ -82,7 +108,7 @@ impl Entry {
     fn do_without(
         &mut self,
         direction: Direction,
-        employees: &[String],
+        employees: &BTreeSet<String>,
         opened: &mut BTreeSet<String>,
     ) -> bool {
         if self.changes().any(|c| opened.contains(&c.assignment_id)) {
@@ -102,7 +128,6 @@ impl Entry {
                 Direction::Undo => change.before.open(),
                 Direction::Redo => change.after.open(),
             }
-            change.left_open = true;
             opened.insert(change.assignment_id.clone());
         }
         self.changes().any(|c| c.before.state() != c.after.state())
@@ -113,6 +138,11 @@ struct Baseline {
     revision: i64,
     state: AssignmentEditable,
 }
+impl Baseline {
+    fn matches(&self, row: &Assignment) -> bool {
+        row.revision == self.revision && row.editable == self.state
+    }
+}
 #[derive(Default)]
 struct History {
     // The state before the first retained edit moves when older edits expire.
@@ -120,11 +150,15 @@ struct History {
     entries: Vec<Entry>,
     cursor: usize,
     schedule_revision: i64,
-    rows: BTreeMap<String, Baseline>,
+    // Verification can read a full group of edits outside the history
+    // mutex without copying every tracked name and note.
+    rows: Arc<BTreeMap<String, Baseline>>,
 }
 #[derive(Clone, Serialize)]
 pub struct Head {
     pub entry_id: String,
+    /// Used by the editor to protect notes that have not yet saved.
+    pub locking_ids: Vec<String>,
     pub direction: Direction,
     pub assignment_id: String,
     pub expected_assignment_revision: i64,
@@ -132,7 +166,7 @@ pub struct Head {
     pub action: ActionKind,
     pub secondary_assignment_id: Option<String>,
     pub expected_secondary_assignment_revision: Option<i64>,
-    pub summary: Option<String>,
+    pub summary: Option<Summary>,
 }
 #[derive(Clone, Default, Serialize)]
 pub struct HistoryState {
@@ -152,7 +186,7 @@ impl History {
         self.entries.get(index)
     }
     fn track(&mut self, row: &Assignment) {
-        self.rows.insert(
+        Arc::make_mut(&mut self.rows).insert(
             row.id.clone(),
             Baseline {
                 revision: row.revision,
@@ -164,10 +198,16 @@ impl History {
     fn push(&mut self, schedule: &Schedule, entry: Entry) {
         self.base_id
             .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+        let dropped_redo = self.cursor < self.entries.len();
         self.entries.truncate(self.cursor);
         self.entries.push(entry);
-        if self.entries.len() > HISTORY_LIMIT {
+        let dropped_oldest = self.entries.len() > HISTORY_LIMIT;
+        if dropped_oldest {
             self.base_id = Some(self.entries.remove(0).id);
+        }
+        // A straight append can only add tracked rows.
+        if dropped_redo || dropped_oldest {
+            self.forget_unused_rows();
         }
         self.cursor = self.entries.len();
         self.schedule_revision = schedule.revision;
@@ -179,12 +219,12 @@ impl History {
             .flat_map(Entry::changes)
             .map(|change| &change.assignment_id)
             .collect();
-        self.rows.retain(|id, _| used.contains(id));
+        Arc::make_mut(&mut self.rows).retain(|id, _| used.contains(id));
     }
     /// Leave out these employees, who are gone for good. A rebuild keeps their
     /// shifts open. Any other step that would put one of them back is dropped,
     /// with the steps that can only be reached through it.
-    fn do_without(&mut self, employees: &[String]) {
+    fn do_without(&mut self, employees: &BTreeSet<String>) {
         let (done, undone) = self.entries.split_at_mut(self.cursor);
         let mut opened = BTreeSet::new();
         let first = done
@@ -204,25 +244,37 @@ impl History {
         self.cursor -= first;
         self.forget_unused_rows();
     }
-    fn head(&self, direction: Direction) -> Option<Head> {
+    // Replay needs the same tracked rows as the displayed head, but does
+    // not need to collect the IDs of every shift it would lock.
+    fn tracked_entry(&self, direction: Direction) -> Option<(&Entry, i64, Option<i64>)> {
         let entry = self.entry(direction)?;
-        let (secondary_assignment_id, expected_secondary_assignment_revision) =
-            if let Some(sec) = &entry.secondary {
-                (
-                    Some(sec.assignment_id.clone()),
-                    Some(self.rows.get(&sec.assignment_id)?.revision),
-                )
-            } else {
-                (None, None)
-            };
+        let primary = self.rows.get(&entry.primary.assignment_id)?.revision;
+        let secondary = if let Some(change) = &entry.secondary {
+            Some(self.rows.get(&change.assignment_id)?.revision)
+        } else {
+            None
+        };
+        Some((entry, primary, secondary))
+    }
+    fn head(&self, direction: Direction) -> Option<Head> {
+        let (entry, expected_assignment_revision, expected_secondary_assignment_revision) =
+            self.tracked_entry(direction)?;
         Some(Head {
             entry_id: entry.id.clone(),
+            locking_ids: entry
+                .changes()
+                .filter(|change| {
+                    let (from, to) = change.transition(direction);
+                    !from.state().locked && to.state().locked
+                })
+                .map(|change| change.assignment_id.clone())
+                .collect(),
             direction,
             assignment_id: entry.primary.assignment_id.clone(),
-            expected_assignment_revision: self.rows.get(&entry.primary.assignment_id)?.revision,
+            expected_assignment_revision,
             expected_schedule_revision: self.schedule_revision,
             action: entry.kind,
-            secondary_assignment_id,
+            secondary_assignment_id: entry.secondary.as_ref().map(|c| c.assignment_id.clone()),
             expected_secondary_assignment_revision,
             summary: entry.summary.clone(),
         })
@@ -303,35 +355,78 @@ pub(crate) fn state(schedule_id: &str) -> HistoryState {
         })
         .unwrap_or_else(disabled)
 }
-/// Copy narrow tracked rows, release mutex, then read the live DB under coordinator.
-/// Delayed caller expectations are checked later and never invalidate valid history.
-pub(crate) async fn verify_live(
+/// `checked` contains unedited rows read in this transaction, with their
+/// assignment data and retained links already verified.
+pub(crate) async fn verify_live<'a>(
     tx: &mut Transaction<'_, Sqlite>,
     schedule: &Schedule,
-) -> AppResult<bool> {
+    checked: impl IntoIterator<Item = &'a Assignment>,
+) -> AppResult<()> {
+    read_live(tx, schedule, checked, None).await?;
+    Ok(())
+}
+
+/// Verify every tracked row under the write coordinator. Keep only the rows
+/// needed for the requested step so replay need not read them a second time.
+/// A caller's outdated expectation never invalidates otherwise valid history.
+async fn read_live<'a>(
+    tx: &mut Transaction<'_, Sqlite>,
+    schedule: &Schedule,
+    checked: impl IntoIterator<Item = &'a Assignment>,
+    replay: Option<(Direction, &str)>,
+) -> AppResult<Option<BTreeMap<String, Assignment>>> {
+    let mut wanted = BTreeSet::new();
+    let mut selected = BTreeMap::new();
     let saved = STORE
         .maintain(|data| {
             let history = data.get(&schedule.id)?;
-            let employees: BTreeSet<String> = history
+            if let Some((direction, id)) = replay
+                && let Some(step) = history.entry(direction)
+                && step.id == id
+            {
+                wanted.extend(step.changes().map(|c| c.assignment_id.clone()));
+            }
+            let employees: BTreeSet<_> = history
                 .entries
                 .iter()
                 .flat_map(Entry::changes)
                 .flat_map(|change| [&change.before, &change.after])
-                .filter_map(|side| side.state().assigned_employee_id.clone())
+                .filter_map(|side| side.state().assigned_employee_id.as_deref())
                 .collect();
-            Some((history.schedule_revision, history.rows.clone(), employees))
+            Some((
+                history.schedule_revision,
+                Arc::clone(&history.rows),
+                employees.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+            ))
         })
         .flatten();
     let Some((revision, rows, employees)) = saved else {
-        return Ok(true);
+        return Ok(Some(selected));
     };
-    let current = if revision != schedule.revision {
-        false
+    // A group edit often covers every tracked assignment. Compare it here
+    // and fetch only the rest, including all tracked rows during replay.
+    let mut verified = BTreeSet::new();
+    let mut current = revision == schedule.revision
+        && checked.into_iter().all(|row| {
+            rows.get(&row.id)
+                .is_none_or(|baseline| !verified.insert(row.id.as_str()) || baseline.matches(row))
+        });
+    let mut count = verified.len();
+    let pending = if current && count < rows.len() {
+        Some(crate::schedule_sources::json_ids(
+            rows.keys()
+                .map(String::as_str)
+                .filter(|id| !verified.contains(*id)),
+        )?)
     } else {
+        None
+    };
+    drop(verified);
+    if let Some(ids) = pending {
         // Drive primary-key lookups from the bounded list of tracked IDs.
         // A missing row or retained link invalidates history. A failed query
         // must leave it intact so the caller can retry.
-        let live = sqlx::query_as::<_, Assignment>(
+        let mut live = sqlx::query_as::<_, Assignment>(
             "SELECT a.* FROM json_each(?) ids CROSS JOIN schedule_assignments a
              WHERE a.id = ids.value AND a.schedule_id = ?
                AND EXISTS (SELECT 1 FROM coverage_templates WHERE id = a.coverage_template_id)
@@ -341,25 +436,33 @@ pub(crate) async fn verify_live(
                AND (a.holiday_id IS NULL OR EXISTS (SELECT 1 FROM holidays WHERE id = a.holiday_id))
                AND (a.assigned_employee_id IS NULL OR EXISTS (SELECT 1 FROM employees WHERE id = a.assigned_employee_id))",
         )
-        .bind(crate::schedule_sources::json_ids(rows.keys().map(String::as_str))?)
+        .bind(ids)
         .bind(&schedule.id)
-        .fetch_all(&mut **tx)
-        .await?;
-        live.len() == rows.len()
-            && live.iter().all(|row| {
-                verify_assignment(row, schedule).is_ok()
-                    && rows.get(&row.id).is_some_and(|baseline| {
-                        row.revision == baseline.revision && row.editable == baseline.state
-                    })
-            })
-    };
+        .fetch(&mut **tx);
+        let mut matches = true;
+        // Finish reading even after a mismatch so query errors still propagate.
+        while let Some(row) = live.try_next().await? {
+            count += 1;
+            matches = matches
+                && verify_assignment(&row, schedule).is_ok()
+                && rows
+                    .get(&row.id)
+                    .is_some_and(|baseline| baseline.matches(&row));
+            if let Some(id) = wanted.take(&row.id) {
+                selected.insert(id, row);
+            }
+        }
+        current = matches && count == rows.len();
+    }
+    // Let staff removals and subsequent writes update the map in place.
+    drop(rows);
     if !current {
         invalidate_after_commit(&schedule.id);
-        return Ok(false);
+        return Ok(None);
     }
     let gone = gone_employees(tx, employees.iter().map(String::as_str)).await?;
     do_without(&schedule.id, &gone);
-    Ok(true)
+    Ok(Some(selected))
 }
 /// The ones who were deleted or archived. Both are permanent, so no step can put
 /// that person back. An inactive employee can be made active again, so their
@@ -367,16 +470,22 @@ pub(crate) async fn verify_live(
 pub(crate) async fn gone_employees(
     tx: &mut Transaction<'_, Sqlite>,
     employees: impl Iterator<Item = &str>,
-) -> AppResult<Vec<String>> {
+) -> AppResult<BTreeSet<String>> {
+    let ids = crate::schedule_sources::json_ids(employees)?;
+    if ids == "[]" {
+        return Ok(BTreeSet::new());
+    }
     Ok(sqlx::query_scalar(
         "SELECT ids.value FROM json_each(?) ids
          WHERE NOT EXISTS (SELECT 1 FROM employees WHERE id = ids.value AND archived_at IS NULL)",
     )
-    .bind(crate::schedule_sources::json_ids(employees)?)
+    .bind(ids)
     .fetch_all(&mut **tx)
-    .await?)
+    .await?
+    .into_iter()
+    .collect())
 }
-pub(crate) fn do_without(schedule_id: &str, gone: &[String]) {
+pub(crate) fn do_without(schedule_id: &str, gone: &BTreeSet<String>) {
     if gone.is_empty() {
         return;
     }
@@ -386,22 +495,31 @@ pub(crate) fn do_without(schedule_id: &str, gone: &[String]) {
         }
     });
 }
-pub(crate) fn expected_entry(
-    schedule_id: &str,
+pub(crate) fn stale_head() -> AppError {
+    AppError::new(ErrorCode::HistoryStale, "Reload the current history head.")
+}
+
+pub(crate) async fn read_replay(
+    tx: &mut Transaction<'_, Sqlite>,
+    schedule: &Schedule,
     direction: Direction,
     entry_id: &str,
-) -> AppResult<Entry> {
+) -> AppResult<(Entry, Vec<Assignment>)> {
+    let Some(mut selected) = read_live(tx, schedule, [], Some((direction, entry_id))).await? else {
+        return Err(AppError::new(
+            ErrorCode::HistoryStale,
+            "The saved schedule changed outside this history. Undo and redo were cleared.",
+        ));
+    };
+    // Checking for removed staff can trim or amend the head. Only the
+    // resulting entry can authorize replay, in its original shift order.
     let entry = STORE
         .maintain(|data| {
-            let history = data.get(schedule_id)?;
-            let head = history.head(direction)?;
-            if head.entry_id != entry_id {
-                return None;
-            }
-            history.entry(direction).cloned()
+            let (entry, ..) = data.get(&schedule.id)?.tracked_entry(direction)?;
+            (entry.id == entry_id).then(|| entry.clone())
         })
         .flatten();
-    entry.ok_or_else(|| {
+    let entry = entry.ok_or_else(|| {
         if STORE.disabled.load(Ordering::SeqCst) {
             AppError::new(
                 ErrorCode::HistoryUnavailable,
@@ -413,56 +531,90 @@ pub(crate) fn expected_entry(
                 "This step can no longer be undone or redone. Its employee may have been archived or deleted. Reload the schedule to refresh Undo and Redo.",
             )
         }
-    })
+    })?;
+    let rows = entry
+        .changes()
+        .map(|c| selected.remove(&c.assignment_id))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(stale_head)?;
+    Ok((entry, rows))
 }
-fn slot(row: &Assignment) -> String {
-    format!(
-        "{} ({})",
-        row.structure.position_label(),
-        row.structure.schedule_date
-    )
-}
-fn assignee(row: &Assignment) -> &str {
-    row.editable
-        .employee_display_name_snapshot
-        .as_deref()
-        .unwrap_or("employee")
-}
-fn single_summary(kind: ActionKind, after: &Assignment) -> String {
-    let slot = slot(after);
-    match kind {
-        ActionKind::Assign | ActionKind::AssignPair => {
-            format!("Assign {} to {slot}", assignee(after))
-        }
-        ActionKind::Open => format!("Mark {slot} open"),
-        ActionKind::Note => format!("Update note on {slot}"),
-        ActionKind::Lock => format!("Lock {slot}"),
-        ActionKind::Unlock => format!("Unlock {slot}"),
-        ActionKind::Swap => format!("Swap {slot}"),
-        ActionKind::Rebuild => format!("Rebuild {slot}"),
+fn slot(row: &Assignment) -> SummaryPart {
+    SummaryPart::Slot {
+        assignment_id: row.id.clone(),
     }
 }
-fn pair_summary(after_first: &Assignment, after_second: &Assignment) -> String {
-    format!(
-        "Assign {} to {} and {} to {}",
-        assignee(after_first),
-        slot(after_first),
-        assignee(after_second),
-        slot(after_second),
-    )
+fn assignee(row: &Assignment) -> SummaryPart {
+    // Verified shifts have all four fields together, or none when open.
+    let AssignmentEditable {
+        assigned_employee_id: Some(id),
+        employee_display_name_snapshot: Some(display),
+        employee_first_name_snapshot: Some(first),
+        employee_last_name_snapshot: Some(last),
+        ..
+    } = &row.editable
+    else {
+        return SummaryPart::Text("Open shift".into());
+    };
+    SummaryPart::Employee {
+        assigned_employee_id: id.clone(),
+        employee_display_name_snapshot: display.clone(),
+        employee_first_name_snapshot: first.clone(),
+        employee_last_name_snapshot: last.clone(),
+    }
 }
-fn swap_summary(before_first: &Assignment, before_second: &Assignment) -> String {
-    let who_a = before_first
-        .editable
-        .employee_display_name_snapshot
-        .as_deref()
-        .unwrap_or("Open shift");
-    let who_b = before_second
-        .editable
-        .employee_display_name_snapshot
-        .as_deref()
-        .unwrap_or("Open shift");
-    format!("Swap {who_a} & {who_b}")
+fn single_summary(kind: ActionKind, after: &Assignment) -> Summary {
+    use SummaryPart::Text;
+    let verb = match kind {
+        ActionKind::Assign | ActionKind::AssignPair => {
+            return Summary::Parts(vec![
+                Text("Assign ".into()),
+                assignee(after),
+                Text(" to ".into()),
+                slot(after),
+            ]);
+        }
+        ActionKind::Open => {
+            return Summary::Parts(vec![
+                Text("Mark ".into()),
+                slot(after),
+                Text(" open".into()),
+            ]);
+        }
+        ActionKind::Note => "Update note on ",
+        ActionKind::Lock => "Lock ",
+        ActionKind::Unlock => "Unlock ",
+        ActionKind::Swap => "Swap ",
+        ActionKind::Rebuild => "Rebuild ",
+    };
+    Summary::Parts(vec![Text(verb.into()), slot(after)])
+}
+fn pair_summary(first: &Assignment, second: &Assignment) -> Summary {
+    use SummaryPart::Text;
+    Summary::Parts(vec![
+        Text("Assign ".into()),
+        assignee(first),
+        Text(" to ".into()),
+        slot(first),
+        Text(" and ".into()),
+        assignee(second),
+        Text(" to ".into()),
+        slot(second),
+    ])
+}
+fn swap_summary(first: &Assignment, second: &Assignment) -> Summary {
+    use SummaryPart::Text;
+    Summary::Parts(vec![
+        Text("Swap ".into()),
+        slot(first),
+        Text(" (".into()),
+        assignee(first),
+        Text(") with ".into()),
+        slot(second),
+        Text(" (".into()),
+        assignee(second),
+        Text(")".into()),
+    ])
 }
 pub(crate) fn record_after_commit(
     schedule: &Schedule,
@@ -494,14 +646,14 @@ pub(crate) fn record_after_commit(
         if let Some((_, other)) = partner {
             history.track(other);
         }
-        history.forget_unused_rows();
     });
 }
-/// One step for a rebuild or snapshot. Both lists hold the same shifts in one order.
-pub(crate) fn record_rebuild_after_commit(
+/// One history entry for a group of shifts, in the same order on both sides.
+pub(crate) fn record_group_after_commit(
     schedule: &Schedule,
     before: &[Assignment],
     after: &[Assignment],
+    kind: ActionKind,
     summary: Option<String>,
 ) {
     let mut changes = before.iter().zip(after).map(|(b, a)| Change::capture(b, a));
@@ -509,9 +661,16 @@ pub(crate) fn record_rebuild_after_commit(
         return;
     };
     let others: Vec<_> = changes.collect();
-    let summary = summary.unwrap_or_else(|| match (after, others.len()) {
-        ([only], _) => single_summary(ActionKind::Rebuild, only),
-        (_, others) => format!("Rebuild {} shifts", others + 1),
+    let summary = summary.map(Summary::Text).unwrap_or_else(|| match after {
+        [only] => single_summary(kind, only),
+        _ => {
+            let verb = match kind {
+                ActionKind::Lock => "Lock",
+                ActionKind::Unlock => "Unlock",
+                _ => "Rebuild",
+            };
+            Summary::Text(format!("{verb} {} shifts", after.len()))
+        }
     });
     STORE.maintain(|data| {
         let history = data.entry(schedule.id.clone()).or_default();
@@ -519,7 +678,7 @@ pub(crate) fn record_rebuild_after_commit(
             schedule,
             Entry {
                 id: uuid::Uuid::new_v4().to_string(),
-                kind: ActionKind::Rebuild,
+                kind,
                 primary,
                 secondary: None,
                 others,
@@ -529,7 +688,6 @@ pub(crate) fn record_rebuild_after_commit(
         for row in after {
             history.track(row);
         }
-        history.forget_unused_rows();
     });
 }
 pub(crate) fn replay_after_commit<'a>(
@@ -544,8 +702,8 @@ pub(crate) fn replay_after_commit<'a>(
             return;
         };
         if history
-            .head(direction)
-            .is_none_or(|h| h.entry_id != entry_id)
+            .tracked_entry(direction)
+            .is_none_or(|(entry, ..)| entry.id != entry_id)
         {
             data.remove(&schedule.id);
             return;

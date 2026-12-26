@@ -6,9 +6,9 @@
 //! runs it again under the schedule write gate and refuses a changed result.
 use crate::{
     availability_pto::{
-        AvailabilityData, AvailabilityType, PtoData, PtoStatus, insert_availability, insert_pto,
+        AvailabilityData, AvailabilityType, CARRIES_OVER, EntryInserts, PtoData, PtoStatus,
     },
-    editor_analysis,
+    editor_analysis::{self, ImportCheck},
     employees::{
         CreateEmployeeOptions, CreateEmployeeRequest, Employee, EmploymentType, employee_data,
         insert_employees, new_employee,
@@ -16,26 +16,29 @@ use crate::{
     error::{AppError, AppResult, ErrorCode},
     generation_inputs::{self, Inputs, arithmetic_error},
     generation_snapshot::GenerationSettingsSnapshot,
-    local_values::{ANALYSIS_EMPLOYEE_LIMIT, LocalDate, LocalDateTime, LocalInterval, Weekday},
+    local_values::{ANALYSIS_EMPLOYEE_LIMIT, LocalDate, LocalInterval, Weekday},
     metadata::{MetadataClock, clock_timestamp},
     positions::{self, Position},
     records::ActiveStatus,
     rule_facts::MaterialFacts,
     schedule_assignments::{
         GeneratedEmployee, GeneratedSchedulePlan, PlannedAssignment, ValidatedCoverageSlot,
-        store_imported_plan,
+        check_plan_size, store_imported_plan,
     },
+    schedule_sources::ActiveEmployees,
     schedule_write::SCHEDULE_WRITES,
     schedules::Schedule,
     scheduling_rules::ORTHO_OR_POSITION_SEED,
     shift_templates::{self, ShiftTemplate},
-    text::{name_key, normalize_required_text, stable_text_order_key},
+    text::{NAME_SCALAR_LIMIT, name_key, normalize_required_text, stable_text_order_key},
     workbook::{self, Refused},
 };
 use calamine::{DataRef, Dimensions, Reader, SheetType, SheetVisible, Xlsx};
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io::Cursor,
     ops::Range,
@@ -46,18 +49,9 @@ const ROW_LIMIT: u32 = 300;
 const COLUMN_LIMIT: u32 = 128;
 const HEADER_ROWS: u32 = 30;
 const SHEET_LIMIT: usize = 20;
-const LABEL_LIMIT: usize = 60;
-const TEXT_LIMIT: usize = 60;
 const SUGGESTION_LIMIT: usize = 5;
 const PROJECT_SEED: &str = "position_project";
 const NIGHT_SEED: &str = "position_midnight_night_shift";
-/// Short codes a schedule uses for positions whose names are longer.
-const ALIASES: [(&str, &str); 4] = [
-    ("B", "position_buyer"),
-    ("P", PROJECT_SEED),
-    ("M", NIGHT_SEED),
-    ("OR", ORTHO_OR_POSITION_SEED),
-];
 const MONTHS: [&str; 12] = [
     "JANUARY",
     "FEBRUARY",
@@ -122,7 +116,6 @@ impl Cell {
 struct Grid {
     cells: HashMap<(u32, u32), Cell>,
     last_row: u32,
-    merged: Vec<Dimensions>,
 }
 impl Grid {
     fn get(&self, row: u32, col: u32) -> Option<&Cell> {
@@ -133,19 +126,32 @@ impl Grid {
     }
 }
 
-/// One line of text: inner whitespace collapsed, at most `limit` characters.
-fn clip(text: &str, limit: usize) -> String {
+/// Collapse whitespace and keep one extra character to detect overlong cells.
+/// Many cells can refer to the same long string in an Excel workbook.
+fn clip(text: &str) -> String {
     let mut out = String::new();
-    for word in text.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
+    let mut written = 0;
+    let mut space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            space = written > 0;
+            continue;
         }
-        out.push_str(word);
-        if out.chars().count() > limit {
+        if space {
+            out.push(' ');
+            written += 1;
+            if written > NAME_SCALAR_LIMIT {
+                break;
+            }
+            space = false;
+        }
+        out.push(c);
+        written += 1;
+        if written > NAME_SCALAR_LIMIT {
             break;
         }
     }
-    out.chars().take(limit + 1).collect()
+    out
 }
 
 /// The schedule's colour legend: blue marks a day off, grey marks a day the
@@ -162,10 +168,8 @@ fn classify_fill(fill: Option<&calamine::Fill>) -> (Fill, bool) {
     );
     let spread = r.max(g).max(b) - r.min(g).min(b);
     let average = (r + g + b) / 3;
-    if b > 150 && b > r + 60 {
-        (Fill::Blue, false)
-    } else if b > 150 && b > r + 40 && b > g && g >= r {
-        (Fill::Blue, true)
+    if b > 150 && b > r + 40 && b > g && g >= r {
+        (Fill::Blue, b <= r + 60)
     } else if spread < 16 && average > 64 && average < 230 {
         (Fill::Grey, false)
     } else if spread < 4 && (230..=235).contains(&average) {
@@ -191,15 +195,15 @@ fn cell_value(value: &DataRef<'_>) -> Cell {
         ..Cell::default()
     };
     match value {
-        DataRef::String(s) => text(clip(s, TEXT_LIMIT)),
-        DataRef::SharedString(s) => text(clip(s, TEXT_LIMIT)),
+        DataRef::String(s) => text(clip(s)),
+        DataRef::SharedString(s) => text(clip(s)),
         DataRef::Int(i) => text(i.to_string()),
         DataRef::Float(f) if f.fract() == 0.0 && f.abs() < 1e9 => text((*f as i64).to_string()),
-        DataRef::Float(f) => text(clip(&f.to_string(), TEXT_LIMIT)),
+        DataRef::Float(f) => text(clip(&f.to_string())),
         DataRef::DateTime(d) if d.is_datetime() && d.as_f64() >= 1.0 => {
             let (y, m, day, ..) = d.to_ymd_hms_milli();
             LocalDate::from_parts(i64::from(y), i64::from(m), i64::from(day))
-                .map_or_else(|_| Cell::default(), dated)
+                .map_or_else(|_| shown(format!("{y}-{m:02}-{day:02}")), dated)
         }
         // A time of day, or hours and minutes.
         DataRef::DateTime(d) => {
@@ -209,8 +213,8 @@ fn cell_value(value: &DataRef<'_>) -> Cell {
         DataRef::DateTimeIso(s) => s
             .get(..10)
             .and_then(|v| LocalDate::parse(v).ok())
-            .map_or_else(|| shown(clip(s, TEXT_LIMIT)), dated),
-        DataRef::DurationIso(s) => shown(clip(s, TEXT_LIMIT)),
+            .map_or_else(|| shown(clip(s)), dated),
+        DataRef::DurationIso(s) => shown(clip(s)),
         DataRef::Bool(b) => shown(b.to_string().to_uppercase()),
         // The error's own text, such as #N/A, would also part into codes.
         DataRef::Error(_) => shown("Error".to_owned()),
@@ -235,18 +239,20 @@ fn read_grid(book: &mut Book<'_>, name: &str) -> AppResult<Grid> {
         seen += 1;
         if seen > CELL_LIMIT {
             return Err(import_error(
-                "This sheet has too many cells. Keep the schedule grid on a sheet of its own.",
+                "This sheet exceeds 200,000 cells, including formatted blanks. Copy just the schedule grid to a new sheet.",
             ));
         }
         let (row, col) = cell.get_position();
-        // Cells arrive in row order. The grid never needs rows this far down.
-        if row > ROW_LIMIT {
-            break;
-        }
-        if col >= COLUMN_LIMIT {
-            continue;
-        }
         let mut value = cell_value(cell.get_value());
+        if row >= ROW_LIMIT || col >= COLUMN_LIMIT {
+            // Excel often extends empty formatting well beyond the schedule.
+            if value.text.is_empty() && value.shown.is_empty() {
+                continue;
+            }
+            return Err(import_error(
+                "Keep the schedule within the first 300 rows and 128 columns. This sheet has values outside that range.",
+            ));
+        }
         (value.fill, value.pale) = fills.get(style).copied().unwrap_or_default();
         if value.text.is_empty() && value.shown.is_empty() && value.fill == Fill::Plain {
             continue;
@@ -254,10 +260,6 @@ fn read_grid(book: &mut Book<'_>, name: &str) -> AppResult<Grid> {
         grid.last_row = grid.last_row.max(row);
         grid.cells.insert((row, col), value);
     }
-    drop(reader);
-    grid.merged = book
-        .merge_cells_by_sheet_name(name)
-        .map_err(|_| unreadable())?;
     Ok(grid)
 }
 
@@ -268,6 +270,12 @@ struct Day {
     typed: bool,
     fill: Fill,
     pale: bool,
+}
+impl Day {
+    /// A displayed value or a clipped prefix can look exactly like a code.
+    fn can_be_code(&self) -> bool {
+        self.typed && self.text.chars().count() <= NAME_SCALAR_LIMIT
+    }
 }
 struct Person {
     label: String,
@@ -303,8 +311,10 @@ fn day_number(cell: &Cell) -> Option<i64> {
     text.parse().ok().filter(|d| (1..=31).contains(d))
 }
 
-/// The longest run of at least seven consecutive day numbers in a row.
+/// The longest run of at least seven day numbers in a row. Keep Excel dates
+/// together across typed day numbers so header_dates can reject gaps.
 fn day_run(grid: &Grid, row: u32) -> Option<Header> {
+    let dated = |col| grid.get(row, col).and_then(Cell::real_date).is_some();
     let mut best: Option<Header> = None;
     let mut col = 0;
     while col < COLUMN_LIMIT {
@@ -313,14 +323,32 @@ fn day_run(grid: &Grid, row: u32) -> Option<Header> {
             continue;
         };
         let mut days = vec![first];
+        let mut dated_through = col;
         let mut next = col + 1;
         while next < COLUMN_LIMIT {
             let Some(day) = grid.get(row, next).and_then(day_number) else {
                 break;
             };
             let previous = days[days.len() - 1];
-            if day != previous + 1 && !(day == 1 && previous >= 28) {
-                break;
+            if next > dated_through && day != previous + 1 && !(day == 1 && previous >= 28) {
+                // Column A can hold a month title above the names. It
+                // cannot start a broken run because names must go first.
+                if next == 1 {
+                    break;
+                }
+                // A number beside the grid can be a total. Only bridge a
+                // break between real dates in this continuous row of days.
+                if !(col..next).any(dated) {
+                    break;
+                }
+                let Some(last) = (next..COLUMN_LIMIT)
+                    .take_while(|&c| grid.get(row, c).and_then(day_number).is_some())
+                    .filter(|&c| dated(c))
+                    .last()
+                else {
+                    break;
+                };
+                dated_through = last;
             }
             days.push(day);
             next += 1;
@@ -408,9 +436,38 @@ fn named_months(text: &str) -> Vec<(i64, Option<i64>)> {
     found
 }
 
-/// The weekdays a row below the day numbers names. A few alike are more likely
-/// a person's codes, because M is also the code for Midnight.
-fn weekday_row(grid: &Grid, header: &Header, row: u32) -> Option<Vec<(usize, &'static [Weekday])>> {
+fn weekday_heading(label: &str) -> bool {
+    let label = label.trim_end_matches(':');
+    label.is_empty()
+        || name_heading(label)
+        || [
+            "day",
+            "days",
+            "date",
+            "dates",
+            "weekday",
+            "weekdays",
+            "dow",
+            "day of week",
+            "days of week",
+            "day of the week",
+            "days of the week",
+        ]
+        .iter()
+        .any(|heading| label.eq_ignore_ascii_case(heading))
+}
+
+/// Find weekday headings above or below the day numbers. A few alike are
+/// more likely a person's codes, because M is also the code for Midnight.
+fn weekday_row(
+    grid: &Grid,
+    header: &Header,
+    row: u32,
+    label_col: u32,
+) -> Option<Vec<(usize, &'static [Weekday])>> {
+    if !weekday_heading(grid.text(row, label_col)) {
+        return None;
+    }
     let mut labels = Vec::new();
     let mut texts = BTreeSet::new();
     for (i, col) in header.cols().enumerate() {
@@ -426,69 +483,176 @@ fn weekday_row(grid: &Grid, header: &Header, row: u32) -> Option<Vec<(usize, &'s
 /// Keep the dates that agree with the most of what the sheet says. When it
 /// says nothing, every one stays.
 fn prefer(fits: &mut Vec<Vec<LocalDate>>, agrees: impl Fn(&[LocalDate]) -> usize) {
-    let best = fits.iter().map(|d| agrees(d)).max().unwrap_or(0);
-    fits.retain(|d| agrees(d) == best);
+    if fits.len() < 2 {
+        return;
+    }
+    let scores: Vec<_> = fits.iter().map(|d| agrees(d)).collect();
+    let best = scores.iter().copied().max();
+    let mut scores = scores.into_iter();
+    fits.retain(|_| scores.next() == best);
 }
 
-/// A year written as 20xx, or the two-digit year that ends a m-d-yy date.
-fn year_hints(text: &str, hints: &mut BTreeSet<i64>) {
-    let bytes = text.as_bytes();
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if !bytes[i].is_ascii_digit() {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        let run = &text[start..i];
-        if run.len() == 4
-            && run.starts_with("20")
-            && let Ok(year) = run.parse()
-        {
-            hints.insert(year);
-        }
-        runs.push((start, i));
+/// Match a whole date token so an ID or a shift such as 7-3 is not a date.
+fn caption_date(word: &str) -> Option<LocalDate> {
+    if !(6..=10).contains(&word.len()) {
+        return None;
     }
-    if let [.., a, b, c] = runs[..] {
-        let joined = |x: (usize, usize), y: (usize, usize)| {
-            y.0 == x.1 + 1 && matches!(bytes[x.1], b'-' | b'/')
+    if word.len() == 10 && word.as_bytes()[4] == b'-' {
+        return LocalDate::parse(word).ok();
+    }
+    let separator = if word.contains('/') { '/' } else { '-' };
+    let (month, rest) = word.split_once(separator)?;
+    let (day, year) = rest.split_once(separator)?;
+    if !(1..=2).contains(&month.len())
+        || !(1..=2).contains(&day.len())
+        || !matches!(year.len(), 2 | 4)
+        || ![month, day, year]
+            .iter()
+            .all(|s| s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let year = year.parse::<i64>().ok()? + if year.len() == 2 { 2000 } else { 0 };
+    LocalDate::from_parts(year, month.parse().ok()?, day.parse().ok()?).ok()
+}
+
+/// Keep 20xx year hints, including compact labels like Jan2026. For a
+/// caption with a date range, the first date can identify the grid start.
+fn title_hints(text: &str) -> (BTreeSet<i64>, Option<LocalDate>) {
+    let mut years = text
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| s.len() == 4 && s.starts_with("20"))
+        .filter_map(|s| s.parse().ok())
+        .collect::<BTreeSet<_>>();
+    let mut first = None;
+    for date in text
+        .split(|c: char| c.is_whitespace() || matches!(c, '–' | '—'))
+        .filter_map(|word| caption_date(word.trim_matches([',', ':', ';', '(', ')', '[', ']'])))
+    {
+        first.get_or_insert(date);
+        if (2000..2100).contains(&date.year()) {
+            years.insert(date.year());
+        }
+    }
+    (years, first)
+}
+
+/// A caption can span cells or repeat across a merged range.
+fn month_year(months: &[(i64, Option<i64>)], years: &BTreeSet<i64>) -> Option<(i64, i64)> {
+    let year = *years.first()?;
+    let month = months.first()?.0;
+    (years.len() == 1 && months.iter().all(|&(m, _)| m == month)).then_some((year, month))
+}
+
+fn ends_people(label: &str) -> bool {
+    let first_word = label.split(|c: char| !c.is_alphanumeric()).next();
+    first_word.is_some_and(|w| w.eq_ignore_ascii_case("open")) || label.contains('=')
+}
+
+/// A missing result or an out-of-order date can split a single heading.
+/// Check for staff entries that importing just the longer side would drop.
+fn split_header(grid: &Grid, header: &Header, label_col: u32) -> bool {
+    let cols = header.cols();
+    let populated = |col: &u32| {
+        grid.get(header.row, *col)
+            .is_some_and(|cell| !cell.text.is_empty() || !cell.shown.is_empty())
+    };
+    let before = (1..cols.start).rev().find(populated);
+    let after = (cols.end..COLUMN_LIMIT).find(populated);
+    [before, after].into_iter().flatten().any(|col| {
+        let Some(date) = grid.get(header.row, col).and_then(Cell::real_date) else {
+            return false;
         };
-        let short = |x: (usize, usize)| (1..=2).contains(&(x.1 - x.0));
-        if short(a)
-            && short(b)
-            && c.1 - c.0 == 2
-            && joined(a, b)
-            && joined(b, c)
-            && let Ok(year) = text[c.0..c.1].parse::<i64>()
-        {
-            hints.insert(2000 + year);
+        let edge = col.clamp(cols.start, cols.end - 1);
+        let check = if col == cols.end {
+            // day_run already includes consecutive dates. A date just
+            // before the run, on the other hand, can be a month title.
+            col..col + 1
+        } else {
+            let gap = (col.min(edge) + 1)..col.max(edge);
+            let edge_date = grid.get(header.row, edge).and_then(Cell::real_date);
+            if gap.is_empty()
+                || !date
+                    .add_days(i64::from(edge) - i64::from(col))
+                    .is_ok_and(|d| {
+                        d.day() == header.days[(edge - cols.start) as usize]
+                            && edge_date.is_none_or(|known| d == known)
+                    })
+            {
+                return false;
+            }
+            gap
+        };
+        // The name column identifies sparse rows too, unless it falls in
+        // the gap itself. Then require entries on both sides of the gap.
+        let named = label_col < col.min(edge);
+        for row in header.row + 1..=grid.last_row {
+            let label = grid.text(row, label_col);
+            if named && ends_people(label) {
+                break;
+            }
+            let marked = |c| {
+                grid.get(row, c).is_some_and(|cell| {
+                    !cell.text.is_empty()
+                        || (cell.shown.is_empty() && cell.fill != Fill::Plain && !cell.pale)
+                })
+            };
+            if !check.clone().any(marked) {
+                continue;
+            }
+            let staff_row = if named {
+                !weekday_heading(label) && label.chars().any(char::is_alphabetic)
+            } else {
+                marked(col) && cols.clone().any(marked)
+            };
+            if staff_row {
+                return true;
+            }
         }
-    }
+        false
+    })
 }
 
-/// Day numbers carry no month or year. Choose the dates that agree with the
-/// weekday and month labels above them. Prefer a year the sheet mentions, then
-/// real dates in the header, a row of weekdays below it, a date above it and
-/// the months in a title, then take the dates nearest to today.
+/// A real date in the header fixes the calendar for all its columns.
+/// Infer the month and year from labels and nearby dates only for a row
+/// of day numbers.
 fn header_dates(
     grid: &Grid,
     header: &Header,
+    label_col: u32,
     sheet: &str,
     today: LocalDate,
 ) -> AppResult<Vec<LocalDate>> {
     let cols = header.cols();
+    if split_header(grid, header, label_col) {
+        return Err(import_error(
+            "A date is missing or out of order above schedule entries. Check the dates or recalculate the workbook in Excel and save it before importing.",
+        ));
+    }
     let real_date = |row, col| grid.get(row, col).and_then(Cell::real_date);
-    let exact: Option<Vec<LocalDate>> = cols.clone().map(|c| real_date(header.row, c)).collect();
-    if let Some(dates) = exact
-        && dates
-            .windows(2)
-            .all(|w| w[0].add_days(1).ok() == Some(w[1]))
+    let nonconsecutive = || {
+        import_error(
+            "The dates in the header are not consecutive. Check the day, month and year in each column.",
+        )
+    };
+    // A header can mix day numbers and real dates. All real dates have
+    // to point to the same first day even when numbers fall between them.
+    let dates_on = |row| {
+        cols.clone()
+            .enumerate()
+            .filter_map(|(i, col)| Some((i, real_date(row, col)?)))
+            .collect::<Vec<_>>()
+    };
+    let real = dates_on(header.row);
+    if let Some(&(offset, first)) = real.first()
+        && real
+            .iter()
+            .any(|&(i, date)| date.days_since(first) != (i - offset) as i64)
     {
-        return Ok(dates);
+        return Err(nonconsecutive());
+    }
+    if real.len() == header.days.len() {
+        return Ok(real.into_iter().map(|(_, date)| date).collect());
     }
     let mut weekdays: Vec<(usize, &'static [Weekday])> = Vec::new();
     let mut months: Vec<(usize, i64)> = Vec::new();
@@ -507,68 +671,146 @@ fn header_dates(
                 .filter_map(|(i, c)| Some((i, month_label(grid.text(row, c))?))),
         );
     }
+    let dates_from = |start: LocalDate| {
+        header
+            .days
+            .iter()
+            .enumerate()
+            .map(|(i, &day)| start.add_days(i as i64).ok().filter(|d| d.day() == day))
+            .collect::<Option<Vec<_>>>()
+    };
+    let labels_match = |dates: &[LocalDate]| {
+        weekdays
+            .iter()
+            .all(|&(i, allowed)| allowed.contains(&dates[i].weekday()))
+            && months.iter().all(|&(i, m)| dates[i].month() == m)
+    };
+    let wrong_labels = || {
+        import_error(
+            "Could not work out the dates. Check the month and weekday labels above the day numbers.",
+        )
+    };
+    if let Some(&(offset, first)) = real.first() {
+        let dates = first
+            .subtract_days(offset as i64)
+            .ok()
+            .and_then(dates_from)
+            .ok_or_else(nonconsecutive)?;
+        return labels_match(&dates)
+            .then_some(dates)
+            .ok_or_else(wrong_labels);
+    }
     let mut hints = BTreeSet::new();
-    year_hints(sheet, &mut hints);
-    // Any month in the sheet's name or the cell above the names counts.
-    let corner = grid.text(header.row, header.first_col - 1);
-    let mut named: Vec<(i64, Option<i64>)> = [sheet, corner]
-        .into_iter()
-        .flat_map(named_months)
-        .map(|(month, _)| (month, None))
-        .collect();
+    let mut named = Vec::new();
+    let mut pairs = BTreeSet::new();
+    let mut captions = Vec::new();
+    let mut add_title = |text: &str, above: bool| {
+        let (years, date) = title_hints(text);
+        captions.extend(date);
+        // With other words and no year, "May" can be a name.
+        if !above || !years.is_empty() || text.chars().all(char::is_alphabetic) {
+            let months = named_months(text);
+            pairs.extend(month_year(&months, &years));
+            if above {
+                named.extend(months);
+            } else {
+                // Any month in the sheet name or the corner counts.
+                named.extend(months.into_iter().map(|(month, _)| (month, None)));
+            }
+        }
+        hints.extend(years);
+    };
+    add_title(sheet, false);
+    add_title(grid.text(header.row, header.first_col - 1), false);
     let mut titles = Vec::new();
+    titles.extend(real_date(header.row, header.first_col - 1));
     for ((row, _), cell) in &grid.cells {
         if *row < header.row {
-            let mut years = BTreeSet::new();
-            year_hints(&cell.text, &mut years);
-            // With other words and no year, "May" can be a name.
-            if !years.is_empty() || cell.text.chars().all(char::is_alphabetic) {
-                named.extend(named_months(&cell.text));
-            }
-            hints.extend(years);
+            add_title(&cell.text, true);
             titles.extend(cell.real_date());
         }
     }
-    let mut fits = Vec::new();
-    for year in today.year() - 1..=today.year() + 2 {
+    // A January label can refer to the end of a December schedule. Each
+    // day 1 after the first column gives a possible offset into the grid.
+    let month_offsets: Vec<_> = header
+        .days
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(i, &day)| (day == 1).then_some(i as i64))
+        .collect();
+    let earlier_starts = |first: LocalDate| {
+        month_offsets
+            .iter()
+            .filter_map(move |&offset| first.subtract_days(offset).ok())
+    };
+    let mut starts = BTreeSet::new();
+    for year in (today.year() - 1..=today.year() + 2).chain(hints.iter().copied()) {
         for month in 1..=12 {
-            let Ok(start) = LocalDate::from_parts(year, month, header.days[0]) else {
-                continue;
-            };
-            let Some(dates) = (0..header.days.len())
-                .map(|i| start.add_days(i as i64).ok())
-                .collect::<Option<Vec<_>>>()
-            else {
-                continue;
-            };
-            if dates.iter().zip(&header.days).any(|(d, &n)| d.day() != n)
-                || weekdays
-                    .iter()
-                    .any(|&(i, allowed)| !allowed.contains(&dates[i].weekday()))
-                || months.iter().any(|&(i, m)| dates[i].month() != m)
-            {
-                continue;
+            if let Ok(start) = LocalDate::from_parts(year, month, header.days[0]) {
+                starts.insert(start);
             }
-            fits.push(dates);
         }
     }
+    for &year in &hints {
+        if let Ok(january) = LocalDate::from_parts(year, 1, 1) {
+            starts.extend(earlier_starts(january));
+        }
+    }
+    // Excel stores "March 2027" as the first of that month. Any other title
+    // date must match the start. Index only the dates each title can support.
+    // Match stored Excel dates before dates written in text.
+    let title_matches = [(titles, true), (captions, false)].map(|(dates, stored)| {
+        let mut matches = BTreeMap::new();
+        for title in dates {
+            if title.day() == 1 && (stored || header.days[0] != 1) {
+                if let Ok(start) =
+                    LocalDate::from_parts(title.year(), title.month(), header.days[0])
+                {
+                    *matches.entry(start).or_insert(0) += 1;
+                }
+                for start in earlier_starts(title) {
+                    *matches.entry(start).or_insert(0) += 1;
+                }
+            } else if title.day() == header.days[0] {
+                *matches.entry(title).or_insert(0) += 1;
+            }
+        }
+        starts.extend(matches.keys().copied());
+        matches
+    });
+    // A code such as 7-3 on the first person's row can be an Excel date.
+    // Accept sparse dates only on a heading, never as that person's shifts.
+    let mut below_dates = dates_on(header.row + 1);
+    if below_dates.len() < header.days.len()
+        && !weekday_heading(grid.text(header.row + 1, label_col))
+    {
+        below_dates.clear();
+    }
+    for &(i, date) in &below_dates {
+        if let Ok(start) = date.subtract_days(i as i64) {
+            starts.insert(start);
+        }
+    }
+    let mut fits: Vec<_> = starts
+        .into_iter()
+        .filter_map(dates_from)
+        .filter(|dates| labels_match(dates))
+        .collect();
     let ends = |d: &[LocalDate]| (d[0], d[d.len() - 1]);
     prefer(&mut fits, |d| {
         let (s, e) = ends(d);
         usize::from(hints.contains(&s.year()) || hints.contains(&e.year()))
     });
-    prefer(&mut fits, |dates| {
-        let real = |col, date| {
-            [header.row, header.row + 1]
-                .into_iter()
-                .any(|row| real_date(row, col) == Some(date))
-        };
-        cols.clone()
-            .zip(dates)
-            .filter(|&(c, &d)| real(c, d))
-            .count()
-    });
-    if let Some(below) = weekday_row(grid, header, header.row + 1) {
+    if !below_dates.is_empty() {
+        prefer(&mut fits, |dates| {
+            below_dates
+                .iter()
+                .filter(|&&(i, date)| dates[i] == date)
+                .count()
+        });
+    }
+    if let Some(below) = weekday_row(grid, header, header.row + 1, label_col) {
         prefer(&mut fits, |dates| {
             below
                 .iter()
@@ -576,18 +818,13 @@ fn header_dates(
                 .count()
         });
     }
-    // Excel keeps a typed "March 2027" as the first of that month. Any other
-    // date must be the first day, because it can also say when the sheet was
-    // printed.
-    prefer(&mut fits, |dates| {
-        let month = |d: &LocalDate| (d.year(), d.month());
-        titles
-            .iter()
-            .filter(|&t| {
-                *t == dates[0] || (t.day() == 1 && dates.iter().any(|d| month(d) == month(t)))
-            })
-            .count()
-    });
+    for matches in title_matches {
+        if !matches.is_empty() {
+            prefer(&mut fits, |dates| {
+                matches.get(&dates[0]).copied().unwrap_or(0)
+            });
+        }
+    }
     if months.is_empty() {
         prefer(&mut fits, |dates| {
             named
@@ -597,6 +834,49 @@ fn header_dates(
                     None => dates.iter().any(|d| d.month() == month),
                 })
                 .count()
+        });
+    }
+    // Match January 2026 as a pair, even if December is also named.
+    // Count each month once, regardless of how many days it covers.
+    if !pairs.is_empty() {
+        prefer(&mut fits, |dates| {
+            dates
+                .iter()
+                .enumerate()
+                .filter(|&(i, d)| {
+                    (i == 0 || d.day() == 1) && pairs.contains(&(d.year(), d.month()))
+                })
+                .count()
+        });
+    } else if hints.len() == 1 && !named.is_empty() {
+        let named_months: BTreeSet<_> = named.iter().map(|&(month, _)| month).collect();
+        prefer(&mut fits, |dates| {
+            usize::from(
+                dates
+                    .iter()
+                    .any(|d| hints.contains(&d.year()) && named_months.contains(&d.month())),
+            )
+        });
+    }
+    // A sheet may store only the first weekday and calculate the rest with
+    // formulas that have no cached value. Use that hint after dated labels.
+    if let Some(row) = header.row.checked_sub(1) {
+        let first = grid.text(row, header.first_col);
+        if first.trim_end_matches('.').len() >= 3
+            && let Some(allowed) = weekday_label(first)
+        {
+            prefer(&mut fits, |d| {
+                usize::from(allowed.contains(&d[0].weekday()))
+            });
+        }
+    }
+    // For "Dec 2020 - Jan 2021", adjacent winters match only one year.
+    if hints.len() > 1 {
+        prefer(&mut fits, |dates| {
+            let (s, e) = ends(dates);
+            usize::from(
+                s.year() != e.year() && hints.contains(&s.year()) && hints.contains(&e.year()),
+            )
         });
     }
     fits.into_iter()
@@ -611,18 +891,14 @@ fn header_dates(
             };
             (distance, s)
         })
-        .ok_or_else(|| {
-            import_error(
-                "Could not work out the dates. Check the month and weekday labels above the day numbers.",
-            )
-        })
+        .ok_or_else(wrong_labels)
 }
 
 /// Excel keeps the value of merged cells in the first one. Days merged along
 /// one row all hold it.
-fn fill_merged(grid: &mut Grid, header: &Header) {
+fn fill_merged(grid: &mut Grid, header: &Header, merged: Vec<Dimensions>) {
     let cols = header.cols();
-    for range in std::mem::take(&mut grid.merged) {
+    for range in merged {
         let (row, first) = range.start;
         if row <= header.row || range.end.0 != row || !cols.contains(&first) {
             continue;
@@ -644,36 +920,166 @@ fn fill_merged(grid: &mut Grid, header: &Header) {
 }
 
 /// Whether a row of day numbers below the header, `again`, shows the same
-/// dates. The same numbers can also be another month, so real dates in it and
-/// months named since the last person must agree.
+/// dates. Check real dates, adjacent weekday headings and the month and year
+/// in the titles above it.
 fn same_dates(
     grid: &Grid,
     header: &Header,
     dates: &[LocalDate],
     again: &Header,
-    last_person: u32,
+    last_group_row: u32,
+    label_col: u32,
 ) -> bool {
     let shown = |month: i64| dates.iter().any(|d| d.month() == month);
+    let shown_pair = |pair| dates.iter().any(|d| (d.year(), d.month()) == pair);
+    let weekdays_match = |row| {
+        weekday_row(grid, header, row, label_col).is_none_or(|labels| {
+            labels
+                .iter()
+                .all(|&(i, allowed)| allowed.contains(&dates[i].weekday()))
+        })
+    };
+    let mut numbered = false;
     again.first_col == header.first_col
         && again.days == header.days
         && header.cols().zip(dates).all(|(col, date)| {
-            grid.get(again.row, col)
-                .and_then(Cell::real_date)
-                .is_none_or(|d| d == *date)
+            let stored = grid.get(again.row, col).and_then(Cell::real_date);
+            numbered |= stored.is_none();
+            stored.is_none_or(|d| d == *date)
         })
-        && (last_person + 1..again.row).all(|row| {
-            header
-                .cols()
-                .all(|col| month_label(grid.text(row, col)).is_none_or(shown))
+        && (!numbered || (weekdays_match(again.row - 1) && weekdays_match(again.row + 1)))
+        && (last_group_row + 1..=again.row).all(|row| {
+            // Titles can sit above the names or above the day columns. On
+            // the repeated header itself the days were checked by position.
+            let end = if row == again.row {
+                header.first_col
+            } else {
+                header.cols().end
+            };
+            let titles = (0..end).filter_map(|col| grid.get(row, col));
+            let mut row_months = Vec::new();
+            let mut row_years = BTreeSet::new();
+            for title in titles {
+                let (years, caption) = title_hints(&title.text);
+                if let Some(date) = title.real_date().or(caption) {
+                    // A long grid can include both July 4 and August 4.
+                    // A title naming the start must match the first one.
+                    let start =
+                        date.day() == dates[0].day() && (caption.is_some() || date.day() != 1);
+                    if !shown_pair((date.year(), date.month()))
+                        || (numbered && start && date != dates[0])
+                    {
+                        return false;
+                    }
+                }
+                let months = named_months(&title.text);
+                // January 2026 is not in a December 2026 – January 2027 grid.
+                if month_year(&months, &years).is_some_and(|pair| !shown_pair(pair)) {
+                    return false;
+                }
+                row_months.extend(months);
+                row_years.extend(years);
+            }
+            row_years
+                .iter()
+                .all(|year| dates.iter().any(|d| d.year() == *year))
+                && row_months.iter().all(|&(month, _)| shown(month))
+                && month_year(&row_months, &row_years).is_none_or(shown_pair)
+                && (row == again.row
+                    || header
+                        .cols()
+                        .all(|col| month_label(grid.text(row, col)).is_none_or(shown)))
         })
-        && named_months(grid.text(again.row, header.first_col - 1))
-            .into_iter()
-            .all(|(month, _)| shown(month))
+}
+
+fn name_heading(label: &str) -> bool {
+    [
+        "name",
+        "full name",
+        "employee name",
+        "employee",
+        "staff name",
+        "staff",
+    ]
+    .iter()
+    .any(|heading| label.eq_ignore_ascii_case(heading))
+}
+
+/// A team name beside a date or month and year above another date row is a caption.
+/// Keep it in the title range checked by same_dates, even when merged.
+fn month_caption(grid: &Grid, header: &Header, row: u32) -> bool {
+    let mut previous = "";
+    let mut words = 0usize;
+    let mut months = Vec::new();
+    let mut years = BTreeSet::new();
+    let mut dated = false;
+    for cell in header.cols().filter_map(|col| grid.get(row, col)) {
+        if !cell.shown.is_empty() {
+            return false;
+        }
+        let text = cell.text.as_str();
+        if text.is_empty() || text == previous {
+            continue;
+        }
+        if dated || text.len() < 3 {
+            return false;
+        }
+        previous = text;
+        // Inside the work columns require a date on its own. A note beside
+        // a code can also mention a date.
+        if words == 0 && caption_date(text).is_some() {
+            dated = true;
+            continue;
+        }
+        // Count letters and numbers separately so Jan2026, Jan 2026 and a
+        // month and year in two cells all have exactly two parts.
+        words += text
+            .split(|c: char| !c.is_alphabetic())
+            .chain(text.split(|c: char| !c.is_ascii_digit()))
+            .filter(|part| !part.is_empty())
+            .count();
+        if words > 2 {
+            return false;
+        }
+        years.extend(title_hints(text).0);
+        months.extend(named_months(text));
+    }
+    (dated || (words == 2 && month_year(&months, &years).is_some()))
+        && day_run(grid, row + 1).is_some_and(|next| next.first_col == header.first_col)
+}
+
+/// A second header can lack a full week when Excel hasn't saved formula
+/// results. A lone date without a name heading can just be an annotation.
+fn conflicting_dates(
+    grid: &Grid,
+    header: &Header,
+    dates: &[LocalDate],
+    row: u32,
+    label: &str,
+) -> bool {
+    if !label.is_empty() && !name_heading(label) {
+        return false;
+    }
+    let mut dated = 0;
+    let mut conflict = false;
+    for (col, &expected) in header.cols().zip(dates) {
+        let Some(cell) = grid.get(row, col) else {
+            continue;
+        };
+        if let Some(date) = cell.real_date() {
+            dated += 1;
+            conflict |= date != expected;
+        } else if (!cell.text.is_empty() || !cell.shown.is_empty()) && day_number(cell).is_none() {
+            return false;
+        }
+    }
+    conflict && (dated > 1 || !label.is_empty())
 }
 
 /// A row of nothing but times or dates, such as hours, is not a person's.
 fn marks_days(days: &[Day]) -> bool {
-    days.iter().any(|d| d.typed || d.fill != Fill::Plain)
+    days.iter()
+        .any(|d| d.typed || (d.text.is_empty() && d.fill != Fill::Plain))
 }
 
 /// The days a row fills in.
@@ -687,7 +1093,7 @@ fn read_days(grid: &Grid, header: &Header, dates: &[LocalDate], row: u32) -> Vec
             let text = if typed { &cell.text } else { &cell.shown };
             Some(Day {
                 date,
-                text: text.chars().take(TEXT_LIMIT).collect(),
+                text: text.clone(),
                 typed,
                 fill: cell.fill,
                 pale: cell.pale,
@@ -703,26 +1109,22 @@ fn read_days(grid: &Grid, header: &Header, dates: &[LocalDate], row: u32) -> Vec
 fn drop_shading(people: &mut Vec<Person>, dates: &[LocalDate]) {
     let most = |part: usize, whole: usize| part * 4 >= whole * 3;
     // Totals, which are numbers without a fill, say nothing about a shade.
-    let rows: Vec<&Person> = people
-        .iter()
-        .filter(|p| {
-            p.days
-                .iter()
-                .any(|d| d.fill != Fill::Plain || d.text.contains(char::is_alphabetic))
-        })
-        .collect();
-    let columns: BTreeSet<LocalDate> = dates
-        .iter()
-        .copied()
-        .filter(|&date| {
-            let filled = |p: &&&Person| {
-                p.days
-                    .iter()
-                    .any(|d| d.date == date && d.fill != Fill::Plain)
-            };
-            rows.len() > 1 && most(rows.iter().filter(filled).count(), rows.len())
-        })
-        .collect();
+    let mut rows = 0;
+    let mut columns = BTreeMap::new();
+    for person in people.iter() {
+        let mut counts = false;
+        // read_days yields at most one cell per date in this row.
+        for day in &person.days {
+            if day.fill != Fill::Plain {
+                *columns.entry(day.date).or_default() += 1;
+                counts = true;
+            } else if !counts && day.typed {
+                counts = day.text.contains(char::is_alphabetic);
+            }
+        }
+        rows += usize::from(counts);
+    }
+    columns.retain(|_, count| rows > 1 && most(*count, rows));
     for person in people.iter_mut() {
         let clear = |day: &mut Day| {
             if day.pale {
@@ -732,17 +1134,19 @@ fn drop_shading(people: &mut Vec<Person>, dates: &[LocalDate]) {
         person
             .days
             .iter_mut()
-            .filter(|d| columns.contains(&d.date))
+            .filter(|d| columns.contains_key(&d.date))
             .for_each(clear);
         let days = &person.days;
         let pale = days.iter().filter(|d| d.pale).count();
         let strong = days
             .iter()
-            .filter(|d| d.fill != Fill::Plain && !d.pale && !columns.contains(&d.date))
+            .filter(|d| d.fill != Fill::Plain && !d.pale && !columns.contains_key(&d.date))
             .count();
         let has_code = |pale: bool| {
             days.iter().any(|d| {
-                d.pale == pale && !matches!(code_key(&d.text).as_str(), "" | "OFF" | "PTO")
+                d.pale == pale
+                    && d.can_be_code()
+                    && !matches!(code_key(&d.text).as_str(), "OFF" | "PTO")
             })
         };
         // Codes that all stand outside the shade mean it marks a long leave.
@@ -757,47 +1161,67 @@ fn drop_shading(people: &mut Vec<Person>, dates: &[LocalDate]) {
     people.retain(|p| marks_days(&p.days));
 }
 
-fn parse_grid(mut grid: Grid, sheet: &str, today: LocalDate) -> AppResult<Parsed> {
-    let header = find_header(&grid).ok_or_else(|| {
-        import_error(
-            "Could not find a row of day numbers. Choose the sheet that holds the schedule grid.",
-        )
-    })?;
+fn parse_grid(
+    book: &mut Book<'_>,
+    mut grid: Grid,
+    header: Header,
+    sheet: &str,
+    today: LocalDate,
+) -> AppResult<Parsed> {
     if header.first_col == 0 {
         return Err(import_error(
             "Put the names in the column just left of the first day.",
         ));
     }
-    let dates = header_dates(&grid, &header, sheet, today)?;
-    fill_merged(&mut grid, &header);
-    let label_col = header.first_col - 1;
+    // A position or department can sit between the names and the dates.
+    // Unlabeled grids put the names immediately to the left of the dates.
+    let label_col = (0..header.first_col)
+        .rfind(|&col| name_heading(grid.text(header.row, col)))
+        .unwrap_or(header.first_col - 1);
+    let dates = header_dates(&grid, &header, label_col, sheet, today)?;
+    // Finding merged cells scans the worksheet again. Only a usable
+    // schedule header needs that second pass.
+    let merged = book
+        .merge_cells_by_sheet_name(sheet)
+        .map_err(|_| unreadable())?;
+    fill_merged(&mut grid, &header, merged);
     let mut people = Vec::new();
     let mut left_out = Vec::new();
     let mut blanks = 0;
     let mut ended = false;
-    let mut last_dates = header.row;
-    let mut last_person = header.row;
+    let mut last_group_row = header.row;
     for row in header.row + 1..=grid.last_row {
         let label = grid.text(row, label_col);
         // Open shifts, totals and the colour legend follow the people.
-        let first_word = label.split(|c: char| !c.is_alphanumeric()).next();
-        if first_word.is_some_and(|w| w.eq_ignore_ascii_case("open")) || label.contains('=') {
+        if ends_people(label) {
             break;
         }
         // The dates again, above another group, or the weekdays below them.
         let again = day_run(&grid, row).filter(|r| header.cols().contains(&r.first_col));
-        let mut days = if again.is_some() || weekday_row(&grid, &header, row).is_some() {
-            Vec::new()
-        } else {
-            read_days(&grid, &header, &dates, row)
-        };
+        let header_row = again.is_some() || weekday_row(&grid, &header, row, label_col).is_some();
         if let Some(again) = again {
-            if same_dates(&grid, &header, &dates, &again, last_person) {
-                last_dates = row;
-            } else if last_person > last_dates {
+            if !ended && !same_dates(&grid, &header, &dates, &again, last_group_row, label_col) {
                 // Another schedule. Its shifts must not land on these dates.
                 ended = true;
             }
+            // Excel can turn a run of shift codes into dates too. Keep the
+            // boundary, but flag any work codes elsewhere on a named row.
+            if ended && !weekday_heading(label) && label.chars().any(char::is_alphabetic) {
+                let mut codes = read_days(&grid, &header, &dates, row);
+                codes.retain(|d| d.typed && d.text.chars().any(char::is_alphabetic));
+                if !codes.is_empty() {
+                    left_out.push((row + 1, codes));
+                }
+            }
+            last_group_row = row;
+        } else if conflicting_dates(&grid, &header, &dates, row, label) {
+            ended = true;
+            continue;
+        }
+        if header_row || month_caption(&grid, &header, row) {
+            // A date and weekday heading can both leave the name blank.
+            blanks = 0;
+            continue;
         }
         if label.is_empty() {
             blanks += 1;
@@ -805,11 +1229,13 @@ fn parse_grid(mut grid: Grid, sheet: &str, today: LocalDate) -> AppResult<Parsed
         } else {
             blanks = 0;
         }
+        let mut days = read_days(&grid, &header, &dates, row);
         if days.is_empty() {
             continue;
         }
         if ended
-            || clean_label(label).chars().count() > LABEL_LIMIT
+            || label.chars().count() > NAME_SCALAR_LIMIT
+            || name_key(label).chars().count() > NAME_SCALAR_LIMIT
             || !label.chars().any(char::is_alphabetic)
         {
             // Totals and legends are coloured too, so only their codes count.
@@ -818,7 +1244,7 @@ fn parse_grid(mut grid: Grid, sheet: &str, today: LocalDate) -> AppResult<Parsed
             }
             left_out.push((row + 1, days));
         } else {
-            last_person = row;
+            last_group_row = row;
             people.push(Person {
                 label: label.to_owned(),
                 days,
@@ -859,32 +1285,52 @@ fn parse_book(
             "This workbook has more than 20 visible sheets. Hide the ones you don't need and choose the file again.",
         ));
     }
-    if let Some(name) = sheet {
-        if !sheets.iter().any(|s| s == name) {
-            return Err(import_error(
-                "That sheet is not in the workbook. Choose the file again.",
-            ));
-        }
-        let parsed = parse_grid(read_grid(&mut book, name)?, name, today)?;
-        return Ok((sheets, parsed));
-    }
-    let mut first_error = None;
-    let mut found = None;
+    let mut missing_header = false;
+    let mut read_error = None;
+    let mut grid_error = None;
     for name in &sheets {
-        match read_grid(&mut book, name).and_then(|grid| parse_grid(grid, name, today)) {
-            Ok(parsed) => {
-                found = Some(parsed);
-                break;
-            }
+        if sheet.is_some_and(|selected| selected != name) {
+            continue;
+        }
+        let grid = match read_grid(&mut book, name) {
+            Ok(grid) => grid,
             Err(e) => {
-                first_error.get_or_insert(e);
+                read_error.get_or_insert((name, e));
+                continue;
+            }
+        };
+        let Some(header) = find_header(&grid) else {
+            missing_header = true;
+            continue;
+        };
+        match parse_grid(&mut book, grid, header, name, today) {
+            Ok(parsed) => return Ok((sheets, parsed)),
+            Err(e) => {
+                grid_error.get_or_insert((name, e));
             }
         }
     }
-    match found {
-        Some(parsed) => Ok((sheets, parsed)),
-        None => Err(first_error.unwrap_or_else(|| import_error("This workbook has no sheets."))),
+    // A cover sheet without dates should not hide a grid or size error.
+    let (name, mut error) = if let Some((name, error)) = grid_error.or(read_error) {
+        (Some(name.as_str()), error)
+    } else if missing_header {
+        let error = import_error(if sheet.is_none() && sheets.len() > 1 {
+            "No visible sheet has seven consecutive days in a row within the first 30 rows. If the dates use formulas, recalculate the workbook in Excel and save it before importing."
+        } else {
+            "No row of seven consecutive days was found in the first 30 rows. If the dates use formulas, recalculate the workbook in Excel and save it before importing."
+        });
+        (sheet, error)
+    } else {
+        return Err(import_error(if sheet.is_some() {
+            "That sheet is not in the workbook. Choose the file again."
+        } else {
+            "This workbook has no visible worksheets."
+        }));
+    };
+    if let Some(name) = name.filter(|_| sheets.len() > 1) {
+        error.context.diagnostics = Some(serde_json::json!({ "sheet": name }));
     }
+    Err(error)
 }
 
 // ---------------------------------------------------------------------------
@@ -904,6 +1350,7 @@ struct Classified {
     kind: DayKind,
     positions: Vec<usize>,
     unknown: Vec<String>,
+    shared: Vec<String>,
 }
 
 fn usable_position(p: &Position) -> bool {
@@ -913,44 +1360,36 @@ fn usable_template(t: &ShiftTemplate) -> bool {
     t.data.active_status == ActiveStatus::Active && t.archived_at.is_none()
 }
 
-/// Codes are position names or display labels, plus the schedule's short
-/// codes for longer names. A code that two positions share reads as neither
-/// and is returned apart, so a shift is never placed on a guess.
-fn code_map(positions: &[Position]) -> (HashMap<String, usize>, BTreeSet<String>) {
+/// Keep ambiguous codes in the lookup. Removing one would let a shorter
+/// match win, for example "OR" inside a shared "ORTHO & OR".
+struct Codes {
+    positions: HashMap<String, Option<usize>>,
+    max_bytes: usize,
+}
+
+fn code_map(positions: &[Position]) -> Codes {
     let mut map = HashMap::new();
-    let mut shared = BTreeSet::new();
     for (i, p) in positions.iter().enumerate() {
         if !usable_position(p) {
             continue;
         }
-        let label = p.data.display_label.as_deref();
-        for key in std::iter::once(p.data.name.as_str())
-            .chain(label)
-            .map(code_key)
-        {
-            if *map.entry(key.clone()).or_insert(i) != i {
-                shared.insert(key);
+        for name in positions::import_names(p) {
+            let entry = map.entry(code_key(name)).or_insert(Some(i));
+            if *entry != Some(i) {
+                *entry = None;
             }
         }
     }
-    for (code, seed) in ALIASES {
-        if let Some(i) = positions
-            .iter()
-            .position(|p| p.seed_key.as_deref() == Some(seed) && usable_position(p))
-        {
-            map.entry(code.to_owned()).or_insert(i);
-        }
+    // Allow a trailing T and reserve space for OFF and PTO.
+    let max_bytes = map.keys().map(String::len).max().unwrap_or(0).max(2) + 1;
+    Codes {
+        positions: map,
+        max_bytes,
     }
-    for key in &shared {
-        map.remove(key);
-    }
-    (map, shared)
 }
 
-/// Separators that always part codes in a cell, as in "T1/T4".
+/// Separators that part codes in a cell, as in "T1/T4".
 const SEPARATORS: [char; 6] = ['/', '\\', '+', ',', '&', ';'];
-/// The most cell pieces one code name can span, as in "ORTHO & OR" or legacy "Midnight / Night Shift".
-const CODE_PIECES: usize = 6;
 
 /// Codes compare without case or spaces, so "ortho&or" names "ORTHO & OR".
 fn code_key(text: &str) -> String {
@@ -961,60 +1400,34 @@ fn code_key(text: &str) -> String {
 }
 
 #[derive(Clone, Copy)]
-enum Code {
+enum Code<'a> {
     Position(usize),
+    Shared(&'a str),
     Off,
     Pto,
 }
 
-/// Byte ranges of the non-empty, trimmed pieces between separators.
-fn pieces(text: &str, split: impl Fn(char) -> bool) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut push = |from: usize, to: usize| {
-        let piece = &text[from..to];
-        let from = from + piece.len() - piece.trim_start().len();
-        let to = from + piece.trim().len();
-        if to > from {
-            out.push((from, to));
-        }
-    };
-    let mut start = 0;
+/// Try every possible end before deciding whether a separator is part of
+/// the label. In "ORTHO & OR T4" the first code ends after OR, not at &.
+fn longest<'a>(text: &str, codes: &'a Codes, key: &mut String) -> Option<(Code<'a>, usize)> {
+    key.clear();
+    let mut best = None;
     for (at, c) in text.char_indices() {
-        if split(c) {
-            push(start, at);
-            start = at + c.len_utf8();
-        }
-    }
-    push(start, text.len());
-    out
-}
-
-/// Reads the longest run of pieces that names a code, then the next. A
-/// piece that starts no code comes back as an error.
-fn longest<'a, T>(
-    text: &'a str,
-    ranges: &[(usize, usize)],
-    lookup: &impl Fn(&str) -> Option<T>,
-) -> Vec<Result<T, &'a str>> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while let Some(&(from, to)) = ranges.get(i) {
-        let last = (i + CODE_PIECES).min(ranges.len()) - 1;
-        match (i..=last)
-            .rev()
-            .find_map(|j| lookup(&text[from..ranges[j].1]).map(|code| (j, code)))
+        if (SEPARATORS.contains(&c) || c.is_whitespace() || c == '-')
+            && let Some(code) = read_code(key, codes)
         {
-            Some((j, code)) => {
-                out.push(Ok(code));
-                i = j + 1;
-            }
-            None => {
-                out.push(Err(&text[from..to]));
-                i += 1;
-            }
+            best = Some((code, at));
+        }
+        if !c.is_whitespace() {
+            key.extend(c.to_uppercase());
+        }
+        if key.len() > codes.max_bytes {
+            return best;
         }
     }
-    out
+    read_code(key, codes)
+        .map(|code| (code, text.len()))
+        .or(best)
 }
 
 /// A cell can list several codes, as in the doubles "T1/T4", "T2 + T5" or
@@ -1023,37 +1436,73 @@ fn longest<'a, T>(
 /// as in "T3-T5", count only when every word is a code, so a note such as
 /// "T1 per Jane" is reported, not read as T1. A code ending in T, such as
 /// T1T, is that position. Codes come first, then the fill colour, then OFF.
-fn classify(day: &Day, codes: &HashMap<String, usize>) -> Classified {
-    let lookup = |text: &str| read_code(text, codes);
+fn classify(day: &Day, codes: &Codes) -> Classified {
+    let text = day.text.as_str();
+    if !text.is_empty() && !day.can_be_code() {
+        return Classified {
+            kind: DayKind::Unknown,
+            positions: Vec::new(),
+            unknown: vec![text.to_uppercase()],
+            shared: Vec::new(),
+        };
+    }
     let mut positions = Vec::new();
     let mut unknown = Vec::new();
+    let mut shared = Vec::new();
     let mut pto = false;
-    let text = day.text.as_str();
-    for read in longest(text, &pieces(text, |c| SEPARATORS.contains(&c)), &lookup) {
-        let found = match read {
-            Ok(code) => vec![code],
-            Err(part) => {
-                let words = pieces(part, |c| c.is_whitespace() || c == '-');
-                let read = longest(part, &words, &lookup);
-                if !read.iter().all(Result::is_ok) {
-                    unknown.push(part.to_uppercase());
-                    continue;
-                }
-                read.into_iter().flatten().collect()
+    let mut key = String::new();
+    let mut found = Vec::new();
+    let mut rest = text;
+    'parts: while !rest.is_empty() {
+        let part = rest;
+        found.clear();
+        loop {
+            if let Some((code, end)) = longest(rest, codes, &mut key) {
+                found.push(code);
+                rest = &rest[end..];
             }
-        };
-        for code in found {
+            let Some(c) = rest.chars().next() else {
+                break;
+            };
+            if SEPARATORS.contains(&c) {
+                rest = &rest[c.len_utf8()..];
+                break;
+            }
+            if c.is_whitespace() || c == '-' {
+                rest = &rest[c.len_utf8()..];
+                continue;
+            }
+            // Keep "T1 per Jane" together but still read T4 after a slash.
+            let (tail, next) = rest.split_once(SEPARATORS).unwrap_or((rest, ""));
+            let end = part.len() - rest.len() + tail.len();
+            unknown.push(part[..end].trim().to_uppercase());
+            rest = next;
+            continue 'parts;
+        }
+        // A space- or hyphen-separated part must resolve as a whole.
+        let before = shared.len();
+        for code in &found {
+            if let Code::Shared(key) = code {
+                shared.push((*key).to_owned());
+            }
+        }
+        if shared.len() != before {
+            continue;
+        }
+        for &code in &found {
             match code {
                 // A code written twice, as in "T1/T1", is one shift.
                 Code::Position(i) if positions.contains(&i) => {}
                 Code::Position(i) => positions.push(i),
-                Code::Off => {}
+                Code::Off | Code::Shared(_) => {}
                 Code::Pto => pto = true,
             }
         }
     }
     let kind = if !positions.is_empty() {
         DayKind::Shift
+    } else if !shared.is_empty() {
+        DayKind::Unknown
     } else if pto || day.fill == Fill::Blue {
         DayKind::DayOff
     } else if day.fill == Fill::Grey {
@@ -1070,56 +1519,38 @@ fn classify(day: &Day, codes: &HashMap<String, usize>) -> Classified {
         kind,
         positions,
         unknown,
+        shared,
     }
 }
 
-fn read_code(text: &str, codes: &HashMap<String, usize>) -> Option<Code> {
-    let key = code_key(text);
-    let position = codes.get(&key).or_else(|| {
+fn read_code<'a>(key: &str, codes: &'a Codes) -> Option<Code<'a>> {
+    let position = codes.positions.get_key_value(key).or_else(|| {
         key.strip_suffix('T')
             .filter(|k| !k.is_empty())
-            .and_then(|k| codes.get(k))
+            .and_then(|k| codes.positions.get_key_value(k))
     });
-    match (position, key.as_str()) {
-        (Some(&i), _) => Some(Code::Position(i)),
+    match (position, key) {
+        // Leave markers and a position with the same code are ambiguous.
+        // The manager must resolve them before we schedule work or time off.
+        (Some((name, _)), "OFF" | "PTO") => Some(Code::Shared(name)),
+        (Some((_, Some(i))), _) => Some(Code::Position(*i)),
+        (Some((name, None)), _) => Some(Code::Shared(name)),
         (None, "OFF") => Some(Code::Off),
         (None, "PTO") => Some(Code::Pto),
         _ => None,
     }
 }
 
-/// Names the shared codes in a part that `classify` could not read, so the
-/// manager is told to rename a position rather than fix the cell. Naming one
-/// places nothing. Words read as in `classify`: a part such as "T3 T5", with
-/// T3 shared, names T3 only when every other word is a code.
-fn shared_codes_in(
-    part: &str,
-    codes: &HashMap<String, usize>,
-    shared: &BTreeSet<String>,
-) -> Vec<String> {
-    let is_shared = |text: &str| {
-        let key = code_key(text);
-        shared.contains(&key) || key.strip_suffix('T').is_some_and(|k| shared.contains(k))
-    };
-    if is_shared(part) {
-        return vec![part.to_owned()];
-    }
-    let words = pieces(part, |c| c.is_whitespace() || c == '-');
-    let read = longest(part, &words, &|run: &str| match read_code(run, codes) {
-        Some(_) => Some(None),
-        None => is_shared(run).then(|| Some(run.to_uppercase())),
-    });
-    if !read.iter().all(Result::is_ok) {
-        return Vec::new();
-    }
-    read.into_iter().flatten().flatten().collect()
-}
-
 fn position_label(p: &Position) -> String {
-    p.data
-        .display_label
-        .clone()
-        .unwrap_or_else(|| p.data.name.clone())
+    let label = positions::position_label(
+        p.seed_key.as_deref(),
+        &p.data.name,
+        p.data.display_label.as_deref(),
+    );
+    positions::code_and_name(
+        label,
+        positions::position_name(p.seed_key.as_deref(), &p.data.name),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,23 +1591,37 @@ struct Named {
     display: String,
     full: String,
     initials: String,
+    fields: OnceCell<Vec<Vec<char>>>,
 }
 impl Named {
-    fn new(e: &Employee) -> Self {
-        let first = name_key(&e.data.first_name);
-        let last = name_key(&e.data.last_name);
+    fn new(id: &str, first: &str, last: &str, display: &str) -> Self {
+        let first = name_key(first);
+        let last = name_key(last);
         Self {
-            id: e.id.clone(),
+            id: id.to_owned(),
             initials: first.chars().take(1).chain(last.chars().take(1)).collect(),
             full: format!("{first} {last}"),
-            display: name_key(&e.data.display_name),
+            display: name_key(display),
+            fields: OnceCell::new(),
             first,
             last,
         }
     }
-    fn same(&self, keys: &[String]) -> bool {
-        keys.iter()
-            .any(|k| *k == self.first || *k == self.display || *k == self.full)
+    // Exact and remembered names skip fuzzy matching entirely. Other rows
+    // share the same character arrays, including when display equals full.
+    fn fields(&self) -> &[Vec<char>] {
+        self.fields.get_or_init(|| {
+            let names = [&self.first, &self.display, &self.full, &self.last];
+            names
+                .iter()
+                .enumerate()
+                .filter(|(i, name)| !names[..*i].contains(name))
+                .map(|(_, name)| name.chars().collect())
+                .collect()
+        })
+    }
+    fn same(&self, key: &str) -> bool {
+        key == self.first || key == self.display || key == self.full
     }
 }
 
@@ -1191,44 +1636,55 @@ fn label_keys(label: &str) -> Vec<String> {
 
 /// The one active employee whose first name, display name or full name is
 /// this label, if exactly one is. A cleaned label can cut "MARY-ANN" short.
-fn same_name<'a>(label: &str, staff: &'a [Named]) -> Option<&'a str> {
-    let keys = [name_key(label)];
-    let mut found = staff.iter().filter(|s| s.same(&keys));
+fn same_name<'a>(key: &str, staff: &'a [Named]) -> Option<&'a str> {
+    let mut found = staff.iter().filter(|s| s.same(key));
     let first = found.next()?;
     found.next().is_none().then_some(first.id.as_str())
 }
 
-fn jaro_winkler(a: &str, b: &str) -> f64 {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    let window = (a.len().max(b.len()) / 2).saturating_sub(1);
-    let mut used = vec![false; b.len()];
-    let mut a_matches = Vec::new();
-    for (i, &ca) in a.iter().enumerate() {
-        let low = i.saturating_sub(window);
-        let high = (i + window + 1).min(b.len());
-        if let Some(j) = (low..high).find(|&j| !used[j] && b[j] == ca) {
-            used[j] = true;
-            a_matches.push(ca);
+#[derive(Default)]
+struct NameComparison {
+    used: Vec<bool>,
+    matched: Vec<char>,
+}
+impl NameComparison {
+    fn jaro_winkler(&mut self, a: &[char], b: &[char]) -> f64 {
+        if a.is_empty() || b.is_empty() {
+            return 0.0;
         }
+        let window = (a.len().max(b.len()) / 2).saturating_sub(1);
+        let used = &mut self.used;
+        used.clear();
+        used.resize(b.len(), false);
+        let a_matches = &mut self.matched;
+        a_matches.clear();
+        for (i, &ca) in a.iter().enumerate() {
+            let low = i.saturating_sub(window);
+            let high = (i + window + 1).min(b.len());
+            if let Some(j) = (low..high).find(|&j| !used[j] && b[j] == ca) {
+                used[j] = true;
+                a_matches.push(ca);
+            }
+        }
+        if a_matches.is_empty() {
+            return 0.0;
+        }
+        let b_matches = b
+            .iter()
+            .zip(used.iter())
+            .filter(|(_, u)| **u)
+            .map(|(c, _)| *c);
+        let half_transpositions = a_matches
+            .iter()
+            .zip(b_matches)
+            .filter(|(x, y)| **x != *y)
+            .count();
+        let m = a_matches.len() as f64;
+        let t = (half_transpositions / 2) as f64;
+        let jaro = (m / a.len() as f64 + m / b.len() as f64 + (m - t) / m) / 3.0;
+        let prefix = a.iter().zip(b).take(4).take_while(|(x, y)| x == y).count();
+        jaro + prefix as f64 * 0.1 * (1.0 - jaro)
     }
-    if a_matches.is_empty() {
-        return 0.0;
-    }
-    let b_matches = b.iter().zip(&used).filter(|(_, u)| **u).map(|(c, _)| *c);
-    let half_transpositions = a_matches
-        .iter()
-        .zip(b_matches)
-        .filter(|(x, y)| **x != *y)
-        .count();
-    let m = a_matches.len() as f64;
-    let t = (half_transpositions / 2) as f64;
-    let jaro = (m / a.len() as f64 + m / b.len() as f64 + (m - t) / m) / 3.0;
-    let prefix = a.iter().zip(&b).take(4).take_while(|(x, y)| x == y).count();
-    jaro + prefix as f64 * 0.1 * (1.0 - jaro)
 }
 
 #[derive(Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -1270,36 +1726,40 @@ fn match_label(label: &str, staff: &[Named], links: &HashMap<String, String>) ->
             reason,
         }],
     };
-    if let Some(id) = links.get(&name_key(label))
+    let keys = label_keys(label);
+    if let Some(id) = links.get(&keys[0])
         && staff.iter().any(|s| s.id == *id)
     {
         return only(Tier::Saved, Reason::Saved, id);
     }
-    if let Some(id) = same_name(label, staff) {
+    if let Some(id) = same_name(&keys[0], staff) {
         return only(Tier::SameName, Reason::SameName, id);
     }
-    let keys = label_keys(label);
+    let initials: Vec<String> = keys
+        .iter()
+        .filter(|k| !k.contains(' '))
+        .map(|k| k.chars().filter(|c| c.is_alphabetic()).collect::<String>())
+        .filter(|letters| letters.chars().count() == 2)
+        .collect();
+    let chars: Vec<Vec<char>> = keys.iter().map(|k| k.chars().collect()).collect();
     let mut found: Vec<(Reason, f64, &str)> = Vec::new();
+    let mut comparison = NameComparison::default();
     for s in staff {
-        let fields = [&s.first, &s.display, &s.full, &s.last];
-        let initials = keys.iter().any(|k| {
-            !k.contains(' ') && {
-                let letters: String = k.chars().filter(|c| c.is_alphabetic()).collect();
-                letters.chars().count() == 2 && letters == s.initials
+        let fields = s.fields();
+        let mut score = 0.0_f64;
+        for key in &chars {
+            for field in fields {
+                score = score.max(comparison.jaro_winkler(key, field));
             }
-        });
-        let prefix = keys
-            .iter()
-            .any(|k| k.chars().count() >= 2 && fields.iter().any(|f| f.starts_with(k.as_str())));
-        let score = keys
-            .iter()
-            .flat_map(|k| fields.iter().map(move |f| jaro_winkler(k, f)))
-            .fold(0.0, f64::max);
-        let reason = if s.same(&keys) {
+        }
+        let reason = if keys.iter().any(|k| s.same(k)) {
             Reason::SameName
-        } else if initials {
+        } else if initials.contains(&s.initials) {
             Reason::Initials
-        } else if prefix {
+        } else if chars
+            .iter()
+            .any(|k| k.len() >= 2 && fields.iter().any(|f| f.starts_with(k)))
+        {
             Reason::Prefix
         } else if score >= 0.9 {
             Reason::Similar
@@ -1338,13 +1798,22 @@ async fn today(tx: &mut Transaction<'_, Sqlite>) -> AppResult<LocalDate> {
     LocalDate::parse(&today)
 }
 
-async fn active_staff(tx: &mut Transaction<'_, Sqlite>) -> AppResult<Vec<Employee>> {
-    let mut rows = sqlx::query_as::<_, Employee>(
-        "SELECT * FROM employees WHERE active_status='active' AND archived_at IS NULL",
+async fn active_staff(
+    tx: &mut Transaction<'_, Sqlite>,
+    adding: usize,
+) -> AppResult<Vec<EmployeeOut>> {
+    let rows = sqlx::query_as::<_, EmployeeOut>(
+        "SELECT id,first_name,last_name,display_name FROM employees
+         WHERE active_status='active' AND archived_at IS NULL LIMIT ?",
     )
+    .bind((ANALYSIS_EMPLOYEE_LIMIT + 1) as i64)
     .fetch_all(&mut **tx)
     .await?;
-    rows.sort_by_cached_key(|e| (stable_text_order_key(&e.data.display_name), e.id.clone()));
+    if rows.len() + adding > ANALYSIS_EMPLOYEE_LIMIT {
+        return Err(import_error(
+            "This would put more than 1,000 people on the staff list.",
+        ));
+    }
     Ok(rows)
 }
 
@@ -1373,6 +1842,7 @@ pub struct ReadRequest {
 pub struct Workbook {
     sheets: Vec<String>,
     sheet: String,
+    reference_date: String,
     start_date: String,
     end_date: String,
     people: Vec<PersonOut>,
@@ -1395,88 +1865,95 @@ struct DayOut {
     text: String,
     kind: DayKind,
 }
-#[derive(Serialize)]
+#[derive(Serialize, sqlx::FromRow)]
 struct EmployeeOut {
     id: String,
     first_name: String,
     last_name: String,
     display_name: String,
 }
+impl EmployeeOut {
+    fn named(&self) -> Named {
+        Named::new(
+            &self.id,
+            &self.first_name,
+            &self.last_name,
+            &self.display_name,
+        )
+    }
+}
 
 pub async fn read(pool: &SqlitePool, request: ReadRequest) -> AppResult<Workbook> {
     let mut tx = pool.begin().await?;
     let today = today(&mut tx).await?;
     let positions = positions::validate_positions(&mut tx).await?;
-    let staff = active_staff(&mut tx).await?;
+    let staff = active_staff(&mut tx, 0).await?;
     let links = read_links(&mut tx).await?;
     tx.rollback().await?;
-    let ReadRequest { workbook, sheet } = request;
-    let (sheets, parsed) = tauri::async_runtime::spawn_blocking(move || {
-        parse_book(&workbook, sheet.as_deref(), today)
+    tauri::async_runtime::spawn_blocking(move || {
+        read_workbook(request, today, positions, staff, links)
     })
     .await
-    .map_err(|_| unreadable())??;
-    let (codes, shared) = code_map(&positions);
-    let named: Vec<Named> = staff.iter().map(Named::new).collect();
+    .map_err(|_| unreadable())?
+}
+
+fn read_workbook(
+    request: ReadRequest,
+    today: LocalDate,
+    positions: Vec<Position>,
+    mut staff: Vec<EmployeeOut>,
+    links: HashMap<String, String>,
+) -> AppResult<Workbook> {
+    let (sheets, parsed) = parse_book(&request.workbook, request.sheet.as_deref(), today)?;
+    staff.sort_by_cached_key(|e| (stable_text_order_key(&e.display_name), e.id.clone()));
+    let codes = code_map(&positions);
+    let named: Vec<Named> = staff.iter().map(EmployeeOut::named).collect();
     let mut unknown = BTreeSet::new();
+    let mut shared_codes = BTreeSet::new();
     let people = parsed
         .people
-        .iter()
+        .into_iter()
         .map(|person| PersonOut {
-            label: person.label.clone(),
+            matched: match_label(&person.label, &named, &links),
+            label: person.label,
             days: person
                 .days
-                .iter()
+                .into_iter()
                 .map(|day| {
-                    let c = classify(day, &codes);
+                    let c = classify(&day, &codes);
                     unknown.extend(c.unknown);
+                    shared_codes.extend(c.shared);
                     DayOut {
                         date: day.date.format(),
-                        text: day.text.clone(),
+                        text: day.text,
                         kind: c.kind,
                     }
                 })
                 .collect(),
-            matched: match_label(&person.label, &named, &links),
         })
         .collect();
     let unread_rows = parsed
         .left_out
         .iter()
         .filter(|(_, days)| {
-            days.iter()
-                .any(|day| matches!(classify(day, &codes).kind, DayKind::Shift | DayKind::DayOff))
+            days.iter().any(|day| {
+                let cell = classify(day, &codes);
+                matches!(cell.kind, DayKind::Shift | DayKind::DayOff) || !cell.shared.is_empty()
+            })
         })
         .map(|&(row, _)| row)
         .collect();
-    let mut shared_codes = BTreeSet::new();
-    let mut unknown_codes = Vec::new();
-    for part in unknown {
-        let found = shared_codes_in(&part, &codes, &shared);
-        if found.is_empty() {
-            unknown_codes.push(part);
-        } else {
-            shared_codes.extend(found);
-        }
-    }
     Ok(Workbook {
         sheets,
         sheet: parsed.sheet,
+        reference_date: today.format(),
         start_date: parsed.dates[0].format(),
         end_date: parsed.dates[parsed.dates.len() - 1].format(),
         people,
         shared_codes: shared_codes.into_iter().collect(),
-        unknown_codes,
+        unknown_codes: unknown.into_iter().collect(),
         unread_rows,
-        employees: staff
-            .into_iter()
-            .map(|e| EmployeeOut {
-                id: e.id,
-                first_name: e.data.first_name,
-                last_name: e.data.last_name,
-                display_name: e.data.display_name,
-            })
-            .collect(),
+        employees: staff,
     })
 }
 
@@ -1489,6 +1966,8 @@ pub struct Request {
     #[serde(skip_serializing)]
     workbook: Vec<u8>,
     sheet: String,
+    /// Keep day-only headers on the same dates if a review crosses midnight.
+    reference_date: String,
     name: String,
     people: Vec<Choice>,
     new_employees: Vec<NewEmployee>,
@@ -1507,11 +1986,19 @@ struct Part {
     target: Target,
     dates: Vec<String>,
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Target {
     Employee(String),
     New(usize),
+}
+impl Target {
+    fn employee_id<'a>(&'a self, new_rows: &'a [Employee]) -> &'a str {
+        match self {
+            Self::Employee(id) => id,
+            Self::New(i) => &new_rows[*i].id,
+        }
+    }
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1530,6 +2017,7 @@ pub struct Confirm {
 #[derive(Serialize)]
 pub struct Preview {
     token: String,
+    matched_employees: Vec<EmployeeOut>,
     start_date: String,
     end_date: String,
     assigned: usize,
@@ -1541,6 +2029,7 @@ pub struct Preview {
     people: Vec<PersonSummary>,
     issues: Vec<Issue>,
     remembered: Vec<Remembered>,
+    forgotten: Vec<String>,
 }
 #[derive(Serialize)]
 struct PersonSummary {
@@ -1558,6 +2047,7 @@ enum IssueKind {
     NoShiftTime,
     NoCoverage,
     UnknownCode,
+    SharedCode,
     Warning,
 }
 #[derive(Serialize)]
@@ -1590,8 +2080,6 @@ struct Placed {
     employee: usize,
     person: usize,
     date: LocalDate,
-    /// One of several positions in one cell, such as T1/T4.
-    double: bool,
     interval: LocalInterval,
 }
 struct TimeOff {
@@ -1609,7 +2097,7 @@ struct Draft {
     start: LocalDate,
     end: LocalDate,
     snapshot: GenerationSettingsSnapshot,
-    employees: Vec<Employee>,
+    employees: ActiveEmployees,
     coverage: Vec<(ValidatedCoverageSlot, Option<Placed>)>,
     extras: Vec<(ValidatedCoverageSlot, Placed)>,
     /// Days off and unavailable days, in sheet order: (employee, person,
@@ -1618,62 +2106,49 @@ struct Draft {
     /// Shifts that could not be added: (person, date, position, no coverage).
     no_time: Vec<(usize, LocalDate, String, bool)>,
 }
-impl Draft {
-    /// The plan without the shifts a hard rule blocked. A blocked coverage
-    /// shift stays open. A blocked extra shift is left out.
-    fn plan(
-        &self,
-        name: &str,
-        coverage_blocked: &[bool],
-        extra_blocked: &[bool],
-    ) -> AppResult<GeneratedSchedulePlan> {
-        let employee = |p: &Placed| GeneratedEmployee::from_employee(&self.employees[p.employee]);
-        let assignments = self
-            .coverage
-            .iter()
-            .enumerate()
-            .map(|(i, (slot, placed))| {
-                let keep = !coverage_blocked.get(i).copied().unwrap_or(false);
-                Ok(PlannedAssignment {
-                    slot: slot.clone(),
-                    employee: match placed {
-                        Some(p) if keep => Some(employee(p)?),
-                        _ => None,
-                    },
-                })
-            })
-            .collect::<AppResult<Vec<_>>>()?;
-        let extras = self
-            .extras
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !extra_blocked.get(*i).copied().unwrap_or(false))
-            .map(|(_, (slot, p))| {
-                Ok(PlannedAssignment {
-                    slot: slot.clone(),
-                    employee: Some(employee(p)?),
-                })
-            })
-            .collect::<AppResult<Vec<_>>>()?;
-        Ok(GeneratedSchedulePlan {
-            name: name.to_owned(),
-            start_date: self.start.format(),
-            end_date: self.end.format(),
-            notes: None,
-            snapshot: self.snapshot.clone(),
-            assignments,
-            extras,
+
+/// Review needs a copy for its savepoint. Confirmation can move the slots.
+fn imported_plan(
+    name: String,
+    (start, end): (LocalDate, LocalDate),
+    snapshot: GenerationSettingsSnapshot,
+    employees: &ActiveEmployees,
+    coverage: impl Iterator<Item = (ValidatedCoverageSlot, Option<Placed>)>,
+    extras: impl Iterator<Item = (ValidatedCoverageSlot, Placed)>,
+) -> AppResult<GeneratedSchedulePlan> {
+    let assign = |slot, placed: Option<Placed>| -> AppResult<PlannedAssignment> {
+        Ok(PlannedAssignment {
+            slot,
+            employee: placed
+                .map(|p| GeneratedEmployee::from_active(employees, p.employee))
+                .transpose()?,
         })
-    }
+    };
+    Ok(GeneratedSchedulePlan {
+        name,
+        start_date: start.format(),
+        end_date: end.format(),
+        notes: None,
+        snapshot,
+        assignments: coverage
+            .map(|(slot, p)| assign(slot, p))
+            .collect::<AppResult<_>>()?,
+        extras: extras
+            .map(|(slot, p)| assign(slot, Some(p)))
+            .collect::<AppResult<_>>()?,
+    })
 }
 
 fn to_json<T: Serialize + ?Sized>(value: &T) -> AppResult<String> {
     serde_json::to_string(value).map_err(|_| arithmetic_error())
 }
 
-fn hhmm(at: LocalDateTime) -> String {
-    let text = at.format();
-    format!("{}{}", &text[11..13], &text[14..16])
+#[derive(Default)]
+struct DayPosition<'a> {
+    free: VecDeque<usize>,
+    /// The first template and its start day offset, even after it fills.
+    shift: Option<(&'a str, i64)>,
+    first_extra: Option<usize>,
 }
 
 /// Fill coverage shifts first. Project days and shifts with no free coverage
@@ -1687,16 +2162,22 @@ fn place(
     start: LocalDate,
     end: LocalDate,
 ) -> AppResult<Draft> {
+    let Inputs {
+        rules: inputs,
+        snapshot,
+        ..
+    } = inputs;
+    // Preflight has validated the rule budgets. The review below builds its
+    // own indexes for the actual imported shifts, including extra shifts.
+    drop(inputs.indexes);
     let staff: HashMap<&str, usize> = inputs
         .employees
         .iter()
         .enumerate()
         .map(|(i, e)| (e.id.as_str(), i))
         .collect();
-    let mut free: BTreeMap<(LocalDate, &str), VecDeque<usize>> = BTreeMap::new();
+    let mut lines = BTreeMap::<(LocalDate, &str), DayPosition<'_>>::new();
     let mut first_of_day: BTreeMap<LocalDate, usize> = BTreeMap::new();
-    // A shift template and its start day offset: 1 starts the next day.
-    let mut day_shift: BTreeMap<(LocalDate, &str), (&str, i64)> = BTreeMap::new();
     let mut counts: BTreeMap<(&str, (&str, i64)), usize> = BTreeMap::new();
     for (i, slot) in inputs.slots.iter().enumerate() {
         let s = slot.slot.structure();
@@ -1705,9 +2186,10 @@ fn place(
             s.shift_template_id.as_str(),
             s.coverage_start_offset_snapshot,
         );
-        free.entry((slot.date, position)).or_default().push_back(i);
+        let line = lines.entry((slot.date, position)).or_default();
+        line.free.push_back(i);
+        line.shift.get_or_insert(shift);
         first_of_day.entry(slot.date).or_insert(i);
-        day_shift.entry((slot.date, position)).or_insert(shift);
         *counts.entry((position, shift)).or_default() += 1;
     }
     let mut common: BTreeMap<&str, ((&str, i64), usize)> = BTreeMap::new();
@@ -1717,9 +2199,16 @@ fn place(
             *best = (shift, n);
         }
     }
-    let usable = |id: &str| templates.iter().find(|t| t.id == id && usable_template(t));
+    let usable: HashMap<_, _> = templates
+        .iter()
+        .filter(|t| usable_template(t))
+        .map(|t| (t.id.as_str(), t))
+        .collect();
+    // A position with no coverage can recur across the entire sheet.
+    // Remember missing matches too, preserving the template list's order.
+    let mut by_name = HashMap::new();
     let mut coverage: Vec<Option<Placed>> = vec![None; inputs.slots.len()];
-    let mut extras = Vec::new();
+    let mut extras: Vec<(ValidatedCoverageSlot, Placed)> = Vec::new();
     let mut no_time = Vec::new();
     let mut marked_days = Vec::new();
     for job in jobs {
@@ -1732,36 +2221,43 @@ fn place(
                         employee,
                         person: job.person,
                         date: job.date,
-                        double: job.positions.len() > 1,
                         interval,
                     };
                     let key = (job.date, position.id.as_str());
-                    let slot = if position.seed_key.as_deref() == Some(PROJECT_SEED) {
-                        None
-                    } else {
-                        free.get_mut(&key).and_then(VecDeque::pop_front)
-                    };
-                    if let Some(i) = slot {
+                    let line = lines.entry(key).or_default();
+                    if position.seed_key.as_deref() != Some(PROJECT_SEED)
+                        && let Some(i) = line.free.pop_front()
+                    {
                         coverage[i] = Some(placed(inputs.slots[i].interval));
                         continue;
                     }
-                    let name = position.data.name.to_lowercase();
-                    let shift = day_shift
-                        .get(&key)
-                        .and_then(|&(id, offset)| Some((usable(id)?, offset)))
+                    let shift = line
+                        .shift
+                        .and_then(|(id, offset)| Some((*usable.get(id)?, offset)))
                         .or_else(|| {
                             let &((id, offset), _) = common.get(key.1)?;
-                            Some((usable(id)?, offset))
+                            Some((*usable.get(id)?, offset))
                         })
                         .or_else(|| {
-                            let named = templates.iter().find(|t| {
-                                // A whole word, so T1 is not timed by a T10 template.
-                                usable_template(t)
-                                    && t.data.name.to_lowercase().strip_prefix(&name).is_some_and(
-                                        |rest| !rest.starts_with(char::is_alphanumeric),
-                                    )
-                            })?;
-                            Some((named, 0))
+                            *by_name.entry(p).or_insert_with(|| {
+                                let name = positions::position_name(
+                                    position.seed_key.as_deref(),
+                                    &position.data.name,
+                                )
+                                .to_lowercase();
+                                let named = templates.iter().find(|t| {
+                                    // T1 must not pick a T10 template.
+                                    usable_template(t)
+                                        && t.data
+                                            .name
+                                            .to_lowercase()
+                                            .strip_prefix(&name)
+                                            .is_some_and(|rest| {
+                                                !rest.starts_with(char::is_alphanumeric)
+                                            })
+                                })?;
+                                Some((named, 0))
+                            })
                         });
                     let Some((template, start_offset)) = shift else {
                         no_time.push((job.person, job.date, position_label(position), false));
@@ -1773,12 +2269,23 @@ fn place(
                         no_time.push((job.person, job.date, position_label(position), true));
                         continue;
                     };
-                    let (slot, interval) = ValidatedCoverageSlot::extra(
-                        &inputs.slots[*base].slot,
-                        position,
-                        template,
-                        start_offset,
-                    )?;
+                    // The review savepoint includes every extra before rules
+                    // can block any of them. Stop at the same limit as storage.
+                    check_plan_size(coverage.len() + extras.len() + 1)?;
+                    let (slot, interval) = if let Some(i) = line.first_extra {
+                        // Timing and snapshots depend only on this date and
+                        // position. Each placement still belongs to its own cell.
+                        let (slot, prior) = &extras[i];
+                        (slot.clone(), prior.interval)
+                    } else {
+                        line.first_extra = Some(extras.len());
+                        ValidatedCoverageSlot::extra(
+                            &inputs.slots[*base].slot,
+                            position,
+                            template,
+                            start_offset,
+                        )?
+                    };
                     extras.push((slot, placed(interval)));
                 }
             }
@@ -1788,24 +2295,71 @@ fn place(
             DayKind::Off | DayKind::Unknown => {}
         }
     }
-    let Inputs {
-        rules, snapshot, ..
-    } = inputs;
     Ok(Draft {
         start,
         end,
         snapshot,
-        coverage: rules
+        coverage: inputs
             .slots
             .into_iter()
             .zip(coverage)
             .map(|(slot, placed)| (slot.slot, placed))
             .collect(),
-        employees: rules.employees,
+        employees: inputs.employees,
         extras,
         marked_days,
         no_time,
     })
+}
+
+// Only dates marked on the sheet can produce new leave. None means no
+// existing entry, Some(false) a partial day and Some(true) a whole day.
+type MarkedDays<'a> = HashMap<&'a str, BTreeMap<LocalDate, Option<bool>>>;
+
+async fn existing_leave<'a>(
+    tx: &mut Transaction<'_, Sqlite>,
+    draft: &'a Draft,
+) -> AppResult<MarkedDays<'a>> {
+    let mut days = MarkedDays::new();
+    for &(employee, _, _, date) in &draft.marked_days {
+        days.entry(&draft.employees[employee].id)
+            .or_default()
+            .insert(date, None);
+    }
+    if days.is_empty() {
+        return Ok(days);
+    }
+    let ids = crate::schedule_sources::json_ids(days.keys().copied())?;
+    let mut query = sqlx::QueryBuilder::<Sqlite>::new("");
+    let mut rows = query
+        .push(format!(
+            "SELECT employee_id,start_date,end_date,is_full_day,{CARRIES_OVER} FROM pto_entries
+         WHERE archived_at IS NULL AND active_status='active'
+           AND employee_id IN (SELECT value FROM json_each(?1))
+           AND status IN ('requested','approved') AND start_date<=?2 AND end_date>=?3
+         UNION ALL
+         SELECT employee_id,start_date,end_date,is_full_day,{CARRIES_OVER} FROM availability_entries
+         WHERE archived_at IS NULL AND active_status='active'
+           AND employee_id IN (SELECT value FROM json_each(?1))
+           AND entry_type IN ('unavailable','hard_block') AND start_date<=?2 AND end_date>=?3"
+        ))
+        .build_query_as::<(String, String, String, bool, bool)>()
+        .bind(ids)
+        .bind(draft.end.format())
+        .bind(draft.start.carry_in_start().format())
+        .fetch(&mut **tx);
+    while let Some((employee, from, through, whole, overnight)) = rows.try_next().await? {
+        let first = LocalDate::parse(&from)?;
+        let last = LocalDate::parse(&through)?.add_days(i64::from(overnight))?;
+        if first <= last
+            && let Some(marked) = days.get_mut(employee.as_str())
+        {
+            for (_, held) in marked.range_mut(first..=last) {
+                *held = Some(whole || held.unwrap_or(false));
+            }
+        }
+    }
+    Ok(days)
 }
 
 /// The marked days off and unavailable days, without the hours covered by the
@@ -1813,8 +2367,11 @@ fn place(
 fn time_off(
     draft: &Draft,
     kept: &[Placed],
-    existing: &BTreeMap<(String, LocalDate), bool>,
+    mut existing: MarkedDays<'_>,
 ) -> AppResult<Vec<TimeOff>> {
+    if existing.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut busy: HashMap<usize, Vec<LocalInterval>> = HashMap::new();
     for p in kept {
         busy.entry(p.employee).or_default().push(p.interval);
@@ -1825,14 +2382,13 @@ fn time_off(
     let mut time_off: Vec<TimeOff> = Vec::new();
     // Two sheet rows connected to one person can both mark the same day.
     // Record it once, from the first row.
-    let mut marked: BTreeSet<(usize, LocalDate)> = BTreeSet::new();
     for &(employee, person, kind, date) in &draft.marked_days {
-        if !marked.insert((employee, date)) {
+        let Some(held) = existing
+            .get_mut(draft.employees[employee].id.as_str())
+            .and_then(|dates| dates.remove(&date))
+        else {
             continue;
-        }
-        let held = existing
-            .get(&(draft.employees[employee].id.clone(), date))
-            .copied();
+        };
         if held == Some(true) {
             continue;
         }
@@ -1842,7 +2398,10 @@ fn time_off(
         let day_end = date.add_days(1)?.midnight();
         let mut free = Vec::new();
         let mut from = day_start;
-        for s in busy.get(&employee).map_or(&[][..], Vec::as_slice) {
+        let shifts = busy.get(&employee).map_or(&[][..], Vec::as_slice);
+        // Shifts last less than a day. Only yesterday can carry into today.
+        let first = shifts.partition_point(|s| date.days_since(s.start().date()) > 1);
+        for s in &shifts[first..] {
             if s.start() >= day_end {
                 break;
             }
@@ -1880,28 +2439,12 @@ fn time_off(
                 kind,
                 start: date,
                 end: date,
-                times: (!whole).then(|| (hhmm(from), hhmm(until))),
+                times: (!whole).then(|| (from.hhmm(), until.hhmm())),
                 days: usize::from(i == 0),
             });
         }
     }
     Ok(time_off)
-}
-
-#[derive(Default)]
-struct Outcome {
-    blocked: Vec<String>,
-    warnings: Vec<&'static str>,
-}
-#[derive(sqlx::FromRow)]
-struct RowKey {
-    id: String,
-    schedule_date: String,
-    coverage_item_id: Option<String>,
-    coverage_slot_index_snapshot: i64,
-    shift_position_id: String,
-    shift_template_id: String,
-    assigned_employee_id: Option<String>,
 }
 
 /// Save the whole plan inside a savepoint, check every imported shift the
@@ -1911,47 +2454,52 @@ async fn review(
     clock: &dyn MetadataClock,
     draft: &Draft,
     name: &str,
-) -> AppResult<(Vec<Outcome>, Vec<Outcome>)> {
-    let mut coverage: Vec<Outcome> = draft.coverage.iter().map(|_| Outcome::default()).collect();
-    let mut extras: Vec<Outcome> = draft.extras.iter().map(|_| Outcome::default()).collect();
+) -> AppResult<(Vec<ImportCheck>, Vec<ImportCheck>)> {
+    let mut coverage: Vec<_> = draft
+        .coverage
+        .iter()
+        .map(|_| ImportCheck::default())
+        .collect();
+    let mut extras: Vec<_> = draft
+        .extras
+        .iter()
+        .map(|_| ImportCheck::default())
+        .collect();
     let placed = draft.coverage.iter().filter(|(_, p)| p.is_some()).count() + draft.extras.len();
     if placed == 0 {
         return Ok((coverage, extras));
     }
     let mut savepoint = sqlx::Acquire::begin(&mut **tx).await?;
-    let schedule: Schedule =
-        store_imported_plan(&mut savepoint, clock, draft.plan(name, &[], &[])?).await?;
+    let plan = imported_plan(
+        name.to_owned(),
+        (draft.start, draft.end),
+        draft.snapshot.clone(),
+        &draft.employees,
+        draft.coverage.iter().cloned(),
+        draft.extras.iter().cloned(),
+    )?;
+    let schedule = store_imported_plan(&mut savepoint, clock, plan).await?;
     let sources = editor_analysis::load_assigned(&mut savepoint, &schedule).await?;
-    let rows = sqlx::query_as::<_, RowKey>(
-        "SELECT id,schedule_date,coverage_item_id,coverage_slot_index_snapshot,shift_position_id,
-                shift_template_id,assigned_employee_id
-         FROM schedule_assignments WHERE schedule_id=?",
-    )
-    .bind(&schedule.id)
-    .fetch_all(&mut *savepoint)
-    .await?;
     savepoint.rollback().await?;
-    let checks = tauri::async_runtime::spawn_blocking(move || sources.review_import(&schedule))
-        .await
-        .map_err(|_| arithmetic_error())??;
-    let slot_of: BTreeMap<(&str, &str, i64), usize> = draft
-        .coverage
-        .iter()
-        .enumerate()
-        .filter_map(|(i, (slot, _))| {
-            let s = slot.structure();
-            Some((
-                (
-                    s.schedule_date.as_str(),
-                    s.coverage_item_id.as_deref()?,
-                    s.coverage_slot_index_snapshot,
-                ),
-                i,
-            ))
-        })
-        .collect();
-    let mut extra_of: BTreeMap<(&str, &str, &str, &str), VecDeque<usize>> = BTreeMap::new();
-    for (i, (slot, p)) in draft.extras.iter().enumerate() {
+
+    // Match each staffed assignment to its source cell and result in draft
+    // order. Identical extra shifts consume their cells in sheet order.
+    let mut slot_of = BTreeMap::new();
+    for ((slot, p), result) in draft.coverage.iter().zip(&mut coverage) {
+        let Some(p) = p else { continue };
+        let s = slot.structure();
+        let item = s.coverage_item_id.as_deref().ok_or_else(arithmetic_error)?;
+        slot_of.insert(
+            (
+                s.schedule_date.as_str(),
+                item,
+                s.coverage_slot_index_snapshot,
+            ),
+            (p, result),
+        );
+    }
+    let mut extra_of: BTreeMap<_, VecDeque<_>> = BTreeMap::new();
+    for ((slot, p), result) in draft.extras.iter().zip(&mut extras) {
         let s = slot.structure();
         extra_of
             .entry((
@@ -1961,88 +2509,113 @@ async fn review(
                 draft.employees[p.employee].id.as_str(),
             ))
             .or_default()
-            .push_back(i);
+            .push_back((p, result));
     }
-    let rows: HashMap<&str, &RowKey> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
-    let mut seen = 0;
-    for check in checks {
-        let row = rows.get(check.id.as_str()).ok_or_else(arithmetic_error)?;
-        let outcome = Outcome {
-            blocked: check.blocked,
-            warnings: check.warnings,
-        };
-        if let Some(item) = &row.coverage_item_id {
-            let i = *slot_of
-                .get(&(
-                    row.schedule_date.as_str(),
-                    item.as_str(),
-                    row.coverage_slot_index_snapshot,
-                ))
-                .ok_or_else(arithmetic_error)?;
-            coverage[i] = outcome;
+    let mut cells = HashMap::with_capacity(placed);
+    let mut results = Vec::with_capacity(placed);
+    for (index, row) in sources.import_targets() {
+        let s = &row.structure;
+        let (p, result) = if let Some(item) = &s.coverage_item_id {
+            slot_of.remove(&(
+                s.schedule_date.as_str(),
+                item.as_str(),
+                s.coverage_slot_index_snapshot,
+            ))
         } else {
             let employee = row
+                .editable
                 .assigned_employee_id
                 .as_deref()
                 .ok_or_else(arithmetic_error)?;
-            let i = extra_of
+            extra_of
                 .get_mut(&(
-                    row.schedule_date.as_str(),
-                    row.shift_position_id.as_str(),
-                    row.shift_template_id.as_str(),
+                    s.schedule_date.as_str(),
+                    s.shift_position_id.as_str(),
+                    s.shift_template_id.as_str(),
                     employee,
                 ))
                 .and_then(VecDeque::pop_front)
-                .ok_or_else(arithmetic_error)?;
-            extras[i] = outcome;
         }
-        seen += 1;
+        .ok_or_else(arithmetic_error)?;
+        cells.insert(index, (p.person, p.date));
+        results.push(result);
     }
-    if seen != placed {
+    let checks = tauri::async_runtime::spawn_blocking(move || {
+        sources.review_import(&schedule, |a, b| cells[&a] == cells[&b])
+    })
+    .await
+    .map_err(|_| arithmetic_error())??;
+    if checks.len() != placed || checks.len() != results.len() {
         return Err(arithmetic_error());
+    }
+    for (result, check) in results.into_iter().zip(checks) {
+        *result = check;
     }
     Ok((coverage, extras))
 }
 
-fn slot_position(slot: &ValidatedCoverageSlot) -> String {
-    let s = slot.structure();
-    s.position_display_snapshot
-        .clone()
-        .unwrap_or_else(|| s.position_name_snapshot.clone())
+struct Prepared {
+    preview: Preview,
+    name: String,
+    draft: Draft,
+    coverage_blocked: Vec<bool>,
+    extra_blocked: Vec<bool>,
+}
+impl Prepared {
+    /// A blocked coverage shift stays open. A blocked extra is left out.
+    fn into_plan(self) -> AppResult<GeneratedSchedulePlan> {
+        let draft = self.draft;
+        let coverage = draft
+            .coverage
+            .into_iter()
+            .zip(self.coverage_blocked)
+            .map(|((slot, p), blocked)| (slot, p.filter(|_| !blocked)));
+        let extras = draft
+            .extras
+            .into_iter()
+            .zip(self.extra_blocked)
+            .filter_map(|(extra, blocked)| (!blocked).then_some(extra));
+        imported_plan(
+            self.name,
+            (draft.start, draft.end),
+            draft.snapshot,
+            &draft.employees,
+            coverage,
+            extras,
+        )
+    }
 }
 
 async fn prepare(
     tx: &mut Transaction<'_, Sqlite>,
     clock: &dyn MetadataClock,
     mut request: Request,
-) -> AppResult<(Preview, GeneratedSchedulePlan)> {
+) -> AppResult<Prepared> {
     let name = normalize_required_text(&request.name)?;
+    let reference_date = LocalDate::parse(&request.reference_date)?;
     let mut facts = MaterialFacts::new("create_schedule_import", "preview");
     facts.text(&to_json(&request)?);
     facts.bytes(&request.workbook);
-    let today = today(tx).await?;
     let bytes = std::mem::take(&mut request.workbook);
     let sheet = request.sheet.clone();
     let (_, parsed) = tauri::async_runtime::spawn_blocking(move || {
-        parse_book(&bytes, Some(sheet.as_str()), today)
+        parse_book(&bytes, Some(sheet.as_str()), reference_date)
     })
     .await
     .map_err(|_| unreadable())??;
 
     let positions = positions::validate_positions(tx).await?;
     let templates = shift_templates::validate_templates(tx).await?;
-    let staff = active_staff(tx).await?;
+    let mut staff = active_staff(tx, request.new_employees.len()).await?;
+    let mut named: Vec<Named> = staff.iter().map(EmployeeOut::named).collect();
     let links = read_links(tx).await?;
-    let (codes, _) = code_map(&positions);
-    let classified: Vec<Vec<Classified>> = parsed
-        .people
-        .iter()
-        .map(|p| p.days.iter().map(|d| classify(d, &codes)).collect())
-        .collect();
+    let codes = code_map(&positions);
 
     // Check the choices against this sheet and the current staff list.
-    let mut chosen: Vec<(usize, usize, Target)> = Vec::new();
+    let mut chosen = Vec::new();
     let mut people = BTreeSet::new();
+    let staff_ids: HashSet<_> = named.iter().map(|e| e.id.as_str()).collect();
+    let mut matched_ids = HashSet::new();
     let mut new_used = vec![false; request.new_employees.len()];
     for choice in &request.people {
         let person = parsed
@@ -2055,8 +2628,11 @@ async fn prepare(
         let mut dates = BTreeSet::new();
         for part in &choice.parts {
             match &part.target {
-                Target::Employee(id) if !staff.iter().any(|e| e.id == *id) => {
+                Target::Employee(id) if !staff_ids.contains(id.as_str()) => {
                     return Err(stale());
+                }
+                Target::Employee(id) if !part.dates.is_empty() => {
+                    matched_ids.insert(id.as_str());
                 }
                 Target::New(i) if *i >= new_used.len() => return Err(choices_changed()),
                 Target::New(i) if !part.dates.is_empty() => new_used[*i] = true,
@@ -2066,13 +2642,14 @@ async fn prepare(
                 let date = LocalDate::parse(date)?;
                 let day = person
                     .days
-                    .iter()
-                    .position(|d| d.date == date)
-                    .ok_or_else(choices_changed)?;
+                    .binary_search_by_key(&date, |d| d.date)
+                    .map_err(|_| choices_changed())?;
                 if !dates.insert(date) {
                     return Err(choices_changed());
                 }
-                chosen.push((choice.person, day, part.target.clone()));
+                let cell = &person.days[day];
+                let classified = classify(cell, &codes);
+                chosen.push((choice.person, cell, &part.target, classified));
             }
         }
     }
@@ -2084,135 +2661,109 @@ async fn prepare(
     if new_used.iter().any(|used| !used) {
         return Err(choices_changed());
     }
-    if staff.len() + request.new_employees.len() > ANALYSIS_EMPLOYEE_LIMIT {
-        return Err(import_error(
-            "This would put more than 1,000 people on the staff list.",
-        ));
-    }
-
-    // Add the new people, with the skills their imported shifts need.
-    // Only the people a name can be connected to, so the message below holds.
-    let mut full_names: HashSet<(String, String)> = staff
-        .iter()
-        .map(|e| (name_key(&e.data.first_name), name_key(&e.data.last_name)))
-        .collect();
-    let mut display_names: HashSet<String> = staff
-        .iter()
-        .map(|e| name_key(&e.data.display_name))
-        .collect();
+    // These exact names will be captured on the roster. Bind each person
+    // once, independently of query order and edits to unrelated employees.
+    staff.retain(|e| matched_ids.contains(e.id.as_str()));
+    staff.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    facts.text(&to_json(&staff)?);
     let mut new_rows = Vec::with_capacity(request.new_employees.len());
-    for (index, person) in request.new_employees.iter().enumerate() {
-        let worked: Vec<&Position> = chosen
+    if !request.new_employees.is_empty() {
+        // Only the people a name can be connected to, so the message below holds.
+        let mut full_names: HashSet<(String, String)> = named
             .iter()
-            .filter(|(_, _, t)| matches!(t, Target::New(i) if *i == index))
-            .flat_map(|&(p, d, _)| classified[p][d].positions.iter().map(|&i| &positions[i]))
+            .map(|e| (e.first.clone(), e.last.clone()))
             .collect();
-        let needs = |seed: &str, words: &[&str]| {
-            worked.iter().any(|p| {
-                let name = p.data.name.to_lowercase();
-                p.seed_key.as_deref() == Some(seed) || words.iter().any(|w| name.contains(w))
-            })
-        };
-        let data = employee_data(CreateEmployeeRequest {
-            first_name: person.first_name.clone(),
-            last_name: person.last_name.clone(),
-            display_name: format!("{} {}", person.first_name.trim(), person.last_name.trim()),
-            employment_type: person.employment_type,
-            options: CreateEmployeeOptions {
-                can_work_weekdays: Some(true),
-                can_work_night_shift: needs(NIGHT_SEED, &["night", "midnight"]).then_some(true),
-                can_work_ortho_or: needs(ORTHO_OR_POSITION_SEED, &["ortho"]).then_some(true),
-                requires_explicit_availability: Some(false),
-                ..Default::default()
-            },
-        })?;
-        if !full_names.insert((name_key(&data.first_name), name_key(&data.last_name)))
-            || !display_names.insert(name_key(&data.display_name))
-        {
-            return Err(import_error(
-                "A new person has the same name as someone already saved. Connect the name to them instead.",
-            ));
+        let mut display_names: HashSet<String> = named.iter().map(|e| e.display.clone()).collect();
+        for person in &request.new_employees {
+            let data = employee_data(CreateEmployeeRequest {
+                first_name: person.first_name.clone(),
+                last_name: person.last_name.clone(),
+                display_name: format!("{} {}", person.first_name.trim(), person.last_name.trim()),
+                employment_type: person.employment_type,
+                options: CreateEmployeeOptions {
+                    can_work_weekdays: Some(true),
+                    requires_explicit_availability: Some(false),
+                    ..Default::default()
+                },
+            })?;
+            let row = new_employee(clock, data)?;
+            let person = Named::new(
+                &row.id,
+                &row.data.first_name,
+                &row.data.last_name,
+                &row.data.display_name,
+            );
+            if !full_names.insert((person.first.clone(), person.last.clone()))
+                || !display_names.insert(person.display.clone())
+            {
+                return Err(import_error(
+                    "A new person has the same name as someone already saved. Connect the name to them instead.",
+                ));
+            }
+            named.push(person);
+            new_rows.push(row);
         }
-        new_rows.push(new_employee(clock, data)?);
-    }
-    if !new_rows.is_empty() {
         insert_employees(tx, &new_rows).await?;
     }
-    let target_id = |target: &Target| match target {
-        Target::Employee(id) => id.clone(),
-        Target::New(i) => new_rows[*i].id.clone(),
-    };
+    // Each selected cell occurs once. Only the blocking placement job needs
+    // its positions and an owned employee ID.
     let mut jobs: Vec<Job> = chosen
-        .iter()
-        .map(|(person, day, target)| {
-            let c = &classified[*person][*day];
-            Job {
-                person: *person,
-                date: parsed.people[*person].days[*day].date,
-                employee: target_id(target),
-                kind: c.kind,
-                positions: c.positions.clone(),
-            }
+        .iter_mut()
+        .map(|(person, cell, target, c)| Job {
+            person: *person,
+            date: cell.date,
+            employee: target.employee_id(&new_rows).to_owned(),
+            kind: c.kind,
+            positions: std::mem::take(&mut c.positions),
         })
         .collect();
     jobs.sort_by_key(|j| (j.person, j.date));
 
     let start = parsed.dates[0];
     let end = parsed.dates[parsed.dates.len() - 1];
-    // Each day that already holds time off, and whether that covers the whole
-    // day, so importing a sheet again adds nothing twice.
-    let mut existing: BTreeMap<(String, LocalDate), bool> = BTreeMap::new();
-    for (employee, from, through, whole) in sqlx::query_as::<_, (String, String, String, bool)>(
-        "SELECT employee_id,start_date,end_date,is_full_day FROM pto_entries
-         WHERE archived_at IS NULL AND active_status='active'
-           AND status IN ('requested','approved') AND start_date<=? AND end_date>=?
-         UNION ALL
-         SELECT employee_id,start_date,end_date,is_full_day FROM availability_entries
-         WHERE archived_at IS NULL AND active_status='active'
-           AND entry_type IN ('unavailable','hard_block') AND start_date<=? AND end_date>=?",
-    )
-    .bind(end.format())
-    .bind(start.format())
-    .bind(end.format())
-    .bind(start.format())
-    .fetch_all(&mut **tx)
-    .await?
-    {
-        let mut date = LocalDate::parse(&from)?.max(start);
-        let through = LocalDate::parse(&through)?.min(end);
-        while date <= through {
-            *existing.entry((employee.clone(), date)).or_default() |= whole;
-            date = date.add_days(1)?;
-        }
-    }
-
     let inputs = generation_inputs::preflight(tx, start, end, None)
         .await
         .map_err(generation_inputs::generation_error)?;
-    let draft = tauri::async_runtime::spawn_blocking(move || {
+    let mut draft = tauri::async_runtime::spawn_blocking(move || {
         place(inputs.expand()?, &jobs, &positions, &templates, start, end)
     })
     .await
     .map_err(|_| arithmetic_error())??;
-    // The night check reads the shift template, which may sit under any position.
-    let night: BTreeSet<&str> = draft
-        .coverage
-        .iter()
-        .filter_map(|(slot, p)| Some((slot, (*p)?)))
-        .chain(draft.extras.iter().map(|(slot, p)| (slot, *p)))
-        .filter(|(slot, _)| slot.structure().shift_night_snapshot)
-        .map(|(_, p)| draft.employees[p.employee].id.as_str())
-        .collect();
-    for row in &new_rows {
-        if !row.data.can_work_night_shift && night.contains(row.id.as_str()) {
-            sqlx::query("UPDATE employees SET can_work_night_shift=1 WHERE id=?")
-                .bind(&row.id)
-                .execute(&mut **tx)
-                .await?;
+    // Use only shifts placed for new people. A position name can contain
+    // words like "night" or "ortho" without requiring either capability.
+    if !new_rows.is_empty() {
+        let mut skills: HashMap<_, _> = new_rows
+            .iter()
+            .map(|row| (row.id.as_str(), (false, false)))
+            .collect();
+        for (slot, p) in draft
+            .coverage
+            .iter()
+            .filter_map(|(slot, p)| Some((slot, (*p)?)))
+            .chain(draft.extras.iter().map(|(slot, p)| (slot, *p)))
+        {
+            let Some((night, ortho)) = skills.get_mut(draft.employees[p.employee].id.as_str())
+            else {
+                continue;
+            };
+            let s = slot.structure();
+            let seed = s.position_seed_key_snapshot.as_deref();
+            *night |= s.shift_night_snapshot || seed == Some(NIGHT_SEED);
+            *ortho |= seed == Some(ORTHO_OR_POSITION_SEED);
+        }
+        skills.retain(|_, (night, ortho)| *night || *ortho);
+        if !skills.is_empty() {
+            sqlx::query(
+                "UPDATE employees AS e SET can_work_night_shift=s.value->>0, can_work_ortho_or=s.value->>1
+                 FROM json_each(?) AS s WHERE e.id=s.key",
+            )
+            .bind(to_json(&skills)?)
+            .execute(&mut **tx)
+            .await?;
         }
     }
 
-    let (coverage_checks, extra_checks) = review(tx, clock, &draft, &name).await?;
+    let (mut coverage_checks, mut extra_checks) = review(tx, clock, &draft, &name).await?;
     let coverage_blocked: Vec<bool> = coverage_checks
         .iter()
         .map(|o| !o.blocked.is_empty())
@@ -2236,18 +2787,18 @@ async fn prepare(
 
     // Time off depends on which shifts were kept, so it comes after the checks.
     // It never overlaps a kept shift, so it cannot change their result.
-    let time_off = time_off(&draft, &kept, &existing)?;
+    let existing = existing_leave(tx, &draft).await?;
+    let time_off = time_off(&draft, &kept, existing)?;
     let note = Some(format!("Imported with the schedule {name}"));
+    let mut inserts = EntryInserts::new(tx, clock, time_off.len());
     for t in &time_off {
         let employee_id = draft.employees[t.employee].id.clone();
         let (start_time, end_time) = t.times.clone().unzip();
         let (start_date, end_date) = (t.start.format(), t.end.format());
         let is_full_day = t.times.is_none();
         if t.kind == DayKind::DayOff {
-            insert_pto(
-                tx,
-                clock,
-                PtoData {
+            inserts
+                .insert_pto(PtoData {
                     employee_id,
                     start_date,
                     end_date,
@@ -2257,14 +2808,11 @@ async fn prepare(
                     active_status: ActiveStatus::Active,
                     notes: note.clone(),
                     status: PtoStatus::Approved,
-                },
-            )
-            .await?;
+                })
+                .await?;
         } else {
-            insert_availability(
-                tx,
-                clock,
-                AvailabilityData {
+            inserts
+                .insert_availability(AvailabilityData {
                     employee_id,
                     start_date,
                     end_date,
@@ -2274,124 +2822,103 @@ async fn prepare(
                     active_status: ActiveStatus::Active,
                     notes: note.clone(),
                     entry_type: AvailabilityType::Unavailable,
-                },
-            )
-            .await?;
+                })
+                .await?;
         }
     }
+    drop(inserts);
 
     // Issues, in sheet order.
     let label = |p: usize| parsed.people[p].label.clone();
-    let text = |p: usize, date: LocalDate| {
-        parsed.people[p]
-            .days
-            .iter()
-            .find(|d| d.date == date)
-            .map_or_else(String::new, |d| d.text.clone())
-    };
-    let mut targets: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
-    for (person, _, target) in &chosen {
-        targets
-            .entry(*person)
-            .or_default()
-            .insert(target_id(target));
+    // A split row can generate an issue for every cell. Resolve its source
+    // and employee once instead of searching all selected cells per issue.
+    let mut cells = BTreeMap::new();
+    let mut targets: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
+    for &(person, cell, target, _) in &chosen {
+        let id = target.employee_id(&new_rows);
+        targets.entry(person).or_default().insert(id);
+        cells.insert((person, cell.date), (cell, id));
     }
-    let display_of = |id: &str| {
-        draft
-            .employees
-            .iter()
-            .find(|e| e.id == id)
-            .map(|e| e.data.display_name.clone())
-    };
-    let employee = |person: usize, date: LocalDate| {
-        if targets.get(&person).is_none_or(|t| t.len() < 2) {
-            return None;
-        }
-        let (_, _, target) = chosen
-            .iter()
-            .find(|(p, d, _)| *p == person && parsed.people[person].days[*d].date == date)?;
-        display_of(&target_id(target))
-    };
+    let names: HashMap<_, _> = draft
+        .employees
+        .iter()
+        .map(|e| (e.id.as_str(), &e.data.display_name))
+        .collect();
+    let display_of = |id: &str| names.get(id).copied().cloned();
     let issue = |person: usize,
                  date: LocalDate,
                  kind: IssueKind,
                  position: Option<String>,
-                 codes: Vec<String>| Issue {
-        person,
-        label: label(person),
-        employee: employee(person, date),
-        date: date.format(),
-        text: text(person, date),
-        kind,
-        position,
-        codes,
+                 codes: Vec<String>| {
+        let (cell, id) = cells[&(person, date)];
+        Issue {
+            person,
+            label: label(person),
+            employee: if targets[&person].len() > 1 {
+                display_of(id)
+            } else {
+                None
+            },
+            date: date.format(),
+            text: cell.text.clone(),
+            kind,
+            position,
+            codes,
+        }
     };
     let mut issues = Vec::new();
-    for (person, day, _) in &chosen {
-        let c = &classified[*person][*day];
-        if !c.unknown.is_empty() {
-            let date = parsed.people[*person].days[*day].date;
-            issues.push(issue(
-                *person,
-                date,
-                IssueKind::UnknownCode,
-                None,
-                c.unknown.clone(),
-            ));
+    for (person, cell, _, c) in chosen {
+        for (kind, codes) in [
+            (IssueKind::UnknownCode, c.unknown),
+            (IssueKind::SharedCode, c.shared),
+        ] {
+            if !codes.is_empty() {
+                issues.push(issue(person, cell.date, kind, None, codes));
+            }
         }
     }
-    for (person, date, position, no_coverage) in &draft.no_time {
-        let kind = if *no_coverage {
+    for (person, date, position, no_coverage) in std::mem::take(&mut draft.no_time) {
+        let kind = if no_coverage {
             IssueKind::NoCoverage
         } else {
             IssueKind::NoShiftTime
         };
-        issues.push(issue(
-            *person,
-            *date,
-            kind,
-            Some(position.clone()),
-            Vec::new(),
-        ));
+        issues.push(issue(person, date, kind, Some(position), Vec::new()));
     }
     let mut warnings: BTreeMap<(usize, LocalDate), BTreeSet<&'static str>> = BTreeMap::new();
     let placed = draft
         .coverage
         .iter()
-        .zip(&coverage_checks)
+        .zip(&mut coverage_checks)
         .filter_map(|((slot, p), o)| Some((slot, (*p)?, o)))
         .chain(
             draft
                 .extras
                 .iter()
-                .zip(&extra_checks)
+                .zip(&mut extra_checks)
                 .map(|((slot, p), o)| (slot, *p, o)),
         );
     for (slot, p, outcome) in placed {
         if !outcome.blocked.is_empty() {
+            let shift = slot.structure();
+            let (_, name, code) = shift.position();
             issues.push(issue(
                 p.person,
                 p.date,
                 IssueKind::NotImported,
-                Some(slot_position(slot)),
-                outcome.blocked.clone(),
+                Some(positions::code_and_name(code, name)),
+                std::mem::take(&mut outcome.blocked),
             ));
             continue;
         }
-        let codes = outcome.warnings.iter().copied().filter(|code| {
-            !p.double
-                || !matches!(
-                    *code,
-                    "employee_assignment_overlap" | "multiple_shifts_same_day"
-                )
-        });
-        let entry = warnings.entry((p.person, p.date)).or_default();
-        entry.extend(codes);
+        if !outcome.warnings.is_empty() {
+            warnings
+                .entry((p.person, p.date))
+                .or_default()
+                .extend(outcome.warnings.iter().copied());
+        }
     }
     for ((person, date), codes) in warnings {
-        if codes.is_empty() {
-            continue;
-        }
         issues.push(issue(
             person,
             date,
@@ -2407,7 +2934,7 @@ async fn prepare(
     for choice in &request.people {
         let mut employees: Vec<String> = Vec::new();
         for part in choice.parts.iter().filter(|p| !p.dates.is_empty()) {
-            let display = display_of(&target_id(&part.target)).ok_or_else(stale)?;
+            let display = display_of(part.target.employee_id(&new_rows)).ok_or_else(stale)?;
             if !employees.contains(&display) {
                 employees.push(display);
             }
@@ -2450,10 +2977,9 @@ async fn prepare(
 
     // Remember a name that would not match the right person on its own: their
     // name differs, or the name is saved for someone else.
-    let mut named: Vec<Named> = staff.iter().map(Named::new).collect();
-    named.extend(new_rows.iter().map(Named::new));
     let stamp = clock_timestamp(clock)?;
     let mut remembered = Vec::new();
+    let mut forgotten = Vec::new();
     let mut rows_of: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for &row in targets.keys() {
         rows_of
@@ -2462,22 +2988,29 @@ async fn prepare(
             .push(row);
     }
     for (key, rows) in rows_of {
-        let ids: BTreeSet<&String> = rows.iter().flat_map(|row| &targets[row]).collect();
+        let label = &parsed.people[rows[0]].label;
+        let saved = links.get(&key).map(String::as_str);
+        // A replaced or removed match may belong to someone outside this import.
+        if let Some(owner) = saved {
+            facts.text(&key);
+            facts.text(owner);
+        }
+        let ids: BTreeSet<&str> = rows.iter().flat_map(|row| &targets[row]).copied().collect();
         let (Some(&id), 1) = (ids.first(), ids.len()) else {
-            // Rows with one name were connected to different people. A saved
-            // match would connect all of them to one person next time.
-            if rows.len() > 1 {
+            // Keep the match for a single row with a temporary substitute
+            // only when its saved owner still receives some of the dates.
+            if saved.is_some_and(|owner| rows.len() > 1 || !ids.contains(owner)) {
                 sqlx::query("DELETE FROM import_name_links WHERE label_key=?")
                     .bind(&key)
                     .execute(&mut **tx)
                     .await?;
+                forgotten.push(label.clone());
             }
             continue;
         };
-        let label = &parsed.people[rows[0]].label;
-        let known = match links.get(&key) {
-            Some(saved) => saved == id,
-            None => same_name(label, &named) == Some(id.as_str()),
+        let known = match saved {
+            Some(owner) => owner == id,
+            None => same_name(&key, &named) == Some(id),
         };
         if known {
             continue;
@@ -2504,12 +3037,14 @@ async fn prepare(
 
     // New people get fresh ids on every run. Bind them by their place in
     // the request instead.
+    let new_keys: HashMap<_, _> = new_rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| (row.id.as_str(), format!("new:{i}")))
+        .collect();
     let key = |e: usize| {
         let id = &draft.employees[e].id;
-        new_rows
-            .iter()
-            .position(|n| n.id == *id)
-            .map_or_else(|| id.clone(), |i| format!("new:{i}"))
+        new_keys.get(id.as_str()).unwrap_or(id).as_str()
     };
     facts.text(&draft.snapshot.canonical_json()?);
     for (((slot, placed), blocked), outcome) in draft
@@ -2519,14 +3054,14 @@ async fn prepare(
         .zip(&coverage_checks)
     {
         facts.text(&to_json(slot.structure())?);
-        facts.text(&placed.map_or_else(String::new, |p| key(p.employee)));
+        facts.text(placed.map_or("", |p| key(p.employee)));
         facts.text(&format!("{blocked}{:?}", outcome.warnings));
     }
     for (((slot, placed), blocked), outcome) in
         draft.extras.iter().zip(&extra_blocked).zip(&extra_checks)
     {
         facts.text(&to_json(slot.structure())?);
-        facts.text(&key(placed.employee));
+        facts.text(key(placed.employee));
         facts.text(&format!("{blocked}{:?}", outcome.warnings));
     }
     for t in &time_off {
@@ -2541,20 +3076,16 @@ async fn prepare(
     }
     facts.text(&to_json(&issues)?);
     facts.text(&to_json(&remembered)?);
+    facts.text(&to_json(&forgotten)?);
 
-    let plan = draft.plan(&name, &coverage_blocked, &extra_blocked)?;
-    let open = plan
-        .assignments
-        .iter()
-        .filter(|a| a.employee.is_none())
-        .count();
-    Ok((
-        Preview {
+    Ok(Prepared {
+        preview: Preview {
             token: facts.finish(),
+            matched_employees: staff,
             start_date: start.format(),
             end_date: end.format(),
             assigned: kept.len(),
-            open,
+            open: draft.coverage.len() - kept_coverage,
             extras: kept.len() - kept_coverage,
             days_off,
             unavailable,
@@ -2562,9 +3093,13 @@ async fn prepare(
             people: summaries.into_values().collect(),
             issues,
             remembered,
+            forgotten,
         },
-        plan,
-    ))
+        name,
+        draft,
+        coverage_blocked,
+        extra_blocked,
+    })
 }
 
 pub async fn preview(
@@ -2573,7 +3108,7 @@ pub async fn preview(
     request: Request,
 ) -> AppResult<Preview> {
     let (_guard, mut tx) = SCHEDULE_WRITES.begin(pool).await?;
-    let (preview, _) = prepare(&mut tx, clock, request).await?;
+    let preview = prepare(&mut tx, clock, request).await?.preview;
     tx.rollback().await?;
     Ok(preview)
 }
@@ -2584,14 +3119,14 @@ pub async fn create(
     confirm: Confirm,
 ) -> AppResult<Schedule> {
     let (_guard, mut tx) = SCHEDULE_WRITES.begin(pool).await?;
-    let (preview, plan) = prepare(&mut tx, clock, confirm.request).await?;
-    if preview.token != confirm.token {
+    let prepared = prepare(&mut tx, clock, confirm.request).await?;
+    if prepared.preview.token != confirm.token {
         return Err(AppError::new(
             ErrorCode::StaleRevision,
             "Something changed since the preview. Review the import again.",
         ));
     }
-    let schedule = store_imported_plan(&mut tx, clock, plan).await?;
+    let schedule = store_imported_plan(&mut tx, clock, prepared.into_plan()?).await?;
     tx.commit().await?;
     Ok(schedule)
 }

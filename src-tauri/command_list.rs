@@ -31,6 +31,10 @@ desktop_commands! {
         => crate::editor_analysis::shortfall_matches,
     get_assignment_candidates(crate::schedule_editor::CandidatesRequest) -> crate::schedule_editor::Candidates
         => crate::schedule_editor::candidates,
+    get_open_shift_candidates(crate::schedule_editor::OpenCandidatesRequest) -> Vec<crate::schedule_editor::Candidates>
+        => crate::schedule_editor::open_candidates,
+    get_swap_target_blockers(crate::schedule_editor::SwapTargetsRequest) -> std::collections::BTreeMap<String, String>
+        => crate::schedule_editor::swap_target_blockers,
     get_editor_history(crate::schedule_editor::HistoryRequest) -> crate::schedule_editor::EditorSnapshot
         => crate::schedule_editor::history,
     edit_schedule_assignment(crate::schedule_editor::ActionRequest) -> crate::schedule_editor::EditorOutcome
@@ -41,7 +45,7 @@ desktop_commands! {
         => crate::schedule_editor::edit_pair [clock],
     replay_schedule_assignment(crate::schedule_editor::ReplayRequest) -> crate::schedule_editor::EditorOutcome
         => crate::schedule_editor::replay [clock],
-    add_schedule_shift(crate::schedule_editor::AddShiftRequest) -> crate::schedule_editor::EditorOutcome
+    add_schedule_shift(crate::schedule_editor::AddShiftRequest) -> crate::schedule_editor::AddedShift
         => crate::schedule_editor::add_shift [clock],
     remove_schedule_shift(crate::schedule_editor::RemoveShiftRequest) -> crate::schedule_editor::RemovedShift
         => crate::schedule_editor::remove_shift [clock],

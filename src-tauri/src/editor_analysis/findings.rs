@@ -1,13 +1,13 @@
 //! Build detailed evidence only for findings the editor needs to display.
 //! PTO and shortfall previews use the same warning decisions without the JSON.
-use super::{Analysis, Finding, Replacement, reason_code};
+use super::{Analysis, Finding, OtherShift, Replacement, WorkChange, reason_code};
 use crate::{
     availability_rules::RuleCode,
     employees::{Employee, RulePeriod},
     error::AppResult,
     generation::{Candidate, ExclusionReason, Preference, Workload},
-    generation_inputs::{add, arithmetic_error},
-    local_values::wall_clock_minutes,
+    generation_inputs::arithmetic_error,
+    local_values::{LocalInterval, wall_clock_minutes},
     rule_facts::MaterialFacts,
     validation::ValidationCode,
 };
@@ -46,13 +46,27 @@ pub(super) fn needs_confirmation(candidate: &Candidate) -> bool {
     target_warnings(candidate).next().is_some()
 }
 
-/// Codes only, for the schedule import's review. The workbook's author already
-/// chose these shifts, so preferences are left out, and a deliberate double
-/// reports its overlap rather than also saying it is on the same day.
-pub(super) fn import_warning_codes(candidate: &Candidate) -> Vec<&'static str> {
-    let overlap = candidate
+/// Omit preferences and conflicts within a requested double. A conflict
+/// with another cell reports overlap in preference to a same-day warning.
+pub(super) fn import_warning_codes(
+    candidate: &Candidate,
+    state: &Workload,
+    interval: LocalInterval,
+    other_cell: impl Fn(usize) -> bool,
+) -> Vec<&'static str> {
+    let overlaps = if candidate
         .overrides
-        .contains(&ExclusionReason::EmployeeAssignmentOverlap);
+        .contains(&ExclusionReason::EmployeeAssignmentOverlap)
+    {
+        state.overlapping_slots(interval)
+    } else {
+        Vec::new()
+    };
+    let overlap = overlaps.iter().copied().any(&other_cell);
+    let same_day = candidate
+        .same_day
+        .iter()
+        .any(|&i| other_cell(i) && overlaps.binary_search(&i).is_err());
     target_warnings(candidate)
         .filter_map(|warning| {
             Some(match warning {
@@ -63,10 +77,12 @@ pub(super) fn import_warning_codes(candidate: &Candidate) -> Vec<&'static str> {
                     ExclusionReason::MaximumPaidMinutesExceeded => {
                         ValidationCode::MaximumPaidMinutesExceeded.as_str()
                     }
-                    ExclusionReason::EmployeeAssignmentOverlap => "employee_assignment_overlap",
+                    ExclusionReason::EmployeeAssignmentOverlap if overlap => {
+                        "employee_assignment_overlap"
+                    }
                     _ => return None,
                 },
-                TargetWarning::SameDay if overlap => return None,
+                TargetWarning::SameDay if !same_day => return None,
                 TargetWarning::SameDay => ValidationCode::MultipleShiftsSameDay.as_str(),
                 TargetWarning::Incomplete => ValidationCode::IncompleteData.as_str(),
                 TargetWarning::Consecutive => "max_consecutive_workdays",
@@ -81,6 +97,93 @@ pub(super) fn import_warning_codes(candidate: &Candidate) -> Vec<&'static str> {
 }
 
 impl Replacement {
+    /// Removing an overlap can restore paid minutes to a retained shift.
+    /// Adding one can take them away, even across a workweek boundary.
+    /// The incoming shift's own caps and outgoing shift's own minimum are
+    /// already checked, so leave those periods to their usual warnings.
+    pub(super) fn shared_pay_warnings(
+        &self,
+        employee: &Employee,
+        index: usize,
+        change: WorkChange<'_>,
+    ) -> AppResult<Vec<(&'static str, Value)>> {
+        let mut warnings = Vec::new();
+        let Some(state) = self.workloads.get(&employee.id) else {
+            return Ok(warnings);
+        };
+        let e = &employee.data;
+        let incoming = matches!(change, WorkChange::Assign { .. });
+        if incoming && e.minimum_paid_minutes.is_none() {
+            return Ok(warnings);
+        }
+        let partner = match change {
+            WorkChange::Assign {
+                other: Some(OtherShift::GivesUp(i)),
+                ..
+            } => Some(i),
+            WorkChange::RemoveVacated { replacement } => replacement,
+            _ => None,
+        };
+        let overlaps = state.overlapping_slots(self.rules.slots[index].interval);
+        for rule in [RulePeriod::Week, RulePeriod::TwoWeek] {
+            if (rule == RulePeriod::TwoWeek && self.rules.policy.anchor.is_none())
+                || (incoming && e.minimum_period != rule)
+                || (!incoming && rule != RulePeriod::Week && e.maximum_period != rule)
+            {
+                continue;
+            }
+            let mut checked = std::collections::BTreeSet::new();
+            if let Some(other) = partner {
+                checked.insert(self.rules.slots[other].period(rule)?.start);
+            }
+            for &i in &overlaps {
+                if i == index {
+                    continue;
+                }
+                let period = self.rules.slots[i].period(rule)?;
+                if !checked.insert(period.start) {
+                    continue;
+                }
+                let (before, after) =
+                    self.period_amounts(employee, index, change, i, rule, true)?;
+                let mut warn = |code, threshold: i64| {
+                    warnings.push((
+                        code,
+                        json!({
+                            "employee_id": employee.id,
+                            "period_start": period.start.format(),
+                            "period_end_exclusive": period.end_exclusive.format(),
+                            "before_paid_minutes": before,
+                            "after_paid_minutes": after,
+                            "threshold_minutes": threshold,
+                        }),
+                    ));
+                };
+                if incoming {
+                    if after < before
+                        && period.complete_in(self.start, self.end)
+                        && let Some(min) = e.minimum_paid_minutes.filter(|min| after < *min)
+                    {
+                        warn("employee_minimum_shortfall_worsened", min);
+                    }
+                } else if after > before {
+                    if rule == RulePeriod::Week && after > self.rules.policy.overtime {
+                        warn(
+                            "source_employee_overtime_increased",
+                            self.rules.policy.overtime,
+                        );
+                    }
+                    if rule == e.maximum_period
+                        && let Some(max) = e.maximum_paid_minutes.filter(|max| after > *max)
+                    {
+                        warn("source_employee_maximum_exceeded", max);
+                    }
+                }
+            }
+        }
+        Ok(warnings)
+    }
+
     pub(super) fn finding(
         &self,
         operation: &str,
@@ -227,8 +330,7 @@ impl Replacement {
         &self,
         operation: &str,
         employee: &Employee,
-        state: &Workload,
-        gives_up: Option<usize>,
+        change: WorkChange<'_>,
         reason: ExclusionReason,
     ) -> AppResult<Finding> {
         let target = &employee.id;
@@ -247,37 +349,18 @@ impl Replacement {
                 json!({"date": slot.date.format(), "full_coverage": false}),
             ),
             ExclusionReason::MaximumPaidMinutesExceeded => {
-                let period = self
-                    .rules
-                    .policy
-                    .period(slot.date, employee.data.maximum_period)?;
-                let before = self.paid_before(state, gives_up, employee.data.maximum_period)?;
-                let kept = state.total(slot, employee.data.maximum_period)?.paid;
-                // Same pay-once delta the eligibility check used.
-                let added = state
-                    .paid(slot, self.index)?
-                    .of(employee.data.maximum_period);
+                let period = slot.period(employee.data.maximum_period)?;
+                let (before, after) = self.period_amounts(
+                    employee,
+                    self.index,
+                    change,
+                    self.index,
+                    employee.data.maximum_period,
+                    true,
+                )?;
                 (
                     ValidationCode::MaximumPaidMinutesExceeded.as_str(),
-                    json!({"period_start":period.start.format(),"period_end_exclusive":period.end_exclusive.format(),"maximum_paid_minutes":employee.data.maximum_paid_minutes,"before_paid_minutes":before,"after_paid_minutes":add(kept,added)?}),
-                )
-            }
-            // A double shift, for example: staying on after a
-            // shift to cover one that overlaps it.
-            ExclusionReason::EmployeeAssignmentOverlap => {
-                let mut others = Vec::new();
-                for i in state.overlapping_slots(slot.interval) {
-                    let other = self.rules.slots[i].slot.structure();
-                    let interval = self.rules.slots[i].interval;
-                    let minutes = wall_clock_minutes(
-                        interval.start().max(slot.interval.start()),
-                        interval.end().min(slot.interval.end()),
-                    )?;
-                    others.push(json!({"assignment_id":self.rows[i].id,"start":other.actual_start_datetime,"end":other.actual_end_datetime,"overlap_minutes":minutes}));
-                }
-                (
-                    "employee_assignment_overlap",
-                    json!({"other_assignments":others}),
+                    json!({"period_start":period.start.format(),"period_end_exclusive":period.end_exclusive.format(),"maximum_paid_minutes":employee.data.maximum_paid_minutes,"before_paid_minutes":before,"after_paid_minutes":after}),
                 )
             }
             _ => return Err(arithmetic_error()),
@@ -305,16 +388,38 @@ impl Replacement {
         operation: &str,
         state: &Workload,
         mut candidate: Candidate,
-        gives_up: Option<usize>,
+        change: WorkChange<'_>,
         result: &mut Analysis,
     ) -> AppResult<()> {
         let employee = &self.rules.employees[candidate.employee];
         let target = &employee.id;
         let slot = &self.rules.slots[self.index];
+        if candidate
+            .overrides
+            .contains(&ExclusionReason::EmployeeAssignmentOverlap)
+        {
+            for (code, context) in self.shared_pay_warnings(employee, self.index, change)? {
+                result
+                    .warnings
+                    .push(self.finding(operation, code, Some(target), context, None)?);
+            }
+        }
         for &reason in &candidate.exclusions {
             result
                 .blockers
                 .push(self.blocker(operation, target, employee, reason)?);
+        }
+        // The first restored shift already reports the pair's own overlap
+        // and any other shifts on that same operational day.
+        let reported = match change {
+            WorkChange::Assign {
+                other: Some(OtherShift::AlsoGets(i)),
+                ..
+            } if i == self.targets[0] => Some(i),
+            _ => None,
+        };
+        if reported.is_some_and(|i| self.rules.slots[i].date == slot.date) {
+            candidate.same_day.clear();
         }
         candidate.same_day.sort_by_key(|&i| {
             (
@@ -324,10 +429,33 @@ impl Replacement {
         });
         for warning in target_warnings(&candidate) {
             let (code, context, rule) = match warning {
+                TargetWarning::Override(ExclusionReason::EmployeeAssignmentOverlap) => {
+                    let mut others = Vec::new();
+                    for i in state.overlapping_slots(slot.interval) {
+                        if Some(i) == reported {
+                            continue;
+                        }
+                        let other = self.rules.slots[i].slot.structure();
+                        let interval = self.rules.slots[i].interval;
+                        let minutes = wall_clock_minutes(
+                            interval.start().max(slot.interval.start()),
+                            interval.end().min(slot.interval.end()),
+                        )?;
+                        others.push(json!({"assignment_id":self.rows[i].id,"start":other.actual_start_datetime,"end":other.actual_end_datetime,"overlap_minutes":minutes}));
+                    }
+                    if others.is_empty() {
+                        continue;
+                    }
+                    (
+                        "employee_assignment_overlap",
+                        json!({"other_assignments":others}),
+                        None,
+                    )
+                }
                 TargetWarning::Override(reason) => {
                     result
                         .warnings
-                        .push(self.override_finding(operation, employee, state, gives_up, reason)?);
+                        .push(self.override_finding(operation, employee, change, reason)?);
                     continue;
                 }
                 TargetWarning::SameDay => {
@@ -361,7 +489,7 @@ impl Replacement {
                     json!({
                         "period_start":result.workweek_start,
                         "period_end_exclusive":result.workweek_end_exclusive,
-                        "before_paid_minutes":self.paid_before(state, gives_up, RulePeriod::Week)?,
+                        "before_paid_minutes":self.period_amounts(employee, self.index, change, self.index, RulePeriod::Week, true)?.0,
                         "after_paid_minutes":result.weekly_paid_minutes,
                         "threshold_minutes":self.rules.policy.overtime,
                         "excess_minutes":result.weekly_overtime_minutes

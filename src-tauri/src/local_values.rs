@@ -223,6 +223,9 @@ impl LocalDateTime {
     pub fn date(self) -> LocalDate {
         LocalDate(self.0.date())
     }
+    pub(crate) fn hhmm(self) -> String {
+        format!("{:02}{:02}", self.0.hour(), self.0.minute())
+    }
     pub fn parse(value: &str) -> AppResult<Self> {
         let b = value.as_bytes();
         if b.len() != 19

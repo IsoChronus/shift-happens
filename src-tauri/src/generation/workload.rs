@@ -5,7 +5,7 @@ use crate::{
     error::AppResult,
     generation_inputs::{PlannedSlot, add, arithmetic_error},
     local_values::{LocalDate, LocalDateTime, LocalInterval},
-    shift_time::paid_once,
+    shift_time::{PaidTime, ordered_and_disjoint, paid_once, paid_order},
 };
 use std::collections::BTreeMap;
 
@@ -41,6 +41,14 @@ pub(crate) struct Added {
     pub two_week: i64,
 }
 impl Added {
+    pub(super) fn full(slot: &PlannedSlot) -> Self {
+        let minutes = slot.slot.structure().shift_paid_minutes_snapshot;
+        Self {
+            whole: minutes,
+            week: minutes,
+            two_week: minutes,
+        }
+    }
     pub(crate) fn of(self, period: RulePeriod) -> i64 {
         match period {
             RulePeriod::Week => self.week,
@@ -94,39 +102,43 @@ impl Workload {
             RulePeriod::None => Ok(Totals::default()),
         }
     }
+    fn overlapping(&self, interval: LocalInterval) -> impl Iterator<Item = &SelectedInterval> {
+        // Validated shifts last less than a day, including overnight shifts.
+        self.intervals
+            .range(..(interval.end(), 0))
+            .rev()
+            .take_while(move |((start, _), _)| {
+                interval.start().date().days_since(start.date()) <= 1
+            })
+            .filter_map(move |(_, other)| {
+                (other.interval.end() > interval.start()).then_some(other)
+            })
+    }
     /// The workload already excludes the edited slot (or both swap legs).
     /// Keep source order because warning IDs include the ordered context.
     pub(crate) fn overlapping_slots(&self, interval: LocalInterval) -> Vec<usize> {
-        // Validated shifts last less than a day, including overnight shifts.
-        let mut hits: Vec<_> = self
-            .intervals
-            .range(..(interval.end(), 0))
-            .rev()
-            .take_while(|((start, _), _)| interval.start().date().days_since(start.date()) <= 1)
-            .filter_map(|(_, other)| {
-                (other.interval.end() > interval.start()).then_some(other.slot)
-            })
-            .collect();
+        let mut hits: Vec<_> = self.overlapping(interval).map(|s| s.slot).collect();
         hits.sort_unstable();
         hits
     }
 
-    pub(crate) fn neighbors(
+    fn latest_end<'a>(
         &self,
-        interval: LocalInterval,
-    ) -> (Option<usize>, Option<usize>, bool) {
-        let mut earlier = self.intervals.range(..(interval.start(), 0)).rev();
-        let mut prior = earlier.next().map(|(_, p)| p);
-        let next = self.intervals.range((interval.start(), 0)..).next();
+        mut earlier: impl Iterator<Item = &'a SelectedInterval>,
+    ) -> Option<&'a SelectedInterval> {
+        let mut latest = earlier.next()?;
         // A shorter manual shift can sit inside a longer one. Rest starts
         // at the latest end, including recovery on a tie. No shift starting
         // two calendar dates before that end can reach it.
-        if self.has_overlapping_intervals
-            && let Some(last) = prior
-        {
-            let mut latest = last;
-            for (key, other) in earlier {
-                if latest.interval.end().date().days_since(key.0.date()) > 1 {
+        if self.has_overlapping_intervals {
+            for other in earlier {
+                if latest
+                    .interval
+                    .end()
+                    .date()
+                    .days_since(other.interval.start().date())
+                    > 1
+                {
                     break;
                 }
                 if (other.interval.end(), other.recovery) > (latest.interval.end(), latest.recovery)
@@ -134,8 +146,31 @@ impl Workload {
                     latest = other;
                 }
             }
-            prior = Some(latest);
         }
+        Some(latest)
+    }
+    pub(super) fn generated_before(
+        &self,
+        interval: LocalInterval,
+        manual: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        // Rest is at most 48 hours. An overnight shift can start three
+        // calendar dates back and still end inside that window.
+        let earlier = self
+            .intervals
+            .range(..(interval.start(), 0))
+            .rev()
+            .take_while(|((start, _), _)| interval.start().date().days_since(start.date()) <= 3)
+            .filter_map(|(_, other)| (!manual(other.slot)).then_some(other));
+        self.latest_end(earlier).map(|p| p.slot)
+    }
+    pub(crate) fn neighbors(
+        &self,
+        interval: LocalInterval,
+    ) -> (Option<usize>, Option<usize>, bool) {
+        let earlier = self.intervals.range(..(interval.start(), 0)).rev();
+        let prior = self.latest_end(earlier.map(|(_, p)| p));
+        let next = self.intervals.range((interval.start(), 0)..).next();
         let prior_overlap = prior.is_some_and(|p| p.interval.end() > interval.start());
         let overlap = prior_overlap || next.is_some_and(|(start, _)| start.0 < interval.end());
         (prior.map(|p| p.slot), next.map(|(_, p)| p.slot), overlap)
@@ -158,78 +193,79 @@ impl Workload {
             .map_or(date, |(_, last)| *last);
         (first, last)
     }
-    /// The person's selected shifts near the slot: every shift that shares
-    /// time with it, and every shift that decides what those are paid. A
-    /// workload that already holds the slot leaves it out.
-    fn near(&self, slot: &PlannedSlot, index: usize) -> impl Iterator<Item = &SelectedInterval> {
-        let (start, end) = (slot.interval.start(), slot.interval.end());
-        // Validated shifts last less than a day, including overnight shifts.
-        self.intervals
-            .range(..(end, 0))
-            .rev()
-            .take_while(move |((other, _), _)| start.date().days_since(other.date()) <= 1)
-            .filter_map(move |(_, other)| (other.slot != index).then_some(other))
-    }
-    fn shares_time(&self, slot: &PlannedSlot, index: usize) -> bool {
-        self.near(slot, index)
-            .any(|other| other.interval.end() > slot.interval.start())
-    }
     /// Paid-minute changes from adding the slot, its own first. Time two of
     /// a person's shifts share is paid once, by the same rule as every other
     /// hours total: see `shift_time::paid_once`.
-    fn changes(&self, slot: &PlannedSlot, index: usize) -> Vec<Change> {
-        let own = |minutes| Change {
+    fn changes(&self, slot: &PlannedSlot, index: usize) -> (Change, Vec<Change>, bool) {
+        let mut own = Change {
             week: slot.week.start,
             two_week: slot.two_week.as_ref().map(|period| period.start),
-            minutes,
+            minutes: slot.slot.structure().shift_paid_minutes_snapshot,
         };
-        let paid = slot.slot.structure().shift_paid_minutes_snapshot;
-        if !self.shares_time(slot, index) {
-            return vec![own(paid)];
+        // Earlier shifts keep their pay. Only their latest end can affect
+        // this shift or one that follows it. A shift outside this interval
+        // can neither lose minutes nor change any of those shared minutes.
+        let mut before = PaidTime::default();
+        let mut later = Vec::new();
+        let mut overlaps = false;
+        let order = paid_order(slot.interval, index);
+        for other in self.overlapping(slot.interval) {
+            if other.slot == index {
+                continue;
+            }
+            overlaps = true;
+            if paid_order(other.interval, other.slot) < order {
+                before.include(other.interval);
+            } else {
+                later.push(other);
+            }
         }
-        let mut near: Vec<_> = self.near(slot, index).collect();
-        // Schedule order, as validation reads the same shifts.
-        near.sort_unstable_by_key(|other| other.slot);
-        let at = near.partition_point(|other| other.slot < index);
-        let mut shifts: Vec<_> = near
-            .iter()
-            .map(|other| (other.interval, other.minutes))
-            .collect();
-        let before = paid_once(&shifts);
-        shifts.insert(at, (slot.interval, paid));
-        let mut after = paid_once(&shifts);
-        let mut changes = vec![own(after.remove(at))];
-        for ((other, before), after) in near.iter().zip(before).zip(after) {
-            if after != before {
+        let mut after = before;
+        own.minutes = after.record(slot.interval, own.minutes);
+        later.sort_unstable_by_key(|s| paid_order(s.interval, s.slot));
+        let mut changes = Vec::new();
+        for other in later {
+            let was = before.record(other.interval, other.minutes);
+            let now = after.record(other.interval, other.minutes);
+            if now != was {
                 changes.push(Change {
                     week: other.week,
                     two_week: other.two_week,
-                    minutes: after - before,
+                    minutes: now - was,
                 });
             }
         }
-        changes
+        (own, changes, overlaps)
     }
     /// What the slot adds to the person's paid minutes. `index` names the
     /// slot, which a workload that already holds it skips.
     pub(crate) fn paid(&self, slot: &PlannedSlot, index: usize) -> AppResult<Added> {
-        if !self.shares_time(slot, index) {
-            let paid = slot.slot.structure().shift_paid_minutes_snapshot;
-            return Ok(Added {
-                whole: paid,
-                week: paid,
-                two_week: paid,
-            });
-        }
-        let two_week = slot.two_week.as_ref().map(|period| period.start);
+        self.paid_for(slot, index, slot)
+    }
+    /// Measure the change in the workweek and pay period of `basis`.
+    /// A shift on the other side of a period boundary can displace minutes
+    /// from a retained shift here, even though its own hours belong there.
+    pub(crate) fn paid_for(
+        &self,
+        slot: &PlannedSlot,
+        index: usize,
+        basis: &PlannedSlot,
+    ) -> AppResult<Added> {
+        let (own, changes, _) = self.changes(slot, index);
+        let week = basis.week.start;
+        let two_week = basis.two_week.as_ref().map(|p| p.start);
         let mut added = Added {
-            whole: 0,
-            week: 0,
-            two_week: 0,
+            whole: own.minutes,
+            week: if own.week == week { own.minutes } else { 0 },
+            two_week: if own.two_week == two_week {
+                own.minutes
+            } else {
+                0
+            },
         };
-        for change in self.changes(slot, index) {
+        for change in changes {
             added.whole = add(added.whole, change.minutes)?;
-            if change.week == slot.week.start {
+            if change.week == week {
                 added.week = add(added.week, change.minutes)?;
             }
             if change.two_week == two_week {
@@ -238,16 +274,46 @@ impl Workload {
         }
         Ok(added)
     }
-    pub(crate) fn select(&mut self, slot: &PlannedSlot, index: usize) -> AppResult<()> {
-        let mut changes = self.changes(slot, index).into_iter();
-        let paid = changes.next().ok_or_else(arithmetic_error)?.minutes;
-        let week = self.weeks.entry(slot.week.start).or_default();
-        *week = week.projected(paid)?;
-        if let Some(period) = &slot.two_week {
-            let total = self.two_weeks.entry(period.start).or_default();
-            *total = total.projected(paid)?;
+    /// Build an existing roster in schedule order. Settle all overlaps once
+    /// instead of repricing the same double shifts after every insertion.
+    pub(crate) fn from_slots<'a>(
+        slots: &[PlannedSlot],
+        indices: impl IntoIterator<Item = &'a usize> + Copy,
+    ) -> AppResult<Self> {
+        let mut state = Self::default();
+        if ordered_and_disjoint(indices.into_iter().map(|&i| Some(slots[i].interval))) {
+            for &index in indices {
+                let slot = &slots[index];
+                state.insert(
+                    slot,
+                    index,
+                    slot.slot.structure().shift_paid_minutes_snapshot,
+                )?;
+            }
+            return Ok(state);
         }
-        self.whole = self.whole.projected(paid)?;
+        let shifts: Vec<_> = indices
+            .into_iter()
+            .map(|&i| {
+                let slot = &slots[i];
+                (
+                    slot.interval,
+                    slot.slot.structure().shift_paid_minutes_snapshot,
+                )
+            })
+            .collect();
+        for (&index, paid) in indices.into_iter().zip(paid_once(&shifts)) {
+            if !state.has_overlapping_intervals {
+                state.has_overlapping_intervals = state.neighbors(slots[index].interval).2;
+            }
+            state.insert(&slots[index], index, paid)?;
+        }
+        Ok(state)
+    }
+    pub(crate) fn select(&mut self, slot: &PlannedSlot, index: usize) -> AppResult<()> {
+        let (own, changes, overlaps) = self.changes(slot, index);
+        self.has_overlapping_intervals |= overlaps;
+        self.insert(slot, index, own.minutes)?;
         // A shift that starts later gives up the time it shares.
         for change in changes {
             let week = self.weeks.entry(change.week).or_default();
@@ -258,21 +324,26 @@ impl Workload {
             }
             self.whole.paid = add(self.whole.paid, change.minutes)?;
         }
-        let (first, last) = self.projected_run(slot.date);
-        if let Some((&key, &end)) = self.runs.range(..=slot.date).next_back()
-            && slot.date.days_since(end) <= 1
-        {
-            self.runs.remove(&key);
+        Ok(())
+    }
+    fn insert(&mut self, slot: &PlannedSlot, index: usize, paid: i64) -> AppResult<()> {
+        let week = self.weeks.entry(slot.week.start).or_default();
+        *week = week.projected(paid)?;
+        if let Some(period) = &slot.two_week {
+            let total = self.two_weeks.entry(period.start).or_default();
+            *total = total.projected(paid)?;
         }
-        if let Some((&key, _)) = self.runs.range(slot.date..).next()
-            && key.days_since(slot.date) == 1
-        {
-            self.runs.remove(&key);
-        }
-        self.runs.insert(first, last);
-        self.days.entry(slot.date).or_default().push(index);
-        if !self.has_overlapping_intervals {
-            self.has_overlapping_intervals = self.neighbors(slot.interval).2;
+        self.whole = self.whole.projected(paid)?;
+        let day = self.days.entry(slot.date).or_default();
+        day.push(index);
+        if day.len() == 1 {
+            // Extending the preceding run keeps its key. A merged run
+            // on the right always used to begin on the following day.
+            let (first, last) = self.projected_run(slot.date);
+            if last > slot.date {
+                self.runs.remove(&slot.date.add_days(1)?);
+            }
+            self.runs.insert(first, last);
         }
         self.intervals.insert(
             (slot.interval.start(), index),
@@ -292,7 +363,8 @@ impl Workload {
     pub(crate) fn unselect(&mut self, slot: &PlannedSlot, index: usize) -> AppResult<()> {
         self.intervals.remove(&(slot.interval.start(), index));
         // What the slot adds to the others is what they lose with it.
-        for (place, change) in self.changes(slot, index).into_iter().enumerate() {
+        let (slot_change, others, _) = self.changes(slot, index);
+        for (place, change) in std::iter::once(slot_change).chain(others).enumerate() {
             let own = i64::from(place == 0);
             let week = self.weeks.entry(change.week).or_default();
             *week = week.less(change.minutes, own)?;

@@ -1,16 +1,18 @@
 //! Owned, note-free validation input. SQL here is SELECT-only and accepts the caller's transaction.
 use crate::{
     availability_pto::{AvailabilityEntry, PtoEntry},
+    availability_rules::CheckedEntry,
     database::{self, DatabasePaths},
     employee_restrictions::EmployeeRestriction,
-    employees::Employee,
+    employees::{Employee, RulePeriod},
     entry_intervals::touched_days,
     error::{AppError, AppResult, ErrorCode},
     generation_snapshot::SNAPSHOT_SETTINGS,
-    local_values::{LocalDate, LocalDateTime, LocalInterval, SourceRowBudget},
+    local_values::{LocalDate, LocalInterval, SourceRowBudget},
     metadata::validate_revision,
     position_restrictions::PositionRestriction,
     schedule_sources,
+    scheduling_rules::{CheckedBlock, CheckedRuleSources},
     settings::{REGISTRY, SettingValue, SettingView},
     template_restrictions::TemplateRestriction,
     validation::{ValidationLimits, ValidationResult, validate_snapshot},
@@ -18,11 +20,20 @@ use crate::{
 use futures_util::TryStreamExt;
 use serde_json::Value;
 use sqlx::{Connection, FromRow, Row, Sqlite, Transaction, sqlite::SqliteRow};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone)]
 pub(crate) struct Facts(pub Value);
 impl Facts {
+    fn read(row: &SqliteRow) -> AppResult<Self> {
+        let text: &str = row.try_get(0)?;
+        serde_json::from_str(text).map(Self).map_err(|_| {
+            AppError::new(
+                ErrorCode::ConfigurationInvalid,
+                "Stored validation facts could not be read.",
+            )
+        })
+    }
     pub fn s(&self, key: &str) -> Option<&str> {
         self.0.get(key)?.as_str()
     }
@@ -60,7 +71,7 @@ pub struct ValidationSnapshot {
     pub(crate) employee_bad: BTreeMap<String, Vec<String>>,
     pub(crate) settings: Vec<SettingView>,
     pub(crate) settings_bad: Vec<String>,
-    pub(crate) rule_sources: crate::scheduling_rules::RuleSources,
+    pub(crate) rule_sources: CheckedRuleSources,
     pub(crate) source_problems: Vec<SourceProblem>,
     /// Whole approved days off within the schedule's dates, also for employees
     /// with no shifts. They explain a low total and never enter a rule.
@@ -109,10 +120,29 @@ async fn facts(
     filter: &str,
     ids: &str,
 ) -> AppResult<Vec<Facts>> {
+    let mut query = sqlx::QueryBuilder::<Sqlite>::new("SELECT ");
+    query
+        .push(projection(columns, ""))
+        .push(" FROM ")
+        .push(table)
+        .push(" WHERE ")
+        .push(filter);
+    let mut rows = query.build().bind(ids).fetch(&mut **tx);
+    let mut result = Vec::new();
+    while let Some(row) = rows.try_next().await? {
+        result.push(Facts::read(&row)?);
+    }
+    Ok(result)
+}
+
+async fn assignment_facts(
+    tx: &mut Transaction<'_, Sqlite>,
+    schedule_id: &str,
+    count: usize,
+) -> AppResult<(Vec<Facts>, bool)> {
     // Keep name presence checks on the same row as the assignment facts.
     // No names or notes enter the validation snapshot.
-    let computed = if table == "schedule_assignments" {
-        ", 'first_present', employee_first_name_snapshot IS NOT NULL,
+    let computed = ", 'first_present', employee_first_name_snapshot IS NOT NULL,
            'last_present', employee_last_name_snapshot IS NOT NULL,
            'display_present', employee_display_name_snapshot IS NOT NULL,
            'names_valid', length(trim(employee_first_name_snapshot))>0
@@ -122,34 +152,27 @@ async fn facts(
            'position_name_valid', length(trim(position_name_snapshot))>0,
            'coverage_name_valid', length(trim(coverage_template_name_snapshot))>0,
            'holiday_name_valid', length(trim(holiday_name_snapshot))>0,
-           'holiday_name_present', holiday_name_snapshot IS NOT NULL"
-    } else {
-        ""
-    };
-    // Validation orders checked assignments by date and ID. Headers are
-    // singletons and legacy lookups are keyed by ID. Sorting the serialized
-    // rows here would force SQLite to buffer a second copy of the roster.
-    let sql = format!(
-        "SELECT {} FROM {table} WHERE {filter}",
-        projection(columns, computed)
-    );
-    let mut query = sqlx::QueryBuilder::<Sqlite>::new("");
-    let mut rows = query.push(&sql).build().bind(ids).fetch(&mut **tx);
-    let mut result = Vec::new();
+           'holiday_name_present', holiday_name_snapshot IS NOT NULL";
+    // Check for SQL NULL before JSON maps malformed blobs to null too.
+    // Validation orders checked assignments later, so no SQL sort is needed.
+    let missing = FALLBACKS.map(|(_, _, _, condition)| condition).join(" OR ");
+    let mut query = sqlx::QueryBuilder::<Sqlite>::new("SELECT ");
+    query
+        .push(projection(ASSIGNMENT_FACTS, computed))
+        .push(", (")
+        .push(missing)
+        .push(") FROM schedule_assignments WHERE schedule_id=?");
+    let mut rows = query.build().bind(schedule_id).fetch(&mut **tx);
+    let mut result = Vec::with_capacity(count);
+    let mut needs_fallback = false;
     while let Some(row) = rows.try_next().await? {
-        let text: &str = row.try_get(0)?;
-        result.push(Facts(serde_json::from_str(text).map_err(|_| {
-            AppError::new(
-                ErrorCode::ConfigurationInvalid,
-                "Stored validation facts could not be read.",
-            )
-        })?));
+        result.push(Facts::read(&row)?);
+        needs_fallback = needs_fallback || row.try_get::<bool, _>(1)?;
     }
-    Ok(result)
+    Ok((result, needs_fallback))
 }
 const ASSIGNMENT_FACTS: &[&str] = &[
     "id",
-    "schedule_id",
     "schedule_date",
     "actual_start_datetime",
     "actual_end_datetime",
@@ -183,6 +206,99 @@ const ASSIGNMENT_FACTS: &[&str] = &[
     "assignment_source",
 ];
 
+// Only absent snapshots can use legacy fallback. Use the same predicates
+// when reading assignments and selecting individual source rows.
+const FALLBACKS: [(&str, &str, &[&str], &str); 5] = [
+    (
+        "shift_templates",
+        "shift_template_id",
+        &[
+            "id",
+            "start_time",
+            "end_time",
+            "time_of_day",
+            "unpaid_lunch_minutes",
+            "paid_minutes",
+            "requires_recovery_after_shift",
+            "is_night_shift",
+        ],
+        "shift_start_snapshot IS NULL OR shift_end_snapshot IS NULL OR shift_category_snapshot IS NULL OR shift_paid_minutes_snapshot IS NULL OR shift_lunch_minutes_snapshot IS NULL OR shift_recovery_snapshot IS NULL OR shift_night_snapshot IS NULL",
+    ),
+    (
+        "coverage_template_items",
+        "coverage_item_id",
+        &[
+            "id",
+            "required_count",
+            "actual_start_day_offset",
+            "actual_end_day_offset",
+            "sort_order",
+        ],
+        "coverage_required_count_snapshot IS NULL OR coverage_start_offset_snapshot IS NULL OR coverage_end_offset_snapshot IS NULL OR coverage_sort_order_snapshot IS NULL",
+    ),
+    (
+        "coverage_templates",
+        "coverage_template_id",
+        &["id", "day_type"],
+        "coverage_day_type_snapshot IS NULL",
+    ),
+    (
+        "shift_positions",
+        "shift_position_id",
+        &["id", "seed_key"],
+        "position_name_snapshot IS NULL",
+    ),
+    (
+        "holidays",
+        "holiday_id",
+        &["id", "holiday_set", "coverage_behavior"],
+        "holiday_id IS NOT NULL AND (holiday_set_snapshot IS NULL OR holiday_coverage_behavior_snapshot IS NULL)",
+    ),
+];
+
+// Canonical local timestamps sort in calendar order. For the source query
+// only the earliest start and latest end matter. Validation still checks
+// every stored interval, including those inside these bounds.
+fn source_days(rows: &[Facts], check_leave: bool) -> Option<(LocalDate, LocalDate)> {
+    let times = rows
+        .iter()
+        .filter(|r| check_leave || r.s("assigned_employee_id").is_some())
+        .filter_map(|r| Some((r.s("actual_start_datetime")?, r.s("actual_end_datetime")?)));
+    let mut scan = times.clone();
+    let mut first = scan.next()?;
+    let mut last = first;
+    for pair in scan {
+        if pair.0 < first.0 {
+            first = pair;
+        }
+        if pair.1 > last.1 {
+            last = pair;
+        }
+    }
+    let days = |(start, end): (&str, &str)| {
+        let interval = LocalInterval::parse(start, end).ok()?;
+        let duration =
+            crate::local_values::wall_clock_minutes(interval.start(), interval.end()).ok()?;
+        if !(1..=1439).contains(&duration) {
+            return None;
+        }
+        touched_days(interval).ok()
+    };
+    if let Some((start, end)) = days(first) {
+        if first == last {
+            return Some((start, end));
+        }
+        if let Some((_, end)) = days(last) {
+            return Some((start, end));
+        }
+    }
+    // A malformed outer interval must neither widen the query nor hide
+    // a valid one. Recover the bounds from all readable, bounded shifts.
+    times
+        .filter_map(days)
+        .reduce(|(first, last), (a, b)| (first.min(a), last.max(b)))
+}
+
 pub async fn load_validation_snapshot(
     tx: &mut Transaction<'_, Sqlite>,
     schedule_id: &str,
@@ -194,6 +310,7 @@ pub async fn load_validation_snapshot(
         "schedules",
         &[
             "id",
+            "revision",
             "start_date",
             "end_date",
             "status",
@@ -235,29 +352,28 @@ pub async fn load_validation_snapshot(
         snapshot.stopped = Some(("assignments", limits.assignments, count));
         return Ok(snapshot);
     }
-    snapshot.rows = facts(
-        tx,
-        "schedule_assignments",
-        ASSIGNMENT_FACTS,
-        "schedule_id=?1",
-        schedule_id,
-    )
-    .await?;
-    let rows = match schedule_sources::employee_rows(
-        tx,
-        Some(schedule_id),
-        schedule_sources::VALIDATION_EMPLOYEE_COLUMNS,
-        limits.employees,
-    )
-    .await?
-    {
+    let mut rows = match schedule_sources::active_validation_rows(tx, limits.employees).await? {
         schedule_sources::EmployeeRows::Loaded(rows) => rows,
         schedule_sources::EmployeeRows::OverLimit(count) => {
             snapshot.stopped = Some(("employee_rows", limits.employees, count));
-            snapshot.rows.clear();
             return Ok(snapshot);
         }
     };
+    let (assignments, needs_fallback) = assignment_facts(tx, schedule_id, count).await?;
+    snapshot.rows = assignments;
+    let assigned: BTreeSet<_> = snapshot
+        .rows
+        .iter()
+        .filter_map(|r| r.s("assigned_employee_id"))
+        .collect();
+    let mut former = assigned.clone();
+    for row in &rows {
+        if former.is_empty() {
+            break;
+        }
+        former.remove(row.try_get::<&str, _>("id")?);
+    }
+    rows.extend(schedule_sources::former_assignees(tx, former).await?);
     for row in rows {
         let id: String = row.try_get("id")?;
         let active = row.try_get::<String, _>("active_status").ok().as_deref() == Some("active")
@@ -319,14 +435,30 @@ pub async fn load_validation_snapshot(
             None => snapshot.settings_bad.push(def.key.to_owned()),
         }
     }
-    snapshot.time_off = approved_days_off(tx, start, end).await?;
-    // Zero-assignment employees still need workload configuration, but their
-    // availability and restriction sources cannot affect an assignment here.
-    let assigned_ids = snapshot
-        .rows
-        .iter()
-        .filter_map(|r| r.s("assigned_employee_id"));
-    let ids = schedule_sources::json_ids(assigned_ids)?;
+    // Leave can explain a minimum only in a whole period. Rule previews
+    // can change its alignment after loading, but never its length.
+    let minimum_staff = schedule_sources::json_ids(
+        snapshot
+            .employees
+            .iter()
+            .filter(|(id, employee)| {
+                snapshot.employee_states.get(*id) == Some(&true)
+                    && match employee.data.minimum_period {
+                        RulePeriod::None => false,
+                        RulePeriod::Week => days >= 7 || !snapshot.settings_bad.is_empty(),
+                        RulePeriod::TwoWeek => days >= 14 || !snapshot.settings_bad.is_empty(),
+                    }
+            })
+            .map(|(id, _)| id.as_str()),
+    )?;
+    snapshot.time_off = approved_days_off(tx, start, end, minimum_staff).await?;
+    // Also check whether someone on leave could have worked a shift that
+    // day. That can affect minimums even for a person with no assignments.
+    let check_leave = !snapshot.time_off.is_empty();
+    let rule_ids = assigned
+        .into_iter()
+        .chain(snapshot.time_off.iter().map(|(id, _, _)| id.as_str()));
+    let ids = schedule_sources::json_ids(rule_ids)?;
     // Use the same roster snapshot for both restriction lookups. Include
     // targets from open slots too, as the schedule-wide SQL lookups did.
     let targets = if ids == "[]" {
@@ -338,24 +470,8 @@ pub async fn load_validation_snapshot(
         |column: &str| schedule_sources::json_ids(targets.iter().filter_map(|r| r.s(column)));
     let template_ids = target_ids("shift_template_id")?;
     let position_ids = target_ids("shift_position_id")?;
-    // Restrict actual source windows to parseable, bounded intervals (at most 24h).
-    // Unorderable/huge corrupt rows get structural errors, never source expansion.
-    let (first, last) = snapshot
-        .rows
-        .iter()
-        .filter(|r| r.s("assigned_employee_id").is_some())
-        .filter_map(|r| {
-            let a = LocalDateTime::parse(r.s("actual_start_datetime")?).ok()?;
-            let b = LocalDateTime::parse(r.s("actual_end_datetime")?).ok()?;
-            let duration = crate::local_values::wall_clock_minutes(a, b).ok()?;
-            if !(1..=1439).contains(&duration) {
-                return None;
-            }
-            touched_days(LocalInterval::new(a, b).ok()?).ok()
-        })
-        .reduce(|(first, last), (a, b)| (first.min(a), last.max(b)))
-        .unwrap_or((start, end));
-    let first = first.subtract_days(1).unwrap_or(first);
+    let (first, last) = source_days(targets, check_leave).unwrap_or((start, end));
+    let first = first.carry_in_start();
     let restriction_days = schedule_sources::restriction_weekdays(first, last)?;
     let first = first.format();
     let last = last.format();
@@ -364,7 +480,7 @@ pub async fn load_validation_snapshot(
         limit: limits.sources,
     };
     macro_rules! sources {
-        ($table:literal,$cols:expr,$filter:expr,$keys:expr,$type:ty,$target:ident,$verify:expr,$hard:expr) => {{
+        ($table:literal,$cols:expr,$filter:expr,$keys:expr,$type:ty,$target:ident,$check:expr,$hard:expr) => {{
             let first_problem = snapshot.source_problems.len();
             let result = load_rows(
                 tx,
@@ -375,11 +491,13 @@ pub async fn load_validation_snapshot(
                     let id: &str = r.try_get("id")?;
                     let numeric_valid =
                         r.try_get::<i64, _>("validation_numeric_valid").ok() == Some(1);
-                    match <$type>::from_row(r).ok().filter(|v| {
-                        numeric_valid
-                            && id.len() <= crate::error::DIAGNOSTIC_SOURCE_ID_BYTES
-                            && ($verify)(v)
-                    }) {
+                    let checked = <$type>::from_row(r)
+                        .ok()
+                        .filter(|_| {
+                            numeric_valid && id.len() <= crate::error::DIAGNOSTIC_SOURCE_ID_BYTES
+                        })
+                        .and_then($check);
+                    match checked {
                         Some(v) => snapshot.rule_sources.$target.push(v),
                         None => snapshot.source_problems.push(SourceProblem {
                             employee: r.try_get("employee_id")?,
@@ -421,7 +539,13 @@ pub async fn load_validation_snapshot(
         &restriction_days,
         EmployeeRestriction,
         restrictions,
-        |r: &EmployeeRestriction| r.data.clone().normalized().is_ok_and(|v| v == r.data),
+        |r: EmployeeRestriction| {
+            r.data
+                .clone()
+                .normalized()
+                .is_ok_and(|v| v == r.data)
+                .then_some(r)
+        },
         |_: &SqliteRow| true
     );
     sources!(
@@ -431,7 +555,7 @@ pub async fn load_validation_snapshot(
         "[]",
         AvailabilityEntry,
         availability,
-        |r: &AvailabilityEntry| crate::availability_pto::verify_availability(r).is_ok(),
+        |row| CheckedEntry::availability(row).ok(),
         |r: &SqliteRow| match r.try_get::<String, _>("entry_type").ok().as_deref() {
             Some("preferred") => false,
             Some("available") => r
@@ -451,7 +575,7 @@ pub async fn load_validation_snapshot(
         "[]",
         PtoEntry,
         pto,
-        |r: &PtoEntry| crate::availability_pto::verify_pto(r).is_ok(),
+        |row| CheckedEntry::pto(row).ok(),
         |r: &SqliteRow| r.try_get::<String, _>("status").ok().as_deref() != Some("requested")
     );
     sources!(
@@ -461,7 +585,7 @@ pub async fn load_validation_snapshot(
         &template_ids,
         TemplateRestriction,
         template_blocks,
-        |r: &TemplateRestriction| crate::template_restrictions::verify_restriction(r).is_ok(),
+        |row| CheckedBlock::template(row).ok(),
         |_: &SqliteRow| true
     );
     sources!(
@@ -471,75 +595,13 @@ pub async fn load_validation_snapshot(
         &position_ids,
         PositionRestriction,
         position_blocks,
-        |r: &PositionRestriction| crate::position_restrictions::verify_restriction(r).is_ok(),
+        |row| CheckedBlock::position(row).ok(),
         |_: &SqliteRow| true
     );
-    // Legacy fallback is selected only for absent snapshots; current source edits
-    // never override a present (even malformed) historical snapshot.
-    let fallbacks = [
-        (
-            "shift_templates",
-            "shift_template_id",
-            &[
-                "id",
-                "start_time",
-                "end_time",
-                "time_of_day",
-                "color_hex",
-                "unpaid_lunch_minutes",
-                "paid_minutes",
-                "requires_recovery_after_shift",
-                "is_night_shift",
-            ][..],
-            "shift_start_snapshot IS NULL OR shift_end_snapshot IS NULL OR shift_category_snapshot IS NULL OR shift_paid_minutes_snapshot IS NULL OR shift_lunch_minutes_snapshot IS NULL OR shift_recovery_snapshot IS NULL OR shift_night_snapshot IS NULL",
-        ),
-        (
-            "coverage_template_items",
-            "coverage_item_id",
-            &[
-                "id",
-                "required_count",
-                "actual_start_day_offset",
-                "actual_end_day_offset",
-                "sort_order",
-            ][..],
-            "coverage_required_count_snapshot IS NULL OR coverage_start_offset_snapshot IS NULL OR coverage_end_offset_snapshot IS NULL OR coverage_sort_order_snapshot IS NULL",
-        ),
-        (
-            "coverage_templates",
-            "coverage_template_id",
-            &["id", "day_type"][..],
-            "coverage_day_type_snapshot IS NULL",
-        ),
-        (
-            "shift_positions",
-            "shift_position_id",
-            &["id", "seed_key"][..],
-            "position_name_snapshot IS NULL",
-        ),
-        (
-            "holidays",
-            "holiday_id",
-            &["id", "holiday_set", "coverage_behavior"][..],
-            "holiday_id IS NOT NULL AND (holiday_set_snapshot IS NULL OR holiday_coverage_behavior_snapshot IS NULL)",
-        ),
-    ];
-    // Normal schedules have complete snapshots. Check all legacy conditions
-    // in a single pass before doing any source-specific counts or lookups.
-    let conditions = fallbacks.map(|(_, _, _, missing)| missing).join(" OR ");
-    let check = format!(
-        "SELECT EXISTS(SELECT 1 FROM schedule_assignments WHERE schedule_id=? AND ({conditions}))"
-    );
-    let needs_fallback: bool = sqlx::QueryBuilder::<Sqlite>::new("")
-        .push(&check)
-        .build_query_scalar()
-        .bind(schedule_id)
-        .fetch_one(&mut **tx)
-        .await?;
     if !needs_fallback {
         return Ok(snapshot);
     }
-    for (table, key, columns, missing) in fallbacks {
+    for (table, key, columns, missing) in FALLBACKS {
         let filter = format!(
             "id IN (SELECT {key} FROM schedule_assignments WHERE schedule_id=?1 AND ({missing}))"
         );
@@ -576,26 +638,44 @@ async fn approved_days_off(
     tx: &mut Transaction<'_, Sqlite>,
     start: LocalDate,
     end: LocalDate,
+    minimum_staff: String,
 ) -> AppResult<Vec<(String, LocalDate, LocalDate)>> {
-    // Unreadable dates are reported where they matter, with the shifts.
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
+    // Merge before expanding. Even repeated approvals can contribute at
+    // most one day per active employee per schedule date.
+    let mut days: Vec<(String, LocalDate, LocalDate)> = Vec::new();
+    if minimum_staff == "[]" {
+        return Ok(days);
+    }
+    let mut rows = sqlx::query_as::<_, (String, String, String)>(
         "SELECT employee_id,start_date,end_date FROM pto_entries
          WHERE status='approved' AND active_status='active' AND archived_at IS NULL
            AND is_full_day=1 AND start_date<=?2 AND end_date>=?1
-         ORDER BY start_date,id LIMIT 10000",
+           AND employee_id IN (SELECT value FROM json_each(?3))
+         ORDER BY employee_id,start_date",
     )
     .bind(start.format())
     .bind(end.format())
-    .fetch_all(&mut **tx)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(id, first, last)| {
-            let first = LocalDate::parse(&first).ok()?.max(start);
-            let last = LocalDate::parse(&last).ok()?.min(end);
-            Some((id, first, last))
-        })
-        .collect())
+    .bind(minimum_staff)
+    .fetch(&mut **tx);
+    while let Some((id, first, last)) = rows.try_next().await? {
+        // Unreadable dates are reported where they matter, with the shifts.
+        let (Ok(first), Ok(last)) = (LocalDate::parse(&first), LocalDate::parse(&last)) else {
+            continue;
+        };
+        let (first, last) = (first.max(start), last.min(end));
+        if first > last {
+            continue;
+        }
+        if let Some((employee, _, through)) = days.last_mut()
+            && *employee == id
+            && first.days_since(*through) <= 1
+        {
+            *through = (*through).max(last);
+        } else {
+            days.push((id, first, last));
+        }
+    }
+    Ok(days)
 }
 async fn load_rows(
     tx: &mut Transaction<'_, Sqlite>,

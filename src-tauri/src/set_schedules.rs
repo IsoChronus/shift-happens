@@ -258,6 +258,11 @@ pub(crate) struct SetShifts {
 }
 
 impl SetShifts {
+    /// These patterns were read for the active employees in this analysis.
+    pub fn requires_anchor(&self) -> bool {
+        self.patterns.values().any(|p| p.repeat_weeks == 2)
+    }
+
     pub fn new(rows: Vec<SetShiftRow>) -> AppResult<Self> {
         let mut patterns = BTreeMap::<String, Pattern>::new();
         for row in rows {

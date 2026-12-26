@@ -246,6 +246,7 @@ pub enum DependencySource {
     CoverageTemplate,
     HolidayCoverage,
 }
+#[derive(Default)]
 pub struct SourceDependencies {
     pub count: i64,
     pub ids: Vec<String>,
@@ -266,16 +267,51 @@ pub async fn source_deactivation_dependencies(
     };
     let count: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM coverage_template_items WHERE active_status='active' AND archived_at IS NULL AND ((?1='shift' AND shift_template_id=?2) OR (?1='position' AND shift_position_id=?2) OR (?1='coverage' AND coverage_template_id=?2))) + (SELECT count(*) FROM holidays WHERE ?1 IN ('coverage','holiday_coverage') AND custom_coverage_template_id=?2 AND active_status='active' AND archived_at IS NULL)")
         .bind(source).bind(id).fetch_one(&mut **tx).await?;
-    let rows: Vec<(String,String)> = sqlx::query_as("SELECT i.id,t.name || ' / ' || coalesce(i.display_label,p.display_label,p.name) AS name FROM coverage_template_items i JOIN coverage_templates t ON t.id=i.coverage_template_id JOIN shift_positions p ON p.id=i.shift_position_id WHERE i.active_status='active' AND i.archived_at IS NULL AND ((?1='shift' AND i.shift_template_id=?2) OR (?1='position' AND i.shift_position_id=?2) OR (?1='coverage' AND i.coverage_template_id=?2)) UNION ALL SELECT id,name FROM holidays WHERE ?1 IN ('coverage','holiday_coverage') AND custom_coverage_template_id=?2 AND active_status='active' AND archived_at IS NULL ORDER BY id LIMIT ?3")
-        .bind(source).bind(id).bind(DIAGNOSTIC_SOURCE_ID_LIMIT as i64).fetch_all(&mut **tx).await?;
+    if count == 0 {
+        return Ok(SourceDependencies::default());
+    }
+    #[derive(FromRow)]
+    struct Dependency {
+        id: String,
+        name: String,
+        position: Option<String>,
+        seed_key: Option<String>,
+        code: Option<String>,
+    }
+    let rows = sqlx::query_as::<_, Dependency>(
+        "SELECT i.id, t.name, p.name AS position, p.seed_key, coalesce(i.display_label,p.display_label) AS code
+         FROM coverage_template_items i JOIN coverage_templates t ON t.id=i.coverage_template_id
+         JOIN shift_positions p ON p.id=i.shift_position_id
+         WHERE i.active_status='active' AND i.archived_at IS NULL
+         AND ((?1='shift' AND i.shift_template_id=?2) OR (?1='position' AND i.shift_position_id=?2)
+             OR (?1='coverage' AND i.coverage_template_id=?2))
+         UNION ALL SELECT id,name,NULL,NULL,NULL FROM holidays
+         WHERE ?1 IN ('coverage','holiday_coverage') AND custom_coverage_template_id=?2
+         AND active_status='active' AND archived_at IS NULL
+         ORDER BY id LIMIT ?3",
+    )
+    .bind(source)
+    .bind(id)
+    .bind(DIAGNOSTIC_SOURCE_ID_LIMIT as i64)
+    .fetch_all(&mut **tx)
+    .await?;
     let mut ids = Vec::with_capacity(rows.len());
     let mut names = Vec::with_capacity(rows.len());
-    for (id, name) in rows {
-        if id.len() > DIAGNOSTIC_SOURCE_ID_BYTES {
+    for mut row in rows {
+        if row.id.len() > DIAGNOSTIC_SOURCE_ID_BYTES {
             return Err(configuration_error());
         }
-        ids.push(id);
-        names.push(name);
+        if let Some(position) = row.position {
+            let label = crate::positions::position_label(
+                row.seed_key.as_deref(),
+                &position,
+                row.code.as_deref(),
+            );
+            row.name.push_str(" / ");
+            row.name.push_str(label);
+        }
+        ids.push(row.id);
+        names.push(row.name);
     }
     let omitted_source_id_count = usize::try_from(count)
         .map_err(|_| configuration_error())?
@@ -566,22 +602,7 @@ pub async fn seed_shift_templates(
         if calculation.unpaid_lunch_minutes != seed.lunch || calculation.paid_minutes != seed.paid {
             return Err(configuration_error());
         }
-        if let Some(existing_id) = retained.get(seed.key) {
-            let legacy_name = match seed.key {
-                "shift_weekday_midnight_1900_0700" => Some("Weekday Midnight / Night Shift"),
-                "shift_wednesday_midnight_0015_0700" => Some("Wednesday Midnight / Night Shift"),
-                "shift_weekend_midnight_1930_0700" => Some("Weekend Midnight / Night Shift"),
-                _ => None,
-            };
-            if let Some(legacy) = legacy_name {
-                let mut row = read_template(tx, existing_id).await?;
-                if row.archived_at.is_none() && row.data.name == legacy {
-                    row.data.name = seed.name.to_owned();
-                    advance_source_metadata(&mut row.revision, &mut row.updated_at, clock)?;
-                    write_template(tx, &row, false).await?;
-                    keep_date_coverage(tx, &row).await?;
-                }
-            }
+        if retained.contains_key(seed.key) {
             continue;
         }
         let row = ShiftTemplate {

@@ -1,6 +1,6 @@
 //! One page as plain shapes. The screen, the printer and the PDF draw the same
 //! ones, so what is shown is what comes out.
-use super::Band;
+use super::{Band, Detail, Facts};
 use crate::{
     export_pdf::Face,
     local_values::{LocalDate, Weekday},
@@ -12,10 +12,14 @@ use std::collections::BTreeSet;
 pub(super) const SMALLEST: f32 = 6.5;
 /// The space left empty around a page. Printers cannot reach the very edge.
 pub(super) const SIDE: f32 = 25.5;
+pub(super) fn title_width(width: f32) -> f32 {
+    (width - 2. * SIDE) * 0.55
+}
 pub(super) const TOP: f32 = 22.5;
 pub(super) const BOTTOM: f32 = 19.5;
 /// The height of the title line, with the gap below it.
 pub(super) const TITLE: f32 = 26.;
+pub(super) const FACT_SIZE: f32 = 9.75;
 /// How much of a letter's size a capital or a digit is high.
 const CAPITAL: f32 = 0.714;
 /// How thick the outline of bold text is, for its size.
@@ -65,6 +69,8 @@ pub enum Mark {
         bold: f32,
         ink: Ink,
         text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        clip: Option<[f32; 4]>,
     },
 }
 #[derive(Serialize)]
@@ -223,12 +229,23 @@ impl<'a> Canvas<'a> {
             bold: style.size * style.weight,
             ink: style.ink,
             text: text.to_owned(),
+            clip: None,
         });
     }
-    /// Text that ends at `right`.
-    pub fn text_to(&mut self, right: f32, y: f32, style: Type, text: &str) {
-        let width = self.face.width(text, style.size);
-        self.text(right - width, y, style, text);
+    /// Text from `x`, standing on `y`, clipped within `clip`.
+    pub fn text_clipped(&mut self, x: f32, y: f32, style: Type, text: &str, clip: Area) {
+        if text.is_empty() || clip.w <= 0. || clip.h <= 0. {
+            return;
+        }
+        self.marks.push(Mark::Text {
+            x,
+            y,
+            size: style.size,
+            bold: style.size * style.weight,
+            ink: style.ink,
+            text: text.to_owned(),
+            clip: Some([clip.x, clip.y, clip.w, clip.h]),
+        });
     }
     /// Text in the middle of an area. Returns the size it got: it shrinks to
     /// the area's width, but not below what can be read.
@@ -243,17 +260,68 @@ impl<'a> Canvas<'a> {
         );
         size
     }
-    /// A page's own first line: what it is, and its facts at the right. `end`
-    /// follows the facts and is never cut.
-    pub fn title(&mut self, width: f32, size: f32, title: &str, facts: &str, end: &str) {
+    /// The title is a date range or a name already fitted by `short_names`.
+    /// Both sides are clipped so long text never collides across the header.
+    pub fn title(&mut self, width: f32, size: f32, title: &str, facts: &Facts, page: &str) {
         let y = TOP + 15.;
-        let room = width - 2. * SIDE;
-        let name = shorten(self.face, title, size, room * 0.55);
-        let left = self.face.width(&name, size);
-        self.text(SIDE, y, bold(size), &name);
-        let room = room - left - 18. - self.face.width(end, 9.75);
-        let facts = shorten(self.face, facts, 9.75, room);
-        self.text_to(width - SIDE, y, plain(9.75), &(facts + end));
+        let max_left = title_width(width);
+        let title_text = if self.face.width(title, size) > max_left {
+            shorten(self.face, title, size, max_left)
+        } else {
+            title.to_owned()
+        };
+        let title_w = self.face.width(&title_text, size).min(max_left);
+        self.text_clipped(
+            SIDE,
+            y,
+            bold(size),
+            &title_text,
+            Area {
+                x: SIDE,
+                y: TOP,
+                w: title_w + 2.,
+                h: TITLE,
+            },
+        );
+        let max_right = (width - 2. * SIDE - title_w - 18.).max(0.);
+        let fixed_right = self.face.width(&facts.lead, FACT_SIZE)
+            + self.face.width(&facts.end, FACT_SIZE)
+            + self.face.width(page, FACT_SIZE);
+        let room = (max_right - fixed_right).max(0.);
+        let mut right = facts.lead.clone();
+        let mut omitted_name = false;
+        match &facts.detail {
+            Detail::Name(name) if name.is_empty() => {}
+            Detail::Name(name) if room > self.face.width("…", FACT_SIZE) => {
+                right.push_str(&shorten(self.face, name, FACT_SIZE, room));
+            }
+            Detail::Name(_) => {
+                omitted_name = true;
+            }
+            Detail::Mixed { spans, width } if *width <= room => right.push_str(spans),
+            // Archived schedules never include neighboring days.
+            Detail::Mixed { .. } => right.push_str("Draft and final"),
+        }
+        if omitted_name {
+            right.push_str(facts.end.strip_prefix(". ").unwrap_or(&facts.end));
+        } else {
+            right.push_str(&facts.end);
+        }
+        right.push_str(page);
+        let right_w = self.face.width(&right, FACT_SIZE);
+        let right_x = (width - SIDE - right_w).max(SIDE + title_w + 14.);
+        self.text_clipped(
+            right_x,
+            y,
+            plain(FACT_SIZE),
+            &right,
+            Area {
+                x: SIDE + title_w + 14.,
+                y: TOP,
+                w: max_right + 4.,
+                h: TITLE,
+            },
+        );
     }
 }
 
@@ -276,52 +344,85 @@ pub(super) fn shorten(face: &Face, text: &str, size: f32, width: f32) -> String 
     if face.width(text, size) <= width {
         return text.to_owned();
     }
-    let mut short = text.to_owned();
-    while short.pop().is_some() {
-        let candidate = format!("{}…", short.trim_end());
-        if face.width(&candidate, size) <= width {
-            return candidate;
+    elide(text, "", |s| face.width(s, size) <= width).unwrap_or_else(|| "…".to_owned())
+}
+fn elide(text: &str, ending: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
+    text.char_indices()
+        .rev()
+        .map(|(i, _)| format!("{}…{ending}", text[..i].trim_end()))
+        .find(|candidate| fits(candidate))
+}
+fn split_number(name: &str) -> (&str, &str) {
+    match name.rsplit_once(" #") {
+        Some((base, digits))
+            if !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()) =>
+        {
+            name.split_at(base.len())
         }
+        _ => (name, ""),
     }
-    "…".to_owned()
 }
 /// Names that fit a column. A long one keeps the first name and the start of
 /// the last, or an initial and more of the last, or also the initials between
 /// them: the first that can only mean that person.
 pub(super) fn short_names(face: &Face, names: &[&str], size: f32, width: f32) -> Vec<String> {
     let fits = |text: &str| face.width(text, size) <= width;
+    let mut long = Vec::new();
+    let mut labels = Vec::with_capacity(names.len());
+    for (i, &name) in names.iter().enumerate() {
+        if fits(name) {
+            labels.push(name.to_owned());
+        } else {
+            long.push(i);
+            labels.push(String::new());
+        }
+    }
+    if long.is_empty() {
+        return labels;
+    }
     let people: Vec<Name> = names.iter().map(|name| Name::new(name)).collect();
-    let mut used: BTreeSet<String> = names
-        .iter()
-        .filter(|name| fits(name))
-        .map(|name| (*name).to_owned())
-        .collect();
-    names
-        .iter()
-        .zip(&people)
-        .map(|(name, person)| {
-            if fits(name) {
-                return (*name).to_owned();
+    let mut used: BTreeSet<String> = labels.iter().cloned().collect();
+    let mut markers = 1..=names.len();
+    for i in long {
+        let name = names[i];
+        let person = &people[i];
+        let mut best = None;
+        for shown in person.ways() {
+            let text = person.text(&shown);
+            if text == name || !fits(&text) || used.contains(&text) {
+                continue;
             }
-            // A text that another row already has is never a choice.
-            let free = |text: &str| fits(text) && !used.contains(text);
-            let others = || people.iter().filter(|other| !std::ptr::eq(*other, person));
-            let ways = person.ways();
-            let short = ways
+            // Prefer an unambiguous abbreviation, keeping the first free one in reserve.
+            if !people
                 .iter()
-                .filter(|shown| free(&person.text(shown)))
-                .find(|shown| !others().any(|other| person.could_be(shown, other)))
-                .map(|shown| person.text(shown))
-                .or_else(|| {
-                    ways.iter()
-                        .map(|shown| person.text(shown))
-                        .find(|text| free(text))
+                .enumerate()
+                .any(|(j, other)| i != j && person.could_be(&shown, other))
+            {
+                best = Some(text);
+                break;
+            }
+            best.get_or_insert(text);
+        }
+        let short = best.unwrap_or_else(|| {
+            // Long credentials may leave no room for even initials.
+            // Keep the roster number. A literal # followed by many
+            // digits can itself be too wide, so then cut it as text.
+            let (base, number) = split_number(name);
+            std::iter::once(String::new())
+                .chain(markers.by_ref().map(|n| format!(" ({n})")))
+                .filter_map(|mark| {
+                    elide(base, &format!("{mark}{number}"), fits)
+                        .or_else(|| elide(name, &mark, fits))
                 })
-                .unwrap_or_else(|| shorten(face, name, size, width));
-            used.insert(short.clone());
-            short
-        })
-        .collect()
+                .find(|text| !used.contains(text))
+                // Even “…” plus the marker fits either layout. Each
+                // marker used or skipped belongs to a different row.
+                .expect("one fitting marker per person")
+        });
+        used.insert(short.clone());
+        labels[i] = short;
+    }
+    labels
 }
 struct Name {
     /// Written with the last name first: "Johnson, Christopher".
@@ -330,8 +431,8 @@ struct Name {
     /// The initials of the names between the first and the last.
     middle: Vec<char>,
     last: Vec<char>,
-    /// What always shows: " Jr.", ", RN", or the " #2" that tells two people
-    /// with the same name apart.
+    /// Ordinary abbreviations keep endings like " Jr.", ", RN" and the
+    /// " #2" that tells two people with the same name apart.
     ending: String,
 }
 /// How many letters show: of the first name, and from the start and the end of
@@ -344,12 +445,8 @@ struct Shown {
 }
 impl Name {
     fn new(name: &str) -> Self {
-        let (mut person, mut ending) = match name.rsplit_once(" #") {
-            Some((person, number)) if number.chars().all(|c| c.is_ascii_digit()) => {
-                (person, format!(" #{number}"))
-            }
-            _ => (name, String::new()),
-        };
+        let (mut person, number) = split_number(name);
+        let mut ending = number.to_owned();
         // A first and a last name stay in front of the ending.
         while let Some((before, word)) = person.rsplit_once(' ')
             && before.contains(' ')
@@ -377,12 +474,13 @@ impl Name {
         }
     }
     /// The ways to cut this name, best first.
-    fn ways(&self) -> Vec<Shown> {
+    fn ways(&self) -> impl Iterator<Item = Shown> {
         const LEAST: usize = 3;
         let last = self.last.len();
-        let firsts = [self.first.len(), self.first.len().min(1)];
+        let first = self.first.len();
+        let firsts = || std::iter::once(first).chain((first > 1).then_some(1));
         let starts = |middle| {
-            firsts.iter().flat_map(move |&first| {
+            firsts().flat_map(move |first| {
                 (LEAST.min(last)..=last).rev().map(move |start| Shown {
                     first,
                     middle,
@@ -391,7 +489,7 @@ impl Name {
                 })
             })
         };
-        let ends = firsts.iter().flat_map(|&first| {
+        let ends = firsts().flat_map(move |first| {
             (2 * LEAST..last).rev().flat_map(move |letters| {
                 (LEAST..=letters - LEAST).map(move |end| Shown {
                     first,
@@ -401,10 +499,11 @@ impl Name {
                 })
             })
         });
-        let mut ways: Vec<Shown> = starts(false).chain(ends).chain(starts(true)).collect();
         // "Montgomery …" says no more than "Montgomery…".
-        ways.retain(|shown| shown.start == 0 || self.last[shown.start - 1] != ' ');
-        ways
+        starts(false)
+            .chain(ends)
+            .chain(starts(true))
+            .filter(move |shown| shown.start == 0 || self.last[shown.start - 1] != ' ')
     }
     fn text(&self, shown: &Shown) -> String {
         let mut first: String = self.first[..shown.first].iter().collect();

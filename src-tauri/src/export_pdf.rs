@@ -1,16 +1,17 @@
-//! Letter landscape, locally embedded Noto Sans. V1 supports NFC Latin text
-//! in the declared ranges and a small set of Common punctuation/symbols.
-//! Other scripts, residual combining marks, bidi controls and variation selectors
-//! fail preflight; no shaping/bidi support is claimed for them.
+//! Landscape PDF exports (US Letter or A4) with locally embedded Noto Sans.
+//! Supports any non-control, left-to-right NFC glyph present in the bundled
+//! Noto Sans font. Right-to-left scripts, residual combining marks, bidi
+//! controls, variation selectors and missing glyphs fail preflight with exact
+//! offending locations.
 use crate::{
     error::{AppError, AppResult, ErrorCode},
     export_snapshot::{COMPACT_HEADERS, ExportCell, ExportSnapshot, HEADERS},
     export_xlsx::{generation_error, validation_error},
-    print_pages::{Ink, Mark, Sheet},
+    print_pages::{Ink, Mark, Paper, Sheet},
     safe_destination::{self, OwnedTemporary},
 };
 use pdf_writer::{
-    Content, Finish, Name, Pdf, Rect, Ref, Str,
+    Content, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr,
     types::{CidFontType, FontFlags, LineJoinStyle, SystemInfo, TextRenderingMode, UnicodeCmap},
     writers,
 };
@@ -22,12 +23,14 @@ use skrifa::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     io::Write,
 };
 use unicode_normalization::UnicodeNormalization;
 use unicode_script::{Script, UnicodeScript};
 
 const FONT: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
+const FONT_NAME: &[u8] = b"F1";
 const WIDTHS: [f32; 10] = [60., 57., 70., 42., 63., 115., 85., 101., 40., 87.];
 fn widths(snapshot: &ExportSnapshot) -> &'static [f32] {
     if snapshot.staff_copy {
@@ -38,78 +41,51 @@ fn widths(snapshot: &ExportSnapshot) -> &'static [f32] {
 }
 const MARGIN: f32 = 36.;
 const BODY_BOTTOM: f32 = 60.;
-const BODY_TOP: f32 = 456.;
 const LINE: f32 = 14.;
 const SIZE: f32 = 10.;
 // Source limits bound text bytes, not layout: accepted notes may hold thousands
 // of one-character lines, each a retained run. Every page holds a bounded number
-// of runs (a detail page at most 29 body lines plus metadata, heading and footer;
-// a table page at most 11 rows of ten two-line cells), so admitting pages bounds
-// retained runs, PDF content and readback work. By estimate from 2,008 ordinary
-// rows producing 1,051 pages, 10,000 rows need about 5,200 pages, and a full
-// 4,000-character prose note on every row stays under 20,000.
+// of runs, so admitting pages bounds retained runs, PDF content and readback work.
 const PAGE_LIMIT: usize = 25_000;
-pub const SUPPORT: &str = "NFC Latin (U+0020–007E, U+00A0–024F, U+1E00–1EFF), selected punctuation and symbols, with verified Noto Sans glyphs. Other scripts, remaining combining marks and bidirectional text are unsupported.";
+pub const SUPPORT: &str = "Left-to-right NFC characters supported by the bundled Noto Sans font (Latin, Greek, clinical symbols, arrows, math and common punctuation). Right-to-left scripts, remaining combining marks, and glyphs absent from Noto Sans are unsupported.";
 
 fn supported(c: char) -> bool {
-    c.is_ascii() && (c == '\n' || c == '\t' || !c.is_control())
-        || (c.script() == Script::Latin && matches!(u32::from(c),0x00a0..=0x024f|0x1e00..=0x1eff))
-        || matches!(
-            c,
-            '\u{00a0}'
-                | '¡'
-                | '¢'
-                | '£'
-                | '¤'
-                | '¥'
-                | '¦'
-                | '§'
-                | '¨'
-                | '©'
-                | 'ª'
-                | '«'
-                | '¬'
-                | '®'
-                | '¯'
-                | '°'
-                | '±'
-                | '²'
-                | '³'
-                | '´'
-                | 'µ'
-                | '¶'
-                | '·'
-                | '¸'
-                | '¹'
-                | 'º'
-                | '»'
-                | '¼'
-                | '½'
-                | '¾'
-                | '¿'
-                | '×'
-                | '÷'
-                | '‐'
-                | '‑'
-                | '‒'
-                | '–'
-                | '—'
-                | '‘'
-                | '’'
-                | '‚'
-                | '“'
-                | '”'
-                | '„'
-                | '†'
-                | '‡'
-                | '•'
-                | '…'
-                | '‰'
-                | '‹'
-                | '›'
-                | '€'
-                | '™'
-        )
+    if matches!(c, '\n' | '\t') {
+        return true;
+    }
+    if c.is_control() {
+        return false;
+    }
+    let code = u32::from(c);
+    // Reject bidi/format controls, variation selectors, and uncomposed combining marks.
+    if matches!(
+        code,
+        0x0300..=0x036F
+            | 0x061C
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xFEFF
+            | 0xE0100..=0xE01EF
+    ) {
+        return false;
+    }
+    !matches!(
+        c.script(),
+        Script::Arabic
+            | Script::Hebrew
+            | Script::Syriac
+            | Script::Thaana
+            | Script::Nko
+            | Script::Adlam
+            | Script::Mandaic
+            | Script::Samaritan
+    )
 }
 pub struct PdfFont {
     metrics: Metrics,
@@ -183,6 +159,7 @@ struct Preflight {
     chars: BTreeSet<char>,
     unsupported: BTreeSet<char>,
     script_counts: BTreeMap<&'static str, usize>,
+    examples: Vec<serde_json::Value>,
     unsupported_count: usize,
     run_count: usize,
 }
@@ -193,11 +170,12 @@ impl Preflight {
             chars: BTreeSet::new(),
             unsupported: BTreeSet::new(),
             script_counts: BTreeMap::new(),
+            examples: Vec::new(),
             unsupported_count: 0,
             run_count: 0,
         })
     }
-    fn inspect(&mut self, text: &str) {
+    fn inspect(&mut self, text: &str, row: Option<usize>, field: &str) {
         let mut bad = false;
         for c in text.nfc() {
             if self.chars.contains(&c) {
@@ -215,6 +193,17 @@ impl Preflight {
                     .script_counts
                     .entry(c.script().short_name())
                     .or_default() += 1;
+                if self.examples.len() < 5 {
+                    let entry = serde_json::json!({
+                        "row": row,
+                        "field": field,
+                        "char": c.to_string(),
+                        "codepoint": format!("U+{:04X}", u32::from(c)),
+                    });
+                    if !self.examples.contains(&entry) {
+                        self.examples.push(entry);
+                    }
+                }
                 bad = true;
             } else if !matches!(c, '\n' | '\t') {
                 self.chars.insert(c);
@@ -228,12 +217,16 @@ impl Preflight {
         if self.unsupported_count > 0 {
             let mut error = AppError::new(
                 ErrorCode::PdfTextNotRenderable,
-                "Some text cannot be faithfully rendered by the bundled PDF font/script support. No PDF was created. Use XLSX when available.",
+                "This schedule contains characters that the bundled PDF font cannot display. Replace them or export to Excel instead. No PDF was created.",
             );
             error.context.diagnostics = Some(serde_json::json!({
-                "support":SUPPORT,"unsupported_code_point_count":self.unsupported_count,
-                "distinct_unsupported_code_point_count":self.unsupported.len(),"unsupported_run_count":self.run_count,
-                "script_counts":self.script_counts,"xlsx_alternative":xlsx_available
+                "support": SUPPORT,
+                "unsupported_code_point_count": self.unsupported_count,
+                "distinct_unsupported_code_point_count": self.unsupported.len(),
+                "unsupported_run_count": self.run_count,
+                "script_counts": self.script_counts,
+                "unrenderable": self.examples,
+                "xlsx_alternative": xlsx_available
             }));
             return Err(error);
         }
@@ -268,46 +261,64 @@ pub fn preflight_sheets(sheets: &[Sheet]) -> AppResult<PdfFont> {
     let mut preflight = Preflight::new()?;
     for mark in sheets.iter().flat_map(|sheet| &sheet.marks) {
         if let Mark::Text { text, .. } = mark {
-            preflight.inspect(text);
+            preflight.inspect(text, None, "name");
         }
     }
-    preflight.finish(true)
+    // A wall or calendar can include people without shifts and neighboring
+    // schedules that the current schedule's workbook would omit.
+    preflight.finish(false)
 }
+const COMPACT_FIELDS: [&str; 10] = [
+    "date", "date", "holiday", "coverage", "position", "shift", "date", "employee", "shift",
+    "shift",
+];
 pub fn preflight(snapshot: &ExportSnapshot) -> AppResult<PdfFont> {
     let mut preflight = Preflight::new()?;
-    let mut inspect = |text: &str| preflight.inspect(text);
     // Include every possible generated label/footer and visible truncation mark.
-    inspect(
+    preflight.inspect(
         "0123456789 Page of Assignment details Schedule metadata Notes Detail No assignments Exceptions and notes - / : | …",
+        None,
+        "name",
     );
     for header in HEADERS.into_iter().chain(COMPACT_HEADERS) {
-        inspect(header);
+        preflight.inspect(header, None, "name");
     }
     for value in snapshot.metadata() {
-        inspect(&value);
+        preflight.inspect(&value, None, "name");
     }
-    inspect(&snapshot.schedule_notes);
-    for row in &snapshot.rows {
-        for value in &row.compact {
-            inspect(value);
+    preflight.inspect(&snapshot.schedule_notes, None, "notes");
+    for (row_index, row) in snapshot.rows.iter().enumerate() {
+        let row_number = Some(row_index + 1);
+        for (col_index, value) in row.compact.iter().enumerate() {
+            let field = COMPACT_FIELDS.get(col_index).copied().unwrap_or("shift");
+            preflight.inspect(value, row_number, field);
         }
         if snapshot.staff_copy {
             continue;
         }
         if snapshot.compact_manager {
             if let ExportCell::Text(note) = &row.cells[19] {
-                inspect(note);
+                preflight.inspect(note, row_number, "notes");
             }
             continue;
         }
-        for cell in &row.cells {
+        for (col_index, cell) in row.cells.iter().enumerate() {
             if let ExportCell::Text(v) = cell {
-                inspect(v);
+                let field = if col_index == 19 {
+                    "notes"
+                } else if col_index == 11 {
+                    "employee"
+                } else if col_index == 6 {
+                    "position"
+                } else {
+                    "shift"
+                };
+                preflight.inspect(v, row_number, field);
             }
         }
         for field in &row.details {
-            inspect(field.label);
-            inspect(&field.value);
+            preflight.inspect(field.label, row_number, "shift");
+            preflight.inspect(&field.value, row_number, "shift");
         }
     }
     preflight.finish(snapshot.xlsx_available)
@@ -316,15 +327,23 @@ struct Run {
     x: f32,
     y: f32,
     size: f32,
+    bold: bool,
     text: String,
 }
 struct Page {
     runs: Vec<Run>,
     rules: Vec<f32>,
+    header_band: Option<[f32; 4]>,
     detail_keys: Vec<String>,
 }
-fn run(page: &mut Page, x: f32, y: f32, size: f32, text: String) {
-    page.runs.push(Run { x, y, size, text });
+fn run(page: &mut Page, x: f32, y: f32, size: f32, bold: bool, text: String) {
+    page.runs.push(Run {
+        x,
+        y,
+        size,
+        bold,
+        text,
+    });
 }
 fn page_limit(snapshot: &ExportSnapshot) -> AppError {
     let mut error = AppError::new(
@@ -378,7 +397,13 @@ fn wrapped(font: &PdfFont, text: &str, width: f32, size: f32) -> Vec<String> {
     lines.push(line);
     lines
 }
-fn compact_lines(font: &PdfFont, text: &str, width: f32, size: f32, max: usize) -> Vec<String> {
+fn compact_lines_single(
+    font: &PdfFont,
+    text: &str,
+    width: f32,
+    size: f32,
+    max: usize,
+) -> Vec<String> {
     // Bound the table height. The full manager layout also prints original
     // values in its assignment detail section.
     let mut lines = Vec::new();
@@ -428,39 +453,77 @@ fn compact_lines(font: &PdfFont, text: &str, width: f32, size: f32, max: usize) 
     lines.push(line);
     lines
 }
-fn new_page(snapshot: &ExportSnapshot, font: &PdfFont, table: bool) -> Page {
+fn compact_lines(font: &PdfFont, text: &str, width: f32, size: f32, max: usize) -> Vec<String> {
+    // Reserve the trailing line for explicit two-part cells (Shift/time,
+    // Actual start/end, Employee/state) so a wrapped line 1 never erases line 2.
+    if max >= 2
+        && let Some((head, tail)) = text.rsplit_once('\n')
+    {
+        let mut lines = compact_lines_single(font, head, width, size, max - 1);
+        lines.extend(compact_lines_single(font, tail, width, size, 1));
+        return lines;
+    }
+    compact_lines_single(font, text, width, size, max)
+}
+fn new_page(
+    snapshot: &ExportSnapshot,
+    font: &PdfFont,
+    table: bool,
+    (page_w, page_h): (f32, f32),
+    col_widths: &[f32],
+) -> (Page, f32) {
     let mut page = Page {
         runs: Vec::new(),
         rules: Vec::new(),
+        header_band: None,
         detail_keys: Vec::new(),
     };
+    let usable_w = page_w - 2. * MARGIN;
+    let mut y = page_h - 46.;
     for (index, text) in snapshot.metadata().iter().enumerate() {
-        run(
-            &mut page,
-            MARGIN,
-            564. - index as f32 * 14.,
-            10.,
-            compact_lines(font, text, 720., 10., 1).remove(0),
-        );
+        let (size, bold, max_lines, step) = if index == 0 {
+            (10.5, true, 2, 13.)
+        } else {
+            (9.5, false, 1, 12.5)
+        };
+        for line in compact_lines(font, text, usable_w, size, max_lines) {
+            run(&mut page, MARGIN, y, size, bold, line);
+            y -= step;
+        }
     }
-    if table {
+    let body_top = if table {
+        let band_top = y - 2.;
+        let header_row1 = band_top - 12.;
+        let header_row2 = header_row1 - 11.;
+        let rule_y = header_row2 - 7.;
+        page.header_band = Some([MARGIN, rule_y, usable_w, band_top - rule_y]);
         let mut x = MARGIN;
-        for (header, width) in COMPACT_HEADERS.iter().zip(widths(snapshot)) {
+        for (header, &width) in COMPACT_HEADERS.iter().zip(col_widths) {
             for (index, text) in compact_lines(font, header, width - 6., 9., 2)
                 .into_iter()
                 .enumerate()
             {
-                run(&mut page, x + 3., 478. - index as f32 * 12., 9., text);
+                run(
+                    &mut page,
+                    x + 3.,
+                    header_row1 - index as f32 * 11.,
+                    9.,
+                    true,
+                    text,
+                );
             }
             x += width;
         }
-        page.rules.push(464.);
+        page.rules.push(rule_y);
+        rule_y - 14.
     } else {
+        let heading_y = y - 10.;
         run(
             &mut page,
             MARGIN,
-            482.,
+            heading_y,
             12.,
+            true,
             if snapshot.compact_manager {
                 "Exceptions and notes"
             } else {
@@ -468,8 +531,10 @@ fn new_page(snapshot: &ExportSnapshot, font: &PdfFont, table: bool) -> Page {
             }
             .to_owned(),
         );
-    }
-    page
+        page.rules.push(heading_y - 6.);
+        heading_y - 20.
+    };
+    (page, body_top)
 }
 // The only way pages are added, so no layout retains more than PAGE_LIMIT.
 fn add_page(
@@ -477,30 +542,44 @@ fn add_page(
     snapshot: &ExportSnapshot,
     font: &PdfFont,
     table: bool,
-) -> AppResult<()> {
+    page_size: (f32, f32),
+    col_widths: &[f32],
+) -> AppResult<f32> {
     if pages.len() >= PAGE_LIMIT {
         return Err(page_limit(snapshot));
     }
-    pages.push(new_page(snapshot, font, table));
-    Ok(())
+    let (page, body_top) = new_page(snapshot, font, table, page_size, col_widths);
+    pages.push(page);
+    Ok(body_top)
 }
+fn append_field(text: &mut String, label: &str, value: impl std::fmt::Display) {
+    if !text.is_empty() {
+        text.push_str(" | ");
+    }
+    write!(text, "{label}: {value}").expect("writing to a String cannot fail");
+}
+#[allow(clippy::too_many_arguments)]
 fn detail_text(
     pages: &mut Vec<Page>,
     snapshot: &ExportSnapshot,
     font: &PdfFont,
     y: &mut f32,
+    page_size: (f32, f32),
+    col_widths: &[f32],
+    bold: bool,
     text: &str,
 ) -> AppResult<()> {
-    for text in wrapped(font, text, 720., SIZE) {
+    let usable_w = page_size.0 - 2. * MARGIN;
+    for text in wrapped(font, text, usable_w, SIZE) {
         if *y < BODY_BOTTOM {
-            add_page(pages, snapshot, font, false)?;
-            *y = BODY_TOP;
+            *y = add_page(pages, snapshot, font, false, page_size, col_widths)?;
         }
         run(
             pages.last_mut().expect("a detail page exists"),
             MARGIN,
             *y,
             SIZE,
+            bold,
             text,
         );
         *y -= LINE;
@@ -510,6 +589,8 @@ fn detail_text(
 pub struct PdfLayout {
     pages: Vec<Page>,
     roster_pages: usize,
+    page_size: (f32, f32),
+    title: String,
 }
 impl PdfLayout {
     pub fn counts(&self) -> crate::export_snapshot::PdfPages {
@@ -519,19 +600,29 @@ impl PdfLayout {
         }
     }
 }
-pub fn layout(snapshot: &ExportSnapshot, font: &PdfFont) -> AppResult<PdfLayout> {
+pub fn layout(snapshot: &ExportSnapshot, font: &PdfFont, paper: Paper) -> AppResult<PdfLayout> {
+    let page_size = paper.size();
+    let usable_w = page_size.0 - 2. * MARGIN;
+    let scale = usable_w / 720.;
+    let col_widths: Vec<f32> = widths(snapshot).iter().map(|w| w * scale).collect();
     let mut pages = Vec::new();
-    add_page(&mut pages, snapshot, font, true)?;
-    let mut y = BODY_TOP;
+    let mut y = add_page(&mut pages, snapshot, font, true, page_size, &col_widths)?;
     if snapshot.rows.is_empty() {
-        run(&mut pages[0], MARGIN, y, 10., "No assignments".to_owned());
+        run(
+            &mut pages[0],
+            MARGIN,
+            y,
+            10.,
+            false,
+            "No assignments".to_owned(),
+        );
     }
     for row in &snapshot.rows {
         let cells = row
             .compact
             .iter()
-            .zip(widths(snapshot))
-            .map(|(text, width)| {
+            .zip(&col_widths)
+            .map(|(text, &width)| {
                 compact_lines(
                     font,
                     text,
@@ -540,21 +631,20 @@ pub fn layout(snapshot: &ExportSnapshot, font: &PdfFont) -> AppResult<PdfLayout>
                     if snapshot.staff_copy || snapshot.compact_manager {
                         30
                     } else {
-                        2
+                        6
                     },
                 )
             })
             .collect::<Vec<_>>();
         let height = (cells.iter().map(Vec::len).max().unwrap_or(2).max(2) as f32 + 1.) * 12.;
         if y - height + 4. < BODY_BOTTOM {
-            add_page(&mut pages, snapshot, font, true)?;
-            y = BODY_TOP;
+            y = add_page(&mut pages, snapshot, font, true, page_size, &col_widths)?;
         }
         let page = pages.last_mut().expect("a main page exists");
         let mut x = MARGIN;
-        for (lines, width) in cells.into_iter().zip(widths(snapshot)) {
+        for (lines, &width) in cells.into_iter().zip(&col_widths) {
             for (index, text) in lines.into_iter().enumerate() {
-                run(page, x + 3., y - index as f32 * 12., 9., text);
+                run(page, x + 3., y - index as f32 * 12., 9., false, text);
             }
             x += width;
         }
@@ -567,11 +657,29 @@ pub fn layout(snapshot: &ExportSnapshot, font: &PdfFont) -> AppResult<PdfLayout>
         // identify exceptions without repeating the entire source record.
         let mut started = false;
         if !snapshot.schedule_notes.trim().is_empty() {
-            add_page(&mut pages, snapshot, font, false)?;
+            y = add_page(&mut pages, snapshot, font, false, page_size, &col_widths)?;
             started = true;
-            y = BODY_TOP;
-            detail_text(&mut pages, snapshot, font, &mut y, "Schedule Notes:")?;
-            detail_text(&mut pages, snapshot, font, &mut y, &snapshot.schedule_notes)?;
+            detail_text(
+                &mut pages,
+                snapshot,
+                font,
+                &mut y,
+                page_size,
+                &col_widths,
+                true,
+                "Schedule Notes:",
+            )?;
+            detail_text(
+                &mut pages,
+                snapshot,
+                font,
+                &mut y,
+                page_size,
+                &col_widths,
+                false,
+                &snapshot.schedule_notes,
+            )?;
+            y -= 8.;
         }
         for row in &snapshot.rows {
             let note = row.cells[19].text();
@@ -583,10 +691,12 @@ pub fn layout(snapshot: &ExportSnapshot, font: &PdfFont) -> AppResult<PdfLayout>
             {
                 continue;
             }
-            if !started || y < BODY_BOTTOM + LINE {
-                add_page(&mut pages, snapshot, font, false)?;
+            // Require at least two lines of room so a shift heading is never
+            // orphaned from its note at the bottom of a page.
+            let min_room = if note.is_empty() { LINE } else { 2. * LINE };
+            if !started || y < BODY_BOTTOM + min_room {
+                y = add_page(&mut pages, snapshot, font, false, page_size, &col_widths)?;
                 started = true;
-                y = BODY_TOP;
             }
             let line = format!(
                 "{} | {} | {} | {} | {} | {}",
@@ -597,30 +707,78 @@ pub fn layout(snapshot: &ExportSnapshot, font: &PdfFont) -> AppResult<PdfLayout>
                 row.cells[11].text(),
                 flags
             );
-            detail_text(&mut pages, snapshot, font, &mut y, &line)?;
+            detail_text(
+                &mut pages,
+                snapshot,
+                font,
+                &mut y,
+                page_size,
+                &col_widths,
+                true,
+                &line,
+            )?;
             if !note.is_empty() {
                 detail_text(
                     &mut pages,
                     snapshot,
                     font,
                     &mut y,
+                    page_size,
+                    &col_widths,
+                    false,
                     &format!("Notes: {note}"),
                 )?;
             }
+            y -= 6.;
         }
     } else if !snapshot.staff_copy {
-        add_page(&mut pages, snapshot, font, false)?;
-        y = BODY_TOP;
-        detail_text(&mut pages, snapshot, font, &mut y, "Schedule metadata")?;
+        y = add_page(&mut pages, snapshot, font, false, page_size, &col_widths)?;
+        detail_text(
+            &mut pages,
+            snapshot,
+            font,
+            &mut y,
+            page_size,
+            &col_widths,
+            true,
+            "Schedule metadata",
+        )?;
         for value in snapshot.metadata() {
-            detail_text(&mut pages, snapshot, font, &mut y, &value)?;
+            detail_text(
+                &mut pages,
+                snapshot,
+                font,
+                &mut y,
+                page_size,
+                &col_widths,
+                false,
+                &value,
+            )?;
         }
-        detail_text(&mut pages, snapshot, font, &mut y, "Schedule Notes:")?;
-        detail_text(&mut pages, snapshot, font, &mut y, &snapshot.schedule_notes)?;
+        detail_text(
+            &mut pages,
+            snapshot,
+            font,
+            &mut y,
+            page_size,
+            &col_widths,
+            true,
+            "Schedule Notes:",
+        )?;
+        detail_text(
+            &mut pages,
+            snapshot,
+            font,
+            &mut y,
+            page_size,
+            &col_widths,
+            false,
+            &snapshot.schedule_notes,
+        )?;
+        let mut paragraph = String::new();
         for (index, row) in snapshot.rows.iter().enumerate() {
             if y < BODY_BOTTOM + 3. * LINE {
-                add_page(&mut pages, snapshot, font, false)?;
-                y = BODY_TOP;
+                y = add_page(&mut pages, snapshot, font, false, page_size, &col_widths)?;
             }
             y -= LINE;
             pages
@@ -635,26 +793,67 @@ pub fn layout(snapshot: &ExportSnapshot, font: &PdfFont) -> AppResult<PdfLayout>
                 row.cells[4].text(),
                 row.cells[5].text()
             );
-            detail_text(&mut pages, snapshot, font, &mut y, &label)?;
+            detail_text(
+                &mut pages,
+                snapshot,
+                font,
+                &mut y,
+                page_size,
+                &col_widths,
+                true,
+                &label,
+            )?;
             // Short facts share a wrapped paragraph; full notes get their own block.
             // This keeps ordinary schedules practical to print without discarding
             // any secondary field or any visibly truncated main-table value.
-            let facts = HEADERS[..19]
-                .iter()
-                .zip(&row.cells[..19])
-                .map(|(header, cell)| format!("{header}: {}", cell.text()))
-                .collect::<Vec<_>>()
-                .join(" | ");
-            detail_text(&mut pages, snapshot, font, &mut y, &facts)?;
-            let secondary = row
-                .details
-                .iter()
-                .map(|field| format!("{}: {}", field.label, field.value))
-                .collect::<Vec<_>>()
-                .join(" | ");
-            detail_text(&mut pages, snapshot, font, &mut y, &secondary)?;
-            detail_text(&mut pages, snapshot, font, &mut y, "Notes:")?;
-            detail_text(&mut pages, snapshot, font, &mut y, &row.cells[19].text())?;
+            paragraph.clear();
+            for (header, cell) in HEADERS[..19].iter().zip(&row.cells[..19]) {
+                append_field(&mut paragraph, header, cell);
+            }
+            detail_text(
+                &mut pages,
+                snapshot,
+                font,
+                &mut y,
+                page_size,
+                &col_widths,
+                false,
+                &paragraph,
+            )?;
+            paragraph.clear();
+            for field in &row.details {
+                append_field(&mut paragraph, field.label, &field.value);
+            }
+            detail_text(
+                &mut pages,
+                snapshot,
+                font,
+                &mut y,
+                page_size,
+                &col_widths,
+                false,
+                &paragraph,
+            )?;
+            detail_text(
+                &mut pages,
+                snapshot,
+                font,
+                &mut y,
+                page_size,
+                &col_widths,
+                true,
+                "Notes:",
+            )?;
+            detail_text(
+                &mut pages,
+                snapshot,
+                font,
+                &mut y,
+                page_size,
+                &col_widths,
+                false,
+                &row.cells[19].text(),
+            )?;
         }
     }
     let total = pages.len();
@@ -664,12 +863,15 @@ pub fn layout(snapshot: &ExportSnapshot, font: &PdfFont) -> AppResult<PdfLayout>
             MARGIN,
             36.,
             9.,
+            false,
             format!("Page {} of {total}", index + 1),
         );
     }
     Ok(PdfLayout {
         pages,
         roster_pages,
+        page_size,
+        title: snapshot.schedule_name.clone(),
     })
 }
 fn system_info() -> SystemInfo<'static> {
@@ -679,11 +881,18 @@ fn system_info() -> SystemInfo<'static> {
         supplement: 0,
     }
 }
+fn flate_compress(data: &[u8]) -> Option<Vec<u8>> {
+    let mut stream = lopdf::Stream::new(lopdf::Dictionary::new(), data.to_vec());
+    stream.compress().ok()?;
+    stream.dict.get(b"Filter").ok()?;
+    Some(stream.content)
+}
 /// One document of equal pages. `draw` fills each page and its content.
 fn document(
     font: &PdfFont,
     count: usize,
     (width, height): (f32, f32),
+    title: &str,
     mut draw: impl FnMut(usize, &mut writers::Page, &mut Content) -> AppResult<()>,
 ) -> AppResult<Vec<u8>> {
     let mut pdf = Pdf::new();
@@ -736,21 +945,40 @@ fn document(
         .cap_height(font.metrics.cap_height.unwrap_or(font.metrics.ascent) * scale)
         .stem_v(80.)
         .font_file2(Ref::new(6));
-    pdf.stream(Ref::new(6), FONT)
-        .pair(Name(b"Length1"), FONT.len() as i32);
+    if let Some(compressed) = flate_compress(FONT) {
+        pdf.stream(Ref::new(6), &compressed)
+            .filter(Filter::FlateDecode)
+            .pair(Name(b"Length1"), FONT.len() as i32);
+    } else {
+        pdf.stream(Ref::new(6), FONT)
+            .pair(Name(b"Length1"), FONT.len() as i32);
+    }
     pdf.stream(Ref::new(7), &cmap.finish());
     pdf.stream(Ref::new(8), &glyph_map);
+    pdf.document_info(Ref::new(9))
+        .title(TextStr(if title.trim().is_empty() {
+            "Schedule"
+        } else {
+            title
+        }))
+        .creator(TextStr("Shift Happens"));
     for (index, &page_id) in pages.iter().enumerate() {
         let content_id = Ref::new(page_id.get() + 1);
         let mut page = pdf.page(page_id);
         page.parent(Ref::new(2))
             .media_box(Rect::new(0., 0., width, height))
             .contents(content_id);
-        page.resources().fonts().pair(Name(b"F1"), font_id);
+        page.resources().fonts().pair(Name(FONT_NAME), font_id);
         let mut content = Content::new();
         draw(index, &mut page, &mut content)?;
         page.finish();
-        pdf.stream(content_id, &content.finish());
+        let raw = content.finish();
+        if let Some(compressed) = flate_compress(&raw) {
+            pdf.stream(content_id, &compressed)
+                .filter(Filter::FlateDecode);
+        } else {
+            pdf.stream(content_id, &raw);
+        }
     }
     Ok(pdf.finish())
 }
@@ -769,17 +997,19 @@ fn show(
 ) -> AppResult<()> {
     content
         .begin_text()
-        .set_font(Name(b"F1"), size)
+        .set_font(Name(FONT_NAME), size)
         .set_text_matrix([1., 0., 0., 1., x, y])
         .show(Str(&font.bytes(text)?))
         .end_text();
     Ok(())
 }
 pub fn write(font: &PdfFont, layout: &PdfLayout, temporary: &OwnedTemporary) -> AppResult<()> {
+    let (page_w, _) = layout.page_size;
     let bytes = document(
         font,
         layout.pages.len(),
-        (792., 612.),
+        layout.page_size,
+        &layout.title,
         |index, page, content| {
             let source = &layout.pages[index];
             // Structural detail identities are inert metadata, with no annotations,
@@ -787,12 +1017,30 @@ pub fn write(font: &PdfFont, layout: &PdfLayout, temporary: &OwnedTemporary) -> 
             page.insert(Name(b"ShiftHappensDetailKeys"))
                 .array()
                 .items(source.detail_keys.iter().map(|s| Str(s.as_bytes())));
+            if let Some([rx, ry, rw, rh]) = source.header_band {
+                content
+                    .set_fill_gray(0.93)
+                    .rect(rx, ry, rw, rh)
+                    .fill_nonzero();
+            }
+            content.set_fill_gray(0.);
             for run in &source.runs {
+                if run.bold {
+                    content
+                        .set_stroke_gray(0.)
+                        .set_line_width(run.size * 0.032)
+                        .set_text_rendering_mode(TextRenderingMode::FillStroke);
+                } else {
+                    content.set_text_rendering_mode(TextRenderingMode::Fill);
+                }
                 show(content, font, (run.x, run.y), run.size, &run.text)?;
             }
             content.set_stroke_gray(0.65).set_line_width(0.3);
             for &y in &source.rules {
-                content.move_to(MARGIN, y).line_to(756., y).stroke();
+                content
+                    .move_to(MARGIN, y)
+                    .line_to(page_w - MARGIN, y)
+                    .stroke();
             }
             Ok(())
         },
@@ -830,69 +1078,87 @@ pub fn write_sheets(
     font: &PdfFont,
     sheets: &[Sheet],
     (width, height): (f32, f32),
+    title: &str,
     temporary: &OwnedTemporary,
 ) -> AppResult<()> {
-    let bytes = document(font, sheets.len(), (width, height), |index, _, content| {
-        content.set_line_join(LineJoinStyle::RoundJoin);
-        for mark in &sheets[index].marks {
-            match mark {
-                Mark::Fill {
-                    x,
-                    y,
-                    w,
-                    h,
-                    r,
-                    gray,
-                } => {
-                    content.set_fill_gray(*gray);
-                    round_box(content, [*x, height - y, *w, *h], *r);
-                    content.fill_nonzero();
-                }
-                Mark::Outline {
-                    x,
-                    y,
-                    w,
-                    h,
-                    r,
-                    gray,
-                    line,
-                    dash,
-                } => {
-                    content.set_stroke_gray(*gray).set_line_width(*line);
-                    content.set_dash_pattern(dash.iter().copied(), 0.);
-                    round_box(content, [*x, height - y, *w, *h], *r);
-                    content.stroke();
-                }
-                Mark::Text {
-                    x,
-                    y,
-                    size,
-                    bold,
-                    ink,
-                    text,
-                } => {
-                    let gray = match ink {
-                        Ink::Black => 0.,
-                        Ink::White => 1.,
-                    };
-                    content.set_fill_gray(gray);
-                    // Only the regular font is bundled. An outline of the same
-                    // width as on the screen makes it bold.
-                    if *bold > 0. {
-                        content
-                            .set_stroke_gray(gray)
-                            .set_line_width(*bold)
-                            .set_dash_pattern([], 0.)
-                            .set_text_rendering_mode(TextRenderingMode::FillStroke);
-                    } else {
-                        content.set_text_rendering_mode(TextRenderingMode::Fill);
+    let bytes = document(
+        font,
+        sheets.len(),
+        (width, height),
+        title,
+        |index, _, content| {
+            content.set_line_join(LineJoinStyle::RoundJoin);
+            for mark in &sheets[index].marks {
+                match mark {
+                    Mark::Fill {
+                        x,
+                        y,
+                        w,
+                        h,
+                        r,
+                        gray,
+                    } => {
+                        content.set_fill_gray(*gray);
+                        round_box(content, [*x, height - y, *w, *h], *r);
+                        content.fill_nonzero();
                     }
-                    show(content, font, (*x, height - y), *size, text)?;
+                    Mark::Outline {
+                        x,
+                        y,
+                        w,
+                        h,
+                        r,
+                        gray,
+                        line,
+                        dash,
+                    } => {
+                        content.set_stroke_gray(*gray).set_line_width(*line);
+                        content.set_dash_pattern(dash.iter().copied(), 0.);
+                        round_box(content, [*x, height - y, *w, *h], *r);
+                        content.stroke();
+                    }
+                    Mark::Text {
+                        x,
+                        y,
+                        size,
+                        bold,
+                        ink,
+                        text,
+                        clip,
+                    } => {
+                        if let Some([cx, cy, cw, ch]) = clip {
+                            content
+                                .save_state()
+                                .rect(*cx, height - cy - ch, *cw, *ch)
+                                .clip_nonzero()
+                                .end_path();
+                        }
+                        let gray = match ink {
+                            Ink::Black => 0.,
+                            Ink::White => 1.,
+                        };
+                        content.set_fill_gray(gray);
+                        // Only the regular font is bundled. An outline of the same
+                        // width as on the screen makes it bold.
+                        if *bold > 0. {
+                            content
+                                .set_stroke_gray(gray)
+                                .set_line_width(*bold)
+                                .set_dash_pattern([], 0.)
+                                .set_text_rendering_mode(TextRenderingMode::FillStroke);
+                        } else {
+                            content.set_text_rendering_mode(TextRenderingMode::Fill);
+                        }
+                        show(content, font, (*x, height - y), *size, text)?;
+                        if clip.is_some() {
+                            content.restore_state();
+                        }
+                    }
                 }
             }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     store(&bytes, temporary)
 }
 // One page's text as lopdf's `extract_text` reports it, up to whitespace, for
@@ -901,18 +1167,17 @@ pub fn write_sheets(
 // ends with LF. Other text-showing operators and unresolved fonts are invalid.
 // `extract_text` itself rebuilds the whole page map on every call, which would
 // make page-by-page validation quadratic in the page count.
-fn page_text(document: &lopdf::Document, page: lopdf::ObjectId, content: &[u8]) -> Option<String> {
-    let encodings = document
-        .get_page_fonts(page)
-        .ok()?
-        .into_iter()
-        .map(|(name, font)| Some((name, font.get_font_encoding(document).ok()?)))
-        .collect::<Option<BTreeMap<_, _>>>()?;
+fn page_text(font: &lopdf::Encoding<'_>, content: &[u8]) -> Option<String> {
     let mut text = String::new();
     let mut encoding = None;
     for operation in lopdf::content::Content::decode(content).ok()?.operations {
         match operation.operator.as_str() {
-            "Tf" => encoding = Some(encodings.get(operation.operands.first()?.as_name().ok()?)?),
+            "Tf" => {
+                if operation.operands.first()?.as_name().ok()? != FONT_NAME {
+                    return None;
+                }
+                encoding = Some(font);
+            }
             "Tj" => {
                 for operand in &operation.operands {
                     encoding?
@@ -920,7 +1185,10 @@ fn page_text(document: &lopdf::Document, page: lopdf::ObjectId, content: &[u8]) 
                         .ok()?;
                 }
             }
-            "ET" => text.push('\n'),
+            "ET" => {
+                encoding = None;
+                text.push('\n');
+            }
             "TJ" | "'" | "\"" => return None,
             _ => {}
         }
@@ -942,12 +1210,30 @@ fn read_back(
     if pages.is_empty() || pages.len() != count {
         return Err(validation_error());
     }
+    let mut shared_font = None;
     for (index, id) in pages.values().enumerate() {
+        // Both writers embed one font. Resolve it on every page but parse its
+        // ToUnicode map once, checking identity in the immutable document.
+        let fonts = document
+            .get_page_fonts(*id)
+            .map_err(|_| validation_error())?;
+        let font = *fonts.get(FONT_NAME).ok_or_else(validation_error)?;
+        let (expected, encoding) = match &shared_font {
+            Some(shared) => shared,
+            None => shared_font.insert((
+                font,
+                font.get_font_encoding(&document)
+                    .map_err(|_| validation_error())?,
+            )),
+        };
+        if fonts.len() != 1 || !std::ptr::eq(*expected, font) {
+            return Err(validation_error());
+        }
         let content = document.get_page_content(*id);
         if content.is_empty() {
             return Err(validation_error());
         }
-        let text = page_text(&document, *id, &content).ok_or_else(validation_error)?;
+        let text = page_text(encoding, &content).ok_or_else(validation_error)?;
         let page = document
             .get_dictionary(*id)
             .map_err(|_| validation_error())?;

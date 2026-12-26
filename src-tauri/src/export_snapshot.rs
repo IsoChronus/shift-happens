@@ -6,10 +6,11 @@ use crate::{
     error::{AppError, AppResult, DIAGNOSTIC_LIMIT, ErrorCode},
     local_values::LocalDate,
     metadata::{MetadataClock, clock_timestamp},
-    roster_labels::{Labels, Source},
+    roster_labels::{CapturedPosition, Labels, PositionLabels, Source, position_labels},
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{Connection, Row, Sqlite, Transaction, sqlite::SqliteRow};
+use std::borrow::Cow;
 
 mod row;
 use row::build_row;
@@ -84,9 +85,17 @@ pub enum ExportCell {
     Text(String),
     Integer(i64),
 }
+impl std::fmt::Display for ExportCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(value) => f.write_str(value),
+            Self::Integer(value) => write!(f, "{value}"),
+        }
+    }
+}
 impl ExportCell {
     // Borrowed so PDF layout can compare and format cells without copying notes.
-    pub fn text(&self) -> std::borrow::Cow<'_, str> {
+    pub fn text(&self) -> Cow<'_, str> {
         match self {
             Self::Text(v) => v.into(),
             Self::Integer(v) => v.to_string().into(),
@@ -104,8 +113,12 @@ pub struct ExportRow {
     /// First row for this employee in this wall grid. Never a database ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub print_group: Option<usize>,
+    /// Tooltip for the on-screen preview. File writers use the cells below.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_title: Option<&'static str>,
     pub cells: [ExportCell; 20],
-    pub compact: [String; 10],
+    /// The ten table cells for PDF and manager print. Other layouts use cells.
+    pub compact: Vec<String>,
     pub details: Vec<DetailField>,
 }
 #[derive(Serialize)]
@@ -157,41 +170,67 @@ impl ExportSnapshot {
             ]
         }
     }
-    pub fn metadata(&self) -> [String; 6] {
-        [
+    pub fn metadata(&self) -> Vec<String> {
+        let status = match self.status.as_str() {
+            "final" => "Final",
+            "draft" => "Draft",
+            other => other,
+        };
+        let prepared = format_export_timestamp(&self.exported_at_utc);
+        if self.staff_copy {
+            let status_line = if self.archived_at.is_some() {
+                format!("Status: {status} (Archived)")
+            } else {
+                format!("Status: {status}")
+            };
+            return vec![
+                format!("Schedule: {}", self.schedule_name),
+                "Staff copy".to_owned(),
+                format!("Range: {} to {}", self.start_date, self.end_date),
+                status_line,
+                format!("Prepared: {prepared}"),
+            ];
+        }
+        vec![
             format!("Schedule: {}", self.schedule_name),
-            if self.staff_copy {
-                "Staff copy".to_owned()
-            } else if self.compact_manager {
+            if self.compact_manager {
                 "Manager summary".to_owned()
             } else {
                 format!("ID: {}", self.schedule_id)
             },
             format!("Range: {} to {}", self.start_date, self.end_date),
             format!(
-                "Status: {} | Archived: {}",
-                self.status,
+                "Status: {status} | Archived: {}",
                 if self.archived_at.is_some() {
                     "Yes"
                 } else {
                     "No"
                 }
             ),
-            format!("Captured schedule revision: {}", self.revision),
-            format!("Export metadata (UTC): {}", self.exported_at_utc),
+            format!("Revision: {}", self.revision),
+            format!("Prepared: {prepared}"),
         ]
     }
+}
+fn format_export_timestamp(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((date, rest)) = trimmed.split_once('T') {
+        let time = rest.trim_end_matches('Z');
+        let hm = if time.len() >= 5 { &time[..5] } else { time };
+        return format!("{date} {hm} UTC");
+    }
+    trimmed.to_owned()
 }
 pub fn structural() -> AppError {
     AppError::new(
         ErrorCode::ExportStructureInvalid,
-        "The schedule contains contradictory or invalid stored slot facts. No output was created and no data was changed.",
+        "This schedule contains inconsistent shift records and couldn't be exported. No file was created and no data was changed.",
     )
 }
 pub fn text_limit(observed: usize) -> AppError {
     let mut error = AppError::new(
         ErrorCode::ExportTextBudgetExceeded,
-        "The normalized schedule text exceeds the export limit. No output was created.",
+        "This schedule has too much text to export in one file. No file was created.",
     );
     error.context.observed_count = Some(observed);
     error.context.limit = Some(TEXT_BUDGET);
@@ -277,13 +316,15 @@ impl Diagnostics {
 }
 // Raw SQL byte lengths are checked before fetching values. A second exact
 // normalized count handles visible control replacement expansion before allocation.
-fn normalized(
+// Many captured fields serve only validation or the full manager appendix.
+// Borrow unchanged text until it becomes part of the owned document.
+fn normalized<'a>(
     budget: &mut TextBudget,
     diagnostics: &mut Diagnostics,
-    value: String,
+    value: Cow<'a, str>,
     row: Option<usize>,
     field: &str,
-) -> AppResult<String> {
+) -> AppResult<Cow<'a, str>> {
     // U+FFFE and U+FFFF are not XML 1.0 characters, so a workbook could not hold them.
     let replace = |c: char| {
         (c.is_control() && !matches!(c, '\n' | '\t')) || matches!(c, '\u{FFFE}' | '\u{FFFF}')
@@ -309,7 +350,7 @@ fn normalized(
             output.push(c);
         }
     }
-    Ok(output)
+    Ok(Cow::Owned(output))
 }
 async fn preflight_schedule(
     tx: &mut Transaction<'_, Sqlite>,
@@ -378,8 +419,8 @@ const ROW_TEXT: &[&str] = &[
     "employee_last_name_snapshot",
     "assignment_source",
 ];
-fn raw(row: &SqliteRow, field: &str) -> AppResult<String> {
-    row.try_get::<Option<String>, _>(field)
+fn raw<'a>(row: &'a SqliteRow, field: &str) -> AppResult<&'a str> {
+    row.try_get::<Option<&str>, _>(field)
         .map(|v| v.unwrap_or_default())
         .map_err(|_| structural())
 }
@@ -389,7 +430,7 @@ fn integer(row: &SqliteRow, field: &str) -> AppResult<i64> {
 async fn load(
     tx: &mut Transaction<'_, Sqlite>,
     schedule_id: &str,
-    format: ExportFormat,
+    requested: ExportFormat,
     clock: &dyn MetadataClock,
     staff_copy: bool,
     compact_manager: bool,
@@ -423,16 +464,25 @@ async fn load(
     .await?;
     let count = usize::try_from(count).map_err(|_| structural())?;
     if count > XLSX_ROW_LIMIT {
-        return Err(row_limit(format, count, false));
+        return Err(row_limit(requested, count, false));
     }
+    // Above the PDF/print limit, check the complete workbook alternative.
+    // Its manager copy includes assignment notes but omits schedule notes.
+    let oversized = count > requested.row_limit();
+    let format = if oversized {
+        ExportFormat::Xlsx
+    } else {
+        requested
+    };
     // Keep the preflight and fetch projections identical. In particular,
     // manager notes must not consume the text budget of a staff copy.
     let mut schedule_text = SCHEDULE_TEXT.to_vec();
     let mut row_text = ROW_TEXT.to_vec();
     let wall_grid = staff_copy && matches!(format, ExportFormat::Print);
-    // The printed summary has no exceptions appendix. The compact PDF does.
+    // The printed summary has no exceptions appendix. The compact PDF and manager
+    // Excel workbook include schedule notes.
     let include_notes = !staff_copy && !(compact_manager && matches!(format, ExportFormat::Print));
-    let include_schedule_notes = include_notes && !matches!(format, ExportFormat::Xlsx);
+    let include_schedule_notes = include_notes;
     if include_schedule_notes {
         schedule_text.push("notes");
     }
@@ -450,7 +500,16 @@ async fn load(
         .bind(schedule_id)
         .fetch_one(&mut **tx)
         .await?;
-    let mut text = |field| normalized(&mut budget, &mut diagnostics, raw(&s, field)?, None, field);
+    let mut text = |field| {
+        normalized(
+            &mut budget,
+            &mut diagnostics,
+            raw(&s, field)?.into(),
+            None,
+            field,
+        )
+        .map(Cow::into_owned)
+    };
     let id = text("id")?;
     let name = text("name")?;
     let start_date = text("start_date")?;
@@ -498,7 +557,9 @@ async fn load(
     };
     budget.xlsx_available = snapshot.schedule_name.encode_utf16().count() + "Schedule: ".len()
         <= XLSX_CELL_LIMIT
-        && snapshot.schedule_id.encode_utf16().count() + "ID: ".len() <= XLSX_CELL_LIMIT;
+        && snapshot.schedule_id.encode_utf16().count() + "ID: ".len() <= XLSX_CELL_LIMIT
+        && (snapshot.staff_copy
+            || snapshot.schedule_notes.encode_utf16().count() <= XLSX_CELL_LIMIT);
     let numeric = [
         "coverage_sort_order_snapshot",
         "coverage_required_count_snapshot",
@@ -518,13 +579,6 @@ async fn load(
         .map(|c| format!("typeof({c})='integer'"))
         .collect::<Vec<_>>()
         .join(" AND ");
-    let sql = format!(
-        "SELECT {},{},({numeric_check}) AS numeric_valid FROM schedule_assignments NOT INDEXED
-         WHERE schedule_id=?1 AND rowid IN (SELECT value FROM json_each(?2))
-         ORDER BY {EXPORT_ORDER}",
-        row_text.join(","),
-        numeric.join(",")
-    );
     let lengths = row_text
         .iter()
         .map(|c| format!("coalesce(length(CAST({c} AS BLOB)),0)"))
@@ -540,9 +594,31 @@ async fn load(
         .push(&sizes_sql)
         .build_query_as::<(i64, i64)>()
         .bind(schedule_id)
-        .bind(if sample { 8 } else { XLSX_ROW_LIMIT as i64 })
+        .bind(if sample && !oversized {
+            8
+        } else {
+            XLSX_ROW_LIMIT as i64
+        })
         .fetch_all(&mut **tx)
         .await?;
+    let captured = CapturedPosition::read(tx, &[schedule_id]).await?;
+    let mut positions = position_labels(captured.iter().map(CapturedPosition::key), str::to_owned);
+    positions.retain(|(_, _, label), text| text.as_str() != *label);
+    // Only ambiguous labels need this bounded lookup key. It is not a
+    // document field and does not consume the exported text budget.
+    let position_id = if positions.is_empty() {
+        ""
+    } else {
+        ",CASE WHEN length(CAST(shift_position_id AS BLOB)) BETWEEN 1 AND 480
+               THEN shift_position_id END AS shift_position_id"
+    };
+    let sql = format!(
+        "SELECT {},{},({numeric_check}) AS numeric_valid{position_id} FROM schedule_assignments NOT INDEXED
+         WHERE schedule_id=?1 AND rowid IN (SELECT value FROM json_each(?2))
+         ORDER BY {EXPORT_ORDER}",
+        row_text.join(","),
+        numeric.join(",")
+    );
     // Read bounded batches of rowids from the same snapshot. Keep the exact
     // preflight order for the sample, diagnostics and page breaks. Large rows
     // can still use the remaining budget individually.
@@ -550,12 +626,13 @@ async fn load(
         first,
         last,
         labels: Labels::read(tx, schedule_id, Source::Assignments).await?,
+        positions,
         staff_copy,
         include_notes,
         compact: !wall_grid && !matches!(format, ExportFormat::Xlsx),
         appendix: !staff_copy && !snapshot.compact_manager && !matches!(format, ExportFormat::Xlsx),
     };
-    if count <= format.row_limit() {
+    if !oversized {
         snapshot.rows.reserve_exact(sizes.len());
     }
     let mut print_groups = std::collections::BTreeMap::new();
@@ -593,12 +670,16 @@ async fn load(
                 row.detail_key = index.to_string();
                 if wall_grid
                     && let Some(id) = r
-                        .try_get::<Option<String>, _>("assigned_employee_id")
+                        .try_get::<Option<&str>, _>("assigned_employee_id")
                         .map_err(|_| structural())?
                 {
-                    row.print_group = Some(*print_groups.entry(id).or_insert(index));
+                    row.print_group = Some(print_groups.get(id).copied().unwrap_or_else(|| {
+                        print_groups.insert(id.to_owned(), index);
+                        index
+                    }));
                 }
             }
+            // Enforce the staff column list even if the row builder adds fields.
             if staff_copy {
                 for (column, cell) in row.cells.iter_mut().enumerate() {
                     if !snapshot.workbook_columns().contains(&column) {
@@ -608,27 +689,31 @@ async fn load(
             }
             // The weekly grid adds up hours from the actual start and end. In
             // every other document people read them, as in the PDF's table.
+            // read_shift already verified the exact YYYY-MM-DDTHH:MM:SS format.
             if !wall_grid {
                 for cell in &mut row.cells[9..=10] {
                     if let ExportCell::Text(value) = cell {
-                        *value = value[..16].replace('T', " ");
+                        value.truncate(16);
+                        value.replace_range(10..11, " ");
                     }
                 }
             }
-            if row.cells.iter().any(
-                |c| matches!(c,ExportCell::Text(v) if v.encode_utf16().count()>XLSX_CELL_LIMIT),
-            ) {
+            // UTF-8 uses at least one byte for every UTF-16 code unit.
+            if budget.xlsx_available
+                && row.cells.iter().any(|c| {
+                    matches!(c, ExportCell::Text(v) if v.len() > XLSX_CELL_LIMIT
+                    && v.encode_utf16().count() > XLSX_CELL_LIMIT)
+                })
+            {
                 budget.xlsx_available = false;
             }
-            // For a PDF/print row-limit error, check XLSX viability without building
-            // an oversized output DTO or DOM. Only one normalized row is retained.
-            if count <= format.row_limit() {
+            if !oversized {
                 snapshot.rows.push(row);
             }
         }
     }
-    if count > format.row_limit() {
-        return Err(row_limit(format, count, budget.xlsx_available));
+    if oversized {
+        return Err(row_limit(requested, count, budget.xlsx_available));
     }
     snapshot.diagnostics = diagnostics.values;
     snapshot.omitted_diagnostic_count = diagnostics.omitted;
@@ -636,10 +721,11 @@ async fn load(
     snapshot.xlsx_available = budget.xlsx_available;
     Ok(snapshot)
 }
-struct RowContext {
+struct RowContext<'a> {
     first: LocalDate,
     last: LocalDate,
     labels: Labels,
+    positions: PositionLabels<'a>,
     staff_copy: bool,
     include_notes: bool,
     compact: bool,

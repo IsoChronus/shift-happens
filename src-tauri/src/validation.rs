@@ -116,8 +116,8 @@ codes! {
     ConsecutiveWorkdaysExceeded => ("consecutive_workdays_exceeded",Warning,"More consecutive workdays than the limit allows."),
     MultipleShiftsSameDay => ("multiple_shifts_same_day",Warning,"This employee works more than one shift on this day."),
     AssignmentOverlapConflict => ("assignment_overlap_conflict",Warning,"This employee is booked on overlapping shifts, such as a double shift."),
-    MinimumRestViolation => ("minimum_rest_violation",Warning,"Less than the minimum rest between shifts."),
-    RecoveryRuleViolation => ("recovery_rule_violation",Warning,"Not enough recovery time after the previous shift."),
+    MinimumRestViolation => ("minimum_rest_violation",Warning,"Less than the minimum rest between generated shifts."),
+    RecoveryRuleViolation => ("recovery_rule_violation",Warning,"Not enough recovery time after the previous generated shift."),
     TwoWeekAnchorMissing => ("two_week_anchor_missing",Warning,"A two-week rule needs the two-week pay period start, which isn't set."),
     IncompleteData => ("incomplete_data",Warning,"Some preferences can't be fully checked because data is missing."),
 }
@@ -145,6 +145,8 @@ pub struct ValidationFinding {
 #[derive(Serialize)]
 pub struct ValidationResult {
     pub schedule_id: String,
+    /// Revision read with the assignments, before any finalization.
+    pub schedule_revision: Option<i64>,
     pub findings: Vec<ValidationFinding>,
     pub error_count: usize,
     pub warning_count: usize,
@@ -175,6 +177,9 @@ pub struct CheckedFacts {
     /// Whether rest is checked after every shift, or only after recovery shifts.
     pub rest_after_every_shift: bool,
     pub hours: Option<HoursBalance>,
+    /// Minimal date ranges whose complete minimums exceed all available pay.
+    /// Ranges can overlap and must not be added together.
+    pub hours_shortages: Vec<HoursBalance>,
     /// Minimum-hours findings that approved time off accounts for.
     pub time_off_findings: Vec<String>,
 }
@@ -289,6 +294,7 @@ pub(crate) fn open_shift_finding(row: &Assignment) -> AppResult<String> {
 }
 struct Output {
     schedule: String,
+    schedule_revision: Option<i64>,
     findings: Vec<ValidationFinding>,
     seen: BTreeSet<String>,
     limit: usize,
@@ -302,6 +308,7 @@ impl Output {
     fn new(id: &str, limit: usize) -> Self {
         Self {
             schedule: id.to_owned(),
+            schedule_revision: None,
             findings: Vec::new(),
             seen: BTreeSet::new(),
             limit: limit.clamp(1, VALIDATION_OUTPUT_LIMIT),
@@ -414,6 +421,7 @@ impl Output {
         }
         Ok(ValidationResult {
             schedule_id: self.schedule,
+            schedule_revision: self.schedule_revision,
             error_count: self
                 .findings
                 .iter()
@@ -544,6 +552,9 @@ fn read_header(
         )?;
         return Ok(None);
     }
+    out.schedule_revision = header
+        .n("revision")
+        .filter(|&revision| crate::metadata::validate_revision(revision).is_ok());
     if let Some((kind, limit, observed)) = snapshot.stopped {
         out.incomplete = true;
         out.plain(
@@ -582,7 +593,12 @@ fn read_header(
         (
             "employee_rows",
             snapshot.limits.employees,
-            snapshot.employee_states.len(),
+            // Former holders are already bounded by the assignment limit.
+            snapshot
+                .employee_states
+                .values()
+                .filter(|&&active| active)
+                .count(),
         ),
         ("source_rows", snapshot.limits.sources, source_count),
     ] {
@@ -658,7 +674,7 @@ pub fn validate_snapshot(mut snapshot: ValidationSnapshot) -> AppResult<Validati
     });
     let windows: Vec<_> = rows
         .iter()
-        .filter(|r| r.employee.is_some() && r.membership)
+        .filter(|r| r.membership && (r.employee.is_some() || !snapshot.time_off.is_empty()))
         .filter_map(|r| r.interval)
         .collect();
     let mut expanded = ExpandedIntervalBudget {
@@ -675,10 +691,9 @@ pub fn validate_snapshot(mut snapshot: ValidationSnapshot) -> AppResult<Validati
     let (indexes, index_failed) = match indexes {
         Ok(v) => (v, false),
         Err(e) if matches!(e.code, crate::error::ErrorCode::InputLimitExceeded) => {
-            // Input-limit responses discard partial findings and make no validation claim.
-            let mut limited = Output::new(&snapshot.schedule_id, snapshot.limits.findings);
-            limited.incomplete = true;
-            limited.plain(
+            // No findings have been emitted since the header check succeeded.
+            out.incomplete = true;
+            out.plain(
                 C::ValidationInputLimitExceeded,
                 Target::default(),
                 json!({
@@ -687,7 +702,7 @@ pub fn validate_snapshot(mut snapshot: ValidationSnapshot) -> AppResult<Validati
                     "observed_count": e.context.observed_count
                 }),
             )?;
-            return limited.finish();
+            return out.finish();
         }
         Err(_) => (None, true),
     };
@@ -746,8 +761,15 @@ pub fn validate_snapshot(mut snapshot: ValidationSnapshot) -> AppResult<Validati
     }
     if let Some((policy, mut totals)) = periods {
         let totals = &mut totals;
-        if !workload::period_warnings(&mut out, &snapshot, &rows, &assignments, policy, totals)?
-            || !workload::daily_warnings(&mut out, &snapshot, &rows, &assignments, policy)?
+        if !workload::period_warnings(
+            &mut out,
+            &snapshot,
+            &rows,
+            &assignments,
+            policy,
+            indexes,
+            totals,
+        )? || !workload::daily_warnings(&mut out, &snapshot, &rows, &assignments, policy)?
             || !workload::rest_warnings(&mut out, &snapshot, &rows, &chronological, policy)?
         {
             return out.finish();

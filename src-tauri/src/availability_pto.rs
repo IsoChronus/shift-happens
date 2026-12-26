@@ -5,7 +5,7 @@ use crate::{
     employees::read_employee,
     entry_intervals::EntryShape,
     error::{AppError, AppResult, CommandResult, ErrorCode},
-    local_values::LocalDateTime,
+    local_values::{LocalDate, LocalDateTime},
     metadata::{
         MetadataClock, advance_source_metadata, check_revision, clock_timestamp, verify_metadata,
     },
@@ -166,11 +166,36 @@ fn apply_page(query: &mut QueryBuilder<Sqlite>, page: Option<EntryPage>) {
     }
 }
 
+/// A request list can cover several short periods years apart. Keep the
+/// indexed outer bounds in SQL and stream only matching rows into the result.
+/// An editor page cannot be truncated before applying this filter.
+fn read_ranges(ranges: Vec<[String; 2]>, paged: bool) -> AppResult<Vec<(LocalDate, LocalDate)>> {
+    let mut dates = Vec::with_capacity(ranges.len());
+    for [start, end] in ranges {
+        let first = LocalDate::parse(&start)?;
+        let last = LocalDate::parse(&end)?;
+        if paged || first > last || dates.last().is_some_and(|&(_, prev)| prev >= first) {
+            return Err(AppError::new(
+                ErrorCode::InvalidInterval,
+                "Use ordered, non-overlapping date ranges without paging.",
+            ));
+        }
+        dates.push((first, last));
+    }
+    Ok(dates)
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListAvailabilityRequest {
     #[serde(default)]
+    pub active_employees_only: bool,
+    #[serde(default)]
     pub omit_notes: bool,
+    #[serde(default)]
+    pub blocking_only: bool,
+    #[serde(default)]
+    pub date_ranges: Vec<[String; 2]>,
     pub page: Option<EntryPage>,
     pub employee_id: Option<String>,
     #[serde(default)]
@@ -248,6 +273,13 @@ pub async fn get_availability(
     tx.rollback().await?;
     Ok(row)
 }
+// The last source date of a repeating entry can spill into the next morning.
+// A full day (null times) and an exact midnight end stop at the boundary.
+pub(crate) const CARRIES_OVER: &str =
+    "(end_time IS NOT NULL AND end_time>'0000' AND end_time<start_time)";
+
+const ACTIVE_EMPLOYEES: &str = " AND employee_id IN (SELECT id FROM employees WHERE archived_at IS NULL AND active_status='active')";
+
 // Emit only the filters in use. Expressions such as (? IS NULL OR employee_id=?)
 // prevent SQLite from seeking directly into the employee/date indexes.
 fn entry_filters(
@@ -271,7 +303,9 @@ fn entry_filters(
             .push_bind(start.clone())
             .push(",'-1 day') AND (end_date>=")
             .push_bind(start)
-            .push(" OR (end_time>'0000' AND end_time<start_time))");
+            .push(" OR ")
+            .push(CARRIES_OVER)
+            .push(")");
     }
     if let Some(end) = end_date {
         query.push(" AND start_date<=").push_bind(end);
@@ -353,6 +387,9 @@ pub async fn list_availability(
         query.push("*");
     }
     query.push(" FROM availability_entries WHERE 1");
+    if request.active_employees_only {
+        query.push(ACTIVE_EMPLOYEES);
+    }
     entry_filters(
         &mut query,
         request.employee_id,
@@ -363,14 +400,18 @@ pub async fn list_availability(
     if let Some(value) = request.entry_type {
         query.push(" AND entry_type=").push_bind(value);
     }
+    if request.blocking_only {
+        query.push(" AND entry_type IN ('unavailable','hard_block')");
+    }
+    let ranges = read_ranges(request.date_ranges, request.page.is_some())?;
     query.push(" ORDER BY start_date,end_date,start_time,end_time,entry_type,employee_id,id");
     apply_page(&mut query, request.page);
-    let rows = query
-        .build_query_as::<AvailabilityEntry>()
-        .fetch_all(pool)
-        .await?;
-    for row in &rows {
-        verify_availability(row)?;
+    let mut rows = Vec::new();
+    let mut entries = query.build_query_as::<AvailabilityEntry>().fetch(pool);
+    while let Some(row) = entries.try_next().await? {
+        if verified_availability_shape(&row)?.touches_ranges(&ranges) {
+            rows.push(row);
+        }
     }
     Ok(rows)
 }
@@ -418,22 +459,74 @@ pub async fn create_availability(
     request: CreateAvailabilityRequest,
 ) -> AppResult<AvailabilityEntry> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let row = insert_availability(&mut tx, clock, request.entry).await?;
+    let row = EntryInserts::new(&mut tx, clock, 1)
+        .insert_availability(request.entry)
+        .await?;
     tx.commit().await?;
     Ok(row)
 }
-/// Saves one new entry inside the caller's transaction.
-pub(crate) async fn insert_availability(
-    tx: &mut Transaction<'_, Sqlite>,
-    clock: &dyn MetadataClock,
-    data: AvailabilityData,
-) -> AppResult<AvailabilityEntry> {
-    let data = data.normalized()?;
-    require_entry_employee(tx, &data.employee_id, data.active_status).await?;
-    let row = availability_row(clock, data)?;
-    write_availability(tx, &row, true).await?;
-    Ok(row)
+
+/// The exclusive transaction borrow keeps employee records unchanged between
+/// inserts. Only a successful active-entry check can authorize later entries.
+pub(crate) struct EntryInserts<'a, 'tx> {
+    tx: &'a mut Transaction<'tx, Sqlite>,
+    clock: &'a dyn MetadataClock,
+    verified_active: Option<HashSet<String>>,
 }
+impl<'a, 'tx> EntryInserts<'a, 'tx> {
+    pub(crate) fn new(
+        tx: &'a mut Transaction<'tx, Sqlite>,
+        clock: &'a dyn MetadataClock,
+        entry_count: usize,
+    ) -> Self {
+        Self {
+            tx,
+            clock,
+            verified_active: (entry_count > 1).then(HashSet::new),
+        }
+    }
+
+    async fn check_employee(&mut self, id: &str, status: ActiveStatus) -> AppResult<()> {
+        let (ActiveStatus::Active, Some(verified)) = (status, &mut self.verified_active) else {
+            return require_entry_employee(self.tx, id, status).await;
+        };
+        if !verified.contains(id) {
+            require_entry_employee(self.tx, id, status).await?;
+            verified.insert(id.to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn insert_availability(
+        &mut self,
+        data: AvailabilityData,
+    ) -> AppResult<AvailabilityEntry> {
+        let data = data.normalized()?;
+        self.check_employee(&data.employee_id, data.active_status)
+            .await?;
+        let row = availability_row(self.clock, data)?;
+        write_availability(self.tx, &row, true).await?;
+        Ok(row)
+    }
+
+    pub(crate) async fn insert_pto(&mut self, data: PtoData) -> AppResult<PtoEntry> {
+        let data = data.normalized()?;
+        self.check_employee(&data.employee_id, data.active_status)
+            .await?;
+        let stamp = clock_timestamp(self.clock)?;
+        let row = PtoEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            data,
+            created_at: stamp.clone(),
+            updated_at: stamp,
+            archived_at: None,
+            revision: 1,
+        };
+        write_pto(self.tx, &row, true).await?;
+        Ok(row)
+    }
+}
+
 pub async fn update_availability(
     pool: &SqlitePool,
     clock: &dyn MetadataClock,
@@ -537,7 +630,11 @@ pub struct UpdatePtoRequest {
 #[serde(deny_unknown_fields)]
 pub struct ListPtoRequest {
     #[serde(default)]
+    pub active_employees_only: bool,
+    #[serde(default)]
     pub omit_notes: bool,
+    #[serde(default)]
+    pub date_ranges: Vec<[String; 2]>,
     #[serde(default)]
     pub scheduling_only: bool,
     pub page: Option<EntryPage>,
@@ -591,6 +688,9 @@ pub async fn list_pto(pool: &SqlitePool, request: ListPtoRequest) -> AppResult<V
     query
         .push(if request.omit_notes { PTO_COLUMNS } else { "*" })
         .push(" FROM pto_entries WHERE 1");
+    if request.active_employees_only {
+        query.push(ACTIVE_EMPLOYEES);
+    }
     entry_filters(
         &mut query,
         request.employee_id,
@@ -604,11 +704,15 @@ pub async fn list_pto(pool: &SqlitePool, request: ListPtoRequest) -> AppResult<V
     if request.scheduling_only {
         query.push(" AND status IN ('requested','approved')");
     }
+    let ranges = read_ranges(request.date_ranges, request.page.is_some())?;
     query.push(" ORDER BY start_date,end_date,start_time,end_time,status,employee_id,id");
     apply_page(&mut query, request.page);
-    let rows = query.build_query_as::<PtoEntry>().fetch_all(pool).await?;
-    for row in &rows {
-        verify_pto(row)?;
+    let mut rows = Vec::new();
+    let mut entries = query.build_query_as::<PtoEntry>().fetch(pool);
+    while let Some(row) = entries.try_next().await? {
+        if verified_pto_shape(&row)?.touches_ranges(&ranges) {
+            rows.push(row);
+        }
     }
     Ok(rows)
 }
@@ -705,6 +809,7 @@ impl CallOff {
                 spans.push((last, last, Some("0000".into()), Some(to)));
             }
         }
+        let mut inserts = EntryInserts::new(tx, clock, spans.len());
         for (first, last, start_time, end_time) in spans {
             let entry = PtoData {
                 employee_id: self.employee_id.clone(),
@@ -724,9 +829,9 @@ impl CallOff {
                  AND is_full_day=? AND start_time IS ? AND end_time IS ?)"
             ).bind(&entry.employee_id).bind(&entry.start_date).bind(&entry.end_date)
             .bind(entry.is_full_day).bind(&entry.start_time).bind(&entry.end_time)
-            .fetch_one(&mut **tx).await?;
+            .fetch_one(&mut **inserts.tx).await?;
             if !exists {
-                insert_pto(tx, clock, entry).await?;
+                inserts.insert_pto(entry).await?;
             }
         }
         Ok(())
@@ -739,28 +844,10 @@ pub async fn create_pto(
     request: CreatePtoRequest,
 ) -> AppResult<PtoEntry> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let row = insert_pto(&mut tx, clock, request.entry).await?;
+    let row = EntryInserts::new(&mut tx, clock, 1)
+        .insert_pto(request.entry)
+        .await?;
     tx.commit().await?;
-    Ok(row)
-}
-/// Saves one new entry inside the caller's transaction.
-pub(crate) async fn insert_pto(
-    tx: &mut Transaction<'_, Sqlite>,
-    clock: &dyn MetadataClock,
-    data: PtoData,
-) -> AppResult<PtoEntry> {
-    let data = data.normalized()?;
-    require_entry_employee(tx, &data.employee_id, data.active_status).await?;
-    let stamp = clock_timestamp(clock)?;
-    let row = PtoEntry {
-        id: uuid::Uuid::new_v4().to_string(),
-        data,
-        created_at: stamp.clone(),
-        updated_at: stamp,
-        archived_at: None,
-        revision: 1,
-    };
-    write_pto(tx, &row, true).await?;
     Ok(row)
 }
 pub async fn update_pto(

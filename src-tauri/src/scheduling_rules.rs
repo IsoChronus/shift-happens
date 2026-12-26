@@ -1,7 +1,7 @@
 //! Canonical assignment eligibility and rest facts for generation, editor and validation.
 use crate::{
     availability_pto::{AvailabilityEntry, PtoEntry},
-    availability_rules::{AvailabilityAssessment, AvailabilityPtoIndex},
+    availability_rules::{AvailabilityAssessment, AvailabilityPtoIndex, CheckedEntry},
     employee_restrictions::{EmployeeRestriction, RestrictionIndex},
     employees::{self, Employee, TimeOfDay, WeekendPattern, weekend_is_on_rotation},
     entry_intervals::EvaluationWindows,
@@ -11,7 +11,7 @@ use crate::{
     local_values::{ExpandedIntervalBudget, LocalDate, LocalInterval, Weekday, wall_clock_minutes},
     position_restrictions::PositionRestriction,
     set_schedules::{SetShiftRow, SetShifts},
-    target_restrictions::{Restriction, Target, verify_restriction},
+    target_restrictions::{Restriction, Target},
     template_restrictions::TemplateRestriction,
 };
 use std::collections::BTreeMap;
@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 /// Shifts in this seeded position need the Ortho & OR capability.
 pub(crate) const ORTHO_OR_POSITION_SEED: &str = "position_ortho_or";
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct SlotRules<'a> {
     pub date: LocalDate,
     pub interval: LocalInterval,
@@ -41,17 +42,51 @@ pub(crate) struct RuleSources {
     pub set_shifts: Vec<SetShiftRow>,
 }
 
+/// Validation separates malformed rows while it can still read their raw
+/// material. Recurring restrictions still need the index's metadata check.
+#[derive(Default)]
+pub(crate) struct CheckedRuleSources {
+    pub restrictions: Vec<EmployeeRestriction>,
+    pub availability: Vec<CheckedEntry>,
+    pub pto: Vec<CheckedEntry>,
+    pub template_blocks: Vec<CheckedBlock>,
+    pub position_blocks: Vec<CheckedBlock>,
+}
+
+pub(crate) struct CheckedBlock {
+    id: String,
+    employee_id: String,
+    target_id: String,
+}
+impl CheckedBlock {
+    pub fn template(row: TemplateRestriction) -> AppResult<Self> {
+        crate::template_restrictions::verify_restriction(&row)?;
+        Ok(Self::from_verified(row))
+    }
+    pub fn position(row: PositionRestriction) -> AppResult<Self> {
+        crate::position_restrictions::verify_restriction(&row)?;
+        Ok(Self::from_verified(row))
+    }
+    fn from_verified<D: Target>(row: Restriction<D>) -> Self {
+        Self {
+            id: row.id,
+            employee_id: row.employee_id,
+            target_id: row.data.into_target_id(),
+        }
+    }
+}
+
 // Employee -> restricted template or position -> ordered source IDs.
 type Blocks = BTreeMap<String, BTreeMap<String, Vec<String>>>;
 
-fn index_blocks<D: Target>(rows: Vec<Restriction<D>>) -> AppResult<Blocks> {
+fn index_blocks(rows: impl Iterator<Item = AppResult<CheckedBlock>>) -> AppResult<Blocks> {
     let mut blocks = Blocks::new();
     for row in rows {
-        verify_restriction(&row)?;
+        let row = row?;
         blocks
             .entry(row.employee_id)
             .or_default()
-            .entry(row.data.into_target_id())
+            .entry(row.target_id)
             .or_default()
             .push(row.id);
     }
@@ -72,23 +107,59 @@ impl RuleSources {
         windows: &[LocalInterval],
         expanded: &mut ExpandedIntervalBudget,
     ) -> AppResult<RuleIndexes> {
+        RuleIndexes::build(
+            (windows, expanded),
+            &self.restrictions,
+            self.availability
+                .into_iter()
+                .map(CheckedEntry::availability),
+            self.pto.into_iter().map(CheckedEntry::pto),
+            self.template_blocks.into_iter().map(CheckedBlock::template),
+            self.position_blocks.into_iter().map(CheckedBlock::position),
+            self.set_shifts,
+        )
+    }
+}
+
+impl CheckedRuleSources {
+    pub fn into_indexes(
+        self,
+        windows: &[LocalInterval],
+        expanded: &mut ExpandedIntervalBudget,
+    ) -> AppResult<RuleIndexes> {
+        RuleIndexes::build(
+            (windows, expanded),
+            &self.restrictions,
+            self.availability.into_iter().map(Ok),
+            self.pto.into_iter().map(Ok),
+            self.template_blocks.into_iter().map(Ok),
+            self.position_blocks.into_iter().map(Ok),
+            Vec::new(),
+        )
+    }
+}
+
+impl RuleIndexes {
+    fn build(
+        (windows, expanded): (&[LocalInterval], &mut ExpandedIntervalBudget),
+        restrictions: &[EmployeeRestriction],
+        availability: impl ExactSizeIterator<Item = AppResult<CheckedEntry>>,
+        pto: impl ExactSizeIterator<Item = AppResult<CheckedEntry>>,
+        template_blocks: impl Iterator<Item = AppResult<CheckedBlock>>,
+        position_blocks: impl Iterator<Item = AppResult<CheckedBlock>>,
+        set_shifts: Vec<SetShiftRow>,
+    ) -> AppResult<Self> {
         let windows = EvaluationWindows::new(windows)?;
         let restrictions =
-            RestrictionIndex::build_for_days(&self.restrictions, windows.source_days(), expanded)?;
-        let availability = AvailabilityPtoIndex::build_for_windows(
-            &self.availability,
-            &self.pto,
-            windows,
-            expanded,
-        )?;
-        let template_blocks = index_blocks(self.template_blocks)?;
-        let position_blocks = index_blocks(self.position_blocks)?;
-        Ok(RuleIndexes {
+            RestrictionIndex::build_for_days(restrictions, windows.source_days(), expanded)?;
+        let availability =
+            AvailabilityPtoIndex::build_for_windows(availability, pto, windows, expanded)?;
+        Ok(Self {
             restrictions,
             availability,
-            template_blocks,
-            position_blocks,
-            set_shifts: SetShifts::new(self.set_shifts)?,
+            template_blocks: index_blocks(template_blocks)?,
+            position_blocks: index_blocks(position_blocks)?,
+            set_shifts: SetShifts::new(set_shifts)?,
         })
     }
 }

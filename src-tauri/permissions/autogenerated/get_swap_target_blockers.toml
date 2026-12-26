@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-swap-target-blockers"
+description = "Enables the get_swap_target_blockers command without any pre-configured scope."
+commands.allow = ["get_swap_target_blockers"]
+
+[[permission]]
+identifier = "deny-get-swap-target-blockers"
+description = "Denies the get_swap_target_blockers command without any pre-configured scope."
+commands.deny = ["get_swap_target_blockers"]

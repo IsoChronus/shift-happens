@@ -1,11 +1,12 @@
 //! Candidate eligibility and ordering shared by generation and the editor.
-use super::{ExclusionReason, Workload, workload::Totals};
+use super::{Added, ExclusionReason, Workload, workload::Totals};
 use crate::{
     availability_rules::AvailabilityAssessment,
-    employees::RulePeriod,
+    employees::{EMPLOYEE_RULE_LIMIT, RulePeriod},
     error::AppResult,
     generation_inputs::{PlannedSlot, RuleInputs, add, arithmetic_error},
     local_values::LocalDate,
+    schedule_assignments::ReviewAssignment,
     scheduling_rules::{self, ORTHO_OR_POSITION_SEED, SlotRules},
 };
 
@@ -73,10 +74,101 @@ pub(super) fn slot_rules(slot: &PlannedSlot) -> SlotRules<'_> {
         holiday_group: slot.holiday_group,
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EvaluationMode {
+#[derive(Clone, Copy)]
+pub(crate) enum EvaluationMode<'a> {
     Generate,
-    Manual,
+    Rebuild(&'a [ReviewAssignment]),
+    /// The editor also uses this exact change for hours and minimums.
+    Manual(Added),
+}
+impl EvaluationMode<'_> {
+    /// Keep the generator's checks against all work. With quick turnaround
+    /// off, unmarked manual cover can also hide a recovery gap that validation
+    /// measures between generated shifts.
+    pub(super) fn hidden_recovery(
+        self,
+        inputs: &RuleInputs,
+        state: &Workload,
+        employee_id: &str,
+        index: usize,
+        prior: Option<usize>,
+    ) -> AppResult<Option<usize>> {
+        let (Self::Rebuild(rows), Some(prior)) = (self, prior) else {
+            return Ok(None);
+        };
+        // Only net changes of holder are saved as generated, including
+        // after trades. A shift returned to its original holder keeps its source.
+        let manual = |i: usize| {
+            rows[i].manual && rows[i].assigned_employee_id.as_deref() == Some(employee_id)
+        };
+        if inputs.policy.quick
+            || inputs.policy.rest == 0
+            || !manual(prior)
+            || inputs.slots[prior].slot.structure().shift_recovery_snapshot
+            || manual(index)
+        {
+            return Ok(None);
+        }
+        let interval = inputs.slots[index].interval;
+        let Some(previous) = state.generated_before(interval, manual) else {
+            return Ok(None);
+        };
+        let slot = &inputs.slots[previous];
+        Ok(scheduling_rules::rest_violation(
+            slot.interval,
+            interval,
+            slot.slot.structure().shift_recovery_snapshot,
+            &inputs.policy,
+        )?
+        .map(|_| previous))
+    }
+}
+
+fn maximum_needs_anchor(inputs: &RuleInputs, employee_index: usize) -> bool {
+    let employee = &inputs.employees[employee_index].data;
+    employee.maximum_paid_minutes.is_some()
+        && employee.maximum_period == RulePeriod::TwoWeek
+        && inputs.policy.anchor.is_none()
+}
+
+fn manual_override(reason: ExclusionReason) -> bool {
+    matches!(
+        reason,
+        ExclusionReason::WeekendOffRotation
+            | ExclusionReason::HolidayGroupMismatch
+            | ExclusionReason::WeekdayAvailabilityMissing
+            | ExclusionReason::MaximumPaidMinutesExceeded
+            | ExclusionReason::EmployeeAssignmentOverlap
+    )
+}
+
+fn eligibility(
+    inputs: &RuleInputs,
+    slot_index: usize,
+    employee_index: usize,
+) -> AppResult<Eligibility> {
+    scheduling_rules::evaluate_slot(
+        slot_rules(&inputs.slots[slot_index]),
+        &inputs.employees[employee_index],
+        &inputs.indexes,
+    )
+}
+
+/// Manual workload limits are warnings. A hard rule on the former holder
+/// can block undo even when the new holder is eligible.
+pub(crate) fn manual_blocker(
+    inputs: &RuleInputs,
+    slot_index: usize,
+    employee_index: usize,
+) -> AppResult<Option<ExclusionReason>> {
+    let (reasons, _) = eligibility(inputs, slot_index, employee_index)?;
+    Ok(reasons
+        .into_iter()
+        .find(|&reason| !manual_override(reason))
+        .or_else(|| {
+            maximum_needs_anchor(inputs, employee_index)
+                .then_some(ExclusionReason::CandidateEligibilityDataIncomplete)
+        }))
 }
 
 pub(crate) fn evaluate(
@@ -86,13 +178,9 @@ pub(crate) fn evaluate(
     employee_index: usize,
     start: LocalDate,
     end: LocalDate,
-    mode: EvaluationMode,
+    mode: EvaluationMode<'_>,
 ) -> AppResult<Result<Candidate, Vec<ExclusionReason>>> {
-    let eligibility = scheduling_rules::evaluate_slot(
-        slot_rules(&inputs.slots[slot_index]),
-        &inputs.employees[employee_index],
-        &inputs.indexes,
-    )?;
+    let eligibility = eligibility(inputs, slot_index, employee_index)?;
     evaluate_workload(
         inputs,
         state,
@@ -112,24 +200,31 @@ pub(super) fn evaluate_workload(
     slot_index: usize,
     employee_index: usize,
     (start, end): (LocalDate, LocalDate),
-    mode: EvaluationMode,
+    mode: EvaluationMode<'_>,
     (mut exclusions, availability): Eligibility,
 ) -> AppResult<Result<Candidate, Vec<ExclusionReason>>> {
     let slot = &inputs.slots[slot_index];
     let s = slot.slot.structure();
     let e = &inputs.employees[employee_index].data;
-    let manual = mode == EvaluationMode::Manual;
-    let maximum_incomplete = manual
-        && e.maximum_paid_minutes.is_some()
-        && e.maximum_period == RulePeriod::TwoWeek
-        && inputs.policy.anchor.is_none();
+    let manual = matches!(mode, EvaluationMode::Manual(_));
+    // A replay can restore a shift after the pay period start was cleared.
+    // Keep checking the other rules even when its maximum is unknown.
+    let maximum_incomplete = maximum_needs_anchor(inputs, employee_index);
     if maximum_incomplete {
         exclusions.push(ExclusionReason::CandidateEligibilityDataIncomplete);
     }
+    let maximum = e.maximum_paid_minutes.filter(|_| !maximum_incomplete);
     // Maximum, overtime and minimum rules often use the same period.
     // Look up and project each period only when a rule needs it. Time the
     // shift shares with another of the person's shifts is paid once.
-    let added = state.paid(slot, slot_index)?;
+    let (prior, next, overlap) = state.neighbors(slot.interval);
+    let added = match mode {
+        EvaluationMode::Manual(added) => added,
+        // An overlap excludes the candidate before ranking. Only a maximum
+        // can need the shared minutes to report another exclusion.
+        _ if overlap && maximum.is_some() => state.paid(slot, slot_index)?,
+        _ => Added::full(slot),
+    };
     let mut week_totals = None;
     let mut two_week_totals = None;
     let mut project = |period| -> AppResult<(Totals, Totals)> {
@@ -146,17 +241,23 @@ pub(super) fn evaluate_workload(
         *cached = Some(totals);
         Ok(totals)
     };
-    if !maximum_incomplete
-        && let Some(maximum) = e.maximum_paid_minutes
+    if let Some(maximum) = maximum
         && project(e.maximum_period)?.1.paid > maximum
     {
         exclusions.push(ExclusionReason::MaximumPaidMinutesExceeded);
     }
-    let (prior, next, overlap) = state.neighbors(slot.interval);
     if overlap {
         exclusions.push(ExclusionReason::EmployeeAssignmentOverlap);
     }
-    let mut recovery_violation = false;
+    let mut recovery_violation = mode
+        .hidden_recovery(
+            inputs,
+            state,
+            &inputs.employees[employee_index].id,
+            slot_index,
+            prior,
+        )?
+        .is_some();
     let mut rest_violation = false;
     // Manual replacements check overlap, but rest and recovery are
     // generation constraints only. They cannot affect a manual decision.
@@ -192,14 +293,7 @@ pub(super) fn evaluate_workload(
     let mut overrides = Vec::new();
     if manual {
         exclusions.retain(|reason| {
-            if matches!(
-                reason,
-                ExclusionReason::WeekendOffRotation
-                    | ExclusionReason::HolidayGroupMismatch
-                    | ExclusionReason::WeekdayAvailabilityMissing
-                    | ExclusionReason::MaximumPaidMinutesExceeded
-                    | ExclusionReason::EmployeeAssignmentOverlap
-            ) {
+            if manual_override(*reason) {
                 overrides.push(*reason);
                 false
             } else {
@@ -228,10 +322,16 @@ pub(super) fn evaluate_workload(
     let whole = state.whole.projected(added.whole)?;
     // A partial or missing minimum has no authoritative completion ratio.
     let mut minimum = MinimumStatus::NotApplicable;
-    let mut completion = 10_000;
+    // Distinct fractions with denominators up to L differ by at least
+    // 1/L². Scaling by L² keeps their exact order. Cap the numerator
+    // first so the largest product is L³, at most 10^18.
+    const FULL_COMPLETION: i64 = EMPLOYEE_RULE_LIMIT * EMPLOYEE_RULE_LIMIT;
+    let mut completion = FULL_COMPLETION;
     let minimum_incomplete =
-        manual && e.minimum_period == RulePeriod::TwoWeek && inputs.policy.anchor.is_none();
-    if e.minimum_period != RulePeriod::None && !minimum_incomplete {
+        e.minimum_period == RulePeriod::TwoWeek && inputs.policy.anchor.is_none();
+    // A manual edit reports its own before/after minimum. Only generation
+    // compares candidates by completion and by set shift.
+    if !manual && !minimum_incomplete && e.minimum_period != RulePeriod::None {
         let period = slot.period(e.minimum_period)?;
         if period.complete_in(start, end) {
             let (current, projected) = project(e.minimum_period)?;
@@ -250,11 +350,11 @@ pub(super) fn evaluate_workload(
                 MinimumStatus::Met
             };
             completion = projected
-                .checked_mul(10_000)
+                .min(required)
+                .checked_mul(FULL_COMPLETION)
                 .ok_or_else(arithmetic_error)?
                 .checked_div(required)
-                .ok_or_else(arithmetic_error)?
-                .min(10_000);
+                .ok_or_else(arithmetic_error)?;
         }
     }
     let availability_preference = if availability.facts.has_preferred_overlap {
@@ -269,15 +369,19 @@ pub(super) fn evaluate_workload(
         Some(_) => Preference::Mismatch,
         None => Preference::Unspecified,
     };
-    let set_shift = match inputs.indexes.set_shifts.matches(
-        &inputs.employees[employee_index].id,
-        slot.date,
-        &s.shift_template_id,
-        inputs.policy.anchor,
-    ) {
-        Some(true) => Preference::Match,
-        Some(false) => Preference::Mismatch,
-        None => Preference::Unspecified,
+    let set_shift = if manual {
+        Preference::Unspecified
+    } else {
+        match inputs.indexes.set_shifts.matches(
+            &inputs.employees[employee_index].id,
+            slot.date,
+            &s.shift_template_id,
+            inputs.policy.anchor,
+        ) {
+            Some(true) => Preference::Match,
+            Some(false) => Preference::Mismatch,
+            None => Preference::Unspecified,
+        }
     };
     Ok(Ok(Candidate {
         rank: Rank {

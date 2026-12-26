@@ -661,8 +661,11 @@ and hour rules before generating.
     site, less two lunches: 13.5 paid hours. A T1 (0645–1515) and T4 double
     is 15.75. Every hours total applies this rule, including generation,
     editor analysis, validation, the board, fairness, Fairness history,
-    Compare drafts, the boundary review and the dashboard's employee list. A
-    shift's own label still shows its full paid hours.
+    Compare drafts, the boundary review and the dashboard's employee list.
+    Fairness and individual print calendars include a day on each clipped
+    edge of a schedule when calculating shared pay. Those adjacent shifts
+    do not appear in the selected dates or add to their totals. A shift's
+    own label still shows its full paid hours.
 - Thirteen built-in shift templates are seeded with immutable `seed_key` values;
   manager edits, inactive flags, and archives are preserved across startups.
 - Board colors are decorative; shift category and flags always have text labels.
@@ -684,9 +687,15 @@ The app calls a coverage template a **coverage plan** and a shift template a
   no default coverage. Positions with longer names carry the department
   schedule's codes as display labels: B (Buyer), M (Midnight),
   P (Project) and OR (ORTHO & OR). Migration 0018 adds them to existing
-  positions that still have the built-in name and no label. The board, the
-  exports, the coverage history, the changes report and the undo messages show
-  the code for shifts saved before then, too, unless the position was renamed.
+  positions that still have the built-in name and no label. Startup adds missing
+  positions and keeps saved names and labels, including blank labels. A blank
+  label on an unchanged built-in position uses its default code in setup,
+  Quick Add, previews and the schedule. Renamed positions use their new name
+  when the label is blank. The board, exports, coverage history and undo
+  messages apply the same rule to the names saved with earlier shifts.
+  When positions share a label, the board and reports use the position
+  names to distinguish them. Short labels never replace the position ID
+  when matching records.
   Exports otherwise keep the wording each shift was saved with. Overnight shifts
   record explicit day offsets so shifts crossing midnight or starting just
   after midnight stay linked to their operational day.
@@ -822,6 +831,18 @@ The app calls a coverage template a **coverage plan** and a shift template a
 - Each assignment row snapshots its coverage, position, shift times/policy,
   holiday info, and assigned employee display name so historical schedules
   remain readable even if source records are later renamed or archived.
+- `list_schedule_assignments` checks `expected_revision` when supplied. It
+  reads the full schedule or accepts one filter. `employee_id` returns that
+  person's shifts in start-time order. `carry_in_date` returns shifts on the
+  preceding active final's last schedule day that end after midnight,
+  including openings. `date_range` takes two inclusive operational dates.
+  `dates` takes up to 370 operational dates, which can be disjoint. Both
+  return rows in board order. Time off and **Where you stopped** use
+  `listAssignmentsOn` to request the dates they need once per schedule.
+- Shared position codes resolve across the whole schedule, including open
+  shifts. A nonempty partial result uses one extra query for distinct
+  position snapshots. `roster_position_label` supplies the name when
+  different positions share a code, with a number if names still match.
 - All schedule writes serialize through one process-wide async coordinator and
   `BEGIN IMMEDIATE` transactions (`schedule_write.rs`).
 
@@ -830,8 +851,9 @@ The app calls a coverage template a **coverage plan** and a shift template a
 Finalize offers a separate advisory check for active final rosters that end
 the day before this schedule or start the day after it. A unique match is
 preselected. Multiple matches require a choice for that side to be included.
-Each read checks the final roster revision and retrieves only the relevant
-seven days. The review compares actual intervals and rest gaps, labels manual
+Each read checks the final roster revision and retrieves up to seven days
+of shifts. If a person worked all seven days, a second read checks how far
+their run extends. The review compares actual intervals and rest gaps, labels manual
 overrides and adds paid minutes by operational workweek. A split week shows
 draft, final and combined hours separately. Missing days may leave incomplete
 totals. These checks leave generation, existing warnings and blockers unchanged.
@@ -845,23 +867,35 @@ totals. These checks leave generation, existing warnings and blockers unchanged.
 - **Assignment candidates** include every applicable rule label and eligibility
   decision. The list includes up to 1,000 detailed findings. When a candidate's
   details exceed the remaining space, expanding that candidate loads their
-  evidence separately. Saving always evaluates the assignment again.
+  evidence separately. Review checks unlocked open shifts together against
+  one roster and schedule revision. Each shift is evaluated independently.
+  A group covers at most 1,000 shifts and 1,000 shift/employee pairs, or
+  a single shift for a larger roster.
+  Saving always evaluates the assignment again.
 - **Cover a call-off** finds shifts whose actual intervals overlap the selected
   employee's absence, including overnight work. **Whole day** and **3 days**
   count shifts that start in those days. A link from time off checks that the
   shift still belongs to that person. The clock shows who is working without
   the missing person. **Yes** saves through the assignment editor and accepts
-  the warnings shown beside the name; a new warning is asked about. Undo works
-  as for any edit. Locked shifts must be unlocked and final schedules reopened.
+  the warnings shown beside the name. A new warning is asked about. Recording
+  sick time off saves the approval and the shift change together. With that
+  option selected, whole days include shifts that started the night before
+  and overlap the approval. Inactive employees' shifts can still be covered,
+  but recording new approved leave requires an active employee. Undo affects
+  only the shift and cannot put someone back during approved time off.
+  Locked shifts must be unlocked and final schedules reopened.
   The list shows 50 people at a time. Who said **No** or **No answer** is kept
   in memory only, and cleared when the shift is filled, the call-off is closed
-  or the app closes. Projected hours and rest cover the open schedule. Check
+  (including Escape or its toolbar button) or the app closes. Projected hours and rest cover the open schedule. Check
   adjacent rosters during finalization.
 - **Compare drafts** accepts two active drafts with identical date ranges.
   It reads assignments and current validation for each, then checks revisions.
   Applying a change refreshes the affected draft and the view behind the dialog.
-  Multi-slot shifts show their slot number. Differences in saved notes count
-  as changes. The comparison links to the shift for the note text.
+  Multi-slot shifts show their slot number. Identical extra shifts match one
+  for one across drafts. Other extras for the same employee, time, position
+  and template appear side by side. A changed position name or shift color
+  counts as a difference even when the short code stays the same. Differences
+  in saved notes count as changes. The comparison links to the shift for the note text.
   **To check** matches the Issues panel. It leaves out accepted warnings,
   warnings that time off explains, and open shifts, which have their own count.
   Uncovered hours count missing people multiplied by the interval duration.
@@ -877,8 +911,9 @@ totals. These checks leave generation, existing warnings and blockers unchanged.
   finals meet. Peer filters use current
   eligibility and employment type. There is no adjustment for contracted hours.
 - **Copy a week** creates a separate seven-day draft starting on the same
-  weekday as the source week. Opened from a schedule's menu, it starts with that
-  schedule as the source. The destination uses current coverage, including
+  weekday as the source week. It appears in a schedule's menu when the
+  schedule spans at least seven days and uses that schedule as the source.
+  The destination uses current coverage, including
   holidays. Matching uses day offset, coverage item and slot index, then checks
   position, shift template, times and offsets. The generator rechecks each
   assignee against work already copied. Hard conflicts and requested or
@@ -893,34 +928,58 @@ totals. These checks leave generation, existing warnings and blockers unchanged.
 
 **Import a schedule** on All schedules turns an Excel grid into a new draft.
 The grid has one row per person, one column per date and position codes in
-the cells. Only cell values, merged cells and fill colours are read. Comments
-and notes in the workbook are never opened, because they can hold private
-details.
+the cells. The size check unpacks and discards each part of the workbook.
+The importer uses cell values, merged cells and fill colours. It ignores
+comments and notes.
 
-- **Reading:** An unencrypted XLSX of at most 2 MB (with the roster import's
-  zip limits), 20 visible sheets, 300 rows, 128 columns and 200,000 cells.
-  Hidden sheets and chart sheets are skipped. Without a chosen sheet the first
-  sheet that reads as a grid is used. The header is the longest run of at
-  least seven consecutive day numbers in the top 30 rows. Day numbers carry no
-  month or year, so the dates must agree with the weekday and month labels
-  above them. When several months fit, a year the sheet mentions wins. Then
-  come real dates in the header or the row below it, a row of weekdays below
-  it, a real date above it and, without month labels over the days, a month
-  named in the sheet name, the cell above the names or a title. The dates
-  nearest to today come last. Days merged along a row all hold its value. A
-  repeated row of the same dates or of weekdays is not a person. The names
-  end at "Open", at a label with `=`, at two rows without a name or at a row
-  of other dates. Up to "Open" or the `=` label, rows that hold a position or
-  PTO code but were not read are listed by number in the dialog.
+- **Reading the workbook** requires an unencrypted XLSX of at most 2 MB with
+  up to 20 visible worksheets and the same zip limits as roster import.
+  Each sheet can have up to 200,000 cells. Formatted blanks count even
+  outside the grid. Values beyond row 300 or column 128 disqualify that
+  sheet. The importer skips hidden sheets and chart sheets.
+  Unless the manager picks a sheet, the importer tries each visible
+  worksheet in order and uses the first valid grid. If none qualifies, it
+  reports the first error in a recognized grid. If no sheet has a recognized
+  grid, a read or size error takes priority over a missing header.
+- **Dates** must run consecutively. The header is the longest run of at least
+  seven days in the top 30 rows. Excel must save the calculated values of
+  date formulas. A full date in the header fixes the calendar for every
+  column, even if the sheet title suggests another year. A gap, repeated
+  date or conflicting day number in that run disqualifies the grid. The
+  importer treats Excel dates through 1904 as day numbers.
+  Headers containing day numbers must agree with the month labels and rows
+  of three or more weekday labels in the three rows above them.
+  For a header of day numbers alone, a year the sheet mentions wins.
+  Next come dates and then weekday labels in the row below the header,
+  a stored Excel date above it, then a date in a caption or sheet name.
+  Captions can use `M/D/YY`, `M-D-YYYY` or `YYYY-MM-DD`. Without month
+  labels over the days, the importer then looks for a month named
+  in the sheet name, the cell before the first day or a title. Ties
+  favour matching month and year pairs, then a weekday such as Mon above
+  the first day. Across New Year, matching both years beats matching one.
+  The last tie goes to the dates nearest the local day the sheet was read.
+  Review and creation reuse that reference date even after midnight.
+- **Names** come from the nearest column to the left of the dates headed
+  Name, Full name, Employee, Staff, Employee name or Staff name. Without
+  one, the importer uses the column just before the first day.
+  Days merged along a row all hold its value. Repeated date and weekday
+  headings do not count as people or blank rows. A different month or year
+  above the names or day columns starts a separate schedule even if its day
+  numbers repeat. The names end at "Open", at a label with `=`, at two rows
+  without a name or at a row of other dates. Up to "Open" or the `=` label,
+  the dialog lists skipped rows containing a position or PTO code by number.
 - **Cells:** A code is a position name or display label, or a short code:
-  B (Buyer), P (Project), M (Midnight night shift) and OR (ORTHO & OR). A code
+  B (Buyer), P (Project), M (Midnight) and OR (ORTHO & OR).
+  Renaming a built-in position drops its original short code unless the
+  display label still supplies it. A code
   ending in T, such as T1T, is that position. A cell with several codes is a
   double (or more), with each shift at its own time: any combination works,
   such as `T1/T4`, `T2/T5`, `T3/T4` or `T3/T5`. `/`, `\`, `+`, `,`, `&` and
   `;` part codes. Spaces and hyphens do too (`T3 T5`, `T3-T5`), but only
   when every word is a code, so a note such as "T1 per Jane" is listed as
   unknown. The longest run that names a code wins, so a name holding a
-  separator, such as "ORTHO & OR", still matches. A code written twice in
+  separator, such as "ORTHO & OR" or "T1+", still matches. For example,
+  `T1+/T4` keeps the plus on the first code. A code written twice in
   one cell is one shift. Codes ignore case and spaces. A code that more than
   one position goes by matches neither and imports nothing. The dialog names
   it, even as one word of a cell such as `T3 T5`, so a position can be
@@ -930,11 +989,17 @@ details.
   three quarters. A column counts the rows that hold a fill or letters, so
   not totals. A row leaves out shaded columns and stronger fills, and keeps
   its days off when all its codes stand outside the shade. A row left with
-  nothing but shading is not listed. OFF and blank cells import nothing.
-  Anything else, including a date, time, TRUE or error value, is listed as an
-  unknown code and imports nothing. A row that holds only such values is not
-  a person.
-- **Matching names:** A remembered name wins, then one active employee whose
+  nothing but shading is not listed. OFF and blank cells import nothing
+  unless a blue or grey fill marks time off or unavailability.
+  PTO marks a day off. A position that also uses OFF or PTO makes that
+  code ambiguous. Review flags it and skips it, including the cell fill.
+  Dates, times, Boolean values and errors are always unknown, even if the
+  displayed text matches a position. A row holding only those values is
+  skipped. A day cell longer than 120 characters after whitespace cleanup is
+  also unknown. No part of that cell becomes a shift. Shared names and short
+  codes are flagged before trying shorter matches or using the fill.
+- **Matching names:** Labels can have up to 120 characters. A remembered
+  name wins, then one active employee whose
   first, display or full name equals the label. Otherwise the dialog suggests
   up to five people: first a name that matches once notes in parentheses and
   a suffix such as `-PRN` are dropped, then initials, name prefix or
@@ -961,25 +1026,34 @@ details.
 - **Review:** `preview_schedule_import` runs the whole import in a
   transaction, checks every imported shift as a manual edit would and rolls
   back. It lists the counts, each person's shifts and each issue: not
-  imported, no shift time, no coverage, unknown code or a rule warning.
-  An issue on a row split between people names whose day it is. A double's
-  overlap and same-day warnings are not listed, since the sheet asked for
-  them; the editor still shows them. Blocked coverage shifts stay open and
+  imported, no shift time, no coverage, unknown or shared code, or a rule warning.
+  An issue on a row split between people names whose day it is. Review omits
+  overlap and same-day warnings between shifts in a single cell. It still
+  reports conflicts with shifts in other cells, including on another row
+  for the same person. The editor shows all conflicts. Blocked coverage shifts stay open and
   blocked extra shifts are dropped. Like generation, the import needs the
   two-week pay period start when an active employee has a two-week rule or
   set schedule.
 - **Saving:** `create_schedule_import` repeats the import under the schedule
-  write gate and refuses a result that differs from the preview token.
+  write gate and refuses a result that differs from the preview token. The
+  preview includes each matched employee's current first, last and display
+  names. Changing any of them requires another review.
   Imported shifts are saved as manual shifts, so the editor checks them as
   the review did. New employees start with weekdays on, without explicit
-  availability, and with night or ORTHO & OR when the sheet has them working
-  those positions. A new employee given a night shift template also gets
-  night. A sheet name connected to someone with a different name is saved in
-  `import_name_links`. Connecting a remembered name to someone else replaces
-  the saved link, even when that person's own name matches. A name used on
-  several rows for different people is not saved, and any link it had is
-  removed. The employee profile lists these names and **Forget**
-  removes one (`list_import_names`, `remove_import_name`).
+  availability. Placing a new employee in the built-in Midnight or ORTHO & OR
+  position enables the corresponding eligibility. A shift marked as a night
+  shift also enables nights. Position names alone never grant either.
+  The importer saves a row label in `import_name_links` when the label
+  alone would not identify the chosen employee. Skipped rows and dates
+  do not affect saved links. Connecting a remembered name to someone else
+  replaces the link, even when that person's own name matches. A split row
+  keeps its saved link only if the original employee still receives dates.
+  A name used on several rows for different people loses its link. Review
+  lists the links to remove. If a saved match changes before confirmation,
+  the manager must review the import again. The employee profile lists
+  saved names and **Forget** removes one (`list_import_names`,
+  `remove_import_name`). A forgotten label still connects automatically
+  if it matches exactly one active employee.
 
 ### Lifecycle rules
 
@@ -987,11 +1061,20 @@ details.
   finalized) deleted.
 - **Final:** Read-only. Requires explicit confirmation to reopen as draft.
   Reopening replaces the previous comparison baseline in the same transaction.
-  **More schedule actions → Changes since last final** compares employee IDs by
-  immutable assignment slot. It lists removals, additions and newly open shifts
-  and remains available after finalizing again. It excludes notes and locks,
-  and an extra shift removed and added back with the same person, times and
-  position.
+  **More schedule actions → Changes since last final** lists removals,
+  additions and newly open shifts. It remains available after finalizing
+  again. Like **Changes since publication**, it compares employee IDs by
+  assignment slot and ignores notes and locks. Both reports match people
+  and openings one for one across equivalent numbered slots on the same
+  coverage line and date. Moving between those slots leaves staffing
+  unchanged. So does removing and adding back an extra shift with the same
+  person, times and position ID. The reports show changes to position labels
+  and staff copy names or numbers separately. Adding a second position
+  called B can change the original B to Buyer on the staff copy. Messages
+  distinguish positions across both schedules. For extras removed before
+  migration 0020, the position ID is unknown. Both reports keep the removal
+  and addition visible even if their labels match and explain why they
+  cannot verify the original position labels.
   Only the most recent reopening is retained. Older history cannot be
   reconstructed for schedules already reopened before migration 0011.
 - **Archived:** Permanently read-only (can still be viewed, validated, printed,
@@ -1006,22 +1089,41 @@ details.
 Lifecycle changes in `schedules.rs` use `commit_lifecycle` to clear undo
 history after a successful commit while the schedule write guard is held.
 Canceled, failed and unchanged operations keep the existing history.
+Saving a name or schedule notes updates the board from the returned schedule.
+The shift list and validation results stay current because neither field
+changes a shift or a rule input.
 
 ### Manual editor (`schedule_editor.rs`)
 
 - `editor_analysis/findings.rs` lists the warnings for incoming employees.
   Shortfall and PTO previews check that list without building detailed evidence.
   Swap analysis checks both incoming employees against the vacated workload
-  before considering the net change to each outgoing employee's minimum. The
-  hours shown from before the swap still include the shift the person gives up.
+  before considering the net change for each outgoing employee. The hours
+  shown from before the swap still include the shift the person gives up.
+  When both shifts belonged to one person, the editor compares the original
+  workload with the result of removing both shifts together.
+- The swap picker uses the selected shift's candidate list to check incoming
+  staff. For a staffed shift, `get_swap_target_blockers` checks the current
+  holder against the return shifts in one roster read. Hard restrictions
+  appear separately from overlaps and other warnings. If that read fails,
+  the picker explains which check is missing. Saving rechecks both shifts.
 - Supports assign, mark open, note, lock, unlock and swap. The editor and
   writer use `EditableTarget::changes` to distinguish unchanged values from
   edits that require an unlock. A swap checks both assignment revisions and
   advances the schedule revision once in the same transaction.
 - A domino swap uses `edit_schedule_assignment_pair` to assign two unlocked
   shifts to two different employees the same way, with one confirmation.
+  Suggestions include moves that would resolve a short rest. They subtract
+  the shift being covered before checking rest, overtime,
+  consecutive workdays and the weekly or anchored two-week hour limit.
+  The editor checks the covering employee separately before showing the move.
 - When estimating a minimum shortfall after a swap, the replacement shift
-  counts only if it falls in the same minimum period as the vacated shift.
+  earns credit only in its own minimum period. If it overlaps a retained shift
+  in the vacated period, the estimate also accounts for any paid minutes that
+  shift loses. An assignment-count minimum still counts shifts by schedule date.
+  Removing a shift can restore pay to another shift. The editor checks for
+  increased overtime or hours above a maximum in each affected period.
+  Adding a shift can reduce pay in another period and worsen a shortfall.
 - **Hard blockers (cannot override):** Approved PTO, unavailable/hard blocks,
   missing blanket explicit availability, employee/shift/position restrictions,
   missing day/evening/night/ORTHO & OR/weekend/holiday capability, locked
@@ -1039,34 +1141,63 @@ Canceled, failed and unchanged operations keep the existing history.
   runs past midnight is refused. The form offers this choice as **Timing** and
   starts with the choice the roster already uses for that shift: the one on
   that day, or else the first one in the roster, preferring the same position.
+  In **Quick add**, full names and position codes take precedence over
+  shift display labels. A remaining AM or PM limits the start to before noon
+  or noon and later. Morning and afternoon also exclude night shifts.
+  Explicit times must fit the shift, including both ends
+  of a time range. `+0d` selects the schedule day and `+1d` selects the
+  following day. An overnight shift cannot start on the following day.
+  Conflicting dates or a shift that cannot be identified
+  leave the corresponding field empty until the user clarifies the text
+  or picks a value.
   Generation never makes one and Copy a week leaves it out.
   `remove_schedule_shift` deletes only these shifts; coverage slots are marked
   open instead. Both restart the undo history.
-- **Rest & recovery on manual shifts:** Generation strictly enforces rest and
-  recovery, whereas manually assigned shifts (`assignment_source = 'manual'`)
-  skip rest/recovery checks so managers can cover call-offs. Validation treats
-  overlapping shifts as one stretch of work: rest runs from the stretch's
-  latest end to the next shift. As in generation, a shift that starts as
-  another ends has 0 minutes of rest, so a generated back-to-back double is a
-  short rest.
+- **Rest and recovery:** Managers can assign shifts by hand to cover call-offs
+  without a rest or recovery check. Validation measures rest between generated
+  shifts, skipping manual assignments (`assignment_source = 'manual'`).
+  Overlapping generated shifts form one stretch of work. Rest runs from its
+  latest end to the next shift. Back-to-back shifts have zero minutes of rest.
 - **Two-step confirmation:** The first warning-bearing attempt writes nothing
   and returns exact material-fact warning IDs (SHA-256 over relevant facts,
   excluding display names/notes). Confirming submits those exact IDs and
   revisions; if underlying facts changed, fresh confirmation is required.
 - **Editor writes** use `confirmed` for blocking findings and warning IDs.
-  `finish_write` reads the resulting schedule, and whether the people it
-  replaced are archived or deleted, inside the transaction and updates session
-  history only after commit. A no-change write rolls back
-  and returns the existing history. Replay checks the live history head
-  before the schedule revision.
+  The write updates the verified schedule's revision and timestamp in place.
+  `finish_write` checks whether the people it replaced are archived or deleted
+  inside the transaction and updates session history only after commit.
+  A no-change write rolls back
+  and returns the existing history. Single, paired and group lock edits
+  compare shifts already verified in that transaction with the saved
+  history and read only the remaining tracked shifts. Undo and Redo verify the tracked shifts
+  and keep the rows for the requested step. After checking for removed staff,
+  replay confirms that the step still heads the history, checks the schedule
+  revision and uses those rows in their original order in the same transaction.
 - **Undo / Redo:** Session-only in memory, up to 100 actions per schedule.
+  When restoring a previous employee would break a hard rule, the result bar
+  explains the block and omits the Undo shortcut. Replay checks current rules,
+  so a manager can correct the restriction or absence and then use Undo.
   A shift note that has not saved yet is saved first, so Undo reverts that
-  note. Undo or Redo does not lock a shift whose note cannot be saved.
+  note. A timeline jump or pin clicked during the save waits for it to finish.
+  The inspector reuses eligibility decisions across local note saves only.
+  Staffing edits and changes to availability or rules require a fresh check.
+  Undo or Redo does not lock a shift whose note cannot be saved.
+  Each history step identifies every shift it would lock, including when
+  undoing a snapshot restore. Timeline jumps stop before locking a shift
+  with an unsaved note and report how many steps succeeded. Removing an
+  added shift also waits for its note to save.
   A swap or domino swap occupies one history entry. Replay checks both saved
-  assignments and applies both changes together. A rebuild is also one entry,
+  assignments and applies both changes together. A selection locked or unlocked
+  together also takes one entry. `edit_schedule_assignment` checks the schedule
+  and primary shift revisions and each additional shift in `other_lock_revisions`
+  before writing the group. Undo restores each shift's previous lock and
+  manual-edit flag. A rebuild is also one entry,
   however many shifts it changed. Undo restores each shift exactly as it was,
-  and is refused while one of them is locked.
-  Cleared on restart, metadata/lifecycle changes, or live database drift.
+  and is refused while one of them is locked. When undoing or redoing
+  a rebuild or snapshot restore, the editor reports current conflicts on
+  restored shifts. A missing pay-period start leaves a two-week maximum
+  unchecked. The editor still checks time off and other applicable rules.
+  History clears on restart, metadata or lifecycle changes, or live database drift.
   A step that would put an archived or deleted employee back on a shift is
   dropped, along with the steps behind it, when the history is read and after
   each edit. Steps for an inactive employee stay, because that employee can be
@@ -1085,11 +1216,19 @@ Canceled, failed and unchanged operations keep the existing history.
 - Warnings and open shifts require acknowledging the exact current warning IDs.
   A warning can be accepted while the schedule is still a draft, with a note
   (`accepted_findings.rs`). The entry names that exact finding, so it no longer
-  counts once the people, hours or dates behind the warning change. Giving an
-  open shift to someone also ends its acceptance.
+  counts once the people, hours or dates behind the warning change. Filling an
+  opening or removing an extra opening clears its acceptance and note.
+  Issues and Review share draft notes for the same set of warning IDs.
+  Reopening a group combines its saved notes with the note on any warnings
+  still open in that group. Accepting or reopening a
+  warning checks the schedule revision in the same transaction as the change.
+  **Accept all** counts individual warnings and saves the groups and their
+  notes in one transaction.
 - Marks `status = 'final'` and `finalized_once = 1`, increments revision, and
   clears editor history. Accepted warnings and their notes stay in
-  `accepted_findings`. Later validation still checks current rules, and a
+  `accepted_findings`. The board uses the validation returned by Finalize
+  to show only the notes retained with that schedule. Later validation still
+  checks current rules, and a
   warning whose facts change is open again.
 
 ---
@@ -1113,7 +1252,10 @@ and headcount overrides. `coverage_bounds` uses those same overrides to
 determine which actual working dates need rule data. Generation runs these
 checks inside one `BEGIN IMMEDIATE` transaction.
 
-`schedule_sources.rs` supplies the shared employee queries and rule data.
+`schedule_sources.rs` reads and verifies the active staff for generation and
+editing, in binary ID order for ranking and lookups. Validation also reads
+the former employees still holding shifts. These people count toward the
+assignment and source limits but do not take up active staff places.
 Generation and editor analysis call `load_rule_sources` for restrictions,
 availability, PTO, template blocks and position blocks. Each caller supplies
 its date window, relevant IDs and read budget. Validation selects the same
@@ -1164,7 +1306,9 @@ order:
 2. Minimum target status (unmet complete period first, then no minimum or
    partial period, then already met)
 3. Preferred availability match, then preferred time of day match
-4. Lowest projected minimum completion ratio
+4. Lowest projected share of the minimum, capped at 100%. The planner
+   preserves the order of distinct shares even when their displayed
+   percentages would round to the same value.
 5. Lowest projected workweek paid minutes, schedule paid minutes, and shift
    count
 6. Soft-rule completeness, display name (alphabetical), and employee ID
@@ -1179,6 +1323,15 @@ target.
 changes as little as it can. It uses the hard exclusions and the ranking above,
 with the finished roster in view, so locked shifts count on every date.
 
+- The planner checks rest against the surrounding work, including retained
+  manual shifts. With **marked shifts only**, it also looks past unmarked
+  manual cover so a new generated assignment respects recovery after the
+  preceding generated shift. A newly filled or reassigned shift becomes
+  generated. A shift returned to its original holder keeps its source.
+- The fill order counts people who qualify for each shift before considering
+  workload. When that count is zero, the planner skips direct and trade
+  searches for that shift. The shift still counts toward hours, problems
+  and open-shift warnings.
 - An open shift, or one whose holder the rules no longer allow, goes to the
   generator's first choice. A shift whose holder only has too much work around
   it comes after the others, because their moves may already cure that. If
@@ -1203,8 +1356,12 @@ with the finished roster in view, so locked shifts count on every date.
   of whole days. Undo changes staffing only.
 
 `generation/ingredients.rs` adds up what goes into a new schedule before it is
-built: shifts and paid hours for each week, the staff's weekly minimums, night
-staff, rules, time off and the last schedule before it.
+built: shifts and paid hours for each week, average weekly minimums, night
+staff, rules, time off and the last schedule before it. Time off counts if it
+touches a chosen date or overlaps a shift extending into the following day.
+Leave starting exactly when the last overnight shift ends is outside the plan.
+Each two-week minimum contributes half to the weekly average. Review uses
+actual complete periods to check for shortages.
 
 ### Set schedules
 
@@ -1223,23 +1380,28 @@ set schedule.
 
 ### Bounds
 
-| Resource                  | Limit                        |
-| ------------------------- | ---------------------------- |
-| Date range                | 370 days                     |
-| Planned slots             | 100,000                      |
-| Active employees          | 1,000                        |
-| Filtered source rows      | 250,000                      |
-| Expanded intervals        | 250,000                      |
-| Slot/employee evaluations | 2,000,000                    |
-| Returned warning details  | 9,999 (+1 truncation marker) |
+| Resource                 | Limit                        |
+| ------------------------ | ---------------------------- |
+| Date range               | 370 days                     |
+| Planned slots            | 100,000                      |
+| Active employees         | 1,000                        |
+| Filtered source rows     | 250,000                      |
+| Expanded intervals       | 250,000                      |
+| Slot/employee pairs      | 2,000,000 at preflight       |
+| Returned warning details | 9,999 (+1 truncation marker) |
+
+A rebuild can evaluate the same pair again as assignments change. The diagnostic
+count includes those repeat checks. The trade search stops when the remaining
+budget cannot cover another staff comparison.
 
 ### Scope limits
 
-- Totals, minimums, maximums, and overtime count only the single schedule being
-  built or viewed.
-- Minimums apply authoritatively only to complete covered periods.
-- Boundary checks cannot see shifts outside the schedule's date range or in
-  other systems.
+- Generation, editing and validation use the selected schedule. They check
+  maximum hours and weekly overtime even in a partial period. Minimums
+  apply only to complete periods.
+- The separate cross-schedule review checks selected adjacent final schedules
+  for overlaps, short rest, long runs and weekly overtime. Work recorded
+  outside Shift Happens is unavailable to these checks.
 
 ---
 
@@ -1257,16 +1419,30 @@ Finalization loads the same facts inside its write transaction.
 - `validation/workload.rs` counts paid periods, sweeps for overlapping
   shifts, and checks workdays and rest. The sweep emits pairs directly in
   employee and assignment order and stops when the findings budget runs out.
-  Approved time off explains a missed minimum when the days off would have
-  reached it, or when they left no other day the person could work. The added-up
-  minimums then count only the hours that person has.
+  Approved time off explains a missed minimum when working the days off
+  would have met it, or when the absence left no other day the person
+  could work. Only active, unarchived, full-day approvals count. The person
+  must have worked no shift on that schedule date. At least one shift on
+  that date must start the same day, with approved leave as its only
+  exclusion. A shift starting the next day cannot qualify.
+  Each eligible day counts once, as one missed assignment or a shift of
+  median paid length. The median uses the full paid length of every slot
+  in the schedule, including openings and repeated slots. With an even
+  count, it averages the two middle lengths. Worked hours count overlapping
+  time once. When leave explains the shortfall, the combined minimums
+  count only the hours that person has. To find shortages
+  that changing assignments cannot resolve, compare all paid shift hours
+  (including openings) with all complete minimums inside each date range.
+  Review shows the specific dates, including when a two-week pay period
+  starts partway through a workweek. Overlapping shortages are not added.
+  **Add shifts** in Review opens on the first day of a short period.
 
 Validation reads the five rule sources separately so it can report malformed
 rows as findings. Only malformed rows require a second read for their raw
 diagnostic facts. The reader retrieves up to 256 IDs at a time within the
-same transaction and checks their identity and order. The usable rows go
-through the same `RuleSources::into_indexes`
-in `scheduling_rules.rs` as generation and editor analysis.
+same transaction and checks their identity and order. Validation passes
+usable rows through `CheckedRuleSources` to `RuleIndexes::build` in
+`scheduling_rules.rs`. Generation and editor analysis use the same indexes.
 
 - Uses captured shift/coverage/position/holiday snapshots alongside **current**
   employee rules and workplace settings.
@@ -1351,47 +1527,90 @@ never swapped in place:
    `restore-backups/` is ever deleted automatically. If
    the marker cannot be read and no live database is present, startup stays
    blocked and names `restore-pending.json` as the file to remove once
-   `restore-backups/` has been copied.
+   `restore-backups/` has been copied. After applying or setting aside a
+   restore, startup warns if it can identify the safety copy and its size
+   exceeds the 1 GiB restore limit.
 
 ---
 
 ## Exports and printing
 
-Excel, PDF, and Print share one bounded read-only snapshot (`export_snapshot.rs`)
-that closes its SQLite transaction before document generation or file I/O.
-The size preflight and batched reads share one ordering. Each captured shift
-is checked in `export_snapshot/row.rs` before its cells are built. An incomplete
-historical employee name triggers a diagnostic and a size-checked lookup of
-the current profile.
+Excel and PDF exports check the destination before reading the schedule.
+If the file exists, confirmation starts a fresh read and checks the preview
+revision or page digest before writing. The SQLite read transaction closes
+before the app generates or writes the document.
+
+Excel, the summary and detail PDFs, **Weekly grid** and **Summary & log**
+use the same snapshot reader (`export_snapshot.rs`). The size preflight and
+batched reads share one ordering. `export_snapshot/row.rs` checks each
+captured shift before building its cells. An incomplete historical employee
+name triggers a diagnostic and a size-checked lookup of the current profile.
 
 Interactive file export defaults to **Staff copy**. The backend omits internal
 IDs, notes and editing history. Staff Excel uses 14 columns and staff PDF uses
-a nine-column summary without assignment detail pages. The dialog samples up
-to eight shifts and checks the reviewed schedule revision on export. The
-table below describes **Manager detail**, also used by the CLI. Both audiences
-share the file limits. Print defaults to the wall page.
+a nine-column summary without assignment detail pages. The dialog shows up
+to eight shifts and checks the reviewed schedule revision on export. PDF
+preview lays out the full document to count its pages before sending the
+sample to the dialog. The table below describes **Manager detail**, also
+used by the CLI. Both audiences share the file limits. Even a short preview
+resolves shared position codes against the full schedule.
+Print defaults to **Wall page**.
 
-`print_pages.rs` lays out the wall page and the calendars for each person once,
-in Rust. The preview, the printer and the saved PDF all draw that one layout, so
-they match. It covers 1, 2, 4 or 6 weeks on landscape Letter or A4 and repeats
-the header and key on every page. The preview starts with the schedule alone. A
-longer length adds the days of the neighboring schedules. Time off is not
-printed. Names outside the
-bundled font's Latin scripts print, but saving them as a PDF returns the error
-in the table below.
+On the desktop, history CSV and calendar (`.ics`) exports must contain
+1 byte to 4 MiB of UTF-8 text. The app prepares the text after the manager
+chooses a destination and reuses it for an overwrite confirmation. Before
+publishing, the desktop reads the temporary file back and compares every
+byte with the prepared text.
 
-Under **Other layouts**, changing the layout requests a fresh snapshot for the selected layout.
-The weekly grid groups shifts by the first row number for each employee in the
-snapshot, so identical names stay separate and a mid-roster rename preserves
-weekly totals. The grid and summary table skip manager notes and assignment
-details. The full shift log includes both. The compact manager PDF still
-includes its exceptions and notes appendix.
+The phone calendar and the changes report use the same format for QR codes and
+calendar files. The Apple option uses floating local times. The Google and
+Outlook option converts from the computer's time zone to UTC. If that would
+move an endpoint through a daylight saving gap or reverse an interval, both
+endpoints stay in local time. The QR code and time zone hint refresh together
+when the window regains focus and at the next minute tick. If the time zone
+changes while preparing a UTC calendar file, the app asks you to save again.
 
-| Format          | Row limit                 | Text limit | Notes                                                                                                                                                                                                                                                                            |
-| --------------- | ------------------------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Excel (`.xlsx`) | 100,000                   | 64 MiB     | One `Schedule` sheet, 6 metadata rows, 20 columns, frozen header, literal strings only (no formulas), preserves all Unicode (32,767 UTF-16 units/cell max).                                                                                                                      |
-| PDF (`.pdf`)    | 10,000 (max 25,000 pages) | 64 MiB     | Letter landscape, 10-column summary table + full assignment details. Uses bundled `NotoSans-Regular.ttf` (OFL). Supports ASCII, Latin (`U+00A0–024F`, `U+1E00–1EFF`), and listed common punctuation. Non-Latin/bidi text returns `pdf_text_not_renderable` and recommends Excel. |
-| Other layouts   | 10,000                    | 64 MiB     | In-app read-only preview printed via the OS print dialog (`window.print()`). Creates no hidden files.                                                                                                                                                                            |
+`print_pages.rs` reads **Wall page** and **Each person** in a
+separate transaction, with a limit of 10,000 shifts across the dates shown.
+The preview, printer and saved PDF use the same layout for 1, 2, 4 or 6
+weeks on landscape Letter or A4. The preview starts with the selected
+schedule alone. For an unarchived schedule, a longer period can add dates
+from unarchived schedules that do not overlap it. Position labels account
+for the full schedules contributing dates, including shifts outside the
+printed weeks. The reader fetches distinct position snapshots for all
+partly shown schedules in one query.
+
+Each page repeats the header. For a mix of draft and final dates, the header
+shows the date spans for each status or "Draft and final" if they do not
+fit. Accessible page labels include all the spans. The wall schedule
+repeats its shift key on each page unless the key needs more than 30% of
+the page height. A longer key gets its own pages. A dashed outline marks
+an open shift. Shading indicates the time of day. Day shifts are white,
+evenings gray and nights dark.
+
+Individual calendars keep names distinct even when a title must be shortened.
+Both layouts reserve the staff copy's numbers for duplicate display names
+across the entire open schedule, even when only one week is printed. Staff
+without shifts and people added from neighboring schedules get any remaining
+numbers.
+The calendars' save receipt counts only the selected people's shifts. Time
+off is not printed. If a name uses characters outside the bundled font, PDF
+export stops. The manager can check the name in the system print preview.
+The app suggests Excel only when it can export the corresponding shifts.
+
+Switching between **Weekly grid** and the two **Summary & log** options
+requests a fresh snapshot. **Weekly grid** groups shifts by the first row
+number for each employee in the snapshot, so identical names stay separate
+and a mid-roster rename preserves weekly totals. A dashed box marks an
+open shift. The grid and **Summary** omit manager notes and assignment
+details. **Full log** includes both. The compact manager PDF still includes
+its exceptions and notes appendix.
+
+| Format          | Row limit                 | Text limit | Notes                                                                                                                                                                                                                                                    |
+| --------------- | ------------------------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Excel (`.xlsx`) | 100,000                   | 64 MiB     | One `Schedule` sheet, 6 metadata rows, 20 columns, frozen header, literal strings only (no formulas), preserves all Unicode (32,767 UTF-16 units/cell max).                                                                                              |
+| PDF (`.pdf`)    | 10,000 (max 25,000 pages) | 64 MiB     | Letter landscape, 10-column summary table + full assignment details. Uses bundled `NotoSans-Regular.ttf` (OFL). Supports ASCII, Latin (`U+00A0–024F`, `U+1E00–1EFF`), and listed common punctuation. Unsupported text returns `pdf_text_not_renderable`. |
+| Print preview   | 10,000                    | 64 MiB     | **Weekly grid** and **Summary & log** use the system print dialog (`window.print()`). They create no hidden files.                                                                                                                                       |
 
 - **Independent read-back:** Every `.xlsx` is re-parsed with `calamine` (verifying
   sheet, headers, cell values/order, and zero formulas) and every `.pdf` is

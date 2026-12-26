@@ -2,8 +2,11 @@
 use crate::{
     availability_pto::PtoData,
     error::{AppResult, ErrorCode},
-    local_values::{LocalDate, LocalDateTime, LocalInterval},
-    roster_labels::{Labels, Source},
+    local_values::{LocalDate, LocalInterval},
+    roster_labels::{
+        CapturedPosition, Labels, PositionKey, PositionLabels, Source, position_key,
+        position_labels,
+    },
     schedule_assignments::{Assignment, verify_assignment},
     schedules::ScheduleStatus,
 };
@@ -11,6 +14,17 @@ use futures_util::TryStreamExt;
 use serde::Serialize;
 use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(FromRow)]
+struct SlotCounts {
+    expected: i64,
+    coverage: i64,
+    paired_coverage: i64,
+    total: i64,
+    paired: i64,
+    saved: i64,
+    changed: i64,
+}
 
 #[derive(FromRow)]
 struct ChangedAssignment {
@@ -24,6 +38,8 @@ struct ChangedAssignment {
 #[derive(Serialize)]
 struct ShiftChange {
     assignment_id: String,
+    // Extras removed before migration 0020 have no recoverable position ID.
+    shift_position_id: Option<String>,
     // Only slots of the same coverage item on the same operational date
     // are interchangeable. Overnight shifts can share a clock date.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -34,7 +50,15 @@ struct ShiftChange {
     current_name: Option<String>,
     actual_start_datetime: String,
     actual_end_datetime: String,
+    // Outreach distinguishes positions across both rosters. A staff copy
+    // resolves just its own roster, so equivalent slots can have other labels.
     position: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position_title: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position_before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position_after: Option<String>,
     /// Set for an extra shift added or removed since the baseline.
     #[serde(skip_serializing_if = "Option::is_none")]
     change: Option<&'static str>,
@@ -49,6 +73,18 @@ struct RemovedShift {
     actual_start_datetime: String,
     actual_end_datetime: String,
     position: String,
+    removed_position_id: Option<String>,
+    removed_position_name: Option<String>,
+    removed_position_seed_key: Option<String>,
+}
+impl RemovedShift {
+    fn position_key(&self) -> Option<PositionKey<'_>> {
+        Some((
+            self.removed_position_id.as_deref()?,
+            self.removed_position_name.as_deref()?,
+            &self.position,
+        ))
+    }
 }
 
 #[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -58,6 +94,24 @@ struct LabelChange {
     employee_id: String,
 }
 
+#[derive(FromRow)]
+struct CurrentPosition {
+    #[sqlx(flatten)]
+    position: CapturedPosition,
+    existed: bool,
+    kept: bool,
+}
+
+/// Only keep staff-copy labels that differ from the combined roster's.
+fn copy_labels<'a>(
+    keys: impl Iterator<Item = PositionKey<'a>>,
+    combined: &PositionLabels<'a>,
+) -> PositionLabels<'a> {
+    let mut labels = position_labels(keys, str::to_owned);
+    labels.retain(|key, label| combined[key] != *label);
+    labels
+}
+
 #[derive(Serialize)]
 pub struct RosterChanges {
     current_date: Option<String>,
@@ -65,6 +119,8 @@ pub struct RosterChanges {
     final_revision: Option<i64>,
     changes: Vec<ShiftChange>,
     label_changes: BTreeSet<LabelChange>,
+    // An older removal with no position ID makes historical labels uncertain.
+    position_changes: Option<BTreeSet<(String, String)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -110,6 +166,7 @@ pub async fn compare(
         final_revision,
         changes: Vec::new(),
         label_changes: BTreeSet::new(),
+        position_changes: Some(BTreeSet::new()),
     };
     if final_revision.is_none() {
         tx.rollback().await?;
@@ -121,44 +178,55 @@ pub async fn compare(
     // as additions and removals.
     let join = format!(
         "FROM schedule_assignments a LEFT JOIN {table} p
-        ON p.schedule_id=a.schedule_id AND p.assignment_id=a.id WHERE a.schedule_id=?"
+        ON p.schedule_id=a.schedule_id AND p.assignment_id=a.id WHERE a.schedule_id=?1"
     );
     // IS NOT includes newly open shifts and openings filled since publication.
     // An added extra shift has no baseline row, even when it is open.
     let differs = "p.assignment_id IS NULL OR p.employee_id IS NOT a.assigned_employee_id OR p.employee_name IS NOT a.employee_display_name_snapshot";
-    let counts = format!(
-        "SELECT (SELECT json_extract(generation_settings_snapshot,'$.expected_assignment_count') FROM schedules WHERE id=?),
-        count(*) FILTER (WHERE a.coverage_item_id IS NOT NULL),
-        count(p.assignment_id) FILTER (WHERE a.coverage_item_id IS NOT NULL),
-        count(*) FILTER (WHERE {differs}) {join}"
-    );
-    let (expected, current, paired, changed) = sqlx::QueryBuilder::<Sqlite>::new("")
-        .push(&counts)
-        .build_query_as::<(i64, i64, i64, i64)>()
-        .bind(&row.id)
+    // Both baselines key slots by (schedule_id, assignment_id), and current
+    // assignment IDs are unique. Each match accounts for one slot on each side.
+    let counts = sqlx::QueryBuilder::<Sqlite>::new("")
+        .push(format!(
+            "SELECT (SELECT json_extract(generation_settings_snapshot,'$.expected_assignment_count') FROM schedules WHERE id=?1) AS expected,
+            count(*) FILTER (WHERE a.coverage_item_id IS NOT NULL) AS coverage,
+            count(p.assignment_id) FILTER (WHERE a.coverage_item_id IS NOT NULL) AS paired_coverage,
+            count(*) AS total, count(p.assignment_id) AS paired,
+            (SELECT count(*) FROM {table} WHERE schedule_id=?1) AS saved,
+            count(*) FILTER (WHERE {differs}) AS changed {join}"
+        ))
+        .build_query_as::<SlotCounts>()
         .bind(&row.id)
         .fetch_one(&mut *tx)
         .await?;
-    let removed = sqlx::QueryBuilder::<Sqlite>::new("")
-        .push(format!(
-            "SELECT p.assignment_id,p.employee_id,p.employee_name,p.actual_start_datetime,
-            p.actual_end_datetime,p.position FROM {table} p WHERE p.schedule_id=?
-            AND NOT EXISTS (SELECT 1 FROM schedule_assignments a
-                WHERE a.schedule_id=p.schedule_id AND a.id=p.assignment_id)
-            ORDER BY p.actual_start_datetime,p.assignment_id"
-        ))
-        .build_query_as::<RemovedShift>()
-        .bind(&row.id)
-        .fetch_all(&mut *tx)
-        .await?;
-    if current != expected || paired != expected {
+    let removed = if counts.paired == counts.saved {
+        Vec::new()
+    } else {
+        // Only the immutable seed comes from the position. A later rename
+        // must leave the name and code captured at removal alone.
+        sqlx::QueryBuilder::<Sqlite>::new("")
+            .push(format!(
+                "SELECT p.assignment_id,p.employee_id,p.employee_name,p.actual_start_datetime,
+                p.actual_end_datetime,p.position,p.removed_position_id,p.removed_position_name,
+                s.seed_key AS removed_position_seed_key
+                FROM {table} p LEFT JOIN shift_positions s ON s.id=p.removed_position_id
+                WHERE p.schedule_id=?
+                AND NOT EXISTS (SELECT 1 FROM schedule_assignments a
+                    WHERE a.schedule_id=p.schedule_id AND a.id=p.assignment_id)
+                ORDER BY p.actual_start_datetime,p.assignment_id"
+            ))
+            .build_query_as::<RemovedShift>()
+            .bind(&row.id)
+            .fetch_all(&mut *tx)
+            .await?
+    };
+    if counts.coverage != counts.expected || counts.paired_coverage != counts.expected {
         return Err(crate::error::AppError::new(
             ErrorCode::InvalidSchedule,
             "The saved roster and current schedule have different shifts. Check the schedule before sharing.",
         ));
     }
 
-    if changed > 0 || !removed.is_empty() {
+    if counts.changed > 0 || !removed.is_empty() {
         let before = Labels::read(&mut tx, &row.id, source).await?;
         let after = Labels::read(&mut tx, &row.id, Source::Assignments).await?;
         // A colleague joining or leaving can renumber a retained employee.
@@ -185,77 +253,177 @@ pub async fn compare(
                 }
             }
         }
-        // Use the board's indexed slot order. Stream full rows so even a
-        // large revision retains only the small printable fields per change.
-        let sql = format!(
-            "SELECT p.employee_id,p.employee_name,p.assignment_id IS NULL AS added,a.* {join}
+        // Include unchanged positions too. A single change to B can refer to
+        // either Buyer or Break relief, even if one has since been removed.
+        let captured;
+        let current_positions;
+        let mut printed_before = PositionLabels::new();
+        let mut printed_after = PositionLabels::new();
+        // Keep the original query for oversized legacy data. The shared
+        // position lookup limits the number of distinct snapshots it reads.
+        let positions = if counts.paired == counts.total
+            && counts.paired == counts.saved
+            && counts.total <= crate::generation_snapshot::ASSIGNMENT_LIMIT as i64
+        {
+            // Identical slot IDs imply identical immutable position snapshots.
+            // The same labels apply to both copies regardless of who works.
+            captured = CapturedPosition::read(&mut tx, &[&row.id]).await?;
+            position_labels(captured.iter().map(CapturedPosition::key), str::to_owned)
+        } else {
+            current_positions = sqlx::QueryBuilder::<Sqlite>::new(CapturedPosition::SELECT)
+                .push(
+                    ",p.assignment_id IS NOT NULL AS existed,
+                    p.assignment_id IS NOT NULL AND p.employee_id IS a.assigned_employee_id AS kept ",
+                )
+                .push(&join)
+                .push(CapturedPosition::BOUNDS)
+                .build_query_as::<CurrentPosition>()
+                .bind(&row.id)
+                .fetch_all(&mut *tx)
+                .await?;
+            let current_keys = current_positions.iter().map(|p| p.position.key());
+            let removed_keys = removed.iter().filter_map(RemovedShift::position_key);
+            let positions = position_labels(
+                current_keys.clone().chain(removed_keys.clone()),
+                str::to_owned,
+            );
+            if removed.iter().any(|r| r.position_key().is_none()) {
+                report.position_changes = None;
+            } else if positions
+                .iter()
+                .any(|((_, _, code), label)| *code != label.as_str())
+            {
+                // Only a position present on just one side can change other labels.
+                if current_positions.iter().any(|p| !p.existed) {
+                    let retained = current_positions
+                        .iter()
+                        .filter(|p| p.existed)
+                        .map(|p| p.position.key());
+                    printed_before = copy_labels(retained.chain(removed_keys), &positions);
+                }
+                if !removed.is_empty() {
+                    printed_after = copy_labels(current_keys, &positions);
+                }
+                let mut changes = BTreeSet::new();
+                for p in current_positions.iter().filter(|p| p.kept) {
+                    let key = p.position.key();
+                    let common = &positions[&key];
+                    let old = printed_before.get(&key).unwrap_or(common);
+                    let new = printed_after.get(&key).unwrap_or(common);
+                    if old != new {
+                        changes.insert((old.clone(), new.clone()));
+                    }
+                }
+                report.position_changes = Some(changes);
+            }
+            positions
+        };
+        // Removing extras alone leaves no current shifts to read.
+        if counts.changed > 0 {
+            // Use the board's indexed slot order. Stream full rows so even a
+            // large revision retains only the small printable fields per change.
+            let sql = format!(
+                "SELECT p.employee_id,p.employee_name,p.assignment_id IS NULL AS added,a.* {join}
             AND ({differs}) ORDER BY a.schedule_date,a.coverage_sort_order_snapshot,
             a.coverage_slot_index_snapshot,a.actual_start_datetime,a.id"
-        );
-        let mut query = sqlx::QueryBuilder::<Sqlite>::new("");
-        let mut rows = query
-            .push(&sql)
-            .build_query_as::<ChangedAssignment>()
-            .bind(&row.id)
-            .fetch(&mut *tx);
-        while let Some(item) = rows.try_next().await? {
-            let a = item.current;
-            verify_assignment(&a, &row)?;
-            let mut old = item.employee_name;
-            let mut new = a.editable.employee_display_name_snapshot;
-            if let (Some(id), Some(name)) = (&item.employee_id, &mut old) {
-                before.apply(id, name);
-            }
-            if let (Some(id), Some(name)) = (&a.editable.assigned_employee_id, &mut new) {
-                after.apply(id, name);
-            }
-            if !item.added && item.employee_id == a.editable.assigned_employee_id {
-                if let (Some(employee_id), Some(old), Some(new)) = (item.employee_id, old, new)
-                    && old != new
-                {
-                    report.label_changes.insert(LabelChange {
-                        before: old,
-                        after: new,
-                        employee_id,
-                    });
+            );
+            let mut query = sqlx::QueryBuilder::<Sqlite>::new("");
+            let mut rows = query
+                .push(&sql)
+                .build_query_as::<ChangedAssignment>()
+                .bind(&row.id)
+                .fetch(&mut *tx);
+            while let Some(item) = rows.try_next().await? {
+                let a = item.current;
+                verify_assignment(&a, &row)?;
+                let mut old = item.employee_name;
+                let mut new = a.editable.employee_display_name_snapshot;
+                if let (Some(id), Some(name)) = (&item.employee_id, &mut old) {
+                    before.apply(id, name);
                 }
-                continue;
+                if let (Some(id), Some(name)) = (&a.editable.assigned_employee_id, &mut new) {
+                    after.apply(id, name);
+                }
+                if !item.added && item.employee_id == a.editable.assigned_employee_id {
+                    if let (Some(employee_id), Some(old), Some(new)) = (item.employee_id, old, new)
+                        && old != new
+                    {
+                        report.label_changes.insert(LabelChange {
+                            before: old,
+                            after: new,
+                            employee_id,
+                        });
+                    }
+                    continue;
+                }
+                let added = item.added.then_some("added");
+                let key = a.structure.position();
+                let position = positions
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| key.2.to_owned());
+                let position_title = crate::positions::position_title(
+                    a.structure.position_seed_key_snapshot.as_deref(),
+                    key.1,
+                    &position,
+                );
+                let numbered = a.structure.coverage_required_count_snapshot > 1;
+                let position_before = printed_before.get(&key).filter(|_| numbered).cloned();
+                let position_after = printed_after
+                    .get(&key)
+                    .filter(|_| numbered || item.added)
+                    .cloned();
+                report.changes.push(ShiftChange {
+                    assignment_id: a.id,
+                    shift_position_id: Some(a.structure.shift_position_id),
+                    slot_group: a
+                        .structure
+                        .coverage_item_id
+                        .filter(|_| numbered)
+                        .map(|item| (a.structure.schedule_date, item)),
+                    employee_id: item.employee_id,
+                    employee_name: old,
+                    current_id: a.editable.assigned_employee_id,
+                    current_name: new,
+                    actual_start_datetime: a.structure.actual_start_datetime,
+                    actual_end_datetime: a.structure.actual_end_datetime,
+                    position,
+                    position_title,
+                    position_before,
+                    position_after,
+                    change: added,
+                });
             }
-            let added = item.added.then_some("added");
-            // The change sheet pairs an extra shift that was removed and added
-            // back by this text, and the removed one has only the saved text.
-            let position = if item.added {
-                a.structure
-                    .position_display_snapshot
-                    .unwrap_or(a.structure.position_name_snapshot)
-            } else {
-                a.structure.position_label().to_owned()
-            };
-            report.changes.push(ShiftChange {
-                assignment_id: a.id,
-                slot_group: a
-                    .structure
-                    .coverage_item_id
-                    .filter(|_| a.structure.coverage_required_count_snapshot > 1)
-                    .map(|item| (a.structure.schedule_date, item)),
-                employee_id: item.employee_id,
-                employee_name: old,
-                current_id: a.editable.assigned_employee_id,
-                current_name: new,
-                actual_start_datetime: a.structure.actual_start_datetime,
-                actual_end_datetime: a.structure.actual_end_datetime,
-                position,
-                change: added,
-            });
         }
-        drop(rows);
-        for r in removed {
+        let removed_labels: Vec<_> = removed
+            .iter()
+            .map(|r| {
+                let Some(key) = r.position_key() else {
+                    return (None, None);
+                };
+                let label = &positions[&key];
+                (
+                    (label != &r.position).then(|| label.clone()),
+                    printed_before.get(&key).cloned(),
+                )
+            })
+            .collect();
+        for (r, (label, position_before)) in removed.into_iter().zip(removed_labels) {
             let mut name = r.employee_name;
             if let (Some(id), Some(name)) = (&r.employee_id, &mut name) {
                 before.apply(id, name);
             }
+            let position = label.unwrap_or(r.position);
+            let position_title = r.removed_position_name.as_deref().and_then(|captured| {
+                crate::positions::position_title(
+                    r.removed_position_seed_key.as_deref(),
+                    captured,
+                    &position,
+                )
+            });
             report.changes.push(ShiftChange {
                 assignment_id: r.assignment_id,
+                shift_position_id: r.removed_position_id,
                 slot_group: None,
                 employee_id: r.employee_id,
                 employee_name: name,
@@ -263,7 +431,10 @@ pub async fn compare(
                 current_name: None,
                 actual_start_datetime: r.actual_start_datetime,
                 actual_end_datetime: r.actual_end_datetime,
-                position: r.position,
+                position,
+                position_title,
+                position_before,
+                position_after: None,
                 change: Some("removed"),
             });
         }
@@ -293,9 +464,14 @@ struct ImpactPlan {
 struct Impact {
     schedule_id: String,
     id: String,
+    #[serde(skip)]
+    shift_position_id: String,
     position_seed_key_snapshot: Option<String>,
     position_name_snapshot: String,
     position_display_snapshot: Option<String>,
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    roster_position_label: Option<String>,
     coverage_required_count_snapshot: i64,
     coverage_slot_index_snapshot: i64,
     actual_start_datetime: String,
@@ -303,6 +479,41 @@ struct Impact {
     locked: bool,
     #[sqlx(skip)]
     replacements: Option<ReplacementSummary>,
+}
+
+impl Impact {
+    fn position(&self) -> crate::roster_labels::PositionKey<'_> {
+        position_key(
+            &self.shift_position_id,
+            &self.position_name_snapshot,
+            self.position_seed_key_snapshot.as_deref(),
+            self.position_display_snapshot.as_deref(),
+        )
+    }
+}
+
+impl ImpactReview {
+    fn new(mut shifts: Vec<Impact>, plans: Vec<ImpactPlan>) -> Self {
+        // Resolve only the affected shifts, including those on other rosters.
+        // The Inbox and the full review use the same labels.
+        if shifts.len() > 1 {
+            let mut labels = position_labels(shifts.iter().map(Impact::position), str::to_owned);
+            labels.retain(|(_, _, code), label| *code != label.as_str());
+            if !labels.is_empty() {
+                let changes: Vec<_> = shifts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, row)| {
+                        labels.get(&row.position()).map(|name| (i, name.clone()))
+                    })
+                    .collect();
+                for (i, label) in changes {
+                    shifts[i].roster_position_label = Some(label);
+                }
+            }
+        }
+        Self { shifts, plans }
+    }
 }
 
 #[derive(Serialize)]
@@ -334,10 +545,10 @@ pub async fn impact(
     let end = shape.on_date(last)?.end();
     // The employee/actual-start index also covers prior-night assignments.
     // A shift is shorter than a civil day, so bound the scan on both sides.
-    let earliest_day = first.subtract_days(1).unwrap_or(first).format();
+    let earliest_day = first.carry_in_start().format();
     let mut tx = pool.begin().await?;
     let rows = sqlx::query_as::<_, Impact>(
-        "SELECT a.schedule_id,a.id,a.locked,
+        "SELECT a.schedule_id,a.id,a.locked,a.shift_position_id,
          a.position_seed_key_snapshot,a.position_name_snapshot,a.position_display_snapshot,
          a.coverage_required_count_snapshot,a.coverage_slot_index_snapshot,
          a.actual_start_datetime,a.actual_end_datetime
@@ -354,10 +565,9 @@ pub async fn impact(
     .await?;
     let mut hits = Vec::new();
     for row in rows {
-        let from = LocalDateTime::parse(&row.actual_start_datetime)?;
-        let to = LocalDateTime::parse(&row.actual_end_datetime)?;
-        let shift = LocalInterval::new(from, to)?;
-        let mut date = first.max(from.date().subtract_days(1).unwrap_or(from.date()));
+        let shift = LocalInterval::parse(&row.actual_start_datetime, &row.actual_end_datetime)?;
+        let mut date = first.max(shift.start().date().carry_in_start());
+        let to = shift.end();
         while date <= last && date <= to.date() {
             if shape.on_date(date)?.overlaps(shift) {
                 hits.push(row);
@@ -371,10 +581,7 @@ pub async fn impact(
     }
     if count_only {
         tx.rollback().await?;
-        return Ok(ImpactReview {
-            shifts: hits,
-            plans: Vec::new(),
-        });
+        return Ok(ImpactReview::new(hits, Vec::new()));
     }
     // Number same-name copies even when only one has an affected shift.
     // Use the same read view as the shifts and omit notes and generation
@@ -413,7 +620,8 @@ pub async fn impact(
         let schedule = crate::schedules::read_schedule(&mut tx, &id).await?;
         // Replacement suggestions are advisory. A roster beyond the editor's
         // analysis limits must still be visible when reviewing leave.
-        let sources = match crate::editor_analysis::load_pto(&mut tx, &schedule, &slots).await {
+        let sources = match crate::editor_analysis::load_selected(&mut tx, &schedule, &slots).await
+        {
             Err(e) if matches!(e.code, ErrorCode::InputLimitExceeded) => continue,
             result => result?,
         };
@@ -486,10 +694,7 @@ pub async fn impact(
         None => (1, 0),
         Some(summary) => (2, summary.count),
     });
-    Ok(ImpactReview {
-        shifts: hits,
-        plans,
-    })
+    Ok(ImpactReview::new(hits, plans))
 }
 
 #[derive(serde::Deserialize)]
@@ -733,6 +938,7 @@ async fn history_ranges(
 #[derive(FromRow)]
 struct HistoryShift {
     range_key: i64,
+    in_window: bool,
     employee_id: String,
     name: Option<String>,
     date: String,
@@ -745,21 +951,26 @@ struct HistoryShift {
 
 /// Retain only daily totals, so reviewing a few weeks doesn't transfer whole
 /// years of assignment details or notes. Time a person's shifts share, as in
-/// a double, is paid once, including across adjacent finals.
+/// a double, is paid once, including across adjacent finals. A shift can
+/// start the day after its operational date. Read one day on either side
+/// within each selected roster so clipping a report cannot restore minutes
+/// already paid on another date.
 pub async fn history(pool: &SqlitePool, request: HistoryRequest) -> AppResult<Vec<DailyWork>> {
     let mut tx = pool.begin().await?;
     let HistorySelection { windows, .. } = history_ranges(&mut tx, request).await?;
-    let rows = sqlx::query_as::<_, HistoryShift>(
+    let mut rows = sqlx::query_as::<_, HistoryShift>(
         "SELECT w.key AS range_key, a.assigned_employee_id AS employee_id,
+         a.schedule_date BETWEEN (w.value->>'first') AND (w.value->>'last') AS in_window,
          a.employee_display_name_snapshot AS name, a.schedule_date AS date,
          a.actual_start_datetime AS start_at, a.actual_end_datetime AS end_at,
          a.shift_paid_minutes_snapshot AS paid, a.shift_night_snapshot AS night,
          a.holiday_id IS NOT NULL AS holiday
          FROM json_each(?) AS w CROSS JOIN schedule_assignments AS a
          WHERE a.schedule_id=(w.value->>'id')
-           AND a.schedule_date BETWEEN (w.value->>'first') AND (w.value->>'last')
+           AND a.schedule_date BETWEEN date(w.value->>'first','-1 day')
+               AND coalesce(date(w.value->>'last','+1 day'),w.value->>'last')
            AND a.assigned_employee_id IS NOT NULL AND a.open_shift=0
-         ORDER BY w.key, a.schedule_date, a.assigned_employee_id LIMIT 100001",
+         LIMIT 100001",
     )
     .bind(windows)
     .fetch_all(&mut *tx)
@@ -772,27 +983,23 @@ pub async fn history(pool: &SqlitePool, request: HistoryRequest) -> AppResult<Ve
             rows.len(),
         ));
     }
-    let mut paid: Vec<i64> = rows.iter().map(|row| row.paid).collect();
-    let mut timed = BTreeMap::<&str, Vec<(usize, (LocalInterval, i64))>>::new();
-    for (index, row) in rows.iter().enumerate() {
-        let interval = LocalDateTime::parse(&row.start_at)
-            .and_then(|start| LocalInterval::new(start, LocalDateTime::parse(&row.end_at)?));
-        // A row whose times can't be read keeps its own paid minutes.
-        if let Ok(interval) = interval {
-            timed
-                .entry(row.employee_id.as_str())
-                .or_default()
-                .push((index, (interval, row.paid)));
-        }
-    }
-    for list in timed.values() {
-        let shifts: Vec<_> = list.iter().map(|(_, shift)| *shift).collect();
-        for ((index, _), minutes) in list.iter().zip(crate::shift_time::paid_once(&shifts)) {
-            paid[*index] = minutes;
-        }
-    }
+    // Stop reading an oversized request before sorting. For identical
+    // intervals the earlier operational date earns the pay. Keep the
+    // schedule order within a date and let the daily map order the report.
+    rows.sort_by(|a, b| a.date.cmp(&b.date));
+    let paid = crate::shift_time::paid_by_employee(rows.iter().map(|row| {
+        (
+            row.employee_id.as_str(),
+            row.start_at.as_str(),
+            row.end_at.as_str(),
+            row.paid,
+        )
+    }));
     let mut days = BTreeMap::<(i64, String, String), DailyWork>::new();
     for (row, minutes) in rows.into_iter().zip(paid) {
+        if !row.in_window {
+            continue;
+        }
         let day = days
             .entry((row.range_key, row.date.clone(), row.employee_id.clone()))
             .or_insert_with(|| DailyWork {
@@ -817,6 +1024,7 @@ pub async fn history(pool: &SqlitePool, request: HistoryRequest) -> AppResult<Ve
 pub struct PositionDay {
     date: String,
     position_id: String,
+    #[serde(skip)]
     position: String,
     #[serde(skip)]
     code: Option<String>,
@@ -828,9 +1036,16 @@ pub struct PositionDay {
 }
 
 #[derive(Serialize)]
+struct HistoryPosition {
+    name: String,
+    title: String,
+}
+
+#[derive(Serialize)]
 pub struct CoverageHistory {
     days: Vec<PositionDay>,
-    publications: std::collections::BTreeMap<String, String>,
+    positions: BTreeMap<String, HistoryPosition>,
+    publications: BTreeMap<String, String>,
 }
 
 pub async fn coverage_history(
@@ -842,11 +1057,15 @@ pub async fn coverage_history(
         windows,
         publications,
     } = history_ranges(&mut tx, request).await?;
-    let mut days = sqlx::query_as::<_, PositionDay>(
+    // A later extra may use a renamed position. With one unique MAX, SQLite
+    // takes all three bare columns from the same shift. The app writes UTC
+    // timestamps at fixed precision. The assignment ID breaks creation ties.
+    let days = sqlx::query_as::<_, PositionDay>(
         "SELECT a.schedule_date AS date, a.shift_position_id AS position_id,
-         max(a.position_name_snapshot) AS position,
-         max(a.position_display_snapshot) AS code,
-         max(a.position_seed_key_snapshot) AS seed_key,
+         max(a.created_at || a.id) AS latest_shift,
+         a.position_name_snapshot AS position,
+         a.position_display_snapshot AS code,
+         a.position_seed_key_snapshot AS seed_key,
          count(*) AS slots, sum(a.open_shift) AS open_slots, sum(a.manually_edited) AS edited
          FROM json_each(?) AS w CROSS JOIN schedule_assignments AS a
          WHERE a.schedule_id=(w.value->>'id')
@@ -864,17 +1083,45 @@ pub async fn coverage_history(
         ));
     }
     tx.commit().await?;
-    // One name for each position, also across shifts saved before the codes.
-    for day in &mut days {
-        let built_in = day.seed_key.as_deref().and_then(|key| {
-            let code = crate::positions::built_in_code(key, &day.position)?;
-            Some(code.to_owned())
-        });
-        if let Some(code) = day.code.take().or(built_in) {
-            day.position = code;
+    // Send just one label per position, using its latest captured name in
+    // this window. The same disambiguation is used on printed schedules.
+    let mut latest = BTreeMap::<&str, &PositionDay>::new();
+    for day in &days {
+        let seen = latest.entry(&day.position_id).or_insert(day);
+        if day.date > seen.date {
+            *seen = day;
         }
     }
-    Ok(CoverageHistory { days, publications })
+    let labels = position_labels(
+        latest.values().map(|day| {
+            position_key(
+                &day.position_id,
+                &day.position,
+                day.seed_key.as_deref(),
+                day.code.as_deref(),
+            )
+        }),
+        str::to_owned,
+    );
+    let positions = labels
+        .into_iter()
+        .map(|((id, original, _), name)| {
+            let title =
+                crate::positions::position_title(latest[id].seed_key.as_deref(), original, &name);
+            (
+                id.to_owned(),
+                HistoryPosition {
+                    title: title.map_or_else(|| name.clone(), str::to_owned),
+                    name,
+                },
+            )
+        })
+        .collect();
+    Ok(CoverageHistory {
+        days,
+        positions,
+        publications,
+    })
 }
 
 #[derive(serde::Deserialize)]

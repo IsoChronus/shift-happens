@@ -23,7 +23,7 @@ pub fn preflight(snapshot: &ExportSnapshot) -> AppResult<()> {
     if !snapshot.xlsx_available {
         return Err(AppError::new(
             ErrorCode::XlsxTextLimitExceeded,
-            "A cell exceeds Excel's 32,767 UTF-16-unit text limit. Shorten the text before exporting to XLSX.",
+            "One of the notes or fields in this schedule is too long for an Excel cell (over 32,767 characters). Shorten the longest note before exporting to Excel.",
         ));
     }
     Ok(())
@@ -66,6 +66,16 @@ pub fn write(snapshot: &ExportSnapshot, temporary: &OwnedTemporary) -> AppResult
     worksheet
         .set_freeze_panes(TABLE_HEADER_ROW + 1, 0)
         .map_err(|_| generation_error())?;
+    worksheet.set_landscape();
+    worksheet.set_print_fit_to_pages(1, 0);
+    worksheet
+        .set_repeat_rows(TABLE_HEADER_ROW, TABLE_HEADER_ROW)
+        .map_err(|_| generation_error())?;
+    let last_col = snapshot.workbook_columns().len().saturating_sub(1) as u16;
+    let last_row = TABLE_HEADER_ROW + snapshot.rows.len() as u32;
+    worksheet
+        .autofilter(TABLE_HEADER_ROW, 0, last_row, last_col)
+        .map_err(|_| generation_error())?;
     let widths = [
         14, 16, 24, 14, 26, 12, 24, 36, 15, 24, 24, 28, 12, 16, 14, 16, 10, 14, 18, 60,
     ];
@@ -94,6 +104,24 @@ pub fn write(snapshot: &ExportSnapshot, temporary: &OwnedTemporary) -> AppResult
             }
         }
     }
+    let has_notes_sheet = !snapshot.staff_copy && !snapshot.schedule_notes.trim().is_empty();
+    if has_notes_sheet {
+        let notes_sheet = workbook.add_worksheet();
+        notes_sheet
+            .set_name("Notes")
+            .map_err(|_| generation_error())?;
+        notes_sheet.set_landscape();
+        notes_sheet.set_print_fit_to_pages(1, 0);
+        notes_sheet
+            .set_column_width(0, 96)
+            .map_err(|_| generation_error())?;
+        notes_sheet
+            .write_string_with_format(0, 0, "Schedule notes", &heading)
+            .map_err(|_| generation_error())?;
+        notes_sheet
+            .write_string_with_format(1, 0, &snapshot.schedule_notes, &normal)
+            .map_err(|_| generation_error())?;
+    }
     let file = temporary.open_writer()?;
     workbook
         .save_to_writer(file)
@@ -108,58 +136,94 @@ pub fn validate(snapshot: &ExportSnapshot, temporary: &OwnedTemporary) -> AppRes
     let file =
         safe_destination::open_narrow(&temporary.path, false).map_err(|_| validation_error())?;
     let mut reader = Xlsx::new(file).map_err(|_| validation_error())?;
-    if reader.sheet_names() != ["Schedule"] {
+    let has_notes_sheet = !snapshot.staff_copy && !snapshot.schedule_notes.trim().is_empty();
+    let expected_sheets: &[&str] = if has_notes_sheet {
+        &["Schedule", "Notes"]
+    } else {
+        &["Schedule"]
+    };
+    if reader.sheet_names() != expected_sheets {
         return Err(validation_error());
     }
     // Read the literal value and formula in one pass. The writer emits
     // cells in row order, including a formatted blank for each empty field.
-    let mut cells = reader
-        .worksheet_cells_reader("Schedule")
-        .map_err(|_| validation_error())?;
-    let mut read = |row: u32, column: usize| {
-        let cell = cells
-            .next_cell_with_formula_metadata()
-            .map_err(|_| validation_error())?
-            .ok_or_else(validation_error)?;
-        if cell.pos != (row, column as u32) || cell.formula.is_some() {
-            return Err(validation_error());
-        }
-        Ok(cell.value)
-    };
-    for (row, value) in snapshot.metadata().iter().enumerate() {
-        if read(row as u32, 0)?.get_string() != Some(value.as_str()) {
-            return Err(validation_error());
-        }
-    }
-    let columns = snapshot.workbook_columns();
-    for (column, &idx) in columns.iter().enumerate() {
-        if read(TABLE_HEADER_ROW, column)?.get_string() != Some(HEADERS[idx]) {
-            return Err(validation_error());
-        }
-    }
-    for (index, row) in snapshot.rows.iter().enumerate() {
-        for (column, &idx) in columns.iter().enumerate() {
-            let observed = read(TABLE_HEADER_ROW + 1 + index as u32, column)?;
-            let matches = match &row.cells[idx] {
-                ExportCell::Text(value) => {
-                    observed.get_string() == Some(value.as_str())
-                        || (value.is_empty() && observed.is_empty())
-                }
-                ExportCell::Integer(value) => {
-                    observed == DataRef::Int(*value) || observed == DataRef::Float(*value as f64)
-                }
-            };
-            if !matches {
+    {
+        let mut cells = reader
+            .worksheet_cells_reader("Schedule")
+            .map_err(|_| validation_error())?;
+        let mut read = |row: u32, column: usize| {
+            let cell = cells
+                .next_cell_with_formula_metadata()
+                .map_err(|_| validation_error())?
+                .ok_or_else(validation_error)?;
+            if cell.pos != (row, column as u32) || cell.formula.is_some() {
+                return Err(validation_error());
+            }
+            Ok(cell.value)
+        };
+        for (row, value) in snapshot.metadata().iter().enumerate() {
+            if read(row as u32, 0)?.get_string() != Some(value.as_str()) {
                 return Err(validation_error());
             }
         }
+        let columns = snapshot.workbook_columns();
+        for (column, &idx) in columns.iter().enumerate() {
+            if read(TABLE_HEADER_ROW, column)?.get_string() != Some(HEADERS[idx]) {
+                return Err(validation_error());
+            }
+        }
+        for (index, row) in snapshot.rows.iter().enumerate() {
+            for (column, &idx) in columns.iter().enumerate() {
+                let observed = read(TABLE_HEADER_ROW + 1 + index as u32, column)?;
+                let matches = match &row.cells[idx] {
+                    ExportCell::Text(value) => {
+                        observed.get_string() == Some(value.as_str())
+                            || (value.is_empty() && observed.is_empty())
+                    }
+                    ExportCell::Integer(value) => {
+                        observed == DataRef::Int(*value)
+                            || observed == DataRef::Float(*value as f64)
+                    }
+                };
+                if !matches {
+                    return Err(validation_error());
+                }
+            }
+        }
+        if cells
+            .next_cell_with_formula_metadata()
+            .map_err(|_| validation_error())?
+            .is_some()
+        {
+            return Err(validation_error());
+        }
     }
-    if cells
-        .next_cell_with_formula_metadata()
-        .map_err(|_| validation_error())?
-        .is_some()
-    {
-        return Err(validation_error());
+    if has_notes_sheet {
+        let mut notes_cells = reader
+            .worksheet_cells_reader("Notes")
+            .map_err(|_| validation_error())?;
+        let mut read_note = |row: u32| {
+            let cell = notes_cells
+                .next_cell_with_formula_metadata()
+                .map_err(|_| validation_error())?
+                .ok_or_else(validation_error)?;
+            if cell.pos != (row, 0) || cell.formula.is_some() {
+                return Err(validation_error());
+            }
+            Ok(cell.value)
+        };
+        if read_note(0)?.get_string() != Some("Schedule notes")
+            || read_note(1)?.get_string() != Some(snapshot.schedule_notes.as_str())
+        {
+            return Err(validation_error());
+        }
+        if notes_cells
+            .next_cell_with_formula_metadata()
+            .map_err(|_| validation_error())?
+            .is_some()
+        {
+            return Err(validation_error());
+        }
     }
     Ok(())
 }

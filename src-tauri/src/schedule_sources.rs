@@ -30,7 +30,7 @@ macro_rules! employee_columns {
     };
 }
 pub(crate) const EMPLOYEE_COLUMNS: &str = employee_columns!("first_name,last_name,display_name");
-pub(crate) const VALIDATION_EMPLOYEE_COLUMNS: &str = employee_columns!(
+const VALIDATION_EMPLOYEE_COLUMNS: &str = employee_columns!(
     "'Employee' AS first_name,'Record' AS last_name,'Employee Record' AS display_name"
 );
 
@@ -40,11 +40,7 @@ pub(crate) const POSITION_BLOCK_COLUMNS: &str = "id,employee_id,shift_position_i
 pub(crate) const RESTRICTION_COLUMNS: &str = "id,employee_id,restriction_kind,time_of_day,weekday,start_time,end_time,active_status,NULL AS notes,created_at,updated_at,archived_at,revision";
 pub(crate) const AVAILABILITY_COLUMNS: &str = "id,employee_id,start_date,end_date,is_full_day,start_time,end_time,entry_type,active_status,NULL AS notes,created_at,updated_at,archived_at,revision";
 pub(crate) const PTO_COLUMNS: &str = "id,employee_id,start_date,end_date,is_full_day,start_time,end_time,status,active_status,NULL AS notes,created_at,updated_at,archived_at,revision";
-// Include inactive staff still on the roster. Open shifts have no employee
-// by schema constraint. The explicit predicate lets SQLite read the IDs
-// directly from the schedule_assigned_staff partial index.
-const SCHEDULE_EMPLOYEE_FILTER: &str = "(active_status='active' AND archived_at IS NULL)
-    OR id IN (SELECT assigned_employee_id FROM schedule_assignments WHERE schedule_id=?1 AND open_shift=0)";
+const ACTIVE_STAFF: &str = "active_status='active' AND archived_at IS NULL";
 // Malformed active hard-rule rows must reach the authoritative shape validators;
 // a lexical range/kind filter cannot silently make them appear irrelevant.
 // Only active staff: generation never places former staff, and the editor
@@ -78,65 +74,106 @@ pub(crate) enum EmployeeRows {
     OverLimit(usize),
 }
 
-/// A schedule includes former staff who still have shifts. Avoid scanning the
-/// roster twice on each candidate read. Only an overflow needs an exact count.
-pub(crate) async fn employee_rows(
-    tx: &mut Transaction<'_, Sqlite>,
-    schedule_id: Option<&str>,
-    columns: &str,
-    limit: usize,
-) -> AppResult<EmployeeRows> {
-    let filter = match schedule_id {
-        Some(_) => SCHEDULE_EMPLOYEE_FILTER,
-        None => "active_status='active' AND archived_at IS NULL",
-    };
-    let mut sql = QueryBuilder::<Sqlite>::new("SELECT ");
+fn employee_query(columns: &str) -> QueryBuilder<Sqlite> {
+    let mut sql = QueryBuilder::new("SELECT ");
     sql.push(columns)
         .push(",")
         .push(numeric_valid("employees"))
-        .push(" AS numeric_valid FROM employees WHERE ")
-        .push(filter)
-        .push(" ORDER BY id LIMIT ")
+        .push(" AS numeric_valid FROM employees WHERE ");
+    sql
+}
+
+/// The limit is on active staff. Stop after one extra row and only run a
+/// separate count when the caller needs an overflow diagnostic.
+async fn active_employee_rows(
+    tx: &mut Transaction<'_, Sqlite>,
+    columns: &str,
+    limit: usize,
+) -> AppResult<EmployeeRows> {
+    let mut sql = employee_query(columns);
+    sql.push(ACTIVE_STAFF)
+        .push(" LIMIT ")
         .push(limit.saturating_add(1).min(i64::MAX as usize));
-    let mut query = sql.build();
-    if let Some(id) = schedule_id {
-        query = query.bind(id);
-    }
-    let rows = query.fetch_all(&mut **tx).await?;
+    let rows = sql.build().fetch_all(&mut **tx).await?;
     if rows.len() <= limit {
         return Ok(EmployeeRows::Loaded(rows));
     }
     let mut sql = QueryBuilder::<Sqlite>::new("SELECT count(*) FROM employees WHERE ");
-    sql.push(filter);
-    let mut query = sql.build_query_scalar::<i64>();
-    if let Some(id) = schedule_id {
-        query = query.bind(id);
-    }
-    let count = query.fetch_one(&mut **tx).await?;
+    sql.push(ACTIVE_STAFF);
+    let count = sql.build_query_scalar::<i64>().fetch_one(&mut **tx).await?;
     Ok(EmployeeRows::OverLimit(count as usize))
 }
 
-pub(crate) async fn analysis_employee_rows(
-    tx: &mut Transaction<'_, Sqlite>,
-    schedule_id: Option<&str>,
-) -> AppResult<Vec<SqliteRow>> {
-    match employee_rows(tx, schedule_id, EMPLOYEE_COLUMNS, ANALYSIS_EMPLOYEE_LIMIT).await? {
-        EmployeeRows::Loaded(rows) => Ok(rows),
-        EmployeeRows::OverLimit(count) => Err(input_limit_error(
-            "employee_rows",
-            ANALYSIS_EMPLOYEE_LIMIT,
-            count,
-        )),
+/// Generation and the editor share the same candidates, verified once and
+/// sorted by binary ID for deterministic tie-breaking and employee lookups.
+/// Keep the profiles immutable so assignment snapshots can reuse the checks.
+pub(crate) struct ActiveEmployees(Vec<Employee>);
+
+impl std::ops::Deref for ActiveEmployees {
+    type Target = [Employee];
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
-/// `verify_employee` for a row that also selected `numeric_valid("employees")`
-/// AS numeric_valid.
-pub(crate) fn verify_employee_row(employee: &Employee, row: &SqliteRow) -> AppResult<()> {
+impl ActiveEmployees {
+    pub(crate) fn index_of(&self, id: &str) -> Option<usize> {
+        self.binary_search_by(|e| e.id.as_str().cmp(id)).ok()
+    }
+}
+
+pub(crate) fn verified_employee(row: &SqliteRow) -> AppResult<Employee> {
+    let employee = Employee::from_row(row)?;
     if row.try_get::<i64, _>("numeric_valid").ok() != Some(1) {
         return Err(employees::stored_employee_error());
     }
-    employees::verify_employee(employee)
+    employees::verify_employee(&employee)?;
+    Ok(employee)
+}
+
+pub(crate) async fn active_employees(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> AppResult<ActiveEmployees> {
+    let rows = match active_employee_rows(tx, EMPLOYEE_COLUMNS, ANALYSIS_EMPLOYEE_LIMIT).await? {
+        EmployeeRows::Loaded(rows) => rows,
+        EmployeeRows::OverLimit(count) => {
+            return Err(input_limit_error(
+                "employee_rows",
+                ANALYSIS_EMPLOYEE_LIMIT,
+                count,
+            ));
+        }
+    };
+    let mut employees = Vec::with_capacity(rows.len());
+    for row in rows {
+        employees.push(verified_employee(&row)?);
+    }
+    employees.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    Ok(ActiveEmployees(employees))
+}
+
+/// Check the active staff limit before validation reads the roster.
+pub(crate) async fn active_validation_rows(
+    tx: &mut Transaction<'_, Sqlite>,
+    limit: usize,
+) -> AppResult<EmployeeRows> {
+    active_employee_rows(tx, VALIDATION_EMPLOYEE_COLUMNS, limit).await
+}
+
+/// Former staff can still be owed pay. Only read rules for assigned IDs
+/// missing from the active roster, without loading names or notes.
+pub(crate) async fn former_assignees(
+    tx: &mut Transaction<'_, Sqlite>,
+    missing: BTreeSet<&str>,
+) -> AppResult<Vec<SqliteRow>> {
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sql = employee_query(VALIDATION_EMPLOYEE_COLUMNS);
+    sql.push("id IN (SELECT value FROM json_each(")
+        .push_bind(json_ids(missing)?)
+        .push("))");
+    Ok(sql.build().fetch_all(&mut **tx).await?)
 }
 pub(crate) fn json_ids<'a>(ids: impl IntoIterator<Item = &'a str>) -> AppResult<String> {
     serde_json::to_string(&ids.into_iter().collect::<BTreeSet<_>>()).map_err(|_| arithmetic_error())

@@ -1,16 +1,19 @@
 //! Paid periods, overlapping assignments, operational days and rest.
 use super::{
     C, Checked, CheckedFacts, HoursBalance, Output, Target, ValidationSnapshot,
-    assignments::Assignments, revisions,
+    assignments::Assignments, revisions, rules,
 };
 use crate::{
-    employees::{Employee, EmploymentType, RulePeriod, WeekendPattern, weekend_is_on_rotation},
+    employees::{Employee, EmploymentType, RulePeriod},
     error::AppResult,
+    generation::ExclusionReason,
     generation_inputs::Policy,
-    local_values::{LocalDate, LocalDateTime, LocalInterval},
-    scheduling_rules, shift_time,
+    local_values::{LocalDate, LocalDateTime},
+    scheduling_rules::{self, RuleIndexes, SlotRules},
+    shift_time,
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Total {
@@ -108,23 +111,23 @@ pub(super) fn totals<'a>(
     }
     // Time an employee's shifts share, as in a double shift, is paid once.
     let mut paid: Vec<Option<i64>> = rows.iter().map(|row| row.paid).collect();
-    let mut shifts = BTreeMap::<&str, Vec<(usize, (LocalInterval, i64))>>::new();
-    for (i, row) in rows.iter().enumerate() {
-        if let (Some(id), Some(interval), Some(minutes)) = (
-            &row.employee,
-            row.interval.filter(|_| row.membership),
-            row.paid,
-        ) {
-            shifts
-                .entry(id.as_str())
-                .or_default()
-                .push((i, (interval, minutes)));
+    for (id, indices) in &assignments.by_employee {
+        // Inspection has already grouped shifts in roster order and marked
+        // employees with invalid membership, times or pay as tainted.
+        if indices.len() < 2
+            || assignments.tainted.contains(id)
+            || shift_time::ordered_and_disjoint(indices.iter().map(|&i| rows[i].interval))
+        {
+            continue;
         }
-    }
-    for list in shifts.values().filter(|list| list.len() > 1) {
-        let times: Vec<_> = list.iter().map(|(_, shift)| *shift).collect();
-        for ((i, _), minutes) in list.iter().zip(shift_time::paid_once(&times)) {
-            paid[*i] = Some(minutes);
+        let times = indices
+            .iter()
+            .map(|&i| Some((rows[i].interval?, rows[i].paid?)))
+            .collect::<Option<Vec<_>>>();
+        if let Some(times) = times {
+            for (&i, minutes) in indices.iter().zip(shift_time::paid_once(&times)) {
+                paid[i] = Some(minutes);
+            }
         }
     }
     for (row, paid) in rows.iter().zip(paid) {
@@ -191,38 +194,20 @@ fn minimum(e: &Employee, rule: RulePeriod) -> Option<(&'static str, i64)> {
         })
 }
 
-/// Taking off a weekend that the person never works, or that their rotation
-/// leaves free, costs no day of work.
-fn could_work(e: &Employee, date: LocalDate) -> bool {
-    if !scheduling_rules::is_weekend(date) {
-        return true;
-    }
-    let anchor = e
-        .data
-        .weekend_rotation_anchor_date
-        .as_deref()
-        .filter(|_| e.data.weekend_rotation_pattern == WeekendPattern::EveryOtherWeekend)
-        .and_then(|anchor| LocalDate::parse(anchor).ok());
-    let off_rotation = anchor
-        .is_some_and(|anchor| matches!(weekend_is_on_rotation(date, anchor), Ok(Some(false))));
-    e.data.can_work_weekends && !off_rotation
-}
-
 /// Days each employee works and days they have approved off, to recognize a
 /// low period that time off accounts for.
+#[derive(Default)]
 struct TimeOff<'a> {
     worked: BTreeMap<&'a str, BTreeSet<LocalDate>>,
     off: BTreeMap<&'a str, BTreeSet<LocalDate>>,
-    typical_minutes: i64,
+    slots: BTreeMap<LocalDate, BTreeSet<SlotRules<'a>>>,
+    twice_median: i64,
 }
 
 impl<'a> TimeOff<'a> {
-    fn new(snapshot: &'a ValidationSnapshot, rows: &'a [Checked]) -> Self {
-        let mut worked = BTreeMap::<&str, BTreeSet<_>>::new();
-        for row in rows {
-            if let (Some(id), Some(date)) = (&row.employee, row.date) {
-                worked.entry(id).or_default().insert(date);
-            }
+    fn new(snapshot: &'a ValidationSnapshot, rows: &'a [Checked], policy: &Policy) -> Self {
+        if snapshot.time_off.is_empty() {
+            return Self::default();
         }
         let mut off = BTreeMap::<&str, BTreeSet<_>>::new();
         for (id, first, last) in &snapshot.time_off {
@@ -234,61 +219,123 @@ impl<'a> TimeOff<'a> {
                 date = next;
             }
         }
-        let mut lengths: Vec<_> = rows.iter().filter_map(|row| row.paid).collect();
-        lengths.sort_unstable();
+        for problem in snapshot.source_problems.iter().filter(|p| p.hard) {
+            off.remove(problem.employee.as_str());
+        }
+        if off.is_empty() {
+            return Self::default();
+        }
+        let mut slots = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut worked = BTreeMap::<&str, BTreeSet<_>>::new();
+        let mut lengths = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let (Some(id), Some(date)) = (&row.employee, row.date)
+                && off.contains_key(id.as_str())
+            {
+                worked.entry(id).or_default().insert(date);
+            }
+            let (Some(slot), Some(paid)) = (rules::slot_rules(row, policy), row.paid) else {
+                return Self::default();
+            };
+            // Identical slots have the same eligibility. Each still counts
+            // toward the schedule's median shift length.
+            slots.entry(slot.date).or_default().insert(slot);
+            lengths.push(paid);
+        }
+        if lengths.is_empty() {
+            return Self::default();
+        }
+        let middle = lengths.len() / 2;
+        let even = lengths.len().is_multiple_of(2);
+        let (lower, upper, _) = lengths.select_nth_unstable(middle);
+        // Keep half minutes exact without sorting the whole roster.
+        let twice_median = *upper
+            + if even {
+                lower.iter().max().copied().unwrap_or(*upper)
+            } else {
+                *upper
+            };
         Self {
             worked,
             off,
-            typical_minutes: lengths.get(lengths.len() / 2).copied().unwrap_or(0),
+            slots,
+            twice_median,
         }
     }
 
     /// Would the days off, worked as usual, have reached the minimum? Or did
-    /// they leave no other day to work? Shifts differ a little in length, so
-    /// hours are compared in whole days of work. A period with enough days of
-    /// work is low for another reason.
+    /// they leave no other day to work? Estimate only the days missed. The
+    /// actual paid minutes already reflect short shifts and overlapping time.
     fn explains(
         &self,
         e: &Employee,
         first: LocalDate,
         total: &Total,
         (metric, required): (&str, i64),
+        indexes: Option<&RuleIndexes>,
     ) -> bool {
         let id = e.id.as_str();
-        let (Some(off), true) = (self.off.get(id), self.typical_minutes > 0) else {
+        let (Some(off), Some(indexes)) = (self.off.get(id), indexes) else {
             return false;
         };
+        if off.range(first..total.end).next().is_none() {
+            return false;
+        }
         let worked = self.worked.get(id);
-        let days = |set: &BTreeSet<LocalDate>| set.range(first..total.end).count() as i64;
-        let (away, idle): (Vec<_>, Vec<_>) = (0..total.end.days_since(first))
-            .filter_map(|day| first.add_days(day).ok())
-            .filter(|date| worked.is_none_or(|days| !days.contains(date)))
-            .filter(|date| could_work(e, *date))
-            .partition(|date| off.contains(date));
-        let (reached, needed) = if metric == "assignment_count" {
-            (total.count, required)
+        let mut away = 0;
+        let mut idle = false;
+        'days: for (date, slots) in self.slots.range(first..total.end) {
+            let on_leave = off.contains(date);
+            if (!on_leave && idle) || worked.is_some_and(|days| days.contains(date)) {
+                continue;
+            }
+            // Leave can cost a shift only if the person could have worked
+            // it without the approval. Use the same rules as the editor.
+            let mut available = false;
+            for &slot in slots {
+                let Ok((reasons, _)) = scheduling_rules::evaluate_slot(slot, e, indexes) else {
+                    return false;
+                };
+                match reasons.as_slice() {
+                    // A shift starting on the following day isn't missed
+                    // because of leave on this schedule date.
+                    [ExclusionReason::ApprovedPtoConflict]
+                        if on_leave && slot.interval.start().date() == *date =>
+                    {
+                        away += 1;
+                        continue 'days;
+                    }
+                    // A shift blocked by leave on another date isn't an
+                    // opportunity to make up the shortfall either.
+                    [] => available = true,
+                    _ => continue,
+                }
+                if !on_leave {
+                    break;
+                }
+            }
+            idle |= available;
+        }
+        let covered = if metric == "assignment_count" {
+            away >= required - total.count
         } else {
-            let needed = (required + self.typical_minutes / 2) / self.typical_minutes;
-            (worked.map_or(0, days), needed.max(1))
+            away * self.twice_median >= 2 * (required - total.minutes)
         };
-        reached < needed
-            && !away.is_empty()
-            && (idle.is_empty() || reached + away.len() as i64 >= needed)
+        away > 0 && (!idle || covered)
     }
 }
 
-/// How many period totals were checked, and whether the shifts hold enough
-/// paid hours for every hour minimum. Two-week minimums set the days compared
-/// when there are any, so weekly minimums and shifts cover those same days.
-/// More shifts would not help someone who is off, so a period that is low
-/// because of time off asks only for the hours it holds.
+/// Compare each complete minimum with the hours available on the same
+/// dates. A surplus in another week cannot cover it. Where time off explains
+/// a missed minimum, keep only the hours that person has.
 pub(super) fn balance(
     snapshot: &ValidationSnapshot,
     rows: &[Checked],
     periods: &Periods<'_>,
 ) -> CheckedFacts {
     let mut facts = CheckedFacts::default();
-    let mut minimums = Vec::new();
+    let mut demand = BTreeMap::new();
+    let mut starts = BTreeSet::new();
     for ((id, label, first), total) in periods {
         if *label == "week" && total.count > 0 {
             facts.workweeks += 1;
@@ -299,40 +346,91 @@ pub(super) fn balance(
         if let Some((metric, required)) = minimum(&snapshot.employees[*id], period_rule(label)) {
             facts.minimum_periods += 1;
             if metric == "paid_minutes" {
-                let asked = if total.time_off {
+                starts.insert(*first);
+                let (minutes, people) = demand
+                    .entry((total.end, *first))
+                    .or_insert_with(|| (0_i64, Vec::new()));
+                *minutes = minutes.saturating_add(if total.time_off {
                     total.minutes
                 } else {
                     required
-                };
-                minimums.push((*id, *label, *first, total.end, asked));
+                });
+                people.push(*id);
             }
         }
     }
-    let two_week = minimums.iter().any(|m| m.1 == "two_week");
-    let window = minimums
-        .iter()
-        .filter(|m| !two_week || m.1 == "two_week")
-        .map(|m| (m.2, m.3))
-        .reduce(|(first, end), (a, b)| (first.min(a), end.max(b)));
-    facts.hours = window.map(|(first, end)| {
-        let inside = || minimums.iter().filter(|m| m.2 >= first && m.3 <= end);
-        let minutes = |open: bool| {
-            rows.iter()
-                .filter(|row| row.date.is_some_and(|date| date >= first && date < end))
-                .filter(|row| !open || row.employee.is_none())
-                .filter_map(|row| row.paid)
-                .sum()
-        };
-        HoursBalance {
-            start_date: first.format(),
-            end_date_exclusive: end.format(),
-            days: end.days_since(first),
-            employees: inside().map(|m| m.0).collect::<BTreeSet<_>>().len(),
-            minimum_minutes: inside().fold(0, |sum, m| sum.saturating_add(m.4)),
-            shift_minutes: minutes(false),
-            open_minutes: minutes(true),
+    let (Some(&first), Some((&(end, _), _))) = (starts.first(), demand.last_key_value()) else {
+        return facts;
+    };
+
+    // Gross paid time, including open shifts, is an upper bound on what
+    // reassignment could deliver. Count each shift once, even in mixed periods.
+    let mut days = BTreeMap::new();
+    for row in rows {
+        if let (Some(date), Some(paid)) = (row.date, row.paid) {
+            let (minutes, open) = days.entry(date).or_insert((0_i64, 0_i64));
+            *minutes += paid;
+            if row.employee.is_none() {
+                *open += paid;
+            }
         }
-    });
+    }
+    let window = |start: LocalDate, until: LocalDate| {
+        let mut people = BTreeSet::new();
+        let mut minimum_minutes = 0_i64;
+        for (&(b, a), (minutes, ids)) in &demand {
+            if a >= start && b <= until {
+                minimum_minutes = minimum_minutes.saturating_add(*minutes);
+                people.extend(ids.iter().copied());
+            }
+        }
+        let mut shift_minutes = 0;
+        let mut open_minutes = 0;
+        for (_, (minutes, open)) in days.range(start..until) {
+            shift_minutes += minutes;
+            open_minutes += open;
+        }
+        HoursBalance {
+            start_date: start.format(),
+            end_date_exclusive: until.format(),
+            days: until.days_since(start),
+            employees: people.len(),
+            minimum_minutes,
+            shift_minutes,
+            open_minutes,
+        }
+    };
+    facts.hours = Some(window(first, end));
+
+    // Workweeks and two-week pay periods can start on different weekdays.
+    // Sweep the distinct period boundaries, not employees or shifts. At each
+    // start keep the earliest deficit, skipping supersets of one already found.
+    let mut limit = None;
+    for &start in starts.iter().rev() {
+        let mut needed = 0_i64;
+        let mut available = 0;
+        let mut counted = start;
+        for (&(until, from), (minutes, _)) in &demand {
+            if limit.is_some_and(|end| until >= end) {
+                break;
+            }
+            if from < start {
+                continue;
+            }
+            needed = needed.saturating_add(*minutes);
+            available += days
+                .range(counted..until)
+                .map(|(_, day)| day.0)
+                .sum::<i64>();
+            counted = until;
+            if needed > available {
+                facts.hours_shortages.push(window(start, until));
+                limit = Some(until);
+                break;
+            }
+        }
+    }
+    facts.hours_shortages.reverse();
     facts
 }
 
@@ -342,9 +440,11 @@ pub(super) fn period_warnings(
     rows: &[Checked],
     assignments: &Assignments,
     policy: &Policy,
+    indexes: Option<&RuleIndexes>,
     periods: &mut Periods<'_>,
 ) -> AppResult<bool> {
-    let time_off = TimeOff::new(snapshot, rows);
+    // Only a shortfall in a complete period needs a search for missed shifts.
+    let time_off = std::cell::LazyCell::new(|| TimeOff::new(snapshot, rows, policy));
     for ((id, kind, first), total) in periods {
         let id = *id;
         let e = &snapshot.employees[id];
@@ -433,7 +533,7 @@ pub(super) fn period_warnings(
             )? {
                 return Ok(false);
             }
-            if time_off.explains(e, *first, total, (metric, required))
+            if time_off.explains(e, *first, total, (metric, required), indexes)
                 && let Some(finding) = out.findings.last()
             {
                 out.time_off_findings.push(finding.id.clone());
@@ -444,19 +544,26 @@ pub(super) fn period_warnings(
     Ok(true)
 }
 
-type Chronology = Vec<Vec<usize>>;
+type Chronology<'a> = Vec<Cow<'a, [usize]>>;
 
 // Emit pairs in employee and active ID order. Stop on the first real overflow
 // without retaining a separate list of pairs. Rest needs fully ordered rows.
-pub(super) fn overlaps(
+pub(super) fn overlaps<'a>(
     out: &mut Output,
     rows: &[Checked],
-    assignments: &Assignments,
-) -> AppResult<Option<Chronology>> {
+    assignments: &'a Assignments,
+) -> AppResult<Option<Chronology<'a>>> {
     let mut chronological = Chronology::new();
     // Bound even malformed snapshots whose duplicate IDs can suppress findings.
     let mut remaining = out.limit + 1;
     for indices in assignments.by_employee.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        if shift_time::ordered_and_disjoint(indices.iter().map(|&i| rows[i].interval)) {
+            chronological.push(Cow::Borrowed(indices));
+            continue;
+        }
         let mut order = indices.clone();
         order.sort_unstable_by_key(|i| {
             (
@@ -504,7 +611,7 @@ pub(super) fn overlaps(
             expires.insert((interval.end(), row.raw.id(), i));
         }
         if order.iter().all(|&i| rows[i].start.is_some()) {
-            chronological.push(order);
+            chronological.push(Cow::Owned(order));
         }
     }
     Ok(Some(chronological))
@@ -517,6 +624,7 @@ pub(super) fn daily_warnings(
     assignments: &Assignments,
     policy: &Policy,
 ) -> AppResult<bool> {
+    let mut shifts: Vec<&Checked> = Vec::new();
     for (id, indices) in &assignments.by_employee {
         if assignments.unknown_membership
             || indices
@@ -525,13 +633,16 @@ pub(super) fn daily_warnings(
         {
             continue;
         }
-        let mut days = BTreeMap::<LocalDate, Vec<&Checked>>::new();
-        for i in indices {
-            if let Some(date) = rows[*i].date {
-                days.entry(date).or_default().push(&rows[*i]);
-            }
-        }
-        for (date, shifts) in &mut days {
+        // Inspection keeps operational date order within each employee.
+        // Sort only days with multiple shifts, then report workday runs.
+        let days = || {
+            indices
+                .chunk_by(|&a, &b| rows[a].date == rows[b].date)
+                .filter_map(|day| rows[day[0]].date.map(|date| (date, day)))
+        };
+        for (date, day) in days().filter(|(_, day)| day.len() > 1) {
+            shifts.clear();
+            shifts.extend(day.iter().map(|&i| &rows[i]));
             shifts.sort_by_key(|row| (row.start, row.raw.id()));
             for pair in shifts.windows(2) {
                 if !out.plain(
@@ -548,7 +659,7 @@ pub(super) fn daily_warnings(
             }
         }
         let mut run: Option<(LocalDate, LocalDate)> = None;
-        for &date in days.keys() {
+        for (date, _) in days() {
             match run {
                 Some((a, b)) if date.days_since(b) == 1 => run = Some((a, date)),
                 Some((a, b)) => {
@@ -573,7 +684,7 @@ pub(super) fn rest_warnings(
     out: &mut Output,
     snapshot: &ValidationSnapshot,
     rows: &[Checked],
-    chronological: &Chronology,
+    chronological: &Chronology<'_>,
     policy: &Policy,
 ) -> AppResult<bool> {
     for indices in chronological {
@@ -584,7 +695,7 @@ pub(super) fn rest_warnings(
         // untrustworthy row breaks the chain, so rest is never measured
         // across it.
         let mut latest: Option<usize> = None;
-        for &next in indices {
+        for &next in indices.iter() {
             let b = &rows[next];
             let Some(bi) = b
                 .interval

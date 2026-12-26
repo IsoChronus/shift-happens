@@ -7,6 +7,7 @@ use crate::{
     generation_snapshot::ASSIGNMENT_LIMIT,
     local_values::LocalDate,
     metadata::MetadataClock,
+    roster_labels::position_labels,
     rule_facts::MaterialFacts,
     schedule_assignments::{
         Assignment, GeneratedEmployee, GeneratedSchedulePlan, PlannedAssignment,
@@ -76,10 +77,49 @@ fn stale() -> AppError {
     )
 }
 
-async fn prepare(
+struct Prepared {
+    preview: Preview,
+    name: String,
+    start: LocalDate,
+    end: LocalDate,
+    inputs: generation_inputs::Inputs,
+    selected: Vec<Option<usize>>,
+}
+
+impl Prepared {
+    fn into_plan(self, token: &str) -> AppResult<GeneratedSchedulePlan> {
+        if self.preview.token != token {
+            return Err(stale());
+        }
+        drop(self.preview);
+        let rules = self.inputs.rules;
+        let mut assignments = Vec::with_capacity(self.selected.len());
+        for (slot, index) in rules.slots.into_iter().zip(self.selected) {
+            assignments.push(PlannedAssignment {
+                slot: slot.slot,
+                employee: index
+                    .map(|i| GeneratedEmployee::from_active(&rules.employees, i))
+                    .transpose()?,
+            });
+        }
+        Ok(GeneratedSchedulePlan {
+            name: self.name,
+            start_date: self.start.format(),
+            end_date: self.end.format(),
+            notes: None,
+            snapshot: self.inputs.snapshot,
+            assignments,
+            extras: Vec::new(),
+        })
+    }
+}
+
+// Finish on the same worker, including dropping the expanded slots on preview.
+async fn prepare<T: Send + 'static>(
     tx: &mut Transaction<'_, Sqlite>,
     request: Request,
-) -> AppResult<(Preview, GeneratedSchedulePlan)> {
+    finish: impl FnOnce(Prepared) -> AppResult<T> + Send + 'static,
+) -> AppResult<T> {
     let name = normalize_required_text(&request.name)?;
     let source = schedules::read_schedule(tx, &request.source_id).await?;
     if source.revision != request.source_revision {
@@ -156,6 +196,14 @@ async fn prepare(
         let mut decisions = Vec::with_capacity(inputs.slots.len());
         let mut selected = Vec::with_capacity(inputs.slots.len());
         let mut copied_staff = BTreeSet::new();
+        // Include the open slots too, just as the destination board does.
+        let positions = position_labels(
+            inputs
+                .slots
+                .iter()
+                .map(|slot| slot.slot.structure().position()),
+            str::to_owned,
+        );
         for (index, slot) in inputs.slots.iter().enumerate() {
             let s = slot.slot.structure();
             facts.text(&serde_json::to_string(s).map_err(|_| arithmetic_error())?);
@@ -225,10 +273,7 @@ async fn prepare(
             }
             let decision = Decision {
                 date: s.schedule_date.clone(),
-                position: s
-                    .position_display_snapshot
-                    .clone()
-                    .unwrap_or_else(|| s.position_name_snapshot.clone()),
+                position: positions[&s.position()].clone(),
                 slot_index: s.coverage_slot_index_snapshot,
                 required_count: s.coverage_required_count_snapshot,
                 start: s.actual_start_datetime.clone(),
@@ -249,48 +294,30 @@ async fn prepare(
                 let e = &inputs.employees[i];
                 (e.id.clone(), e.data.display_name.clone())
             }));
-        let mut assignments = Vec::with_capacity(selected.len());
-        for ((slot, index), decision) in inputs
-            .rules
-            .slots
-            .into_iter()
-            .zip(selected)
-            .zip(&mut decisions)
-        {
-            let employee = if let Some(i) = index {
+        for (decision, &index) in decisions.iter_mut().zip(&selected) {
+            if let Some(i) = index {
                 let e = &inputs.rules.employees[i];
                 let mut display = e.data.display_name.clone();
                 destination.apply(&e.id, &mut display);
                 if decision.employee.as_ref() != Some(&display) {
                     decision.copy_as = Some(display);
                 }
-                Some(GeneratedEmployee::from_employee(e)?)
-            } else {
-                None
-            };
+            }
             facts.text(&serde_json::to_string(decision).map_err(|_| arithmetic_error())?);
-            assignments.push(PlannedAssignment {
-                slot: slot.slot,
-                employee,
-            });
         }
-        Ok((
-            Preview {
+        finish(Prepared {
+            preview: Preview {
                 token: facts.finish(),
                 rows: decisions,
                 unmatched: old.len(),
                 extras,
             },
-            GeneratedSchedulePlan {
-                name,
-                start_date: start.format(),
-                end_date: end.format(),
-                notes: None,
-                snapshot: inputs.snapshot,
-                assignments,
-                extras: Vec::new(),
-            },
-        ))
+            name,
+            start,
+            end,
+            inputs,
+            selected,
+        })
     })
     .await
     .map_err(|_| arithmetic_error())?
@@ -298,7 +325,7 @@ async fn prepare(
 
 pub async fn preview(pool: &SqlitePool, request: Request) -> AppResult<Preview> {
     let mut tx = pool.begin().await?;
-    let (preview, _) = prepare(&mut tx, request).await?;
+    let preview = prepare(&mut tx, request, |week| Ok(week.preview)).await?;
     tx.rollback().await?;
     Ok(preview)
 }
@@ -309,10 +336,10 @@ pub async fn create(
     confirm: Confirm,
 ) -> AppResult<Schedule> {
     let (_guard, mut tx) = SCHEDULE_WRITES.begin(pool).await?;
-    let (preview, plan) = prepare(&mut tx, confirm.request).await?;
-    if preview.token != confirm.token {
-        return Err(stale());
-    }
+    let plan = prepare(&mut tx, confirm.request, move |week| {
+        week.into_plan(&confirm.token)
+    })
+    .await?;
     let schedule = store_generated_plan(&mut tx, clock, plan).await?;
     tx.commit().await?;
     Ok(schedule)
