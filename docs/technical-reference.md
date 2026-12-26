@@ -790,6 +790,11 @@ The app calls a coverage template a **coverage plan** and a shift template a
 - Supports four date rules: fixed annual date, 1st–4th weekday of a month, last
   weekday of a month, and one-time exact date. Annual February 29 is rejected
   (use a one-time date instead). Observed/substitute days are not generated.
+- The timeline and holiday matrix request up to two following years from
+  `list_holidays`. The scheduler resolves all dates from the same saved rules.
+  The matrix stops at 9999 and shows no group in years without an occurrence.
+  Inactive and archived dates have no assigned group. The links under the
+  rotation show the active staff counted in each group.
 - **Built-in seeds (8):**
   - **Set A:** Memorial Day, Labor Day, Christmas Eve, New Year's Day
   - **Set B:** July 4th, Thanksgiving, New Year's Eve, Christmas Day

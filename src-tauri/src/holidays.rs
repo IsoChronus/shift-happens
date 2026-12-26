@@ -1,5 +1,5 @@
 use crate::{
-    coverage::{DayType, read_coverage_template},
+    coverage::{self, CoverageTemplate, DayType},
     employees::HolidayGroup,
     error::{
         AppError, AppResult, CommandResult, DIAGNOSTIC_LIMIT, DIAGNOSTIC_SOURCE_ID_BYTES,
@@ -18,9 +18,10 @@ use crate::{
         stable_text_order_key,
     },
 };
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, QueryBuilder, Sqlite, SqlitePool, Transaction};
-use std::collections::BTreeSet;
+use sqlx::{FromRow, QueryBuilder, Row, Sqlite, SqlitePool, Transaction, sqlite::SqliteRow};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
@@ -166,46 +167,53 @@ pub(crate) fn verify_holiday(row: &Holiday) -> AppResult<()> {
     )
     .map_err(|_| configuration_error())
 }
-pub async fn require_custom_coverage(
-    tx: &mut Transaction<'_, Sqlite>,
-    id: &str,
-    current: bool,
-) -> AppResult<()> {
-    let source = read_coverage_template(tx, id).await?;
-    if !current {
-        return Ok(());
-    }
-    let populated: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM coverage_template_items WHERE coverage_template_id=? AND active_status='active' AND archived_at IS NULL)")
-        .bind(id).fetch_one(&mut **tx).await?;
-    if source.data.day_type != DayType::HolidayCustom
-        || source.data.active_status != ActiveStatus::Active
-        || source.archived_at.is_some()
-        || !populated
-    {
-        let mut error = AppError::new(
-            ErrorCode::InvalidHolidayCoverage,
-            "An active holiday requires active, non-archived, populated holiday-custom coverage. Reassign coverage or leave the holiday inactive.",
-        );
-        error.context.id = Some(id.to_owned());
-        return Err(error);
-    }
-    Ok(())
+fn usable_custom_coverage(row: &SqliteRow) -> AppResult<bool> {
+    let source = CoverageTemplate::from_row(row)?;
+    coverage::verify_template(&source)?;
+    Ok(source.data.day_type == DayType::HolidayCustom
+        && source.data.active_status == ActiveStatus::Active
+        && source.archived_at.is_none()
+        && row.try_get("has_active_item")?)
 }
 async fn validate_reference(tx: &mut Transaction<'_, Sqlite>, row: &Holiday) -> AppResult<()> {
     validate_references(tx, std::slice::from_ref(row)).await
 }
 
 async fn validate_references(tx: &mut Transaction<'_, Sqlite>, rows: &[Holiday]) -> AppResult<()> {
-    // A shared template is stable for this read. An inactive holiday checks
-    // existence only, so it must not bypass a subsequent active check.
-    let mut checked = BTreeSet::new();
+    // Keep only the result for each distinct plan. Report malformed or
+    // missing references in holiday order, including for inactive holidays.
+    let ids = crate::schedule_sources::json_ids(
+        rows.iter()
+            .filter_map(|row| row.data.custom_coverage_template_id.as_deref()),
+    )?;
+    let mut plans = BTreeMap::new();
+    if ids != "[]" {
+        let mut query = QueryBuilder::<Sqlite>::new("SELECT t.*, ");
+        query.push(coverage::HAS_ACTIVE_ITEM).push(
+            " AS has_active_item FROM coverage_templates t WHERE t.id IN (SELECT value FROM json_each(?))",
+        );
+        let mut sources = query.build().bind(ids).fetch(&mut **tx);
+        while let Some(source) = sources.try_next().await? {
+            let id: String = source.try_get("id")?;
+            plans.insert(id, usable_custom_coverage(&source));
+        }
+    }
     for row in rows {
         verify_holiday(row)?;
         if let Some(id) = &row.data.custom_coverage_template_id {
+            let usable = plans
+                .get(id)
+                .cloned()
+                .ok_or_else(coverage::missing_template)??;
             let current =
                 row.data.active_status == ActiveStatus::Active && row.archived_at.is_none();
-            if checked.insert((id, current)) {
-                require_custom_coverage(tx, id, current).await?;
+            if current && !usable {
+                let mut error = AppError::new(
+                    ErrorCode::InvalidHolidayCoverage,
+                    "An active holiday requires active, non-archived, populated holiday-custom coverage. Reassign coverage or leave the holiday inactive.",
+                );
+                error.context.id = Some(id.clone());
+                return Err(error);
             }
         }
     }
@@ -239,6 +247,9 @@ pub struct ListHolidaysRequest {
     #[serde(default)]
     pub filter: RecordFilter,
     pub year: Option<i64>,
+    /// The timeline can cross one January. The rotation matrix spans up to three years.
+    #[serde(default)]
+    pub following_years: u8,
     pub holiday_set: Option<HolidaySet>,
     pub coverage_behavior: Option<CoverageBehavior>,
 }
@@ -247,6 +258,7 @@ pub struct HolidayListEntry {
     #[serde(flatten)]
     pub holiday: Holiday,
     pub resolved_date: Option<String>,
+    pub following_dates: Vec<Option<String>>,
 }
 fn validate_year(year: i64) -> AppResult<()> {
     LocalDate::from_parts(year, 1, 1).map(|_| ())
@@ -312,8 +324,17 @@ pub async fn list_holidays(
     pool: &SqlitePool,
     request: ListHolidaysRequest,
 ) -> AppResult<Vec<HolidayListEntry>> {
+    if request.following_years > 2 || (request.following_years > 0 && request.year.is_none()) {
+        return Err(AppError::new(
+            ErrorCode::InvalidDate,
+            "Select a starting year and up to two following years.",
+        ));
+    }
     if let Some(year) = request.year {
         validate_year(year)?;
+        if request.following_years > 0 {
+            validate_year(year + i64::from(request.following_years))?;
+        }
     }
     let mut query = QueryBuilder::<Sqlite>::new("SELECT * FROM holidays WHERE 1");
     push_record_filter(&mut query, request.filter);
@@ -344,15 +365,19 @@ pub async fn list_holidays(
         let mut entries = rows
             .into_iter()
             .map(|holiday| {
-                let resolved_date = request
-                    .year
-                    .map(|y| resolve_date(&holiday.data, y))
-                    .transpose()?
-                    .flatten()
-                    .map(LocalDate::format);
+                let date =
+                    |year| resolve_date(&holiday.data, year).map(|d| d.map(LocalDate::format));
+                let resolved_date = request.year.map(date).transpose()?.flatten();
+                let mut following_dates = Vec::with_capacity(usize::from(request.following_years));
+                if let Some(year) = request.year {
+                    for offset in 1..=request.following_years {
+                        following_dates.push(date(year + i64::from(offset))?);
+                    }
+                }
                 Ok(HolidayListEntry {
                     holiday,
                     resolved_date,
+                    following_dates,
                 })
             })
             .collect::<AppResult<Vec<_>>>()?;
@@ -381,6 +406,13 @@ async fn write_holiday(
     create: bool,
 ) -> AppResult<()> {
     validate_reference(tx, row).await?;
+    write_checked_holiday(tx, row, create).await
+}
+async fn write_checked_holiday(
+    tx: &mut Transaction<'_, Sqlite>,
+    row: &Holiday,
+    create: bool,
+) -> AppResult<()> {
     let sql = if create {
         "INSERT INTO holidays (id,seed_key,name,name_order_key,holiday_set,date_kind,month,day_of_month,weekday,nth,exact_date,coverage_behavior,custom_coverage_template_id,active_status,notes,created_at,updated_at,archived_at,revision) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)"
     } else {
@@ -455,7 +487,9 @@ pub async fn update_holiday(
             return Ok(Change::Unchanged(row));
         }
         advance_source_metadata(&mut row.revision, &mut row.updated_at, clock)?;
-        write_holiday(tx, &row, false).await?;
+        // Only metadata changed since checking the plan in this transaction.
+        verify_holiday(&row)?;
+        write_checked_holiday(tx, &row, false).await?;
         Ok(Change::Saved(row))
     })
     .await
