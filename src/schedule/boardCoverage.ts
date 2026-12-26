@@ -1,12 +1,17 @@
-import { assignmentsInRange, isOpen, positionLabel } from "../lib/board";
+import {
+  assignmentsInRange,
+  isOpen,
+  positionLabel,
+  positionTitle,
+} from "../lib/board";
 import type { TimeOfDay } from "../lib/employees";
 import type { Assignment } from "../lib/schedules";
+import { timeOfDayOf } from "../lib/timeOfDay";
 import type { AssignmentIssue } from "../lib/validation";
 
 interface PeriodCoverage {
   total: number;
   filled: number;
-  open: number;
   errors: number;
 }
 
@@ -21,17 +26,9 @@ export interface DayCoverage {
   firstError: Assignment | null;
   firstWarning: Assignment | null;
   periods: Record<TimeOfDay, PeriodCoverage>;
-  /** Short EID shortfall callout for the day header (e.g., "-1 RN Night"). */
+  /** Tooltip for the day's Shifts filled button. */
   shortfallHint: string | null;
-  /** Full Day / Eve / Night breakdown for hover tooltip. */
-  periodSummary: string;
 }
-
-const PERIOD_LABELS: Record<TimeOfDay, string> = {
-  day: "Day",
-  evening: "Eve",
-  night: "Night",
-};
 
 // Compute from the unfiltered roster so row filters never hide coverage gaps.
 export function boardCoverage(
@@ -40,7 +37,10 @@ export function boardCoverage(
   issueDetails: ReadonlyMap<string, AssignmentIssue> | undefined,
 ) {
   const map = new Map<string, DayCoverage>();
-  const openRolesByDay = new Map<string, Map<string, number>>();
+  const openRolesByDay = new Map<
+    string,
+    Map<string, { count: number; title: string }>
+  >();
   for (const d of visibleDateStrings) {
     map.set(d, {
       total: 0,
@@ -53,14 +53,12 @@ export function boardCoverage(
       firstError: null,
       firstWarning: null,
       periods: {
-        day: { total: 0, filled: 0, open: 0, errors: 0 },
-        evening: { total: 0, filled: 0, open: 0, errors: 0 },
-        night: { total: 0, filled: 0, open: 0, errors: 0 },
+        day: { total: 0, filled: 0, errors: 0 },
+        evening: { total: 0, filled: 0, errors: 0 },
+        night: { total: 0, filled: 0, errors: 0 },
       },
       shortfallHint: null,
-      periodSummary: "",
     });
-    openRolesByDay.set(d, new Map());
   }
   for (const a of assignmentsInRange(
     assignments,
@@ -71,10 +69,7 @@ export function boardCoverage(
     if (!bucket) continue;
     bucket.holiday ??= a.holiday_name_snapshot;
     bucket.total += 1;
-    const periodKey: TimeOfDay = a.shift_night_snapshot
-      ? "night"
-      : a.shift_category_snapshot;
-    const period = bucket.periods[periodKey];
+    const period = bucket.periods[timeOfDayOf(a)];
     period.total += 1;
 
     const severity = issueDetails?.get(a.id)?.severity;
@@ -89,13 +84,16 @@ export function boardCoverage(
     }
     if (isOpen(a)) {
       bucket.open += 1;
-      period.open += 1;
       bucket.firstOpen ??= a;
-      const roles = openRolesByDay.get(a.schedule_date);
-      if (roles) {
-        const label = positionLabel(a);
-        roles.set(label, (roles.get(label) ?? 0) + 1);
+      let roles = openRolesByDay.get(a.schedule_date);
+      if (!roles) {
+        roles = new Map();
+        openRolesByDay.set(a.schedule_date, roles);
       }
+      const label = positionLabel(a);
+      const role = roles.get(label);
+      if (role) role.count++;
+      else roles.set(label, { count: 1, title: positionTitle(a) });
     } else {
       bucket.filled += 1;
       period.filled += 1;
@@ -103,25 +101,25 @@ export function boardCoverage(
   }
   for (const [date, bucket] of map) {
     const parts: string[] = [];
-    for (const key of ["day", "evening", "night"] as const) {
-      const p = bucket.periods[key];
-      if (p.total > 0)
-        parts.push(`${PERIOD_LABELS[key]} ${p.filled}/${p.total}`);
-    }
-    bucket.periodSummary = parts.join(" · ");
     if (bucket.errors > 0) {
-      bucket.shortfallHint = `${bucket.errors} blocker${bucket.errors === 1 ? "" : "s"}`;
-    } else if (bucket.open > 0) {
-      const roles = [...(openRolesByDay.get(date)?.entries() ?? [])].sort(
-        (a, b) => b[1] - a[1],
-      );
-      if (roles.length === 1) {
-        const [role, n] = roles[0]!;
-        bucket.shortfallHint = `−${n} ${role}`;
-      } else if (roles.length > 1) {
-        bucket.shortfallHint = `−${bucket.open} open (${roles[0]![0]} +${roles.length - 1})`;
+      parts.push(`${bucket.errors} blocker${bucket.errors === 1 ? "" : "s"}`);
+    }
+    if (bucket.open > 0) {
+      const roles = openRolesByDay.get(date)!;
+      let mostOpen;
+      for (const role of roles.values()) {
+        if (!mostOpen || role.count > mostOpen.count) mostOpen = role;
+      }
+      if (mostOpen) {
+        const others = roles.size - 1;
+        parts.push(
+          roles.size === 1
+            ? `−${bucket.open} ${mostOpen.title}`
+            : `−${bucket.open} open (${mostOpen.title} & ${others} other ${others === 1 ? "role" : "roles"})`,
+        );
       }
     }
+    if (parts.length) bucket.shortfallHint = parts.join(", ");
   }
   return map;
 }
