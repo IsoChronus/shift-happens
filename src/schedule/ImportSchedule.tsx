@@ -1,3 +1,5 @@
+import { appendToGroup } from "../lib/grouping";
+import { ImportFilePicker } from "../components/ImportFilePicker";
 import {
   useMemo,
   useRef,
@@ -6,15 +8,16 @@ import {
   type RefObject,
 } from "react";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
-import { useDialogDraft } from "../hooks/useWindowDraft";
+import { useDialogDraft, useWriteGuard } from "../hooks/useWindowDraft";
 import { useAnnouncement } from "../lib/announce";
 import { DirtySwitchDialog } from "../RecordControls";
 import { desktopInvoke, readCommandResult } from "../lib/ipc";
 import { errorText } from "../lib/recordFeedback";
+import { readWorkbook } from "../lib/fileDetails";
 import { exclusionLabels } from "../lib/generation";
 import { editorFindingLabel } from "../lib/editorText";
 import { employmentLabels, type EmploymentType } from "../lib/employees";
-import { shortMonths, shortWeekdays } from "../lib/calendar";
+import { dayTitle, monthDay, shortWeekdays } from "../lib/calendar";
 import {
   displayLocalDate,
   localWeekday,
@@ -23,8 +26,12 @@ import {
 } from "../lib/localDate";
 import type { Schedule } from "../lib/schedules";
 import { consecutiveRuns } from "../lib/schedulingPolicy";
-import { staffLabels } from "../lib/staffLabels";
-import { plural } from "../lib/text";
+import {
+  staffLabels,
+  staffNameKey,
+  staffSearchIndex,
+} from "../lib/staffLabels";
+import { nameError, plural } from "../lib/text";
 import { OpenCreated } from "./OpenCreated";
 import { ReviewDialog, ReviewTable } from "./ReviewDialog";
 
@@ -53,6 +60,7 @@ interface StaffMember {
 interface Workbook {
   sheets: string[];
   sheet: string;
+  reference_date: string;
   start_date: string;
   end_date: string;
   people: Person[];
@@ -78,12 +86,14 @@ interface Issue {
     | "no_shift_time"
     | "no_coverage"
     | "unknown_code"
+    | "shared_code"
     | "warning";
   position: string | null;
   codes: string[];
 }
 interface Preview {
   token: string;
+  matched_employees: StaffMember[];
   start_date: string;
   end_date: string;
   assigned: number;
@@ -102,10 +112,12 @@ interface Preview {
   }[];
   issues: Issue[];
   remembered: { label: string; employee: string }[];
+  forgotten: string[];
 }
 interface ImportRequest {
   workbook: number[];
   sheet: string;
+  reference_date: string;
   name: string;
   people: {
     person: number;
@@ -140,18 +152,12 @@ const kindText: Partial<Record<DayKind, string>> = {
 };
 
 const importable = (day: Day) => day.kind !== "off";
-function shortDate(date: string) {
-  const parsed = parseLocalDate(date);
-  if (!parsed.ok) return date;
-  const d = parsed.value;
-  return `${shortWeekdays[localWeekday(d)]} ${shortMonths[d.month - 1]} ${d.day}`;
-}
 
 /**
  * The sheet label as a first and last name, without notes or a "-ABC" suffix.
  * An all-capitals label keeps its ending, because "MARY-ANN" is a name.
  */
-function splitLabel(label: string): [string, string] {
+function suggestedPerson(label: string): NewPerson {
   let text = label
     .replace(/\([^)]*\)/g, " ")
     .replace(/\(.*$/, " ")
@@ -159,11 +165,33 @@ function splitLabel(label: string): [string, string] {
   const [, head, code] = /^(.+?)\s*-\s*([A-Z0-9]{1,6})$/.exec(text) ?? [];
   if (head && code && /[A-Z]/.test(code) && /[a-z]/.test(head)) text = head;
   const words = text.split(/\s+/).filter(Boolean);
-  return [words[0] ?? "", words.slice(1).join(" ")];
+  return {
+    first_name: words[0] ?? "",
+    last_name: words.slice(1).join(" "),
+    employment_type: "full_time",
+  };
 }
 
-const nameKey = (text: string) =>
-  text.trim().replace(/\s+/g, " ").toLocaleLowerCase();
+function newPersonDisplay(p: NewPerson) {
+  return p.first_name.trim() + " " + p.last_name.trim();
+}
+
+// Keep the board's labels and the name checks across changes of sheet row.
+function indexStaff(employees: readonly StaffMember[]) {
+  const names = new Map(
+    staffLabels(employees)
+      .employees()
+      .map((e) => [e.id, e.display_name]),
+  );
+  const full = new Set<string>();
+  const shown = new Set<string>();
+  for (const e of employees) {
+    full.add(staffNameKey(e.first_name) + "\n" + staffNameKey(e.last_name));
+    shown.add(staffNameKey(e.display_name));
+  }
+  const find = staffSearchIndex(employees, (id, name) => names.get(id) ?? name);
+  return { names, full, shown, find };
+}
 
 function startingTargets(book: Workbook): Targets {
   return book.people.map((person) => {
@@ -208,11 +236,7 @@ function calendarWeeks(start: string, end: string): string[][] {
   return weeks;
 }
 
-async function readFile(file: File) {
-  if (file.size > 2_000_000)
-    throw new Error("Choose an Excel file under 2 MB.");
-  return Array.from(new Uint8Array(await file.arrayBuffer()));
-}
+const importing = "Importing…";
 
 export function ImportSchedule({
   onCreated,
@@ -225,6 +249,11 @@ export function ImportSchedule({
   const [book, setBook] = useState<Workbook | null>(null);
   const [targets, setTargets] = useState<Targets>([]);
   const [newPeople, setNewPeople] = useState<Record<string, NewPerson>>({});
+  // Unlinked details belong to the sheet row, even when no days are selected.
+  // Only Add and connect moves them into the import.
+  const [drafts, setDrafts] = useState<ReadonlyMap<number, NewPerson>>(
+    () => new Map(),
+  );
   const nextNew = useRef(0);
   const [current, setCurrent] = useState(0);
   const [unmatchedOnly, setUnmatchedOnly] = useState(false);
@@ -236,25 +265,26 @@ export function ImportSchedule({
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [createdId, setCreatedId] = useState("");
-  const [dragOver, setDragOver] = useState(false);
   const [preSkip, setPreSkip] = useState<{
     targets: Targets;
     count: number;
     current: number;
   } | null>(null);
+  const inFlight = useRef(false);
+  useWriteGuard(busy === importing, "the schedule import", !!error);
   const { requestClose, confirmation } = useDialogDraft(
     !!book && !createdId,
     "the schedule import",
     onClose,
   );
-  /** A change to another sheet, or to another file when `sheet` is null, that
-   * waits for the user to agree to lose their matches. */
+  /** Wait for confirmation before discarding matches or a workbook's draft name. */
   const [switching, setSwitching] = useState<{ sheet: string | null } | null>(
     null,
   );
   const stepStrip = useRef<HTMLOListElement>(null);
   const sheetPicker = useRef<HTMLSelectElement>(null);
   const staffPicker = useRef<HTMLSelectElement>(null);
+  const unmatchedToggle = useRef<HTMLInputElement>(null);
   const selectAllButton = useRef<HTMLButtonElement>(null);
   const reviewButton = useRef<HTMLButtonElement>(null);
   const focusAfterRender = useFocusAfterRender();
@@ -262,21 +292,21 @@ export function ImportSchedule({
   const focusDialog = () =>
     focusAfterRender(() => stepStrip.current?.closest("dialog"), true);
 
-  // Named as on the board, so staff who share a display name can be told apart.
-  const staffNames = useMemo(
+  const employees = book?.employees;
+  const staff = useMemo(() => indexStaff(employees ?? []), [employees]);
+  const additions = useMemo(
     () =>
-      new Map(
-        staffLabels(book?.employees ?? [])
-          .employees()
-          .map((e) => [e.id, e.display_name]),
-      ),
-    [book],
+      Object.entries(newPeople).map(([key, p]) => {
+        const name = newPersonDisplay(p);
+        return { key, name, normalized: staffNameKey(name) };
+      }),
+    [newPeople],
   );
   const personName = (key: string) => {
     const added = newPeople[key];
     return added
-      ? `${added.first_name} ${added.last_name}`
-      : (staffNames.get(key.slice(2)) ?? "Unknown");
+      ? newPersonDisplay(added)
+      : (staff.names.get(key.slice(2)) ?? "Unknown");
   };
   const targetName = (key: string) =>
     key === SKIP
@@ -299,41 +329,46 @@ export function ImportSchedule({
     [book, targets],
   );
   const waiting = statuses.filter((s) => s.open > 0).length;
-  const connected = statuses.some((s) => s.chosen.length > 0);
+  const connected = statuses.filter((s) => s.chosen.length > 0).length;
 
   async function load(file: File | null, sheet: string | null) {
+    if (inFlight.current) return;
+    inFlight.current = true;
     setError("");
     setBusy("Reading the workbook…");
     try {
-      const data = file ? await readFile(file) : bytes;
+      const data = file ? await readWorkbook(file) : bytes;
       if (!data) return;
-      const result = readCommandResult(
-        await desktopInvoke<Workbook>("read_schedule_workbook", {
-          request: { workbook: data, sheet },
-        }),
-      );
+      const response = await desktopInvoke<Workbook>("read_schedule_workbook", {
+        request: { workbook: data, sheet },
+      });
+      if (response.status === "validation_error") {
+        const detail = response.error.context.diagnostics as
+          { sheet: string } | undefined;
+        if (detail?.sheet)
+          throw new Error(
+            `Sheet “${detail.sheet}” · ${response.error.message}`,
+          );
+      }
+      const result = readCommandResult(response);
       setBytes(data);
       setBook(result);
       const first = startingTargets(result);
-      const hasUnmatched = result.people.some(
+      const firstUnmatched = result.people.findIndex(
         (p, i) => undecided(p, first[i] ?? {}).length > 0,
       );
-      setUnmatchedOnly(hasUnmatched);
+      setUnmatchedOnly(firstUnmatched >= 0);
       setTargets(first);
       setPreSkip(null);
       setNewPeople({});
+      setDrafts(new Map());
       setPreview(null);
       setRequest(null);
-      const start = Math.max(
-        0,
-        result.people.findIndex(
-          (p, i) => undecided(p, first[i] ?? {}).length > 0,
-        ),
-      );
-      choosePerson(start, result, first);
+      choosePerson(Math.max(0, firstUnmatched), result, first);
     } catch (e) {
       setError(errorText(e));
     } finally {
+      inFlight.current = false;
       setBusy("");
       if (file) focusDialog();
       else focusAfterRender(() => sheetPicker.current, true);
@@ -345,7 +380,8 @@ export function ImportSchedule({
     const changed = targets.some((own, i) =>
       Object.entries(own).some(([date, key]) => first[i]?.[date] !== key),
     );
-    if (changed) setSwitching({ sheet });
+    if (changed || drafts.size || (sheet === null && name.trim()))
+      setSwitching({ sheet });
     else switchTo(sheet);
   }
 
@@ -357,28 +393,50 @@ export function ImportSchedule({
     }
     setBytes(null);
     setBook(null);
+    setName("");
     setTargets([]);
     setPreSkip(null);
     setNewPeople({});
+    setDrafts(new Map());
     setPreview(null);
     setRequest(null);
     setError("");
     focusDialog();
   }
 
-  function choosePerson(index: number, from = book, own = targets) {
-    const person = from?.people[index];
-    setCurrent(index);
+  function selectDays(days: readonly Day[] = []) {
     anchor.current = null;
-    if (!person) return setSelected(new Set());
-    const open = undecided(person, own[index] ?? {});
-    const days = open.length ? open : person.days.filter(importable);
     setSelected(new Set(days.map((d) => d.date)));
   }
 
+  function choosePerson(index: number, from = book, own = targets) {
+    const person = from?.people[index];
+    setCurrent(index);
+    if (!person) return selectDays();
+    const open = undecided(person, own[index] ?? {});
+    selectDays(open.length ? open : person.days.filter(importable));
+  }
+
+  function showUnmatched(only: boolean) {
+    setUnmatchedOnly(only);
+    if (!only || statuses[current]?.open) return;
+    const first = statuses.findIndex((s) => s.open > 0);
+    if (first >= 0) choosePerson(first);
+    else selectDays();
+  }
+
+  // Once every name is resolved, review the import or let the manager
+  // revisit a skipped name if nobody was linked.
+  function nextMatchControl() {
+    if (staffPicker.current) return staffPicker.current;
+    const review = reviewButton.current;
+    return review && !review.disabled
+      ? review
+      : (selectAllButton.current ?? unmatchedToggle.current);
+  }
+
   function skipAllUnmatched() {
-    if (!book || waiting === 0) return;
-    const prev = targets.map((t) => ({ ...t }));
+    if (!book || waiting === 0 || connected === 0) return;
     const count = waiting;
     const next = targets.map((t, i) => {
       const person = book.people[i];
@@ -390,10 +448,14 @@ export function ImportSchedule({
         ...Object.fromEntries(open.map((d) => [d.date, SKIP])),
       };
     });
-    setPreSkip({ targets: prev, count, current });
+    // Undo must resume on a name the unmatched-only filter can still show.
+    const resume = statuses[current]?.open
+      ? current
+      : statuses.findIndex((s) => s.open > 0);
+    setPreSkip({ targets, count, current: resume });
     setTargets(next);
-    setSelected(new Set());
-    focusDialog();
+    selectDays();
+    focusAfterRender(nextMatchControl);
   }
 
   function undoSkipAll() {
@@ -402,6 +464,7 @@ export function ImportSchedule({
     setPreSkip(null);
     setTargets(restored.targets);
     choosePerson(restored.current, book, restored.targets);
+    focusAfterRender(nextMatchControl);
   }
 
   function clickDay(date: string, e: MouseEvent) {
@@ -415,45 +478,54 @@ export function ImportSchedule({
           next.add(day.date);
     } else if (next.has(date)) next.delete(date);
     else next.add(date);
-    anchor.current = date;
+    anchor.current = next.size ? date : null;
     setSelected(next);
   }
 
   function connect(key: string) {
     const person = book?.people[current];
     if (!book || !person || !selected.size) return;
+    const dates = [...selected];
     const next = targets.map((t, i) =>
       i === current
-        ? { ...t, ...Object.fromEntries([...selected].map((d) => [d, key])) }
+        ? { ...t, ...Object.fromEntries(dates.map((d) => [d, key])) }
         : t,
     );
-    // Drop new people nobody is connected to anymore.
-    const used = new Set(next.flatMap((t) => Object.values(t)));
-    setNewPeople((all) =>
-      Object.fromEntries(Object.entries(all).filter(([k]) => used.has(k))),
-    );
+    // Only replacing a new employee's dates can leave them without a link.
+    if (dates.some((d) => targets[current]?.[d]?.startsWith("n:"))) {
+      const used = new Set(next.flatMap((t) => Object.values(t)));
+      setNewPeople((all) =>
+        Object.fromEntries(Object.entries(all).filter(([k]) => used.has(k))),
+      );
+    }
     setTargets(next);
     setPreSkip(null);
     // The pressed button usually leaves or turns off here, so move on to the
     // next choice.
-    focusAfterRender(() => staffPicker.current);
+    focusAfterRender(nextMatchControl);
     const left = undecided(person, next[current] ?? {});
-    if (left.length) {
-      setSelected(new Set(left.map((d) => d.date)));
-      anchor.current = null;
-      return;
+    if (left.length) return selectDays(left);
+    // Only the current row changed. Reuse the other rows' open counts.
+    for (let offset = 1; offset < statuses.length; offset++) {
+      const index = (current + offset) % statuses.length;
+      if (statuses[index]!.open) return choosePerson(index, book, next);
     }
-    const after = book.people.findIndex(
-      (p, i) => i > current && undecided(p, next[i] ?? {}).length > 0,
-    );
-    const any = book.people.findIndex(
-      (p, i) => undecided(p, next[i] ?? {}).length > 0,
-    );
-    choosePerson(after >= 0 ? after : any >= 0 ? any : current, book, next);
+    selectDays();
+  }
+
+  function editPerson(person: NewPerson | null) {
+    setDrafts((previous) => {
+      if (!person && !previous.has(current)) return previous;
+      const next = new Map(previous);
+      if (person) next.set(current, person);
+      else next.delete(current);
+      return next;
+    });
   }
 
   function addPerson(person: NewPerson) {
     const key = "n:" + nextNew.current++;
+    editPerson(null);
     setNewPeople((all) => ({ ...all, [key]: person }));
     connect(key);
   }
@@ -462,11 +534,14 @@ export function ImportSchedule({
     if (!book || !bytes) return null;
     const used = new Map<string, number>();
     const new_employees: NewPerson[] = [];
-    const people = book.people.flatMap((_, index) => {
+    const people = book.people.flatMap((person, index) => {
       const groups = new Map<string, string[]>();
-      for (const [date, key] of Object.entries(targets[index] ?? {}).sort()) {
-        if (key === SKIP) continue;
-        groups.set(key, [...(groups.get(key) ?? []), date]);
+      // Use sheet order even when the dates were connected out of order.
+      const own = targets[index];
+      for (const { date } of person.days) {
+        const key = own?.[date];
+        if (!key || key === SKIP) continue;
+        appendToGroup(groups, key, date);
       }
       if (!groups.size) return [];
       const parts = [...groups].map(([key, dates]) => {
@@ -494,6 +569,7 @@ export function ImportSchedule({
     return {
       workbook: bytes,
       sheet: book.sheet,
+      reference_date: book.reference_date,
       name: name.trim() || book.sheet.trim(),
       people,
       new_employees,
@@ -501,8 +577,10 @@ export function ImportSchedule({
   }
 
   async function review() {
+    if (inFlight.current) return;
     const next = buildRequest();
     if (!next) return;
+    inFlight.current = true;
     setError("");
     setBusy("Checking the import…");
     try {
@@ -511,6 +589,15 @@ export function ImportSchedule({
           request: next,
         }),
       );
+      // Review the names that will be saved, including after a stale preview.
+      const matched = new Map(result.matched_employees.map((e) => [e.id, e]));
+      setBook(
+        (current) =>
+          current && {
+            ...current,
+            employees: current.employees.map((e) => matched.get(e.id) ?? e),
+          },
+      );
       setRequest(next);
       setPreview(result);
       focusDialog();
@@ -518,14 +605,23 @@ export function ImportSchedule({
       setError(errorText(e));
       focusAfterRender(() => reviewButton.current, true);
     } finally {
+      inFlight.current = false;
       setBusy("");
     }
   }
 
+  function backToNames() {
+    setPreview(null);
+    setRequest(null);
+    // Review has no unmatched rows. Reveal the names and keep selected days.
+    setUnmatchedOnly(false);
+  }
+
   async function create() {
-    if (!request || !preview) return;
+    if (inFlight.current || busy || !request || !preview) return;
+    inFlight.current = true;
     setError("");
-    setBusy("Importing…");
+    setBusy(importing);
     try {
       const plan = readCommandResult(
         await desktopInvoke<Schedule>("create_schedule_import", {
@@ -534,13 +630,12 @@ export function ImportSchedule({
       );
       // Retire the draft before the router checks for unsaved edits.
       setCreatedId(plan.id);
-      onCreated?.();
     } catch (e) {
       setError(errorText(e));
-      setPreview(null);
-      setRequest(null);
+      backToNames();
       focusAfterRender(() => reviewButton.current, true);
     } finally {
+      inFlight.current = false;
       setBusy("");
     }
   }
@@ -559,9 +654,15 @@ export function ImportSchedule({
   useAnnouncement(book && !preview ? null : busy || null);
   useAnnouncement(error || null, "assertive");
 
-  if (createdId) return <OpenCreated id={createdId} onClose={onClose} />;
-  const person = book?.people[current];
-  const matchedCount = book ? book.people.length - waiting : 0;
+  if (createdId)
+    return (
+      <OpenCreated id={createdId} onCreated={onCreated} onClose={onClose} />
+    );
+  const person =
+    unmatchedOnly && !statuses[current]?.open
+      ? undefined
+      : book?.people[current];
+  const resolvedCount = book ? book.people.length - waiting : 0;
   const step: 1 | 2 | 3 = !book ? 1 : preview ? 3 : 2;
   const errorNotice = error && <p className="notice notice-error">{error}</p>;
   const footer = (
@@ -592,7 +693,7 @@ export function ImportSchedule({
               (waiting
                 ? `${plural(waiting, "name")} still need${waiting === 1 ? "s" : ""} a match.`
                 : connected
-                  ? "Every name is matched."
+                  ? `Linked ${connected} of ${plural(resolvedCount, "name")}.`
                   : "Connect at least one name.")}
           </span>
         </>
@@ -613,8 +714,7 @@ export function ImportSchedule({
               className="btn"
               disabled={!!busy}
               onClick={() => {
-                setPreview(null);
-                setRequest(null);
+                backToNames();
                 focusDialog();
               }}
             >
@@ -647,7 +747,13 @@ export function ImportSchedule({
       {confirmation && <DirtySwitchDialog {...confirmation} />}
       {switching && (
         <DirtySwitchDialog
-          subject="the name matches on this sheet"
+          subject={
+            switching.sheet === null
+              ? "this workbook import"
+              : drafts.size
+                ? "the name matches and new employee details on this sheet"
+                : "the name matches on this sheet"
+          }
           onCancel={() => setSwitching(null)}
           onDiscard={() => switchTo(switching.sheet)}
         />
@@ -682,51 +788,45 @@ export function ImportSchedule({
         <>
           <p>
             Choose an Excel schedule with names down the side and days across
-            the top. Cell text and fill colors are read: blue cells become days
-            off and grey cells become unavailable. Very pale tints count as
-            decoration, and so does a pale shade along most of a row or column.
-            Comments are never read.
+            the top. Excel exports from Shift Happens list one shift per row. To
+            reuse a saved week, choose <strong>Copy a week</strong>.
           </p>
-          <div
-            className={`roster-dropzone${dragOver ? " is-dragover" : ""}`}
-            onDragEnter={() => setDragOver(true)}
-            // Moving onto a child fires dragenter there before dragleave
-            // here; only a leave that exits the zone ends the highlight.
-            onDragLeave={(e) => {
-              if (!e.currentTarget.contains(e.relatedTarget as Node | null))
-                setDragOver(false);
-            }}
-            onDrop={() => setDragOver(false)}
-          >
-            <input
-              type="file"
-              className="roster-dropzone-input"
-              aria-label="Choose or drop an Excel schedule (.xlsx)"
-              accept=".xlsx"
-              disabled={!!busy}
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                // Choosing the same file again after a failed read must fire change.
-                e.target.value = "";
-                setDragOver(false);
-                if (file) void load(file, null);
-              }}
-            />
-            <div className="roster-dropzone-copy" aria-hidden="true">
-              <strong>Drop an Excel schedule here, or click to browse</strong>
-              <span>
-                Accepts .xlsx workbooks up to 2 MB · Files stay on this computer
-              </span>
-            </div>
-          </div>
+          <p>
+            Position codes become shifts. Blue cells become days off and grey
+            cells become unavailable. Very pale tints count as decoration, and
+            so does a pale shade along most of a row or column. Comments are
+            never read.
+          </p>
+          <ImportFilePicker
+            accept=".xlsx"
+            label="Drop an Excel schedule here, or click to browse"
+            help="Accepts .xlsx workbooks up to 2 MB · Files stay on this computer"
+            busy={!!busy}
+            onFile={(file) => void load(file, null)}
+          />
         </>
       ) : preview ? (
-        <ReviewStep
-          preview={preview}
-          targets={targets}
-          statuses={statuses}
-          personName={personName}
-        />
+        <>
+          {drafts.size > 0 && (
+            <p className="notice notice-warn" role="status">
+              <span>
+                The new employee details for{" "}
+                {[...drafts.keys()]
+                  .map((i) => book.people[i]!.label)
+                  .join(", ")}{" "}
+                won’t be imported. Use <strong>Back to names</strong>, select
+                the days and choose <strong>Add and connect</strong> to include
+                them.
+              </span>
+            </p>
+          )}
+          <ReviewStep
+            preview={preview}
+            targets={targets}
+            statuses={statuses}
+            personName={personName}
+          />
+        </>
       ) : (
         <>
           <fieldset className="review-fields" disabled={!!busy}>
@@ -774,9 +874,13 @@ export function ImportSchedule({
           {book.shared_codes.length > 0 && (
             <p className="notice notice-warn">
               <span>
-                More than one position goes by {book.shared_codes.join(", ")},
-                so those shifts are not read. Rename a position on Positions
-                &amp; coverage, then choose the file again.
+                Skipped {book.shared_codes.join(", ")} because each code has
+                more than one meaning.{" "}
+                {book.shared_codes.some(
+                  (code) => code === "OFF" || code === "PTO",
+                ) && "OFF means no shift and PTO means time off. "}
+                Give each position a distinct code in Weekly needs, then choose
+                the file again.
               </span>
             </p>
           )}
@@ -784,9 +888,9 @@ export function ImportSchedule({
             <p className="notice notice-warn">
               <span>
                 {rowsHold(book.unread_rows)} codes that are not read. Each row
-                needs a name beside the first day, and the names end at two rows
-                without one or at a row of other dates. If these are shifts, fix
-                the sheet, then choose the file again.
+                needs a name in the employee column. Names end after two blank
+                rows or at a row of other dates. If these are shifts, fix the
+                sheet, then choose the file again.
               </span>
             </p>
           )}
@@ -794,13 +898,14 @@ export function ImportSchedule({
             <div className="import-names-col">
               <div className="import-names-head">
                 <span className="display">
-                  {matchedCount} of {book.people.length} resolved
+                  {resolvedCount} of {book.people.length} resolved
                 </span>
                 <label className="import-unmatched-toggle">
                   <input
+                    ref={unmatchedToggle}
                     type="checkbox"
                     checked={unmatchedOnly}
-                    onChange={(e) => setUnmatchedOnly(e.target.checked)}
+                    onChange={(e) => showUnmatched(e.target.checked)}
                   />
                   <span>
                     Unmatched only{waiting > 0 ? ` (${waiting})` : ""}
@@ -809,13 +914,8 @@ export function ImportSchedule({
               </div>
               {preSkip && (
                 <div
-                  className="notice notice-info cluster"
+                  className="notice notice-info import-preskip-bar"
                   role="status"
-                  style={{
-                    marginBottom: 8,
-                    padding: "6px 10px",
-                    justifyContent: "space-between",
-                  }}
                 >
                   <span>
                     Skipped {plural(preSkip.count, "unmatched name")}.
@@ -831,22 +931,32 @@ export function ImportSchedule({
                 </div>
               )}
               {waiting > 0 && (
-                <div style={{ padding: "0 0 8px" }}>
+                <div className="import-skip-all">
                   <button
                     type="button"
                     className="btn btn-sm btn-quiet"
                     style={{ width: "100%" }}
-                    disabled={!!busy}
+                    disabled={!!busy || connected === 0}
+                    title={
+                      connected === 0
+                        ? "Link at least one staff member before skipping the rest."
+                        : undefined
+                    }
                     onClick={skipAllUnmatched}
                   >
                     Skip all {waiting} unmatched &amp; continue
                   </button>
+                  {connected === 0 && (
+                    <span className="fine-print">
+                      Link at least one staff member before skipping the rest.
+                    </span>
+                  )}
                 </div>
               )}
               <ul className="import-names" aria-label="Names on the sheet">
                 {visiblePeople.length === 0 ? (
                   <li className="import-names-empty">
-                    All names on this sheet are matched.
+                    No names left to match.
                   </li>
                 ) : (
                   visiblePeople.map(({ person: p, index: i, status: s }) => (
@@ -880,13 +990,8 @@ export function ImportSchedule({
                     ref={selectAllButton}
                     type="button"
                     className="btn btn-sm"
-                    onClick={() =>
-                      setSelected(
-                        new Set(
-                          person.days.filter(importable).map((d) => d.date),
-                        ),
-                      )
-                    }
+                    disabled={!person.days.some(importable)}
+                    onClick={() => selectDays(person.days.filter(importable))}
                   >
                     Select all days
                   </button>
@@ -895,7 +1000,7 @@ export function ImportSchedule({
                     className="btn btn-sm"
                     disabled={!selected.size}
                     onClick={() => {
-                      setSelected(new Set());
+                      selectDays();
                       focusAfterRender(() => selectAllButton.current);
                     }}
                   >
@@ -906,9 +1011,10 @@ export function ImportSchedule({
                   <Connect
                     key={`${current}:${book.sheet}`}
                     person={person}
-                    book={book}
-                    staffNames={staffNames}
-                    newPeople={newPeople}
+                    edited={drafts.get(current)}
+                    onEdit={editPerson}
+                    staff={staff}
+                    additions={additions}
                     picker={staffPicker}
                     onConnect={connect}
                     onAdd={addPerson}
@@ -977,60 +1083,67 @@ function Calendar({
     [person],
   );
   return (
-    <div className="import-calendar">
-      <table>
-        <caption>{person.label}</caption>
-        <thead>
-          <tr>
-            {shortWeekdays.map((d) => (
-              <th scope="col" key={d}>
-                {d}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {weeks.map((week) => (
-            <tr key={week[0]}>
-              {week.map((date) => {
-                const day = days.get(date);
-                const label = date.slice(8) === "01" || date === week[0];
-                const number = label
-                  ? shortDate(date).slice(4)
-                  : String(Number(date.slice(8)));
-                if (!day || !importable(day))
+    <>
+      <div className="import-calendar">
+        <table>
+          <caption>{person.label}</caption>
+          <thead>
+            <tr>
+              {shortWeekdays.map((d) => (
+                <th scope="col" key={d}>
+                  {d}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {weeks.map((week) => (
+              <tr key={week[0]}>
+                {week.map((date) => {
+                  const day = days.get(date);
+                  const label = date.slice(8) === "01" || date === week[0];
+                  const number = label
+                    ? monthDay(date)
+                    : String(Number(date.slice(8)));
+                  if (!day || !importable(day))
+                    return (
+                      <td key={date}>
+                        <span
+                          className={day ? "import-day off" : "import-day out"}
+                        >
+                          <span>{number}</span>
+                          <span>{day?.text}</span>
+                        </span>
+                      </td>
+                    );
+                  const target = targets[date];
+                  const text = kindText[day.kind] ?? day.text;
+                  const detail =
+                    day.text && day.text !== text
+                      ? `${text} (${day.text})`
+                      : text;
                   return (
                     <td key={date}>
-                      <span
-                        className={day ? "import-day off" : "import-day out"}
+                      <button
+                        type="button"
+                        className={`import-day kind-${day.kind}${target === SKIP ? " skipped" : ""}`}
+                        aria-pressed={selected.has(date)}
+                        title={detail}
+                        aria-label={`${dayTitle(date)}: ${detail}${target ? `, ${targetName(target)}` : ", not matched"}`}
+                        onClick={(e) => onClick(date, e)}
                       >
                         <span>{number}</span>
-                        <span>{day?.text}</span>
-                      </span>
+                        <strong>{text}</strong>
+                        <small>{target ? targetName(target) : "—"}</small>
+                      </button>
                     </td>
                   );
-                const target = targets[date];
-                const text = day.text || kindText[day.kind] || "";
-                return (
-                  <td key={date}>
-                    <button
-                      type="button"
-                      className={`import-day kind-${day.kind}${target === SKIP ? " skipped" : ""}`}
-                      aria-pressed={selected.has(date)}
-                      aria-label={`${shortDate(date)}: ${text}${target ? `, ${targetName(target)}` : ", not matched"}`}
-                      onClick={(e) => onClick(date, e)}
-                    >
-                      <span>{number}</span>
-                      <strong>{text}</strong>
-                      <small>{target ? targetName(target) : "—"}</small>
-                    </button>
-                  </td>
-                );
-              })}
-            </tr>
-          ))}
-        </tbody>
-      </table>
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
       <div className="import-calendar-foot">
         <p className="fine-print">
           Click a day to select or clear it. Shift+click selects a run of days.
@@ -1053,72 +1166,75 @@ function Calendar({
           </span>
         </div>
       </div>
-    </div>
+    </>
   );
 }
 
 function Connect({
   person,
-  book,
-  staffNames,
-  newPeople,
+  edited,
+  onEdit,
+  staff,
+  additions,
   picker,
   onConnect,
   onAdd,
 }: {
   person: Person;
-  book: Workbook;
-  staffNames: ReadonlyMap<string, string>;
-  newPeople: Record<string, NewPerson>;
+  edited: NewPerson | undefined;
+  onEdit: (person: NewPerson | null) => void;
+  staff: ReturnType<typeof indexStaff>;
+  additions: readonly { key: string; name: string; normalized: string }[];
   picker: RefObject<HTMLSelectElement | null>;
   onConnect: (key: string) => void;
   onAdd: (person: NewPerson) => void;
 }) {
-  const [choice, setChoice] = useState("");
-  const [adding, setAdding] = useState(false);
+  // A new filter suggests its first match. An explicit empty choice stays empty.
+  const [choice, setChoice] = useState<string | null>(null);
+  const [adding, setAdding] = useState(!!edited);
   // The panel stays open when days are left, so start each choice afresh.
   const done = (act: () => void) => {
-    setChoice("");
+    setChoice(null);
+    setStaffFilter("");
     setAdding(false);
     act();
   };
-  const [first, last] = splitLabel(person.label);
-  const [draft, setDraft] = useState<NewPerson>({
-    first_name: first,
-    last_name: last,
-    employment_type: "full_time",
-  });
-  const suggestions = person.matched.suggestions.filter((s) =>
-    staffNames.has(s.employee_id),
-  );
-  const taken =
-    book.employees.some(
-      (e) =>
-        (nameKey(e.first_name) === nameKey(draft.first_name) &&
-          nameKey(e.last_name) === nameKey(draft.last_name)) ||
-        nameKey(e.display_name) ===
-          nameKey(`${draft.first_name} ${draft.last_name}`),
-    ) ||
-    Object.values(newPeople).some(
-      (p) =>
-        nameKey(p.first_name) === nameKey(draft.first_name) &&
-        nameKey(p.last_name) === nameKey(draft.last_name),
+  const initial = suggestedPerson(person.label);
+  const draft = edited ?? initial;
+  function change(patch: Partial<NewPerson>) {
+    const next = { ...draft, ...patch };
+    onEdit(
+      next.first_name === initial.first_name &&
+        next.last_name === initial.last_name &&
+        next.employment_type === initial.employment_type
+        ? null
+        : next,
     );
-  const [staffFilter, setStaffFilter] = useState("");
-  const needle = staffFilter.trim().toLowerCase();
-  const filteredStaff = [...staffNames].filter(
-    ([, name]) => !needle || name.toLowerCase().includes(needle),
+  }
+  const suggestions = person.matched.suggestions.filter((s) =>
+    staff.names.has(s.employee_id),
   );
-  const filteredKeys = new Set([
-    ...Object.keys(newPeople),
-    ...filteredStaff.map(([id]) => "e:" + id),
-  ]);
-  const effectiveChoice =
-    choice && filteredKeys.has(choice)
-      ? choice
-      : needle && filteredStaff.length > 0
-        ? "e:" + filteredStaff[0]![0]
-        : "";
+  const draftName = newPersonDisplay(draft);
+  const problem =
+    nameError(draft.first_name, "First name") ||
+    nameError(draft.last_name, "Last name") ||
+    nameError(draftName, "Display name");
+  const display = staffNameKey(draftName);
+  const taken =
+    staff.full.has(
+      staffNameKey(draft.first_name) + "\n" + staffNameKey(draft.last_name),
+    ) ||
+    staff.shown.has(display) ||
+    additions.some((p) => p.normalized === display);
+  const [staffFilter, setStaffFilter] = useState("");
+  const needle = staffNameKey(staffFilter);
+  const filteredStaff = staff.find(staffFilter);
+  const filteredNew = needle
+    ? additions.filter((p) => p.normalized.includes(needle))
+    : additions;
+  const first =
+    filteredNew[0]?.key ?? (filteredStaff[0] ? "e:" + filteredStaff[0].id : "");
+  const effectiveChoice = choice ?? (needle ? first : "");
   return (
     <section
       className="import-connect"
@@ -1136,65 +1252,71 @@ function Connect({
                 className="btn btn-sm btn-primary"
                 onClick={() => done(() => onConnect(key))}
               >
-                Link {staffNames.get(s.employee_id)}
+                Link {staff.names.get(s.employee_id)}
                 <small>{reasons[s.reason]}</small>
               </button>
             );
           })}
         </div>
       )}
-      <div className="cluster">
-        {staffNames.size >= 8 && (
-          <input
-            type="search"
-            aria-label="Filter staff list"
-            placeholder="Filter staff (Enter to link)…"
-            value={staffFilter}
-            onChange={(e) => setStaffFilter(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && effectiveChoice) {
+      <div className="cluster import-connect-row">
+        {staff.names.size + additions.length >= 8 && (
+          <label className="import-staff-filter">
+            Filter staff
+            <input
+              type="search"
+              placeholder="Name (Enter to link)…"
+              value={staffFilter}
+              onChange={(e) => {
+                setChoice(null);
+                setStaffFilter(e.target.value);
+              }}
+              onKeyDown={(e) => {
+                if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
                 e.preventDefault();
-                setStaffFilter("");
-                done(() => onConnect(effectiveChoice));
-              }
-            }}
-            style={{ width: 190 }}
-          />
+                if (!e.repeat && effectiveChoice)
+                  done(() => onConnect(effectiveChoice));
+              }}
+            />
+          </label>
         )}
         <label>
-          Manual staff link{" "}
+          Manual staff link
           <select
             ref={picker}
             value={effectiveChoice}
             onChange={(e) => setChoice(e.target.value)}
           >
-            <option value="">Choose staff member…</option>
-            {Object.keys(newPeople).length > 0 && (
+            <option value="">
+              {needle && filteredNew.length === 0 && filteredStaff.length === 0
+                ? "No staff match"
+                : "Choose staff member…"}
+            </option>
+            {filteredNew.length > 0 && (
               <optgroup label="New in this import">
-                {Object.entries(newPeople).map(([key, p]) => (
+                {filteredNew.map(({ key, name }) => (
                   <option key={key} value={key}>
-                    {p.first_name} {p.last_name}
+                    {name}
                   </option>
                 ))}
               </optgroup>
             )}
-            <optgroup label="Staff list">
-              {filteredStaff.map(([id, name]) => (
-                <option key={id} value={"e:" + id}>
-                  {name}
-                </option>
-              ))}
-            </optgroup>
+            {filteredStaff.length > 0 && (
+              <optgroup label="Staff list">
+                {filteredStaff.map(({ id }) => (
+                  <option key={id} value={"e:" + id}>
+                    {staff.names.get(id)}
+                  </option>
+                ))}
+              </optgroup>
+            )}
           </select>
         </label>
         <button
           type="button"
           className="btn btn-primary"
           disabled={!effectiveChoice}
-          onClick={() => {
-            setStaffFilter("");
-            done(() => onConnect(effectiveChoice));
-          }}
+          onClick={() => done(() => onConnect(effectiveChoice))}
         >
           Link staff
         </button>
@@ -1215,6 +1337,12 @@ function Connect({
           Skip linking (omit)
         </button>
       </div>
+      {needle && filteredNew.length === 0 && filteredStaff.length === 0 && (
+        <p className="fine-print">
+          No staff match “{staffFilter.trim()}”. Clear the filter or add a new
+          employee.
+        </p>
+      )}
       {adding && (
         <fieldset className="import-new">
           <legend>New employee</legend>
@@ -1224,9 +1352,7 @@ function Connect({
               <input
                 value={draft.first_name}
                 maxLength={240}
-                onChange={(e) =>
-                  setDraft((d) => ({ ...d, first_name: e.target.value }))
-                }
+                onChange={(e) => change({ first_name: e.target.value })}
               />
             </label>
             <label>
@@ -1234,9 +1360,7 @@ function Connect({
               <input
                 value={draft.last_name}
                 maxLength={240}
-                onChange={(e) =>
-                  setDraft((d) => ({ ...d, last_name: e.target.value }))
-                }
+                onChange={(e) => change({ last_name: e.target.value })}
               />
             </label>
             <label>
@@ -1244,10 +1368,7 @@ function Connect({
               <select
                 value={draft.employment_type}
                 onChange={(e) =>
-                  setDraft((d) => ({
-                    ...d,
-                    employment_type: e.target.value as EmploymentType,
-                  }))
+                  change({ employment_type: e.target.value as EmploymentType })
                 }
               >
                 {Object.entries(employmentLabels).map(([value, label]) => (
@@ -1260,15 +1381,22 @@ function Connect({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={
-                !draft.first_name.trim() || !draft.last_name.trim() || taken
-              }
+              disabled={!!problem || taken}
               onClick={() => done(() => onAdd(draft))}
             >
               Add and connect
             </button>
+            <button
+              type="button"
+              className="btn btn-quiet"
+              aria-disabled={!edited}
+              onClick={edited ? () => onEdit(null) : undefined}
+            >
+              Reset details
+            </button>
           </div>
-          {taken && (
+          {problem && <p className="field-help">{problem}</p>}
+          {!problem && taken && (
             <p className="field-help">
               Someone with this name is already on the list. Connect to them
               instead.
@@ -1293,6 +1421,8 @@ function issueText(issue: Issue) {
       return `${issue.position} not imported: no coverage is set up for this day`;
     case "unknown_code":
       return `Not recognized: ${issue.codes.join(", ")}`;
+    case "shared_code":
+      return `Skipped ${issue.codes.join(", ")} because the meaning is unclear`;
     case "warning":
       return `Imported with a warning: ${reasons}`;
   }
@@ -1312,6 +1442,15 @@ function ReviewStep({
   // The preview's own names are display names, which two people can share.
   const importedAs = (row: number) =>
     (statuses[row]?.chosen ?? []).map(personName).join(", ");
+  // The same label can also appear on separate rows linked to different staff.
+  const issueName = (issue: Issue) => {
+    const name = personName(targets[issue.person]?.[issue.date] ?? "");
+    return issue.employee || name !== issue.label
+      ? `${issue.label} (${name})`
+      : issue.label;
+  };
+  // A new match is saved only when all its rows went to one person.
+  const byLabel = new Map(preview.people.map((p) => [p.label, p.person]));
   return (
     <>
       <p className="import-review-range">
@@ -1350,6 +1489,17 @@ function ReviewStep({
           </div>
         )}
       </div>
+      {preview.forgotten.length > 0 && (
+        <p className="notice notice-warn">
+          <span>
+            Importing will remove the saved{" "}
+            {preview.forgotten.length === 1 ? "match" : "matches"} for{" "}
+            {preview.forgotten.map((name) => `“${name}”`).join(", ")}. A name
+            that matches exactly one active employee can still connect
+            automatically next time.
+          </span>
+        </p>
+      )}
       <ReviewTable
         headers={[
           "Sheet name",
@@ -1377,12 +1527,8 @@ function ReviewStep({
             rows={preview.issues}
             render={(i) => (
               <>
-                <td>
-                  {i.label}
-                  {i.employee &&
-                    ` (${personName(targets[i.person]?.[i.date] ?? "")})`}
-                </td>
-                <td>{shortDate(i.date)}</td>
+                <td>{issueName(i)}</td>
+                <td>{dayTitle(i.date)}</td>
                 <td>{i.text}</td>
                 <td>
                   <span className="cluster" style={{ gap: 6 }}>
@@ -1406,9 +1552,8 @@ function ReviewStep({
           Next time, these names will match on their own:{" "}
           {preview.remembered
             .map((r) => {
-              // A name is remembered only when all its rows went to one person.
-              const row = preview.people.find((p) => p.label === r.label);
-              return `${r.label} as ${row ? importedAs(row.person) : r.employee}`;
+              const row = byLabel.get(r.label);
+              return `${r.label} as ${row === undefined ? r.employee : importedAs(row)}`;
             })
             .join(", ")}
           .
