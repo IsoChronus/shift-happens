@@ -1,12 +1,12 @@
 import { useId, useRef, useState, type KeyboardEvent } from "react";
+import { Link } from "react-router";
 import { DirtySwitchDialog } from "../RecordControls";
 import { ModalDialog } from "../components/ModalDialog";
 import { useDialogDraft } from "../hooks/useWindowDraft";
-import { announce } from "../lib/announce";
+import { announce, useAnnouncement } from "../lib/announce";
 import { isOvernightShift } from "../lib/positionsCoverage";
-import { isActive, statusSuffix } from "../lib/records";
+import { isActive } from "../lib/records";
 import type { ShiftTemplate } from "../lib/shiftTemplates";
-import { formatShiftWithClock } from "../lib/shiftTime";
 import { timingFor } from "./timings";
 import {
   clock,
@@ -14,6 +14,8 @@ import {
   lineKey,
   MAX_NEEDED,
   TYPING_GAP_MS,
+  withShiftDay,
+  type CoverageShift,
   type NeedLine,
 } from "./weeklyNeeds";
 
@@ -48,7 +50,7 @@ export function CellShiftsDialog({
   startCount: number;
   /** When its last digit was typed, if it was. More digits may follow. */
   typedAt: number | undefined;
-  shifts: readonly ShiftTemplate[];
+  shifts: readonly CoverageShift[];
   onUse: (lines: readonly NeedLine[]) => void;
   onClose: () => void;
 }) {
@@ -68,6 +70,8 @@ export function CellShiftsDialog({
       : [{ id: 0, shiftId: "", start: 0, count: String(startCount) }],
   );
   const [problem, setProblem] = useState("");
+  useAnnouncement(problem, "assertive");
+  const hasActiveShifts = shifts.some(isActive);
   const shiftOf = (id: string) => shifts.find((shift) => shift.id === id);
   /** Only a shift in the small hours can belong to the day before it starts,
    * or one that is saved that way. */
@@ -87,7 +91,12 @@ export function CellShiftsDialog({
   const complete = result.filter((line) => line !== null);
   // An empty first row is only an offer to pick a shift.
   const untouched =
-    !lines.length && rows.length === 1 && !rows[0]!.shiftId && !problem;
+    !lines.length &&
+    rows.length === 1 &&
+    !rows[0]!.shiftId &&
+    typedAt === undefined &&
+    rows[0]!.count === String(startCount) &&
+    !problem;
   const dirty =
     !untouched &&
     (complete.length < rows.length ||
@@ -111,7 +120,8 @@ export function CellShiftsDialog({
     const row = rows[0];
     if (
       !row ||
-      event.target instanceof HTMLInputElement ||
+      event.target !== event.currentTarget ||
+      event.nativeEvent.isComposing ||
       !/^\d$/.test(event.key) ||
       event.ctrlKey ||
       event.altKey ||
@@ -160,10 +170,22 @@ export function CellShiftsDialog({
         <header className="dialog-head">
           <h2 id={titleId}>{title}</h2>
         </header>
-        <p>Which shift, and how many people on it.</p>
+        {!hasActiveShifts && lines.length === 0 ? (
+          <div className="notice notice-warn">
+            <p>
+              No active shift templates exist yet.{" "}
+              <Link to="/shift-templates" onClick={onClose}>
+                Add shifts in Setup →
+              </Link>
+            </p>
+          </div>
+        ) : (
+          <p>Which shift, and how many people on it.</p>
+        )}
         <ul className="wn-shift-lines">
           {rows.map((row, i) => {
             const shift = shiftOf(row.shiftId);
+            const remove = `Remove line ${i + 1}`;
             const listed = shifts.filter(
               (s) =>
                 isActive(s) ||
@@ -176,19 +198,15 @@ export function CellShiftsDialog({
                   Shift
                   <select
                     value={row.shiftId}
+                    title={shift?.optionLabel}
                     onChange={(event) =>
                       change(row.id, { shiftId: event.target.value })
                     }
                   >
                     {!row.shiftId && <option value="">Pick a shift</option>}
                     {listed.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {formatShiftWithClock(
-                          s.name,
-                          clock(s.start_time),
-                          clock(s.end_time),
-                        )}
-                        {statusSuffix(s)}
+                      <option key={s.id} value={s.id} title={s.optionLabel}>
+                        {s.optionLabel}
                       </option>
                     ))}
                   </select>
@@ -208,7 +226,14 @@ export function CellShiftsDialog({
                 <button
                   type="button"
                   className="btn btn-quiet"
-                  aria-label={`Remove line ${i + 1}`}
+                  aria-label={
+                    shift
+                      ? withShiftDay(
+                          `${remove}, ${shift.optionLabel}`,
+                          startOf(row, shift),
+                        )
+                      : remove
+                  }
                   onClick={() => {
                     setProblem("");
                     setRows((all) => all.filter((r) => r.id !== row.id));
@@ -249,7 +274,7 @@ export function CellShiftsDialog({
         >
           {rows.length ? "Add another shift" : "Add a shift"}
         </button>
-        <p id={problemId} className="wn-shift-problem" role="alert">
+        <p id={problemId} className="wn-shift-problem">
           {problem}
         </p>
         <div className="dialog-actions">
