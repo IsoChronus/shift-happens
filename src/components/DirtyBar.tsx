@@ -1,7 +1,9 @@
 import { useEffect, useRef } from "react";
 import { usePendingSaveAction } from "../hooks/useWindowDraft";
-import { announce, useAnnouncement } from "../lib/announce";
+import { announce } from "../lib/announce";
+import { isSaveShortcut } from "../lib/dialogFocus";
 import { focusNearestHeading } from "../lib/focusNearestHeading";
+import { CHANGES_DISCARDED } from "../lib/recordFeedback";
 
 /**
  * Floating zero-layout-shift unsaved-changes bar for master-detail forms.
@@ -16,6 +18,7 @@ export function DirtyBar({
   onSave,
   onDiscard,
   saveDisabled = false,
+  announceDiscard = true,
 }: {
   dirty: boolean;
   busy?: boolean | undefined;
@@ -23,6 +26,8 @@ export function DirtyBar({
   onSave?: (() => void) | undefined;
   onDiscard: () => void;
   saveDisabled?: boolean;
+  /** Set false when the parent already announces the discard outcome. */
+  announceDiscard?: boolean | undefined;
 }) {
   const saveRef = useRef<HTMLButtonElement>(null);
 
@@ -34,24 +39,16 @@ export function DirtyBar({
   useEffect(() => {
     if (!dirty || busy || saveDisabled) return;
     function onKeyDown(event: KeyboardEvent) {
-      if (
-        (event.ctrlKey || event.metaKey) &&
-        !event.altKey &&
-        !event.shiftKey &&
-        event.key.toLowerCase() === "s"
-      ) {
-        if (document.querySelector("dialog[open]")) return;
-        if (event.defaultPrevented) return;
-        const save = saveRef.current;
-        if (!save?.checkVisibility()) return;
-        event.preventDefault();
-        if (!event.repeat) save.click();
-      }
+      if (!isSaveShortcut(event) || document.querySelector("dialog[open]"))
+        return;
+      const save = saveRef.current;
+      if (!save?.checkVisibility()) return;
+      event.preventDefault();
+      if (!event.repeat) save.click();
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [dirty, busy, saveDisabled]);
-  useAnnouncement(dirty ? "Unsaved changes" : "");
 
   if (!dirty) return null;
   return (
@@ -68,7 +65,7 @@ export function DirtyBar({
           onClick={(event) => {
             focusNearestHeading(event);
             onDiscard();
-            announce("Changes discarded.");
+            if (announceDiscard) announce(CHANGES_DISCARDED);
           }}
         >
           Discard
