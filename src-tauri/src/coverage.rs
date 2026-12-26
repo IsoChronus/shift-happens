@@ -120,6 +120,14 @@ pub struct ListCoverageTemplatesRequest {
     #[serde(default)]
     pub require_active_item: bool,
 }
+#[derive(Serialize, FromRow)]
+pub struct CoverageTemplateListEntry {
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    template: CoverageTemplate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    has_active_item: Option<bool>,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetDefaultCoverageTemplateRequest {
@@ -152,6 +160,9 @@ pub(crate) fn verify_template(row: &CoverageTemplate) -> AppResult<()> {
         row.revision,
     )
 }
+pub(crate) fn missing_template() -> AppError {
+    AppError::new(ErrorCode::NotFound, "The coverage plan could not be found.")
+}
 pub async fn read_coverage_template(
     tx: &mut Transaction<'_, Sqlite>,
     id: &str,
@@ -161,42 +172,51 @@ pub async fn read_coverage_template(
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?
-        .ok_or_else(|| {
-            AppError::new(ErrorCode::NotFound, "The coverage plan could not be found.")
-        })?;
+        .ok_or_else(missing_template)?;
     verify_template(&row)?;
     Ok(row)
 }
+pub(crate) const HAS_ACTIVE_ITEM: &str = "EXISTS (
+    SELECT 1 FROM coverage_template_items AS i
+    WHERE i.coverage_template_id=t.id AND i.archived_at IS NULL
+      AND i.active_status='active'
+)";
 pub async fn list_templates(
     pool: &SqlitePool,
     request: ListCoverageTemplatesRequest,
-) -> AppResult<Vec<CoverageTemplate>> {
-    let mut query = QueryBuilder::<Sqlite>::new("SELECT * FROM coverage_templates AS t WHERE 1");
+) -> AppResult<Vec<CoverageTemplateListEntry>> {
+    // The holiday picker labels the whole list before hiding ineligible plans.
+    // Other lists need no item lookup unless they explicitly filter by it.
+    let holiday_choices = request.day_type == Some(DayType::HolidayCustom)
+        && matches!(request.filter, RecordFilter::All)
+        && !request.require_active_item;
+    let mut query = QueryBuilder::<Sqlite>::new("SELECT t.*, ");
+    query
+        .push(if holiday_choices {
+            HAS_ACTIVE_ITEM
+        } else {
+            "NULL"
+        })
+        .push(" AS has_active_item FROM coverage_templates AS t WHERE 1");
     push_record_filter(&mut query, request.filter);
     if let Some(day) = request.day_type {
         query.push(" AND t.day_type=").push_bind(day);
     }
     if request.require_active_item {
-        query.push(
-            " AND EXISTS (
-            SELECT 1 FROM coverage_template_items AS i
-            WHERE i.coverage_template_id=t.id AND i.archived_at IS NULL
-              AND i.active_status='active'
-        )",
-        );
+        query.push(" AND ").push(HAS_ACTIVE_ITEM);
     }
     let mut rows = query
-        .build_query_as::<CoverageTemplate>()
+        .build_query_as::<CoverageTemplateListEntry>()
         .fetch_all(pool)
         .await?;
     for row in &rows {
-        verify_template(row)?;
+        verify_template(&row.template)?;
     }
     rows.sort_by_cached_key(|r| {
         (
-            r.data.day_type,
-            stable_text_order_key(&r.data.name),
-            r.id.clone(),
+            r.template.data.day_type,
+            stable_text_order_key(&r.template.data.name),
+            r.template.id.clone(),
         )
     });
     Ok(rows)
@@ -301,6 +321,7 @@ pub async fn update_template(
         if row.data == data {
             return Ok(Change::Unchanged(row));
         }
+        // This edit cannot change the default selection or empty a plan.
         if row.is_default
             && (row.data.day_type != data.day_type || data.active_status != ActiveStatus::Active)
         {
@@ -309,15 +330,14 @@ pub async fn update_template(
         if row.data.active_status == ActiveStatus::Active
             && data.active_status == ActiveStatus::Inactive
         {
+            // This checks both the active items and the holidays using this plan.
             require_can_deactivate_source(tx, DependencySource::CoverageTemplate, &row.id).await?;
-        }
-        if data.day_type != DayType::HolidayCustom {
+        } else if data.day_type != DayType::HolidayCustom {
             require_can_deactivate_source(tx, DependencySource::HolidayCoverage, &row.id).await?;
         }
         row.data = data;
         advance_source_metadata(&mut row.revision, &mut row.updated_at, clock)?;
         write_template(tx, &row, false).await?;
-        validate_weekday_defaults(tx).await?;
         Ok(Change::Saved(row))
     })
     .await
@@ -342,7 +362,6 @@ pub async fn archive_template(
         row.archived_at = Some(row.updated_at.clone());
         row.data.active_status = ActiveStatus::Inactive;
         write_template(tx, &row, false).await?;
-        validate_weekday_defaults(tx).await?;
         Ok(Change::Saved(row))
     })
     .await
@@ -518,11 +537,16 @@ pub struct UpdateCoverageItemRequest {
     pub item: CoverageItemData,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ListCoverageItemsRequest {
-    pub coverage_template_id: String,
-    #[serde(default)]
-    pub filter: RecordFilter,
+#[serde(untagged, deny_unknown_fields)]
+pub enum ListCoverageItemsRequest {
+    Plan {
+        coverage_template_id: String,
+        #[serde(default)]
+        filter: RecordFilter,
+    },
+    ActiveItems {
+        coverage_template_ids: Vec<String>,
+    },
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -653,8 +677,53 @@ pub async fn list_items(
     request: ListCoverageItemsRequest,
 ) -> AppResult<Vec<CoverageItem>> {
     let mut tx = pool.begin().await?;
-    read_coverage_template(&mut tx, &request.coverage_template_id).await?;
-    let rows = read_items(&mut tx, &request.coverage_template_id, request.filter).await?;
+    let rows = match request {
+        ListCoverageItemsRequest::Plan {
+            coverage_template_id,
+            filter,
+        } => {
+            read_coverage_template(&mut tx, &coverage_template_id).await?;
+            read_items(&mut tx, &coverage_template_id, filter).await?
+        }
+        ListCoverageItemsRequest::ActiveItems {
+            coverage_template_ids,
+        } => {
+            // The shifts page needs every active plan, including alternatives.
+            // Check the same parent and item shapes in one read transaction.
+            let mut ids = std::collections::BTreeSet::new();
+            for id in &coverage_template_ids {
+                normalize_required_text(id)?;
+                ids.insert(id.as_str());
+            }
+            let count = ids.len();
+            let ids = crate::schedule_sources::json_ids(ids)?;
+            let plans = sqlx::query_as::<_, CoverageTemplate>(
+                "SELECT * FROM coverage_templates WHERE id IN (SELECT value FROM json_each(?))",
+            )
+            .bind(&ids)
+            .fetch_all(&mut *tx)
+            .await?;
+            if plans.len() != count {
+                return Err(missing_template());
+            }
+            for plan in &plans {
+                verify_template(plan)?;
+            }
+            let items = sqlx::query_as::<_, CoverageItem>(
+                "SELECT * FROM coverage_template_items
+                 WHERE coverage_template_id IN (SELECT value FROM json_each(?))
+                   AND archived_at IS NULL AND active_status='active'
+                 ORDER BY coverage_template_id,sort_order,id",
+            )
+            .bind(ids)
+            .fetch_all(&mut *tx)
+            .await?;
+            for item in &items {
+                verify_item(item)?;
+            }
+            items
+        }
+    };
     tx.rollback().await?;
     Ok(rows)
 }
@@ -781,9 +850,10 @@ fn validate_item_links(
                 return Err(error);
             }
         }
-        coverage_interval(
+        shift_interval(
             template.data.day_type.reference_date()?,
-            &shift.data,
+            &shift.data.start_time,
+            &shift.data.end_time,
             d.actual_start_day_offset,
             d.actual_end_day_offset,
         )?;
@@ -841,12 +911,13 @@ async fn write_item(
 }
 // Check before writing so a rejected last-item edit returns actionable domain
 // dependencies instead of the database trigger's generic persistence error.
-async fn require_can_remove_holiday_item(
+// Only losing the last active item can also invalidate a weekday default.
+async fn check_last_active_item(
     tx: &mut Transaction<'_, Sqlite>,
     row: &CoverageItem,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     if row.data.active_status != ActiveStatus::Active || row.archived_at.is_some() {
-        return Ok(());
+        return Ok(false);
     }
     let other: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM coverage_template_items WHERE coverage_template_id=? AND id<>? AND active_status='active' AND archived_at IS NULL)")
         .bind(&row.data.coverage_template_id).bind(&row.id).fetch_one(&mut **tx).await?;
@@ -858,7 +929,7 @@ async fn require_can_remove_holiday_item(
         )
         .await?;
     }
-    Ok(())
+    Ok(!other)
 }
 fn new_item(clock: &dyn MetadataClock, data: CoverageItemData) -> AppResult<CoverageItem> {
     let timestamp = clock_timestamp(clock)?;
@@ -898,11 +969,9 @@ pub async fn update_item(
             validate_item_sources(tx, &row).await?;
             return Ok(Change::Unchanged(row));
         }
-        if row.data.coverage_template_id != data.coverage_template_id
-            || data.active_status == ActiveStatus::Inactive
-        {
-            require_can_remove_holiday_item(tx, &row).await?;
-        }
+        let removing = row.data.coverage_template_id != data.coverage_template_id
+            || data.active_status == ActiveStatus::Inactive;
+        let check_defaults = removing && check_last_active_item(tx, &row).await?;
         // Relabeling or reordering the same shift leaves its count intact.
         row.data.display_label.clone_from(&data.display_label);
         row.data.notes.clone_from(&data.notes);
@@ -921,7 +990,9 @@ pub async fn update_item(
             .execute(&mut **tx)
             .await?;
         }
-        validate_weekday_defaults(tx).await?;
+        if check_defaults {
+            validate_weekday_defaults(tx).await?;
+        }
         Ok(Change::Saved(row))
     })
     .await
@@ -938,12 +1009,14 @@ pub async fn archive_item(
         if row.archived_at.is_some() {
             return Ok(Change::Unchanged(row));
         }
-        require_can_remove_holiday_item(tx, &row).await?;
+        let check_defaults = check_last_active_item(tx, &row).await?;
         advance_source_metadata(&mut row.revision, &mut row.updated_at, clock)?;
         row.archived_at = Some(row.updated_at.clone());
         row.data.active_status = ActiveStatus::Inactive;
         write_item(tx, &row, false).await?;
-        validate_weekday_defaults(tx).await?;
+        if check_defaults {
+            validate_weekday_defaults(tx).await?;
+        }
         Ok(Change::Saved(row))
     })
     .await
@@ -956,13 +1029,21 @@ pub async fn validate_shift_change(
 ) -> AppResult<()> {
     let rows=sqlx::query_as::<_,CoverageItem>("SELECT * FROM coverage_template_items WHERE shift_template_id=? AND active_status='active' AND archived_at IS NULL ORDER BY id").bind(id).fetch_all(&mut **tx).await?;
     let reference = DayType::Monday.reference_date()?;
+    let mut checked = std::collections::BTreeSet::new();
     for row in &rows {
         verify_item(row)?;
-        if coverage_interval(
+        // Every item uses the same proposed times and reference date.
+        let start = row.data.actual_start_day_offset;
+        let end = row.data.actual_end_day_offset;
+        if !checked.insert((start, end)) {
+            continue;
+        }
+        if shift_interval(
             reference,
-            proposed,
-            row.data.actual_start_day_offset,
-            row.data.actual_end_day_offset,
+            &proposed.start_time,
+            &proposed.end_time,
+            start,
+            end,
         )
         .is_err()
         {

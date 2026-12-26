@@ -215,7 +215,7 @@ desktop_commands! {
 
     create_coverage_template(coverage::CreateCoverageTemplateRequest) -> coverage::CoverageTemplate
         => coverage::create_template [clock],
-    list_coverage_templates(coverage::ListCoverageTemplatesRequest) -> Vec<coverage::CoverageTemplate>
+    list_coverage_templates(coverage::ListCoverageTemplatesRequest) -> Vec<coverage::CoverageTemplateListEntry>
         => coverage::list_templates,
     update_coverage_template(coverage::UpdateCoverageTemplateRequest) -> coverage::CoverageTemplate
         => coverage::update_template [clock],
