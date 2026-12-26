@@ -2,10 +2,10 @@ use crate::{
     employees::{IdRequest, RevisionRequest, require_not_archived},
     error::{AppError, AppResult, CommandResult, ErrorCode, mutation_result},
     generation_snapshot::GenerationSettingsSnapshot,
-    local_values::{LocalDate, LocalDateTime, LocalInterval},
+    local_values::LocalDate,
     metadata::{
-        MetadataClock, advance_source_metadata, check_revision, parse_metadata_instant,
-        validate_revision, verify_metadata,
+        MetadataClock, advance_source_metadata, check_revision, validate_revision,
+        verify_metadata_with_updated_at,
     },
     schedule_write::SCHEDULE_WRITES,
     settings::{self, SettingValue},
@@ -15,6 +15,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +44,8 @@ pub struct Schedule {
     /// older than this database's migration 9. Once-final plans are records.
     pub finalized_once: bool,
     pub published_on: Option<String>,
+    /// The last roster staff received survives reopening, unlike the date.
+    pub has_published_roster: bool,
 }
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -109,7 +112,7 @@ fn corrupt() -> AppError {
         "The stored schedule is invalid; it has not been changed.",
     )
 }
-pub fn verify_schedule(row: &Schedule) -> AppResult<()> {
+pub fn verify_schedule(row: &Schedule) -> AppResult<time::OffsetDateTime> {
     if let Some(date) = &row.published_on {
         LocalDate::parse(date)?;
     }
@@ -132,7 +135,7 @@ pub fn verify_schedule(row: &Schedule) -> AppResult<()> {
     {
         return Err(corrupt());
     }
-    verify_metadata(
+    verify_metadata_with_updated_at(
         &row.created_at,
         &row.updated_at,
         &row.archived_at,
@@ -191,7 +194,9 @@ macro_rules! select_schedules {
             finalized_once_sql!(),
             " AS finalized_once, CASE WHEN status='final' THEN ",
             "(SELECT published_on FROM roster_publication WHERE schedule_id=schedules.id) ",
-            "END AS published_on FROM schedules ",
+            "END AS published_on, ",
+            "EXISTS(SELECT 1 FROM published_roster WHERE schedule_id=schedules.id) ",
+            "AS has_published_roster FROM schedules ",
             $tail
         )
     };
@@ -212,7 +217,7 @@ pub async fn read_schedule(tx: &mut Transaction<'_, Sqlite>, id: &str) -> AppRes
 pub(crate) async fn read_history_schedules(
     tx: &mut Transaction<'_, Sqlite>,
     selections: &[RevisionRequest],
-) -> AppResult<std::collections::BTreeMap<String, Schedule>> {
+) -> AppResult<BTreeMap<String, Schedule>> {
     for selection in selections {
         trimmed_required_text(&selection.id)?;
     }
@@ -223,7 +228,7 @@ pub(crate) async fn read_history_schedules(
     .bind(ids)
     .fetch_all(&mut **tx)
     .await?;
-    let mut by_id = std::collections::BTreeMap::new();
+    let mut by_id = BTreeMap::new();
     for row in rows {
         verify_schedule(&row).map_err(|_| corrupt())?;
         by_id.insert(row.id.clone(), row);
@@ -312,8 +317,8 @@ async fn list_in_transaction(
     // Parse once, before sorting. Older RFC3339 precisions do not sort as text.
     let mut keyed = Vec::with_capacity(rows.len());
     for row in rows {
-        verify_schedule(&row).map_err(|_| corrupt())?;
-        keyed.push((parse_metadata_instant(&row.updated_at)?, row));
+        let updated_at = verify_schedule(&row).map_err(|_| corrupt())?;
+        keyed.push((updated_at, row));
     }
     keyed.sort_by(|a, b| {
         b.1.end_date
@@ -328,8 +333,11 @@ async fn list_in_transaction(
 #[derive(Clone, Serialize)]
 pub struct ScheduleSummary {
     pub schedule: Schedule,
-    pub open_shift_count: i64,
+    pub open_shift_count: Option<i64>,
 }
+/// Operational dates with paid minutes and a shift count, grouped by employee.
+type EmployeeDays = BTreeMap<String, BTreeMap<String, (i64, usize)>>;
+
 #[derive(Serialize)]
 pub struct ScheduleDashboard {
     /// Only needed by the workspace when the active picker is empty.
@@ -338,7 +346,9 @@ pub struct ScheduleDashboard {
     pub shown: Option<ScheduleSummary>,
     pub recent: Vec<ScheduleSummary>,
     pub older: Vec<Schedule>,
-    pub employee_minutes: Option<std::collections::BTreeMap<String, i64>>,
+    pub employee_minutes: Option<BTreeMap<String, i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub employee_days: Option<EmployeeDays>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -363,10 +373,14 @@ pub async fn shift_counts(
 }
 /// Count all slots minus filled slots. The slot index and the partial
 /// schedule_assigned_staff index cover both counts without reading snapshots.
-async fn count_shifts(
-    tx: &mut Transaction<'_, Sqlite>,
+pub(crate) async fn count_shifts(
+    connection: &mut sqlx::SqliteConnection,
     ids: impl Iterator<Item = &str>,
 ) -> AppResult<Vec<ShiftCount>> {
+    let ids = crate::schedule_sources::json_ids(ids)?;
+    if ids == "[]" {
+        return Ok(Vec::new());
+    }
     let rows = sqlx::query_as::<_, (String, i64, i64)>(
         "SELECT schedules.id,
             (SELECT count(*) FROM schedule_assignments AS filled
@@ -375,8 +389,8 @@ async fn count_shifts(
              WHERE slots.schedule_id=schedules.id)
          FROM schedules WHERE schedules.id IN (SELECT value FROM json_each(?))",
     )
-    .bind(crate::schedule_sources::json_ids(ids)?)
-    .fetch_all(&mut **tx)
+    .bind(ids)
+    .fetch_all(connection)
     .await?;
     Ok(rows
         .into_iter()
@@ -391,7 +405,7 @@ fn summary(counts: &[ShiftCount], schedule: Schedule) -> ScheduleSummary {
     let open_shift_count = counts
         .iter()
         .find(|count| count.schedule_id == schedule.id)
-        .map_or(0, |count| count.open);
+        .map(|count| count.open);
     ScheduleSummary {
         schedule,
         open_shift_count,
@@ -402,6 +416,7 @@ pub async fn dashboard(
     pool: &SqlitePool,
     include_older: bool,
     include_employee_minutes: bool,
+    include_open_counts: bool,
 ) -> AppResult<ScheduleDashboard> {
     let mut tx = pool.begin().await?;
     let (selected, setting_revision) = current_setting(&mut tx).await?;
@@ -442,8 +457,12 @@ pub async fn dashboard(
         CurrentSchedule::Current { schedule, .. } => Some(schedule.as_ref()),
         _ => None,
     };
-    let counted = rows.iter().chain(current_schedule);
-    let counts = count_shifts(&mut tx, counted.map(|schedule| schedule.id.as_str())).await?;
+    let counts = if include_open_counts {
+        let counted = rows.iter().chain(current_schedule);
+        count_shifts(&mut tx, counted.map(|schedule| schedule.id.as_str())).await?
+    } else {
+        Vec::new()
+    };
     let shown = current_schedule.map(|schedule| summary(&counts, schedule.clone()));
     let recent: Vec<_> = rows
         .into_iter()
@@ -452,36 +471,37 @@ pub async fn dashboard(
     let shown = shown.or_else(|| recent.first().cloned());
     // The employee list needs totals for the same revision as the heading,
     // without transferring every slot, snapshot and note to the webview.
-    let employee_minutes = if include_employee_minutes && let Some(plan) = &shown {
-        let rows = sqlx::query_as::<_, (String, String, String, i64)>(
-            "SELECT assigned_employee_id, actual_start_datetime, actual_end_datetime,
+    let rows = if include_employee_minutes && let Some(plan) = &shown {
+        Some(sqlx::query_as::<_, (String, String, String, String, i64)>(
+            "SELECT assigned_employee_id, schedule_date, actual_start_datetime, actual_end_datetime,
              shift_paid_minutes_snapshot FROM schedule_assignments WHERE schedule_id=?
-             AND open_shift=0 AND assigned_employee_id IS NOT NULL",
+             AND open_shift=0 AND assigned_employee_id IS NOT NULL ORDER BY schedule_date",
         )
         .bind(&plan.schedule.id)
         .fetch_all(&mut *tx)
-        .await?;
-        // Time an employee's shifts share, as in a double shift, is paid
-        // once. A row without readable times keeps its own paid minutes.
-        let mut totals = std::collections::BTreeMap::<String, i64>::new();
-        let mut shifts = std::collections::BTreeMap::<String, Vec<(LocalInterval, i64)>>::new();
-        for (id, start, end, paid) in rows {
-            let interval = LocalDateTime::parse(&start)
-                .and_then(|s| LocalInterval::new(s, LocalDateTime::parse(&end)?));
-            match interval {
-                Ok(interval) => shifts.entry(id).or_default().push((interval, paid)),
-                Err(_) => *totals.entry(id).or_default() += paid,
-            }
-        }
-        for (id, list) in shifts {
-            *totals.entry(id).or_default() +=
-                crate::shift_time::paid_once(&list).iter().sum::<i64>();
-        }
-        Some(totals)
+        .await?)
     } else {
         None
     };
     tx.rollback().await?;
+    let (employee_minutes, employee_days) = if let Some(rows) = rows {
+        // Credit identical intervals to the earlier operational date.
+        let paid =
+            crate::shift_time::paid_by_employee(rows.iter().map(|(id, _, start, end, minutes)| {
+                (id.as_str(), start.as_str(), end.as_str(), *minutes)
+            }));
+        let mut totals = BTreeMap::new();
+        let mut days = EmployeeDays::new();
+        for ((id, date, ..), minutes) in rows.into_iter().zip(paid) {
+            *totals.entry(id.clone()).or_insert(0) += minutes;
+            let day = days.entry(id).or_default().entry(date).or_default();
+            day.0 += minutes;
+            day.1 += 1;
+        }
+        (Some(totals), Some(days))
+    } else {
+        (None, None)
+    };
     Ok(ScheduleDashboard {
         archived_count,
         current,
@@ -489,6 +509,7 @@ pub async fn dashboard(
         recent,
         older,
         employee_minutes,
+        employee_days,
     })
 }
 
@@ -531,11 +552,8 @@ pub async fn finalize_schedule(
             request.acknowledged_warning_ids,
             crate::validation::VALIDATION_OUTPUT_LIMIT,
         )?;
-        let open_shift_count = count_shifts(&mut tx, std::iter::once(schedule.id.as_str()))
-            .await?
-            .first()
-            .map_or(0, |count| count.open);
         if schedule.status == ScheduleStatus::Final {
+            let open_shift_count = open_count(&mut tx, &schedule.id).await?;
             tx.rollback().await?;
             return Ok(CommandResult::NoChange {
                 data: FinalizationOutcome {
@@ -570,6 +588,12 @@ pub async fn finalize_schedule(
             tx.rollback().await?;
             return Ok(CommandResult::Blocked { error });
         }
+        // A complete review already counted every slot and checked its
+        // assignment in this transaction. Blocked drafts need no count.
+        let open_shift_count = match &validation.checked {
+            Some(facts) => (facts.shifts - facts.assigned_shifts) as i64,
+            None => open_count(&mut tx, &schedule.id).await?,
+        };
         let mut required: Vec<_> = validation
             .findings
             .iter()
@@ -607,6 +631,13 @@ pub async fn finalize_schedule(
         Err(error) => Err(error).into(),
     }
 }
+async fn open_count(connection: &mut sqlx::SqliteConnection, id: &str) -> AppResult<i64> {
+    Ok(count_shifts(connection, std::iter::once(id))
+        .await?
+        .first()
+        .map_or(0, |count| count.open))
+}
+
 /// The caller still holds the schedule write guard. Only a committed
 /// lifecycle change invalidates undo history, and failure to clear history
 /// must never make a successful database write look retryable.
@@ -711,23 +742,45 @@ pub async fn reopen_schedule(
         .await,
     )
 }
-/// Caller transaction only: generator/current/archive share this setting owner.
+/// Validate the target and setting once in the caller's transaction.
 pub async fn change_current_in_transaction(
     tx: &mut Transaction<'_, Sqlite>,
     clock: &dyn MetadataClock,
     target: Option<&str>,
     expected_revision: i64,
-) -> AppResult<bool> {
+) -> AppResult<(CurrentSchedule, bool)> {
     validate_revision(expected_revision)?;
-    if let Some(id) = target {
+    let selected = if let Some(id) = target {
         let schedule = read_schedule(tx, id).await?;
         require_not_archived(&schedule.archived_at)?;
-    }
+        Some(schedule)
+    } else {
+        None
+    };
     let (current, revision) = current_setting(tx).await?;
     check_revision("current_schedule_id", revision, expected_revision)?;
-    if current.as_deref() == target {
-        return Ok(false);
-    }
+    let changed = current.as_deref() != target;
+    let setting_revision = if changed {
+        write_current(tx, clock, target, revision).await?
+    } else {
+        revision
+    };
+    let result = match selected {
+        Some(schedule) => CurrentSchedule::Current {
+            setting_revision,
+            schedule: Box::new(schedule),
+        },
+        None => CurrentSchedule::None { setting_revision },
+    };
+    Ok((result, changed))
+}
+/// Archive and deletion already read the selection to decide whether to clear it.
+async fn write_current(
+    tx: &mut Transaction<'_, Sqlite>,
+    clock: &dyn MetadataClock,
+    target: Option<&str>,
+    revision: i64,
+) -> AppResult<i64> {
     let next_revision = crate::metadata::next_revision(revision)?;
     let timestamp = crate::metadata::clock_timestamp(clock)?;
     let result = sqlx::query("UPDATE app_settings SET value=?,updated_at=?,revision=? WHERE key='current_schedule_id' AND revision=?")
@@ -738,7 +791,7 @@ pub async fn change_current_in_transaction(
             "Reload the current schedule selection.",
         ));
     }
-    Ok(true)
+    Ok(next_revision)
 }
 async fn change_current(
     pool: &SqlitePool,
@@ -749,8 +802,8 @@ async fn change_current(
     mutation_result(
         async {
             let (_guard, mut tx) = SCHEDULE_WRITES.begin(pool).await?;
-            let changed = change_current_in_transaction(&mut tx, clock, target, revision).await?;
-            let result = read_current(&mut tx).await?;
+            let (result, changed) =
+                change_current_in_transaction(&mut tx, clock, target, revision).await?;
             if changed {
                 tx.commit().await?;
             } else {
@@ -797,7 +850,7 @@ pub async fn archive_schedule(
             }
             let (current, revision) = current_setting(&mut tx).await?;
             if current.as_deref() == Some(&row.id) {
-                change_current_in_transaction(&mut tx, clock, None, revision).await?;
+                write_current(&mut tx, clock, None, revision).await?;
             }
             advance_source_metadata(&mut row.revision, &mut row.updated_at, clock)?;
             row.archived_at = Some(row.updated_at.clone());
@@ -870,7 +923,7 @@ pub async fn delete_schedule(
             });
         }
         if is_current {
-            change_current_in_transaction(&mut tx, clock, None, setting_revision).await?;
+            write_current(&mut tx, clock, None, setting_revision).await?;
         }
         // Storage permits deletion only for archived never-final drafts, so an
         // active draft is archived first inside this same transaction.

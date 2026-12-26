@@ -106,18 +106,29 @@ pub fn verify_metadata(
     archived: &Option<String>,
     revision: i64,
 ) -> AppResult<()> {
-    parse_metadata_instant(created)?;
+    verify_metadata_with_updated_at(created, updated, archived, revision).map(|_| ())
+}
+pub(crate) fn verify_metadata_with_updated_at(
+    created: &str,
+    updated: &str,
+    archived: &Option<String>,
+    revision: i64,
+) -> AppResult<OffsetDateTime> {
+    let created_at = parse_metadata_instant(created)?;
     // Newly generated assignments share their creation and update timestamp.
-    if updated != created {
-        parse_metadata_instant(updated)?;
-    }
+    let updated_at = if updated == created {
+        created_at
+    } else {
+        parse_metadata_instant(updated)?
+    };
     if let Some(value) = archived
         && value != updated
         && value != created
     {
         parse_metadata_instant(value)?;
     }
-    validate_revision(revision)
+    validate_revision(revision)?;
+    Ok(updated_at)
 }
 pub(crate) fn next_revision(current: i64) -> AppResult<i64> {
     validate_revision(current)?;

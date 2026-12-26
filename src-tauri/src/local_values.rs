@@ -275,13 +275,16 @@ pub fn wall_clock_minutes(start: LocalDateTime, end: LocalDateTime) -> AppResult
     Ok(seconds / 60)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LocalInterval {
     start: LocalDateTime,
     end: LocalDateTime,
 }
 
 impl LocalInterval {
+    pub fn parse(start: &str, end: &str) -> AppResult<Self> {
+        Self::new(LocalDateTime::parse(start)?, LocalDateTime::parse(end)?)
+    }
     pub fn start(self) -> LocalDateTime {
         self.start
     }

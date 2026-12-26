@@ -1355,6 +1355,7 @@ async fn store_plan(
         revision: 1,
         finalized_once: false,
         published_on: None,
+        has_published_roster: false,
     };
     let mut dates = BTreeSet::new();
     let mut groups = std::collections::BTreeMap::<(&str, &str), (i64, BTreeSet<i64>)>::new();

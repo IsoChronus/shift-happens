@@ -527,6 +527,7 @@ async fn get_schedule_dashboard(
     state: tauri::State<'_, AppState>,
     include_older: Option<bool>,
     include_employee_minutes: Option<bool>,
+    include_open_counts: Option<bool>,
 ) -> Result<CommandResult<schedules::ScheduleDashboard>, ()> {
     logged(
         "get_schedule_dashboard",
@@ -534,6 +535,7 @@ async fn get_schedule_dashboard(
             &state.pool,
             include_older.unwrap_or(false),
             include_employee_minutes.unwrap_or(false),
+            include_open_counts.unwrap_or(true),
         )
         .await
         .into(),
