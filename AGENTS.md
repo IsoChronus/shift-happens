@@ -4,6 +4,30 @@ These instructions apply to all work in this repository, including its
 subdirectories. ChatGPT models and other coding agents must verify their work
 directly without creating or running tests.
 
+## UI and UX changes require the user's authorization
+
+- Preserve the existing UI, UX, styling, layout, and interaction design unless
+  the user explicitly authorizes changes to them. This includes visual details,
+  controls, navigation, keyboard behavior, and window behavior.
+- A request specifically to audit UI, UX, layout, or styling authorizes changes
+  within the requested scope, subject to any limits the user gives. A general
+  audit, bug hunt, or request to fix its findings grants no such permission.
+- Before changing any UI, UX, styling, layout, or interaction, show the user a
+  read-only **visual before-and-after preview** of each proposed change. Show
+  the same screen, data, and window size in both views. Label the current view
+  "Before" and the proposed view "After". Use screenshots or faithful mockups
+  and clearly identify simulated views. For interaction changes, show the
+  relevant states in sequence. A text description or code diff alone is
+  insufficient. Do not edit the application to create previews.
+- For an interface or interaction bug, explain the problem alongside the
+  visual preview. Wait for the user's approval of the proposed fix before
+  implementing it, even during a UI-specific audit. If a visual preview cannot
+  be produced, explain why and leave the change pending. The user has the
+  final say.
+- Continue independent fixes to data, calculations, and persistence that
+  preserve the existing design and interaction. If a fix also requires an
+  interface change, keep that part read-only until approved.
+
 ## Development database and versions
 
 - This program is still under construction. Its current local application
