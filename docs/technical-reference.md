@@ -671,8 +671,8 @@ workbook, a UTF-8 CSV or TSV file, or pasted spreadsheet rows. The limit is
 1,000 employees and 2 MB. Before a workbook is read, `workbook.rs` unpacks each
 of its zip entries once, keeping nothing, and refuses one with more than 1,000
 entries or more than 100 MB unpacked. Use text values with the header shown
-below. Whole numbers are read as text; dates, decimals and TRUE/FALSE are
-refused.
+below. The workbook reader converts whole numbers to text and rejects
+formulas, dates, decimals, TRUE/FALSE and error values.
 
 ```csv
 First name,Last name,Display name,Employment type,Holiday group
@@ -682,6 +682,8 @@ Leave display name blank to use the full name. Employment type accepts Full-time
 Part-time or PRN. The last column accepts A, B or None and may be omitted.
 Preview checks both full and display names, including archived employees and
 earlier valid rows. Decide each match explicitly. Invalid rows are skipped.
+Returning to the same source keeps corrections and checks for matches again.
+Edits still awaiting **Re-validate edits** block import until they are checked.
 The commit rechecks names inside a single immediate transaction, uses the same
 defaults as manual creation, and only adds active profiles. Check eligibility
 and hour rules before generating.
