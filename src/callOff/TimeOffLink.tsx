@@ -7,21 +7,25 @@ export function TimeOffLink({
   name,
   startDate,
   endDate,
+  className,
 }: {
   employeeId: string;
   name: string;
   startDate?: string | undefined;
   endDate?: string | undefined;
+  className?: string | undefined;
 }) {
   return (
     <Link
+      className={className}
       to={calendarHref({
         employee_id: employeeId,
         start_date: startDate,
         end_date: endDate,
       })}
     >
-      {startDate && !endDate ? "View" : "Add"} time off for {name}
+      {startDate && !endDate ? "View" : "Open"} time off for {name}{" "}
+      <span aria-hidden="true">→</span>
     </Link>
   );
 }

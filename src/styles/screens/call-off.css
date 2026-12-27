@@ -1,5 +1,5 @@
-/* The call-off: who is out, the day without them, and who to call next. */
-@layer components {
+/* The call-off: who is out, primary Call ladder on left, compact Day impact on right. */
+@layer screens {
   .page-workspace:has(> .call-off) {
     display: flex;
     flex-direction: column;
@@ -26,8 +26,9 @@
   .co-view {
     display: grid;
     grid-template:
-      "head list" auto
-      "clock list" minmax(0, 1fr) / minmax(0, 1fr) clamp(350px, 32%, 430px);
+      "head head" auto
+      "list clock" minmax(0, 1fr) / minmax(420px, 1.55fr) minmax(300px, 1fr);
+    gap: 0 14px;
     height: 100%;
     min-height: 420px;
   }
@@ -40,11 +41,23 @@
   .co-head {
     grid-area: head;
     min-width: 0;
-    padding: 12px 16px 0 20px;
+    padding: 12px 20px 10px;
+    border-bottom: 1px solid var(--rule);
+  }
+  .co-head-nav {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    margin-bottom: 6px;
   }
   .co-back-btn {
-    margin-bottom: 6px;
     padding-left: 6px;
+  }
+  .co-step-cue {
+    color: var(--ink-2);
+    font-size: 13px;
+    font-weight: 600;
   }
   .co-rescue-tabs {
     padding: 0 16px 10px;
@@ -55,12 +68,13 @@
   }
   .co-rescue-tabs .segmented > button {
     flex: 1;
-    font-size: 12.5px;
+    font-size: 13px;
   }
   .co-sick-check {
     display: flex;
     align-items: flex-start;
     gap: 8px;
+    margin-top: 10px;
     font-size: 13px;
     color: var(--ink);
     cursor: pointer;
@@ -68,6 +82,9 @@
   .co-sick-check input {
     margin-top: 2px;
     flex: none;
+  }
+  .co-sick-check small {
+    color: var(--ink-2);
   }
   .domino-vertical-steps {
     display: grid;
@@ -85,20 +102,28 @@
     gap: 4px 6px;
     padding: 8px 10px;
     border: 1px solid var(--rule);
-    border-radius: 7px;
+    border-radius: var(--radius-md);
     background: var(--board-2);
+  }
+  .domino-contact-row {
+    display: flex;
+    flex-basis: 100%;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    margin-top: 4px;
   }
   .co-head h2,
   .co-start h2 {
     margin: 0;
     font-family: var(--font-display);
-    font-size: 22px;
+    font-size: 21px;
     font-weight: 700;
     line-height: 1.2;
     overflow-wrap: anywhere;
   }
   .co-head > p,
-  .co-start > header p {
+  .co-start-head p {
     max-width: 90ch;
     margin: 3px 0 0;
     color: var(--ink-2);
@@ -109,14 +134,14 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 6px 16px;
-    margin-top: 16px;
+    margin-top: 14px;
   }
 
   /* ---------- How long, and which shift ---------- */
   .co-controls {
     display: grid;
     gap: 8px;
-    margin-top: 14px;
+    margin-top: 10px;
   }
   .co-window,
   .co-times,
@@ -158,16 +183,38 @@
     color: inherit;
   }
 
-  /* ---------- Left stage: Domino recipes + Day clock ---------- */
+  /* ---------- Right column: Compact Day impact + optional clock ---------- */
   .co-stage {
     grid-area: clock;
     display: flex;
     flex-direction: column;
     min-width: 0;
     min-height: 0;
+    margin: 12px 16px 12px 0;
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-lg);
+    background: var(--board);
     overflow: auto;
     scroll-padding-top: 32px;
     scroll-padding-bottom: 108px;
+  }
+  .co-impact-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 14px 6px;
+    border-bottom: 1px solid var(--rule);
+  }
+  .co-impact-head h3 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .co-impact-summary {
+    margin: 0;
+    padding: 12px 14px;
+    font-size: 13.5px;
   }
   .co-stage > .co-clock {
     grid-area: auto;
@@ -179,10 +226,10 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 8px 10px;
-    margin: 8px 16px 0 20px;
-    padding: 7px 10px;
+    margin: 10px 12px 0;
+    padding: 8px 10px;
     border: 1px solid var(--rule-strong);
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-md);
     background: var(--board-2);
     font-size: 13px;
   }
@@ -192,7 +239,7 @@
   .co-list-controls {
     display: grid;
     gap: 6px;
-    padding: 0 14px 8px;
+    padding: 0 16px 8px;
   }
   .co-progress-box {
     display: grid;
@@ -205,19 +252,6 @@
     justify-content: space-between;
     gap: 6px;
   }
-  .co-progress-track {
-    height: 5px;
-    border-radius: 999px;
-    background: var(--well);
-    overflow: hidden;
-  }
-  .co-progress-track > span {
-    display: block;
-    height: 100%;
-    border-radius: 999px;
-    background: var(--accent);
-    transition: width 160ms ease;
-  }
 
   /* ---------- The day on a clock ---------- */
   .co-clock {
@@ -227,12 +261,12 @@
     flex-direction: column;
     min-width: 0;
     min-height: 0;
-    margin: 10px 6px 8px 12px;
-    padding: 0 24px 0 calc(var(--co-gutter) + 10px);
+    margin: 8px 6px;
+    padding: 0 16px 0 calc(var(--co-gutter) + 10px);
     overflow: auto;
     scroll-padding-top: 32px;
     scroll-padding-bottom: 108px;
-    font-size: 14.5px;
+    font-size: 13.5px;
   }
   .co-axis {
     position: sticky;
@@ -242,19 +276,17 @@
     height: 23px;
     border-bottom: 1px solid var(--rule-strong);
     background: var(--board);
-    /* Also over the names of the lanes that scroll under it. */
     box-shadow: calc(var(--co-gutter) * -1 - 10px) 0 0 var(--board);
   }
-  /* Each label is centered on its line, the first and last ones too. */
   .co-axis span:first-child,
   .co-axis span:last-child {
     transform: translateX(-50%);
   }
   .co-lanes {
     position: relative;
-    flex: 0 1 calc(var(--co-lanes) * 74px + 34px);
-    min-height: calc(var(--co-lanes) * 42px + 34px);
-    padding: 6px 0 28px;
+    flex: 0 1 calc(var(--co-lanes) * 60px + 30px);
+    min-height: calc(var(--co-lanes) * 38px + 30px);
+    padding: 6px 0 24px;
   }
   .co-lanes ul {
     position: relative;
@@ -280,18 +312,18 @@
   }
   .co-lane .clock-lane {
     flex: 1;
-    height: min(54px, 100% - 8px);
+    height: min(46px, 100% - 6px);
   }
   .co-bar {
     display: flex;
     align-items: center;
-    padding: 0 11px 0 9px;
+    padding: 0 8px 0 7px;
     border: 0;
     border-left: 3px solid var(--tod-line);
-    border-radius: 7px;
+    border-radius: var(--radius-sm);
     background: var(--tod);
     color: var(--tod-ink);
-    font-size: 14px;
+    font-size: 13px;
     text-align: left;
     overflow: hidden;
   }
@@ -301,7 +333,6 @@
   button.co-bar.is-clickable:hover {
     box-shadow: inset 0 0 0 1.5px var(--highlight);
   }
-  /* Black on black: the outline is all that shows where a night runs. */
   :root[data-theme^="high-contrast"] .co-bar:not(.is-open, .is-carried) {
     border-block: 1px solid var(--tod-line);
     border-right: 1px solid var(--tod-line);
@@ -311,7 +342,6 @@
     background: var(--open-fill);
     color: var(--open-ink);
   }
-  /* The end of last night, or the start of tomorrow. */
   .co-bar.is-carried {
     border: 1px solid var(--rule-strong);
     background: var(--board-2);
@@ -320,24 +350,23 @@
   .co-beside {
     position: absolute;
     top: 50%;
-    padding: 0 8px;
+    padding: 0 6px;
     overflow: hidden;
     color: var(--ink);
-    font-size: 13px;
+    font-size: 12.5px;
     text-overflow: ellipsis;
     white-space: nowrap;
     transform: translateY(-50%);
   }
-  /* What does not fit goes to a second line, or is left to the tooltip. */
   .co-bar-text {
     display: flex;
     flex: 1;
     flex-wrap: wrap;
-    gap: 0 8px;
+    gap: 0 6px;
     min-width: 0;
-    max-height: round(down, 100%, 20px);
+    max-height: round(down, 100%, 19px);
     overflow: hidden;
-    line-height: 20px;
+    line-height: 19px;
     white-space: nowrap;
   }
   .co-bar-text b {
@@ -364,7 +393,6 @@
     inset-block: 0;
     background: var(--highlight-soft);
   }
-  /* Its own background, so no line of the clock runs through the words. */
   .co-thin b {
     position: absolute;
     bottom: 4px;
@@ -373,7 +401,7 @@
     padding: 0 2px;
     background: var(--highlight-soft);
     color: var(--ink);
-    font-size: 13px;
+    font-size: 12.5px;
     white-space: nowrap;
   }
 
@@ -384,7 +412,7 @@
     z-index: 3;
     flex: none;
     margin: 0 -2px 0 calc(var(--co-gutter) * -1 - 10px);
-    padding: 14px 2px 0 calc(var(--co-gutter) + 10px);
+    padding: 12px 2px 0 calc(var(--co-gutter) + 10px);
     background: var(--board);
   }
   .co-people p {
@@ -392,7 +420,7 @@
     flex-wrap: wrap;
     gap: 2px 12px;
     margin: 0;
-    font-size: 14px;
+    font-size: 13px;
   }
   .co-people p > span {
     color: var(--ink-2);
@@ -414,7 +442,7 @@
   }
   .co-chart {
     position: relative;
-    height: 64px;
+    height: 58px;
     border-bottom: 1px solid var(--rule-strong);
   }
   .co-chart > div {
@@ -426,8 +454,8 @@
   }
   .co-chart span {
     color: var(--ink-2);
-    font-size: 12.5px;
-    line-height: 20px;
+    font-size: 12px;
+    line-height: 18px;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
@@ -441,10 +469,10 @@
     background: var(--tick);
   }
 
-  /* ---------- Who to call ---------- */
+  /* ---------- Primary column: Who to call ---------- */
   .co-panel {
     grid-area: list;
-    margin: 14px 14px 14px 0;
+    margin: 12px 0 12px 16px;
   }
   .co-panel > header {
     display: grid;
@@ -461,7 +489,7 @@
   .co-panel h3 {
     margin: 0;
     font-family: var(--font-display);
-    font-size: 20px;
+    font-size: 19px;
     font-weight: 700;
     line-height: 1.2;
   }
@@ -469,14 +497,14 @@
     grid-column: 1 / -1;
     margin: 4px 0 0;
     color: var(--ink-2);
-    font-size: 14px;
+    font-size: 13.5px;
   }
   .co-find {
     padding: 0;
   }
   .co-find input {
     width: 100%;
-    min-height: 30px;
+    min-height: 32px;
   }
   .co-list {
     margin: 0;
@@ -486,20 +514,23 @@
   .co-list > li {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
-    gap: 4px 10px;
-    padding: 7px 14px 8px;
+    gap: 6px 12px;
+    padding: 10px 16px;
     border-top: 1px solid var(--rule);
     scroll-margin-block: 60px;
   }
+  .co-person-main {
+    min-width: 0;
+  }
   .co-list b {
-    display: block;
     font-size: 15.5px;
     overflow-wrap: anywhere;
   }
   .co-list small {
     display: block;
+    margin-top: 2px;
     color: var(--ink-2);
-    font-size: 13.5px;
+    font-size: 13px;
   }
   .co-hours {
     color: var(--ink-2);
@@ -522,14 +553,17 @@
   .co-answers {
     display: flex;
     grid-column: 1 / -1;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    align-items: center;
     gap: 6px;
+    overflow-x: auto;
   }
   .co-answers .btn {
     min-height: 32px;
-    padding: 4px 14px;
+    padding: 4px 12px;
     font-size: 13.5px;
     font-weight: 600;
+    white-space: nowrap;
   }
   .co-answers .btn[aria-pressed="true"] {
     border-color: var(--ink);
@@ -577,35 +611,52 @@
   .co-start {
     padding: 14px 22px 24px;
   }
-  .co-start > header {
-    display: flex;
-    gap: 12px;
-  }
-  .co-start > header > div {
-    flex: 1;
-    min-width: 0;
-  }
-  .co-start > header > .btn {
-    flex: none;
-    align-self: flex-start;
+  .co-start-head {
+    display: grid;
+    gap: 2px;
   }
   .co-person-head {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 5px;
+    gap: 4px 8px;
   }
-  .co-contact {
-    display: block;
-    margin-top: 2px;
-    color: var(--marker);
-    font-size: 12.5px;
+  .co-contact-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .co-contact,
+  .co-contact-link {
+    color: var(--ink);
+    font-size: 14px;
+    font-weight: 600;
     font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.01em;
   }
-  .co-copy-btn {
+  .co-contact-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--ctrl-sm);
+    padding: 0 6px;
+    border-radius: var(--radius-sm);
+    color: var(--marker);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .co-contact-link:hover {
+    background: var(--well);
+  }
+  .co-contact-copy {
+    min-height: var(--ctrl-sm);
+    padding-inline: 8px;
+  }
+  .co-answers .co-copy-btn {
     margin-left: auto;
-    padding-inline: 10px !important;
-    font-size: 12.5px !important;
+    padding-inline: 10px;
+    font-size: 13px;
+    font-weight: 500;
   }
   .co-foot-link {
     display: inline-flex;
@@ -655,7 +706,7 @@
     gap: 3px;
     min-height: 56px;
     padding: 7px 12px;
-    border-radius: 6px;
+    border-radius: var(--radius-md);
     font-size: 15px;
     cursor: pointer;
   }
@@ -674,17 +725,18 @@
   }
 
   /* ---------- Narrow: one column, and the page scrolls ---------- */
-  @container call-off (max-width: 860px) {
+  @container call-off (max-width: 900px) {
     .co-view {
       grid-template: "head" auto "list" auto "clock" auto / minmax(0, 1fr);
       height: auto;
       min-height: 0;
     }
     .co-stage {
+      margin: 12px 16px 16px;
       overflow: visible;
     }
     .co-panel {
-      margin: 14px 16px 0;
+      margin: 12px 16px 0;
     }
     .co-clock {
       overflow: visible;
@@ -694,21 +746,16 @@
       position: relative;
     }
     .co-lanes {
-      flex-basis: calc(var(--co-lanes) * 50px + 34px);
+      flex-basis: calc(var(--co-lanes) * 48px + 30px);
     }
     .co-axis .is-minor {
       display: none;
     }
-    .co-head h2,
-    .co-start h2 {
-      font-size: 25px;
-    }
-    .co-list > li {
-      padding-block: 9px 10px;
+    .co-answers {
+      flex-wrap: wrap;
     }
   }
-}
-@layer components {
+
   /* Windows contrast themes drop fills, which show the hours on the clock. */
   @media (forced-colors: active) {
     .co-bar:not(.is-open, .is-carried) {
@@ -736,7 +783,6 @@
     }
   }
   @media (max-height: 700px) {
-    /* Too low for a chart that stays in place over the lanes. */
     .co-people {
       position: relative;
     }

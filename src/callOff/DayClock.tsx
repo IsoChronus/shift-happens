@@ -62,25 +62,33 @@ export function DayClock({
   );
   const most = Math.max(1, ...steps.map((s) => s.working + s.missing));
 
-  // A long day scrolls in its own box, under the clock and behind the chart.
-  // Start where the shift this is about can be seen between the two. In a
-  // narrow window the box does not scroll and this does nothing.
+  // A long day scrolls in its own box (or its scrollable stage), under the
+  // clock and behind the chart. Start where the shift this is about can be
+  // seen between the two. In a narrow window neither box scrolls.
   useLayoutEffect(() => {
     const view = box.current;
     const lane = view?.querySelector(`[data-lane="${CSS.escape(targetId)}"]`);
     const top = view?.firstElementChild;
     const chart = view?.lastElementChild;
-    if (!lane || !top || !chart) return;
+    if (!view || !lane || !top || !chart) return;
+    const parent = view.parentElement;
+    const scroller =
+      view.scrollHeight > view.clientHeight + 1
+        ? view
+        : parent &&
+            getComputedStyle(parent).overflowY !== "visible" &&
+            parent.scrollHeight > parent.clientHeight + 1
+          ? parent
+          : null;
+    if (!scroller) return;
     const at = lane.getBoundingClientRect();
-    const above = top.getBoundingClientRect().bottom - at.top;
+    const bounds = scroller.getBoundingClientRect();
+    const above =
+      Math.max(bounds.top, top.getBoundingClientRect().bottom) - at.top;
     const below =
-      at.bottom -
-      Math.min(
-        view.getBoundingClientRect().bottom,
-        chart.getBoundingClientRect().top,
-      );
-    if (above > 0) view.scrollTop -= above + 8;
-    else if (below > 0) view.scrollTop += below + 8;
+      at.bottom - Math.min(bounds.bottom, chart.getBoundingClientRect().top);
+    if (above > 0) scroller.scrollTop -= above + 8;
+    else if (below > 0) scroller.scrollTop += below + 8;
   }, [targetId]);
 
   function bar(item: GapBar, index: number, bars: readonly GapBar[]) {

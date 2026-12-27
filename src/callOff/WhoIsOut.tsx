@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState, type ReactNode, type Ref } from "react";
-import { CloseIcon } from "../components/icons";
+import { BackIcon } from "../components/icons";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import {
   assignmentsInRange,
@@ -54,6 +54,9 @@ export function WhoIsOut({
   roster,
   now,
   notice,
+  isFinal = false,
+  busy = false,
+  onReopen,
   onPick,
   onClose,
 }: {
@@ -61,6 +64,9 @@ export function WhoIsOut({
   roster: AssignmentIndex;
   now: string;
   notice: ReactNode;
+  isFinal?: boolean;
+  busy?: boolean;
+  onReopen?: () => void;
   onPick: (shift: Assignment) => void;
   onClose: () => void;
 }) {
@@ -72,23 +78,28 @@ export function WhoIsOut({
   const focusAfterRender = useFocusAfterRender();
   const today = now.slice(0, 10);
   const days = useMemo(() => nextWorkingDays(rows, now), [rows, now]);
+  const foundSet = useMemo(
+    () => findRosterIds(search),
+    [findRosterIds, search],
+  );
+  const found = useMemo(() => (foundSet ? [...foundSet] : null), [foundSet]);
   const pickedShifts = useMemo(
     () =>
       pickedDate
         ? assignmentsInRange(rows, pickedDate, pickedDate).filter(
-            (r) => !isOpen(r),
+            (r) =>
+              !isOpen(r) &&
+              (!foundSet ||
+                (r.assigned_employee_id !== null &&
+                  foundSet.has(r.assigned_employee_id))),
           )
         : [],
-    [rows, pickedDate],
+    [rows, pickedDate, foundSet],
   );
   const dateBounds = useMemo(() => {
     if (!rows.length) return { min: undefined, max: undefined };
     return { min: rows[0]!.schedule_date, max: rows.at(-1)!.schedule_date };
   }, [rows]);
-  const found = useMemo(() => {
-    const ids = findRosterIds(search);
-    return ids && [...ids];
-  }, [findRosterIds, search]);
 
   function dayName({ date, running }: WorkingDay) {
     const day = dayTitle(date);
@@ -116,23 +127,41 @@ export function WhoIsOut({
 
   return (
     <section ref={view} className="co-start">
-      <header>
-        <div>
-          <h2 ref={headline} tabIndex={-1}>
-            Who is out?
-          </h2>
-          <p>Pick the shift they cannot work.</p>
+      <header className="co-start-head">
+        <div className="co-head-nav">
+          <button
+            type="button"
+            className="btn btn-sm btn-quiet co-back-btn"
+            onClick={onClose}
+          >
+            <BackIcon />
+            Back to schedule
+          </button>
+          <span className="co-step-cue">Step 1 of 2 · Who is out</span>
         </div>
-        <button
-          type="button"
-          className="btn btn-quiet btn-sm"
-          aria-label="Close the call-off"
-          title="Close (Esc)"
-          onClick={onClose}
-        >
-          <CloseIcon />
-        </button>
+        <h2 ref={headline} tabIndex={-1}>
+          Who is out?
+        </h2>
+        <p>Pick the shift they cannot work.</p>
       </header>
+      {isFinal && onReopen && (
+        <div className="notice notice-warn notice-inline">
+          <p>
+            This schedule is final. Reopen it as a draft before assigning a
+            replacement.
+          </p>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            aria-disabled={busy || undefined}
+            onClick={() => {
+              if (!busy) onReopen();
+            }}
+          >
+            Reopen as draft…
+          </button>
+        </div>
+      )}
       {notice}
       {byPerson.size === 0 ? (
         <p className="muted">This schedule has no assigned shifts.</p>
@@ -155,7 +184,7 @@ export function WhoIsOut({
               }}
             />
             <label className="co-date-jump">
-              <span>Jump to date</span>
+              <span>Date</span>
               <input
                 type="date"
                 min={dateBounds.min}
@@ -174,7 +203,7 @@ export function WhoIsOut({
               </button>
             )}
           </div>
-          {pickedDate && !found ? (
+          {pickedDate ? (
             <section>
               <h3>{dayTitle(pickedDate)}</h3>
               {pickedShifts.length > 0 ? (
@@ -184,7 +213,11 @@ export function WhoIsOut({
                   ))}
                 </div>
               ) : (
-                <p className="muted">No assigned shifts on this date.</p>
+                <p className="muted">
+                  {found
+                    ? "No matching shifts on this date."
+                    : "No assigned shifts on this date."}
+                </p>
               )}
             </section>
           ) : !found ? (

@@ -139,6 +139,7 @@ export function CallOff({
   );
   const [rescueTab, setRescueTab] = useState<"direct" | "domino">("direct");
   const [recordSickPto, setRecordSickPto] = useState(false);
+  const [showClock, setShowClock] = useState(true);
   // A shift that someone has taken, in whatever way, loses its record.
   const calls = callsStillNeeded(savedCalls, roster);
   if (calls !== savedCalls) setCalls(calls);
@@ -243,8 +244,7 @@ export function CallOff({
   // list's contact read until it fails or the staff refresh changes.
   const [contactsFor, setContactsFor] = useState<number | null>(null);
   const contacts = useAsyncQuery(
-    candidateRefresh !== null &&
-      ((canCall && rescueTab === "direct") || contactsFor === candidateRefresh)
+    candidateRefresh !== null && (canCall || contactsFor === candidateRefresh)
       ? String(candidateRefresh)
       : null,
     loadContacts,
@@ -326,6 +326,9 @@ export function CallOff({
           headline={headline}
           roster={roster}
           now={now}
+          isFinal={schedule.status !== "draft"}
+          busy={busy}
+          onReopen={onReopen}
           notice={
             noticeText && (
               <p className="notice">
@@ -524,25 +527,37 @@ export function CallOff({
     if (target.locked)
       return {
         title: "This shift is locked",
-        line: "Open it and unlock it, then come back to call.",
+        line: "Unlock it here to see who can cover it.",
         body: (
           <div className="co-tell">
-            <button
-              type="button"
-              className="btn btn-primary"
-              aria-disabled={busy || undefined}
-              onClick={() => {
-                if (!busy) onReview(target);
-              }}
-            >
-              View shift
-            </button>
+            <div className="cluster">
+              <button
+                type="button"
+                className="btn btn-primary"
+                aria-disabled={busy || undefined}
+                onClick={() => {
+                  if (!busy) onEdit(target, { kind: "unlock" });
+                }}
+              >
+                Unlock &amp; show call list
+              </button>
+              <button
+                type="button"
+                className="btn btn-quiet"
+                aria-disabled={busy || undefined}
+                onClick={() => {
+                  if (!busy) onReview(target);
+                }}
+              >
+                View shift
+              </button>
+            </div>
           </div>
         ),
       };
     return {
-      title: "Call in this order",
-      line: "Fewest problems first, then who most needs the hours",
+      title: `Call to cover ${positionWithSlot(target)}`,
+      line: `${dayTitle(target.schedule_date)} · ${boardShiftClock(target)} · Fewest problems first`,
       body: query.error ? (
         <div className="co-tell">
           <LoadError message={query.error} onRetry={onReload} />
@@ -567,7 +582,7 @@ export function CallOff({
                 aria-pressed={rescueTab === "domino"}
                 onClick={() => setRescueTab("domino")}
               >
-                2-person domino
+                2-person swap (no OT)
                 {dominoMoves.list.length > 0
                   ? ` (${dominoMoves.list.length})`
                   : ""}
@@ -575,7 +590,7 @@ export function CallOff({
             </div>
           </div>
           <div className="side-panel-body">
-            {rescueTab === "direct" && contacts.error && (
+            {contacts.error && (
               <LoadError
                 message="Could not load staff contact details."
                 onRetry={contacts.reload}
@@ -618,24 +633,28 @@ export function CallOff({
                     moves={dominoMoves}
                     busy={busy}
                     recordsSickLeave={!!sickLeave}
+                    contacts={contacts.currentData}
+                    names={short}
+                    shiftWhen={`${dayTitle(target.schedule_date)}, ${boardShiftClock(target)}`}
+                    confirmApply
                     onApplyDomino={(chain) => {
                       select(target);
                       onApplyDomino(target, chain, sickLeave);
                     }}
                   />
                 ) : dominoMoves.isOld ? (
-                  <LoadingLine text="Checking two-person moves…" />
+                  <LoadingLine text="Checking two-person swaps…" />
                 ) : (
                   !dominoMoves.hasFailed && (
                     <p className="muted">
-                      No two-person moves found without overtime. Check the call
+                      No two-person swaps found without overtime. Check the call
                       ladder or leave the shift open below.
                     </p>
                   )
                 )}
                 {dominoMoves.hasFailed && !dominoMoves.isOld && (
                   <LoadError
-                    message="Some moves of two people could not be checked."
+                    message="Some two-person swaps could not be checked."
                     onRetry={onReload}
                   />
                 )}
@@ -643,26 +662,6 @@ export function CallOff({
             )}
           </div>
           <footer className="co-foot">
-            {canRecord && (
-              <label className="co-sick-check">
-                <input
-                  type="checkbox"
-                  checked={recording}
-                  disabled={busy}
-                  onChange={(e) => setRecordSickPto(e.target.checked)}
-                />
-                <span>
-                  Also record approved sick time off for {name} ({spanLabel})
-                  {coverage !== absence && (
-                    <small>
-                      {" "}
-                      This includes shifts that started earlier and run into the
-                      day off.
-                    </small>
-                  )}
-                </span>
-              </label>
-            )}
             <div>
               {target.assigned_employee_id === person && (
                 <button
@@ -673,7 +672,7 @@ export function CallOff({
                     if (!busy) save(target, { kind: "open" });
                   }}
                 >
-                  Leave it open
+                  Leave shift open
                 </button>
               )}
               <button
@@ -686,9 +685,6 @@ export function CallOff({
               >
                 View shift / swap…
               </button>
-              {timeOffLink && (
-                <span className="co-foot-link">{timeOffLink}</span>
-              )}
             </div>
           </footer>
         </>
@@ -701,14 +697,18 @@ export function CallOff({
     <div className="call-off">
       <section className="co-view" aria-labelledby={headlineId}>
         <header className="co-head">
-          <button
-            type="button"
-            className="btn btn-sm btn-quiet co-back-btn"
-            onClick={onClose}
-          >
-            <BackIcon />
-            Back to schedule
-          </button>
+          <div className="co-head-nav">
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet co-back-btn"
+              onClick={onClose}
+            >
+              <BackIcon />
+              Back to schedule
+            </button>
+            <span className="co-step-cue">Step 2 of 2 · Cover shift</span>
+            {timeOffLink && <span className="co-foot-link">{timeOffLink}</span>}
+          </div>
           <h2 id={headlineId} ref={headline} tabIndex={-1}>
             {assigned
               ? `${taker} is assigned to ${positionWithSlot(target)}`
@@ -718,6 +718,26 @@ export function CallOff({
             {when} {gap && meaning(gap)}
           </p>
           {controls}
+          {canRecord && !assigned && schedule.status === "draft" && (
+            <label className="co-sick-check">
+              <input
+                type="checkbox"
+                checked={recording}
+                disabled={busy}
+                onChange={(e) => setRecordSickPto(e.target.checked)}
+              />
+              <span>
+                Also record approved sick time off for {name} ({spanLabel})
+                <small>
+                  {" "}
+                  Saved when you assign someone or leave the shift open.
+                  {coverage !== absence
+                    ? " Includes prior-night shifts running into this day."
+                    : ""}
+                </small>
+              </span>
+            </label>
+          )}
         </header>
         <aside className="side-panel co-panel" aria-label="Who to call">
           <header>
@@ -730,6 +750,7 @@ export function CallOff({
         </aside>
         <div className="co-stage">
           {canCall &&
+            rescueTab === "direct" &&
             query.data &&
             target &&
             ranked &&
@@ -751,7 +772,7 @@ export function CallOff({
                   No clean direct cover, but{" "}
                   <strong>
                     {dominoMoves.list.length} 2-person{" "}
-                    {dominoMoves.list.length === 1 ? "move" : "moves"}
+                    {dominoMoves.list.length === 1 ? "swap" : "swaps"}
                   </strong>{" "}
                   available.
                 </span>
@@ -760,7 +781,7 @@ export function CallOff({
                   className="btn btn-sm"
                   onClick={() => setRescueTab("domino")}
                 >
-                  View 2-person moves →
+                  View 2-person swaps →
                 </button>
               </div>
             )}
@@ -770,17 +791,34 @@ export function CallOff({
               {...neighborRetry(beside, onReloadNeighbors)}
             />
           )}
+          <div className="co-impact-head">
+            <h3>Day impact</h3>
+            {gap && (
+              <button
+                type="button"
+                className="btn btn-sm btn-quiet"
+                aria-expanded={showClock}
+                onClick={() => setShowClock((v) => !v)}
+              >
+                {showClock ? "Hide timeline" : "Show hourly timeline"}
+              </button>
+            )}
+          </div>
           {gap ? (
-            <DayClock
-              gap={gap}
-              targetId={target.id}
-              position={position}
-              absentName={name}
-              nameOf={nameOf}
-              onSelectShift={onReview}
-            />
+            showClock ? (
+              <DayClock
+                gap={gap}
+                targetId={target.id}
+                position={position}
+                absentName={name}
+                nameOf={nameOf}
+                onSelectShift={onReview}
+              />
+            ) : (
+              <p className="co-impact-summary muted">{meaning(gap)}</p>
+            )
           ) : (
-            <p className="co-head muted">
+            <p className="co-impact-summary muted">
               The times of this shift cannot be read, so there is no clock.
             </p>
           )}

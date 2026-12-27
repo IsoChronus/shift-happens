@@ -185,13 +185,6 @@ export function CallList({
                 />
               )}
             </div>
-            <div className="co-progress-track" aria-hidden="true">
-              <span
-                style={{
-                  width: `${Math.round((calledCount / open.length) * 100)}%`,
-                }}
-              />
-            </div>
           </div>
         )}
       </div>
@@ -210,27 +203,61 @@ export function CallList({
                 isNext ? "is-next" : answer || !assignable ? "is-done" : ""
               }
             >
-              <div>
+              <div className="co-person-main">
                 <div className="co-person-head">
                   <b>{name}</b>
+                  {contact &&
+                    (() => {
+                      const trimmed = contact.trim();
+                      const digits = trimmed.replace(/[^+\d]/g, "");
+                      const href = trimmed.includes("@")
+                        ? `mailto:${trimmed}`
+                        : digits.length >= 3
+                          ? `tel:${digits}`
+                          : null;
+                      return (
+                        <span className="co-contact-group">
+                          {href ? (
+                            <a
+                              className="co-contact-link"
+                              href={href}
+                              title={
+                                trimmed.includes("@")
+                                  ? `Email ${name}: ${trimmed}`
+                                  : `Call ${name}: ${trimmed}`
+                              }
+                            >
+                              {trimmed}
+                            </a>
+                          ) : (
+                            <span className="co-contact">{trimmed}</span>
+                          )}
+                          <CopyButton
+                            className="btn btn-sm btn-quiet co-contact-copy"
+                            label="Copy"
+                            copied="Copied"
+                            title={`Copy contact for ${name}: ${trimmed}`}
+                            announcement={`Copied contact for ${name}.`}
+                            text={trimmed}
+                          />
+                        </span>
+                      );
+                    })()}
                   {r.clash ? (
                     <span className="tag tag-danger">Double shift</span>
                   ) : r.tone === "ready" ? (
                     <span className="tag tag-ok">Clean</span>
-                  ) : r.tone === "caution" ? (
-                    r.reasons.slice(0, 2).map((reason) => (
-                      <span
-                        key={reason.text}
-                        className="tag tag-warn"
-                        title={reason.text}
-                      >
-                        {reason.tag}
-                      </span>
-                    ))
+                  ) : r.tone === "caution" && r.reasons[0] ? (
+                    <span
+                      className="tag tag-warn"
+                      title={r.reasons.map((x) => x.text).join(" · ")}
+                    >
+                      {r.reasons[0].tag}
+                      {r.reasons.length > 1 ? ` +${r.reasons.length - 1}` : ""}
+                    </span>
                   ) : null}
                 </div>
-                <small>{capitalize(r.summary)}</small>
-                {contact && <span className="co-contact">{contact}</span>}
+                {r.tone !== "caution" && <small>{capitalize(r.summary)}</small>}
               </div>
               <span
                 className="co-hours"
