@@ -6,7 +6,12 @@ import {
   type ReactNode,
 } from "react";
 import { Link, useLocation } from "react-router";
-import { CloseIcon, SearchIcon } from "./components/icons";
+import {
+  CloseIcon,
+  PrintIcon,
+  SearchIcon,
+  WelcomeIcon,
+} from "./components/icons";
 import {
   howTo,
   limitations,
@@ -144,7 +149,6 @@ const labelTagClass: Record<(typeof scheduleLabels)[number]["term"], string> = {
   Final: "tag tag-final",
   Archived: "tag tag-archived",
   Current: "tag tag-current",
-  "Most recent": "tag",
 };
 
 function ScheduleLabels({
@@ -155,18 +159,18 @@ function ScheduleLabels({
   query?: string;
 }) {
   return (
-    <div className="help-legend-grid">
+    <dl className="help-legend-list">
       {items.map((item) => (
-        <article key={item.term} className="help-legend-card">
-          <div className="help-legend-top">
+        <div key={item.term} className="help-legend-row">
+          <dt>
             <span className={labelTagClass[item.term]}>
               {highlightText(item.term, query)}
             </span>
-          </div>
-          <p>{highlightText(item.meaning, query)}</p>
-        </article>
+          </dt>
+          <dd>{highlightText(item.meaning, query)}</dd>
+        </div>
       ))}
-    </div>
+    </dl>
   );
 }
 
@@ -276,12 +280,16 @@ export function HelpContent({
   request,
   setup,
   onNavigate,
+  onOpenWelcome,
+  onPrint,
 }: {
   initialTopic: string | null;
   initialSection?: Section | undefined;
   request: number;
   setup: GuideSetup;
   onNavigate: () => void;
+  onOpenWelcome: () => void;
+  onPrint: () => void;
 }) {
   const initialSection: Section =
     requestedSection ?? (initialTopic ? "how" : "start");
@@ -303,18 +311,22 @@ export function HelpContent({
   useEffect(() => {
     // The dialog opens after its children mount.
     const frame = requestAnimationFrame(() => {
-      if (!initialTopic) {
-        searchBox.current?.focus();
+      if (initialTopic) {
+        const target = sectionRef.current?.querySelector<HTMLElement>(
+          ".help-accordion.is-target > summary",
+        );
+        target?.focus({ preventScroll: true });
+        target?.scrollIntoView({ block: "start" });
         return;
       }
-      const target = sectionRef.current?.querySelector<HTMLElement>(
-        ".help-accordion.is-target > summary",
-      );
-      target?.focus({ preventScroll: true });
-      target?.scrollIntoView({ block: "start" });
+      if (requestedSection === "keys") {
+        sectionRef.current?.focus({ preventScroll: true });
+        return;
+      }
+      searchBox.current?.focus();
     });
     return () => cancelAnimationFrame(frame);
-  }, [initialTopic, request]);
+  }, [initialTopic, requestedSection, request]);
 
   // Results replace the section in the same pane, which keeps its scroll.
   useLayoutEffect(() => {
@@ -402,20 +414,32 @@ export function HelpContent({
             </li>
           ))}
         </ul>
+        <div className="help-nav-foot">
+          <button
+            type="button"
+            className="help-nav-action"
+            onClick={onOpenWelcome}
+          >
+            <WelcomeIcon />
+            <span>Welcome guide</span>
+          </button>
+          <button type="button" className="help-nav-action" onClick={onPrint}>
+            <PrintIcon />
+            <span>Print quick reference</span>
+          </button>
+        </div>
       </nav>
 
       <section
         ref={sectionRef}
+        tabIndex={-1}
         className="help-section"
         aria-labelledby="help-section-title"
       >
         {query ? (
           <>
-            <div
-              className="cluster"
-              style={{ justifyContent: "space-between", marginBottom: 10 }}
-            >
-              <h3 id="help-section-title" style={{ margin: 0 }}>
+            <div className="help-search-head">
+              <h3 id="help-section-title">
                 Search results for &ldquo;{search}&rdquo;
               </h3>
               <span className="tag">
@@ -563,6 +587,8 @@ export function HelpContent({
         />
         {gettingStarted && (
           <>
+            <h4>Initial setup steps</h4>
+            <Steps steps={setupSteps} onNavigate={onNavigate} />
             <h4>Each schedule period</h4>
             <Steps steps={monthlySteps} onNavigate={onNavigate} />
           </>

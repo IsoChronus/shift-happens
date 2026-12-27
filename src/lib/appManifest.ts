@@ -55,8 +55,7 @@ export const managerRoutes = [
     key: "shift_templates",
     label: "Shifts",
     group: "setup",
-    detail:
-      "Shift codes and times, paid hours, night and rest rules, and card colors",
+    detail: "Shift codes and times, paid hours, and night and rest rules",
   },
   {
     path: "/positions-coverage",
@@ -92,9 +91,9 @@ export const managerRoutes = [
   {
     path: "/appearance",
     key: "appearance",
-    label: "Appearance",
+    label: "Preferences",
     group: "utility",
-    detail: "Color themes, sidebar width, undo bar behavior, and date formats",
+    detail: "Color themes, sidebar width, undo bar behavior, and welcome guide",
   },
   {
     path: "/about",
@@ -160,7 +159,7 @@ export const welcomeTourAreas: readonly {
       "settings",
       "holidays",
     ],
-    summary: `Shift times, how many people each day needs, rest rules, and holidays. Backups, ${THEMES.length} color themes, and About live in the sidebar footer.`,
+    summary: `Shift times, how many people each day needs, rest rules, and holidays. Backups, Preferences (${THEMES.length} color themes), and About live in the sidebar footer.`,
   },
 ];
 
@@ -182,7 +181,7 @@ export const setupSteps = [
     path: routeByKey.shift_templates.path,
     title: "Review shifts",
     detail:
-      "Check the shift times, the paid hours, which shifts are nights and the card colors.",
+      "Check the shift times, the paid hours, and which shifts are nights.",
   },
   {
     path: routeByKey.positions_coverage.path,
@@ -262,11 +261,6 @@ export const scheduleLabels = [
   {
     term: "Current",
     meaning: "The schedule that opens when you choose Schedule.",
-  },
-  {
-    term: "Most recent",
-    meaning:
-      "If no current schedule is available, the active one with the latest end date opens.",
   },
 ] as const;
 
@@ -362,9 +356,9 @@ export const howTo = [
   {
     title: "Print or export",
     text: [
-      "Print opens on Wall page. Choose 1, 2, 4 or 6 weeks on landscape Letter or A4. Long rosters and shift keys can span several pages. Choose Each person to print calendars for everyone or just the people you select. The preview, printer and PDF use the same pages.",
-      "In Weekly grid, choose Standard, Larger or Fit week under Text & fit. Check wrapped names and the page estimate. In Summary & log, choose Summary for a table or Full log for manager records with notes and IDs.",
-      "In Excel & PDF, choose Staff copy to leave out notes and internal IDs or Manager detail for internal records. Check the preview before sharing. Use Excel for names the PDF font cannot print.",
+      "Print & PDF opens on Wall calendar. Choose 1, 2, 4 or 6 weeks on landscape Letter or A4. Long rosters and shift keys can span several pages. Choose Each person to print calendars for everyone or just the people you select. The preview, printer and saved PDF use the same pages.",
+      "In Weekly grid, choose Standard, Larger or Fit week under Text & fit. Check wrapped names and the page estimate; Save PDF writes that same weekly grid, paper and text size. In Shift log, choose Summary for a compact table without notes or Full log for manager records with notes and IDs.",
+      "In Excel workbook, choose Staff copy to leave out notes and internal IDs or Manager detail for internal records. Check the preview before sharing. Use Excel for names the PDF font cannot print.",
       "Phone calendar saves a calendar file for one person or the full roster. Staff can scan a QR code to add a single shift.",
     ],
   },
@@ -392,7 +386,7 @@ export const howTo = [
   {
     title: "Change the look, the sidebar or the welcome guide",
     text: [
-      `Shift Happens includes ${THEMES.length} themes: Follow Windows, Slate Dark, Crisp Light, Warm Paper, High Contrast Dark, High Contrast Light, and Colorblind Safe. Switch anytime from the Theme button in the sidebar footer or in Appearance.`,
+      `Shift Happens includes ${THEMES.length} themes: Follow Windows, Slate Dark, Crisp Light, Warm Paper, High Contrast Dark, High Contrast Light, and Colorblind Safe. Switch anytime in Preferences in the sidebar footer or via Ctrl+K.`,
       "Press Ctrl+B or use the sidebar button in the top-left header to toggle between compact and expanded sidebar width.",
       "To see the workspace tour or your setup progress again, open Help and choose Welcome guide.",
     ],

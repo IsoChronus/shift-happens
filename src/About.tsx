@@ -35,12 +35,14 @@ function HealthPanel({
   error,
   startup,
   settings,
+  onOpenDiagnostics,
   onRetry,
 }: {
   health: DatabaseHealth | null;
   error: string;
   startup: StartupReport;
   settings: readonly SettingView[] | null;
+  onOpenDiagnostics: () => void;
   onRetry: () => void;
 }) {
   const formatFacts = (settings ?? []).filter(({ key }) => key in systemFacts);
@@ -68,71 +70,93 @@ function HealthPanel({
   );
   const checking = !error && health === null;
   useAnnouncement(checking ? "Checking workspace health…" : null);
+  const healthy =
+    health !== null && health.health === "ok" && health.migrations.current;
 
   return (
     <>
-      <dl className="facts">
-        {startup.version !== __APP_VERSION__ && (
-          <>
-            <dt>Installed version</dt>
-            <dd className="display">{startup.version}</dd>
-          </>
-        )}
-        <dt>Startup status</dt>
-        <dd>
-          {startup.classification === "pending"
-            ? "Upgraded to this version"
-            : classificationLabels[startup.classification]}
-        </dd>
-        {startup.pre_migration_backup.status === "success" && (
-          <>
-            <dt>Pre-upgrade backup</dt>
-            <dd className="cluster">
+      <div className="cluster">
+        {health ? (
+          <span className={`tag ${healthy ? "tag-ok" : "tag-warn"}`}>
+            {healthy ? "Workspace healthy" : "Needs attention"}
+          </span>
+        ) : checking ? (
+          <span className="tag">Checking workspace…</span>
+        ) : null}
+        <span className="muted">
+          Local-only storage on this Windows computer. No accounts or cloud
+          sync.
+        </span>
+      </div>
+      {error && <LoadError message={error} onRetry={onRetry} />}
+      {startup.pre_migration_backup.status === "success" &&
+        startup.pre_migration_backup.path && (
+          <div className="notice notice-info set-note">
+            <p style={{ margin: 0 }}>
+              Pre-upgrade safety copy saved to{" "}
               <span className="literal">
                 {startup.pre_migration_backup.path}
               </span>
-              {startup.pre_migration_backup.path && (
-                <CopyPath path={startup.pre_migration_backup.path} />
-              )}
-            </dd>
-          </>
+              .
+            </p>
+            <CopyPath path={startup.pre_migration_backup.path} />
+          </div>
         )}
-        {health && (
-          <>
-            <dt>Health</dt>
-            <dd>
-              <span
-                className={`tag ${health.health === "ok" ? "tag-ok" : "tag-danger"}`}
-              >
-                {health.health === "ok" ? "Healthy" : "Needs attention"}
-              </span>
-            </dd>
-            <dt>Schema</dt>
-            <dd>
-              <span
-                className={`tag ${health.migrations.current ? "tag-ok" : "tag-warn"}`}
-              >
-                {health.migrations.current ? "Up to date" : "Needs attention"}
-              </span>
-            </dd>
-            <dt>Workspace file</dt>
-            <dd className="literal">{health.path}</dd>
-          </>
-        )}
-      </dl>
-      {error && <LoadError message={error} onRetry={onRetry} />}
-      {checking && <p className="status-line">Checking workspace health…</p>}
       <div className="cluster set-note">
-        {health && <CopyPath path={health.path} label="Copy file path" />}
-        {diagnostics}
-        <Link className="btn btn-sm" to="/backup">
+        <Link className="btn btn-sm btn-primary" to="/backup">
           Open Backup →
         </Link>
+        {diagnostics}
       </div>
-      {formatFacts.length > 0 && (
-        <details className="set-technical">
-          <summary>Date &amp; time formats</summary>
-          <dl className="facts set-readonly">
+      <details
+        className="set-technical"
+        onToggle={(event) => {
+          if (event.currentTarget.open) onOpenDiagnostics();
+        }}
+      >
+        <summary>Diagnostics &amp; storage</summary>
+        <dl className="facts set-note">
+          {startup.version !== __APP_VERSION__ && (
+            <>
+              <dt>Installed version</dt>
+              <dd className="display">{startup.version}</dd>
+            </>
+          )}
+          <dt>Startup status</dt>
+          <dd>
+            {startup.classification === "pending"
+              ? "Upgraded to this version"
+              : classificationLabels[startup.classification]}
+          </dd>
+          {health && (
+            <>
+              <dt>Workspace file</dt>
+              <dd className="cluster">
+                <span className="literal">{health.path}</span>
+                <CopyPath path={health.path} label="Copy path" />
+              </dd>
+              <dt>Schema</dt>
+              <dd>
+                {health.migrations.current ? "Up to date" : "Needs attention"}
+              </dd>
+              <dt>SQLite engine</dt>
+              <dd className="display">
+                {health.engine.version} ({health.journal_mode},{" "}
+                {health.synchronous}, foreign keys{" "}
+                {health.foreign_keys ? "on" : "off"})
+              </dd>
+              <dt>Busy timeout / pool</dt>
+              <dd className="display">
+                {health.busy_timeout_ms} ms / {health.max_pool_connections}{" "}
+                connections
+              </dd>
+              <dt>SQLite source ID</dt>
+              <dd className="literal">{health.engine.source_id}</dd>
+            </>
+          )}
+        </dl>
+        {formatFacts.length > 0 && (
+          <dl className="facts set-readonly set-note">
             {formatFacts.map((setting) => (
               <div key={setting.key}>
                 <dt>{systemFacts[setting.key]}</dt>
@@ -143,34 +167,8 @@ function HealthPanel({
               </div>
             ))}
           </dl>
-        </details>
-      )}
-      {health && (
-        <details className="set-technical">
-          <summary>Technical details</summary>
-          <dl className="facts">
-            <dt>Foreign keys</dt>
-            <dd>{health.foreign_keys ? "Enabled" : "Disabled"}</dd>
-            <dt>Journal mode</dt>
-            <dd>{health.journal_mode}</dd>
-            <dt>Synchronous mode</dt>
-            <dd>{health.synchronous}</dd>
-            <dt>Busy timeout / pool limit</dt>
-            <dd>
-              <span className="display">{health.busy_timeout_ms}</span> ms /{" "}
-              <span className="display">{health.max_pool_connections}</span>{" "}
-              connections
-            </dd>
-            <dt>SQLite engine</dt>
-            <dd className="display">{health.engine.version}</dd>
-            <dt>SQLite source ID</dt>
-            <dd className="literal">{health.engine.source_id}</dd>
-          </dl>
-          <p className="fine-print set-note">
-            Read-only health check of the active local SQLite workspace.
-          </p>
-        </details>
-      )}
+        )}
+      </details>
     </>
   );
 }
@@ -183,7 +181,13 @@ export function About({
   showWarnings: boolean;
 }) {
   const health = useCommandQuery("database-health", getDatabaseHealth);
-  const settings = useCommandQuery("about-settings", getSettings);
+  const [diagRequested, setDiagRequested] = useState(false);
+  const settings = useCommandQuery(
+    diagRequested ? "about-settings" : null,
+    getSettings,
+  );
+  // Omit the final item since the lead sentence states the hospital system-of-record boundary.
+  const scopeBullets = limitations.slice(0, -1);
   return (
     <section className="page page-narrow" aria-labelledby="page-title">
       <header className="view-head">
@@ -204,7 +208,7 @@ export function About({
       <div className="about-cards">
         <section className="fluent-card">
           <div className="fluent-card-head">
-            <h2>Shift Happens &amp; workspace health</h2>
+            <h2>Shift Happens</h2>
             <span className="tag">v{__APP_VERSION__}</span>
           </div>
           <div className="fluent-card-body">
@@ -213,6 +217,7 @@ export function About({
               error={health.error}
               startup={startup}
               settings={settings.data}
+              onOpenDiagnostics={() => setDiagRequested(true)}
               onRetry={health.reload}
             />
           </div>
@@ -229,7 +234,7 @@ export function About({
               timekeeping, and payroll systems remain the system of record.
             </p>
             <ul className="bullets set-limitations">
-              {limitations.map((limit) => (
+              {scopeBullets.map((limit) => (
                 <li key={limit}>{limit}</li>
               ))}
             </ul>
@@ -294,7 +299,7 @@ function ThirdPartyNotices() {
     : undefined;
   return (
     <details
-      className="about-notices set-technical"
+      className="code-disclosure set-technical"
       onToggle={(event) => {
         if (event.currentTarget.open) setRequested(true);
       }}
@@ -310,7 +315,7 @@ function ThirdPartyNotices() {
       ) : (
         <>
           {currentData.entries.length > 0 && (
-            <div className="fields about-notices-controls">
+            <div className="fields code-disclosure-controls">
               <label>
                 Filter packages ({matching.length} of{" "}
                 {currentData.entries.length})
@@ -362,7 +367,7 @@ function ThirdPartyNotices() {
           )}
           {needle && matching.length === 0 ? (
             <div className="cluster set-note">
-              <p className="status-line" style={{ margin: 0 }}>
+              <p className="muted" style={{ margin: 0 }}>
                 No packages match &ldquo;{query.trim()}&rdquo;.
               </p>
               <button
@@ -376,7 +381,7 @@ function ThirdPartyNotices() {
           ) : (
             <pre
               key={showFullText ? "full" : (selected?.label ?? "empty")}
-              className="about-notices-text"
+              className="code-block"
               tabIndex={0}
               role="region"
               aria-label={selected?.label ?? "Third-party notices"}

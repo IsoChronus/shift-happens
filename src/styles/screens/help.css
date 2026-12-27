@@ -1,4 +1,4 @@
-@layer components {
+@layer screens {
   /* Help: fixed header, searchable left nav, one section on the right. */
   .help-dialog {
     width: min(940px, calc(100vw - 32px));
@@ -20,20 +20,19 @@
   }
   .help-header {
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px 16px;
-    padding: 14px 20px;
+    gap: 12px;
+    padding: 12px 18px;
     border-bottom: 1px solid var(--rule-alpha);
   }
   .help-header h2 {
-    font-size: 20px;
+    font-size: 19px;
   }
   .help-body {
     display: grid;
     flex: 1;
-    grid-template-columns: 210px minmax(0, 1fr);
+    grid-template-columns: 220px minmax(0, 1fr);
     min-height: 0;
   }
   .help-nav {
@@ -45,6 +44,34 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+  }
+  .help-nav-foot {
+    display: grid;
+    gap: 2px;
+    margin-top: auto;
+    padding-top: 10px;
+    border-top: 1px solid var(--rule-alpha);
+  }
+  .help-nav-action {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 32px;
+    padding: 5px 10px;
+    border: 0;
+    border-radius: var(--radius-md);
+    background: none;
+    color: var(--ink-2);
+    font: inherit;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+  }
+  .help-nav-action:hover {
+    background: color-mix(in oklab, var(--board) 70%, transparent);
+    color: var(--ink);
   }
   .help-search-wrap {
     position: relative;
@@ -69,9 +96,20 @@
   .help-search-wrap input::-webkit-search-cancel-button {
     display: none;
   }
+  .help-search-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    margin-bottom: 10px;
+  }
+  .help-search-head h3 {
+    margin: 0;
+  }
   .help-hl {
     padding: 0 2px;
-    border-radius: 3px;
+    border-radius: var(--radius-sm);
     background: var(--highlight-soft);
     color: var(--ink);
     font-weight: 700;
@@ -115,7 +153,7 @@
     min-height: 32px;
     padding: 5px 10px;
     border: 0;
-    border-radius: 6px;
+    border-radius: var(--radius-md);
     background: none;
     color: var(--ink-2);
     font: inherit;
@@ -150,7 +188,8 @@
     font-weight: 600;
   }
   .help-section p,
-  .help-section li {
+  .help-section li,
+  .help-section dd {
     color: var(--ink-2);
     font-size: 13.5px;
     line-height: 1.6;
@@ -171,7 +210,18 @@
     color: var(--ink);
   }
   .help-section .setup-checklist h4 {
-    margin-top: 0;
+    margin: 0;
+    font-size: 15px;
+  }
+  .help-section .setup-checklist .fine-print {
+    margin: 2px 0 0;
+    font-size: var(--text-xs);
+    line-height: 1.4;
+  }
+  .help-section .setup-checklist .setup-detail {
+    margin: 0;
+    font-size: var(--text-sm);
+    line-height: 1.45;
   }
   .help-keys {
     border-collapse: collapse;
@@ -232,34 +282,19 @@
     gap: 16px;
     align-items: start;
   }
-  /* Visual Legend Specimen Grid & Collapsible Task Accordions */
-  .help-legend-grid {
+  /* Clean definition list for schedule labels */
+  .help-legend-list {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-    gap: 10px;
-    margin-bottom: 12px;
+    margin: 0 0 12px;
+    border-top: 1px solid var(--rule-alpha);
   }
-  .help-legend-card {
+  .help-legend-row {
     display: grid;
-    gap: 6px;
-    align-content: start;
-    padding: 10px 12px;
-    border: 1px solid var(--rule-alpha);
-    border-radius: 8px;
-    background: var(--board-2);
-  }
-  .help-legend-top {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 7px;
-    font-size: 13px;
-  }
-  .help-legend-card p {
-    margin: 0;
-    font-size: 12.5px;
-    color: var(--ink-2);
-    line-height: 1.45;
+    grid-template-columns: 112px minmax(0, 1fr);
+    align-items: baseline;
+    gap: 8px 14px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--rule-alpha);
   }
   .help-accordions {
     display: grid;
@@ -267,13 +302,13 @@
   }
   .help-accordion {
     border: 1px solid var(--rule-alpha);
-    border-radius: 8px;
+    border-radius: var(--radius-md);
     background: var(--board-2);
     overflow: hidden;
   }
   .help-accordion.is-target {
-    border-color: var(--highlight);
-    box-shadow: 0 0 0 1px var(--highlight);
+    border-color: var(--highlight-border);
+    box-shadow: 0 0 0 1px var(--highlight-border);
   }
   .help-accordion > summary {
     display: list-item;
@@ -287,7 +322,7 @@
   }
   /* The box clips anything outside the summary, so the ring goes inside. */
   .help-accordion > summary:focus-visible {
-    outline-offset: -2px;
+    --focus-offset: -2px;
   }
   .help-accordion[open] > summary {
     margin-bottom: 0;
@@ -297,7 +332,7 @@
     padding: 10px 13px 12px;
     display: grid;
     gap: 8px;
-    font-size: 13px;
+    font-size: var(--text-sm);
     color: var(--ink-2);
   }
   .help-accordion-body p {
@@ -322,7 +357,15 @@
       width: auto;
     }
     .help-nav-item[aria-current="true"] {
-      box-shadow: inset 0 -2px 0 var(--highlight);
+      box-shadow: inset 0 -2px 0 var(--highlight-border);
+    }
+    .help-nav-foot {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .help-nav-action {
+      width: auto;
     }
   }
 }

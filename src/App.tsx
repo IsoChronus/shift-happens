@@ -22,7 +22,7 @@ import { AppRail } from "./AppRail";
 import { onAppEvent } from "./lib/appEvents";
 import { isShortcutsKey, isTypingTarget } from "./lib/dialogFocus";
 import { errorText } from "./lib/recordFeedback";
-import { useAnnouncement } from "./lib/announce";
+import { announce, useAnnouncement } from "./lib/announce";
 import { focusNearestHeading } from "./lib/focusNearestHeading";
 import { HelpContent, HelpQuickReference } from "./HelpContent";
 import {
@@ -48,7 +48,7 @@ import { InboxPage } from "./InboxPage";
 import { CloseIcon } from "./components/icons";
 import { LoadingLine } from "./components/LoadingLine";
 import { ModalDialog } from "./components/ModalDialog";
-import { ThemeDialog } from "./components/ThemeDialog";
+import { ThemeDialog, type ThemeSaveStatus } from "./components/ThemeDialog";
 import { toggleRailMode, useRailMode } from "./lib/layout";
 import {
   EMPTY_ATTENTION,
@@ -139,13 +139,23 @@ const ScheduleWorkspace = lazy(() =>
 const AllSchedules = lazy(() =>
   import("./AllSchedules").then((module) => ({ default: module.AllSchedules })),
 );
+const ImportSchedulePage = lazy(() =>
+  import("./schedule/ImportSchedule").then((module) => ({
+    default: module.ImportSchedulePage,
+  })),
+);
 const Holidays = lazy(() =>
   import("./holidays/HolidaysPage").then((module) => ({
     default: module.Holidays,
   })),
 );
-const Settings = lazy(() =>
-  import("./Settings").then((module) => ({ default: module.Settings })),
+const RulesScreen = lazy(() =>
+  import("./Settings").then((module) => ({ default: module.RulesScreen })),
+);
+const PreferencesScreen = lazy(() =>
+  import("./Settings").then((module) => ({
+    default: module.PreferencesScreen,
+  })),
 );
 const About = lazy(() =>
   import("./About").then((module) => ({ default: module.About })),
@@ -174,17 +184,22 @@ const ShiftTemplates = lazy(() =>
 function NotFoundPage() {
   return (
     <section className="page page-narrow" aria-labelledby="page-title">
-      <header className="page-header">
-        <div className="page-heading">
+      <header className="view-head">
+        <div>
           <h1 id="page-title">This screen does not exist</h1>
-          <p className="page-lede">
-            Choose a screen from the navigation or return to Schedule.
+          <p>
+            Choose a screen from the navigation or return to Schedule or Inbox.
           </p>
         </div>
       </header>
-      <Link className="btn btn-primary" to="/">
-        Go to Schedule
-      </Link>
+      <div className="cluster">
+        <Link className="btn btn-primary" to="/">
+          Go to Schedule
+        </Link>
+        <Link className="btn" to={routeByKey.inbox.path}>
+          Open Inbox
+        </Link>
+      </div>
     </section>
   );
 }
@@ -303,32 +318,18 @@ function shellNotice(content: ReactNode, dismiss: () => void, error = false) {
     >
       <p className="prewrap">{content}</p>
       <button
-        className="btn btn-sm btn-quiet"
+        className="btn btn-sm btn-quiet modal-close-btn"
         type="button"
+        aria-label="Dismiss notice"
+        title="Dismiss"
         onClick={(event) => {
           focusNearestHeading(event);
           dismiss();
         }}
       >
-        Dismiss
+        <CloseIcon />
       </button>
     </div>
-  );
-}
-
-function preferenceError(
-  message: string,
-  clear: (value: string) => void,
-  destination = "/appearance",
-) {
-  return shellNotice(
-    message && (
-      <>
-        {message} <Link to={destination}>Review appearance</Link>
-      </>
-    ),
-    () => clear(""),
-    true,
   );
 }
 
@@ -349,6 +350,8 @@ export function App({
   // Dismissing the read error still lets Appearance recover the preferences.
   const [loadError, setLoadError] = useState<string | null>(null);
   const [themeError, setThemeError] = useState("");
+  const [themeSaveStatus, setThemeSaveStatus] =
+    useState<ThemeSaveStatus>("idle");
   const [windowCloseError, setWindowCloseError] = useState("");
   // Carry the creation guard through the settings read until the theme
   // writer takes over. Ordinary launches have no pending choice.
@@ -369,6 +372,10 @@ export function App({
   const [welcomeError, setWelcomeError] = useState("");
   const [welcomeWriter] = useState(() => preferenceWriter("welcome_completed"));
   const [panel, setPanel] = useState<"welcome" | "theme" | null>(null);
+  const panelRef = useRef(panel);
+  useLayoutEffect(() => {
+    panelRef.current = panel;
+  }, [panel]);
   const [help, setHelp] = useState<{
     topic: string | null;
     section?: "start" | "how" | "labels" | "keys" | "privacy" | undefined;
@@ -525,7 +532,7 @@ export function App({
   const focusAfterRender = useFocusAfterRender();
   const handleToggleRail = useCallback(() => {
     const next = toggleRailMode();
-    setToast(next === "expanded" ? "Sidebar expanded" : "Sidebar collapsed");
+    announce(next === "expanded" ? "Sidebar expanded" : "Sidebar collapsed");
   }, []);
 
   const loadPreferences = useCallback(
@@ -606,15 +613,22 @@ export function App({
       setTheme(next);
       applyTheme(next);
       setToast("");
+      setThemeError("");
+      setThemeSaveStatus("saving");
       themeWriter.save(
         { kind: "string", value: next },
         () => {
           rememberTheme(next);
           setThemeError("");
-          setToast(`${getThemeDefinition(next).name} theme saved`);
+          setThemeSaveStatus("saved");
+          const label = `${getThemeDefinition(next).name} theme saved`;
+          if (panelRef.current === "theme") announce(label);
+          else setToast(label);
         },
-        (error) =>
-          setThemeError(`Could not save this theme. ${errorText(error)}`),
+        (error) => {
+          setThemeSaveStatus("error");
+          setThemeError(`Could not save this theme. ${errorText(error)}`);
+        },
       );
     },
     [themeWriter],
@@ -796,6 +810,11 @@ export function App({
   const showPanel = useCallback((next: typeof panel) => {
     setCmdkOpen(false);
     setHelp(null);
+    if (next === "theme") {
+      setThemeSaveStatus((current) =>
+        current === "saving" ? current : "idle",
+      );
+    }
     setPanel(next);
   }, []);
   const openWelcome = useCallback(() => showPanel("welcome"), [showPanel]);
@@ -957,22 +976,9 @@ export function App({
         reportedWarnings={operationNotice?.backupWarnings ?? null}
       />
     ),
-    settings: setupScreen(
-      <Settings
-        mode="rules"
-        theme={theme}
-        recoverPreferences={loadError === null ? null : loadPreferences}
-        onSelectTheme={selectTheme}
-        welcomeCompleted={welcomeCompleted}
-        onToggleWelcomeOnStartup={(showOnStartup) =>
-          void persistWelcomeCompleted(!showOnStartup)
-        }
-        onOpenWelcome={openWelcome}
-      />,
-    ),
+    settings: setupScreen(<RulesScreen />),
     appearance: (
-      <Settings
-        mode="appearance"
+      <PreferencesScreen
         theme={theme}
         recoverPreferences={loadError === null ? null : loadPreferences}
         onSelectTheme={selectTheme}
@@ -986,10 +992,18 @@ export function App({
     about: <About startup={startup} showWarnings={!startupNotice} />,
   };
 
+  const preferenceErrors = [
+    loadError,
+    panel !== "theme" && panel !== "welcome" ? themeError : "",
+    welcomeError,
+  ].filter((item): item is string => Boolean(item));
+  const preferenceDestination =
+    welcomeError && !loadError && !themeError
+      ? "/appearance?section=welcome"
+      : "/appearance";
+
   const hasNotices = Boolean(
-    loadError ||
-    (themeError && panel !== "theme" && panel !== "welcome") ||
-    welcomeError ||
+    preferenceErrors.length > 0 ||
     windowCloseError ||
     startupNotice ||
     operationNotice,
@@ -1009,6 +1023,31 @@ export function App({
           Skip to main content
         </a>
 
+        {hasNotices && (
+          <div className="shell-notices" aria-label="Notifications">
+            {preferenceErrors.length > 0 &&
+              shellNotice(
+                <>
+                  {preferenceErrors.join("\n")}{" "}
+                  <Link to={preferenceDestination}>Review preferences</Link>
+                </>,
+                () => {
+                  setLoadError(null);
+                  setThemeError("");
+                  setWelcomeError("");
+                },
+                true,
+              )}
+            {shellNotice(windowCloseError, () => setWindowCloseError(""), true)}
+            {shellNotice(startupNotice, () => setStartupDismissed(true))}
+            {shellNotice(
+              operationNotice?.message,
+              () => setOperationNotice(null),
+              backupProblem,
+            )}
+          </div>
+        )}
+
         <div className="app-shell-body">
           <AppRail
             railMode={railMode}
@@ -1018,7 +1057,6 @@ export function App({
             openHelp={() => openHelp()}
             openShortcuts={openShortcuts}
             openWelcome={openWelcome}
-            openTheme={openTheme}
             theme={theme}
           />
 
@@ -1047,6 +1085,20 @@ export function App({
                   }
                 />
               ))}
+              <Route
+                path="/schedules/import"
+                element={
+                  <Suspense
+                    fallback={
+                      <div className="page">
+                        <LoadingLine text="Loading Import schedule…" />
+                      </div>
+                    }
+                  >
+                    <ImportSchedulePage />
+                  </Suspense>
+                }
+              />
               <Route path="/settings" element={<LegacySettingsRedirect />} />
               {legacyRoutes.map((path) => (
                 <Route
@@ -1059,27 +1111,6 @@ export function App({
             </Routes>
           </main>
         </div>
-
-        {hasNotices && (
-          <div className="shell-notices" aria-label="Notifications">
-            {preferenceError(loadError ?? "", setLoadError)}
-            {panel !== "theme" &&
-              panel !== "welcome" &&
-              preferenceError(themeError, setThemeError)}
-            {preferenceError(
-              welcomeError,
-              setWelcomeError,
-              "/appearance?section=welcome",
-            )}
-            {shellNotice(windowCloseError, () => setWindowCloseError(""), true)}
-            {shellNotice(startupNotice, () => setStartupDismissed(true))}
-            {shellNotice(
-              operationNotice?.message,
-              () => setOperationNotice(null),
-              backupProblem,
-            )}
-          </div>
-        )}
 
         {toast && (
           <div
@@ -1108,9 +1139,7 @@ export function App({
       {panel === "welcome" && setup && (
         <WelcomeModal
           setup={{ ...setup, active: !help && !cmdkOpen }}
-          theme={theme}
-          themeError={themeError}
-          onSelectTheme={selectTheme}
+          onOpenTheme={openTheme}
           onNavigate={closeShellDialogs}
           onClose={handleCloseWelcome}
         />
@@ -1125,8 +1154,9 @@ export function App({
 
       {panel === "theme" && (
         <ThemeDialog
-          onClose={() => setPanel(null)}
+          onClose={() => showPanel(null)}
           theme={theme}
+          saveStatus={themeSaveStatus}
           error={themeError}
           selectTheme={selectTheme}
           onOpenAppearance={() => {
@@ -1146,31 +1176,15 @@ export function App({
         >
           <header className="help-header">
             <h2 id="help-title">Help</h2>
-            <div className="cluster">
-              <button
-                type="button"
-                className="btn btn-sm btn-quiet"
-                onClick={() => openWelcome()}
-              >
-                Welcome guide
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => window.print()}
-              >
-                Print quick reference
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-quiet modal-close-btn"
-                aria-label="Close help (Esc)"
-                title="Close (Esc)"
-                onClick={() => setHelp(null)}
-              >
-                <CloseIcon />
-              </button>
-            </div>
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet modal-close-btn"
+              aria-label="Close help (Esc)"
+              title="Close (Esc)"
+              onClick={() => setHelp(null)}
+            >
+              <CloseIcon />
+            </button>
           </header>
           <HelpContent
             initialTopic={help.topic}
@@ -1178,6 +1192,8 @@ export function App({
             request={help.request}
             setup={{ ...setup, active: !cmdkOpen }}
             onNavigate={closeShellDialogs}
+            onOpenWelcome={openWelcome}
+            onPrint={() => window.print()}
           />
           <HelpQuickReference />
         </ModalDialog>

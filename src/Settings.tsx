@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router";
 import { ThemeCard } from "./components/ThemeCard";
 import { useCommandQuery } from "./hooks/useCommandQuery";
 import { useOtherScreenChanges } from "./hooks/useOtherScreenChanges";
@@ -21,72 +22,115 @@ import { RulesPage } from "./RulesPage";
 
 const RAIL_CHOICES: readonly {
   value: RailMode;
-  name: string;
-  detail: string;
+  label: string;
 }[] = [
-  {
-    value: "icon",
-    name: "Compact sidebar",
-    detail:
-      "Icon-and-label sidebar on the left for maximum schedule board width.",
-  },
-  {
-    value: "expanded",
-    name: "Expanded sidebar",
-    detail:
-      "Wider navigation sidebar with full labels, active theme name, and keyboard hints.",
-  },
+  { value: "icon", label: "Compact" },
+  { value: "expanded", label: "Expanded" },
 ];
 
-function RailAndTimingChoice() {
+function WorkspacePreferences({
+  welcomeHeadingRef,
+  welcomeCompleted,
+  onToggleWelcomeOnStartup,
+  onOpenWelcome,
+}: {
+  welcomeHeadingRef?: React.Ref<HTMLHeadingElement> | undefined;
+  welcomeCompleted: boolean | null;
+  onToggleWelcomeOnStartup: (showOnStartup: boolean) => void;
+  onOpenWelcome: () => void;
+}) {
   const railMode = useRailMode();
   const keepUndoOpen = useKeepUndoBarsOpen();
   return (
-    <>
-      <section className="set-section" aria-labelledby="rail-title">
-        <div>
-          <h2 id="rail-title">Navigation sidebar</h2>
-          <p className="field-help">
-            Press <kbd>Ctrl+B</kbd> or use the collapse button in the top-left
-            sidebar header anytime.
-          </p>
+    <section
+      className="fluent-card set-prefs-card"
+      aria-labelledby="workspace-prefs-title"
+    >
+      <div className="fluent-card-head">
+        <h2 id="workspace-prefs-title">Workspace preferences</h2>
+      </div>
+      <div className="fluent-card-body">
+        <div className="fluent-row">
+          <div>
+            <h3 id="rail-title" className="set-pref-heading">
+              Navigation sidebar
+            </h3>
+            <p className="field-help">
+              Toggle anytime with <kbd>Ctrl+B</kbd> or the top-left sidebar
+              button.
+            </p>
+          </div>
+          <div className="segmented" role="group" aria-labelledby="rail-title">
+            {RAIL_CHOICES.map(({ value, label }) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={railMode === value}
+                onClick={() => applyRailMode(value)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
-        <div className="set-layouts" role="group" aria-labelledby="rail-title">
-          {RAIL_CHOICES.map(({ value, name, detail }) => (
-            <button
-              key={value}
-              type="button"
-              className="set-layout"
-              aria-pressed={railMode === value}
-              onClick={() => applyRailMode(value)}
-            >
-              <strong>{name}</strong>
-              <span>{detail}</span>
-            </button>
-          ))}
-        </div>
-      </section>
 
-      <section className="set-section" aria-labelledby="undo-timing-title">
-        <div>
-          <h2 id="undo-timing-title">Undo notifications</h2>
-          <p className="field-help">
-            Keep schedule and time-off undo bars pinned until you dismiss them
-            instead of auto-hiding after a few seconds.
-          </p>
+        <div className="fluent-row">
+          <div>
+            <h3 id="undo-timing-title" className="set-pref-heading">
+              Keep undo bars open until dismissed
+            </h3>
+            <p className="field-help">
+              Pin schedule and time-off undo bars instead of auto-hiding after a
+              few seconds.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            className="fluent-switch"
+            aria-checked={keepUndoOpen}
+            aria-labelledby="undo-timing-title"
+            onClick={() => setKeepUndoBarsOpen(!keepUndoOpen)}
+          />
         </div>
-        <div className="set-choice">
-          <label className="set-check">
-            <input
-              type="checkbox"
-              checked={keepUndoOpen}
-              onChange={(event) => setKeepUndoBarsOpen(event.target.checked)}
+
+        <div className="fluent-row">
+          <div>
+            <h3
+              id="welcome-settings-title"
+              ref={welcomeHeadingRef}
+              tabIndex={-1}
+              className="set-pref-heading"
+            >
+              Welcome guide
+            </h3>
+            <p className="field-help">
+              Show the welcome guide the next time Shift Happens opens.
+            </p>
+          </div>
+          <div className="cluster">
+            <button
+              type="button"
+              role="switch"
+              className="fluent-switch"
+              disabled={welcomeCompleted === null}
+              aria-checked={welcomeCompleted === false}
+              aria-labelledby="welcome-settings-title"
+              onClick={() =>
+                onToggleWelcomeOnStartup(!(welcomeCompleted === false))
+              }
             />
-            Keep undo bars open until dismissed
-          </label>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={onOpenWelcome}
+            >
+              Open guide
+            </button>
+          </div>
         </div>
-      </section>
-    </>
+      </div>
+    </section>
   );
 }
 
@@ -98,95 +142,47 @@ function ThemeChoice({
   onSelectTheme: (theme: ThemePreference) => void;
 }) {
   return (
-    <section className="set-section" aria-labelledby="themes-title">
-      <div>
+    <section className="fluent-card" aria-labelledby="themes-title">
+      <div className="fluent-card-head">
         <h2 id="themes-title">Color theme</h2>
+      </div>
+      <div className="fluent-card-body set-theme-body">
         <p className="field-help">
           Pick Follow Windows to switch automatically with your Windows light or
           dark schedule, or choose a fixed clinical or high-contrast theme.
         </p>
-      </div>
-      {themeGroups().map(({ category, group }) => (
-        <section key={category} className="set-theme-group">
-          <h3>{category}</h3>
-          <div className="theme-gallery">
-            {group.map((item) => (
-              <ThemeCard
-                key={item.id}
-                theme={item}
-                selected={theme === item.id}
-                onSelect={onSelectTheme}
-                showActive
-              />
-            ))}
-          </div>
-        </section>
-      ))}
-    </section>
-  );
-}
-
-function WelcomeChoice({
-  welcomeCompleted,
-  onToggleWelcomeOnStartup,
-  onOpenWelcome,
-}: {
-  welcomeCompleted: boolean | null;
-  onToggleWelcomeOnStartup: (showOnStartup: boolean) => void;
-  onOpenWelcome: () => void;
-}) {
-  return (
-    <section className="set-section" aria-labelledby="welcome-settings-title">
-      <h2 id="welcome-settings-title">Welcome guide</h2>
-      <div className="set-choice">
-        <label className="set-check">
-          <input
-            type="checkbox"
-            disabled={welcomeCompleted === null}
-            checked={welcomeCompleted === false}
-            onChange={(event) => onToggleWelcomeOnStartup(event.target.checked)}
-          />
-          Show it the next time Shift Happens opens
-        </label>
-        <button type="button" className="btn" onClick={onOpenWelcome}>
-          Open welcome guide
-        </button>
+        {themeGroups().map(({ category, group }) => (
+          <section key={category} className="set-theme-group">
+            <h3>{category}</h3>
+            <div className="theme-grid">
+              {group.map((item) => (
+                <ThemeCard
+                  key={item.id}
+                  theme={item}
+                  selected={theme === item.id}
+                  onSelect={onSelectTheme}
+                  showActive
+                />
+              ))}
+            </div>
+          </section>
+        ))}
       </div>
     </section>
   );
 }
 
-export function Settings({
-  mode,
-  theme,
-  recoverPreferences,
-  onSelectTheme,
-  welcomeCompleted,
-  onToggleWelcomeOnStartup,
-  onOpenWelcome,
-}: {
-  mode: "rules" | "appearance";
-  theme: ThemePreference;
-  recoverPreferences: ((settings: readonly SettingView[]) => void) | null;
-  onSelectTheme: (theme: ThemePreference) => void;
-  welcomeCompleted: boolean | null;
-  onToggleWelcomeOnStartup: (showOnStartup: boolean) => void;
-  onOpenWelcome: () => void;
-}) {
+export function RulesScreen() {
   const [drafts, setDrafts] = useState<RuleDrafts>(new Map());
   const [savedRows, setSavedRows] = useState<RuleRows>(new Map());
 
   const settings = useCommandQuery("settings", getSettings);
   useOtherScreenChanges(settings.reload);
-  useEffect(() => {
-    if (mode === "appearance" && settings.currentData)
-      recoverPreferences?.(settings.currentData);
-  }, [mode, recoverPreferences, settings.currentData]);
 
   const data = settings.data;
   const rows = ruleRows(data ?? [], savedRows);
   const open = openRules(rows, drafts);
-  const current = useCurrentRoster(mode === "rules" && data !== null);
+  const current = useCurrentRoster(data !== null);
   const hours = usePeriodCheck(
     settings.loading ? null : (current.currentData?.roster?.schedule ?? null),
     rows,
@@ -194,68 +190,101 @@ export function Settings({
     open,
   );
   useAnnouncement(
-    data === null && !settings.error && mode === "rules"
-      ? "Loading the rules…"
-      : null,
+    data === null && !settings.error ? "Loading the rules…" : null,
   );
 
-  if (mode === "rules") {
-    return (
-      <section className="page" aria-labelledby="page-title">
-        <DirtyPageGuard
-          dirty={open.length > 0}
-          subject="scheduling rules"
-          guardSearch={hasPendingWrite}
+  return (
+    <section className="page" aria-labelledby="page-title">
+      <DirtyPageGuard
+        dirty={open.length > 0}
+        subject="scheduling rules"
+        guardSearch={hasPendingWrite}
+      />
+      {settings.error && (
+        <LoadError message={settings.error} onRetry={settings.reload} />
+      )}
+      {data ? (
+        <RulesPage
+          loaded={data}
+          rows={rows}
+          drafts={drafts}
+          open={open}
+          current={current}
+          hours={hours}
+          onDrafts={setDrafts}
+          onSaved={(changes) =>
+            setSavedRows((previous) => new Map([...previous, ...changes]))
+          }
+          onReload={settings.reload}
+          heading="h1"
+          headingId="page-title"
         />
-        {settings.error && (
-          <LoadError message={settings.error} onRetry={settings.reload} />
-        )}
-        {data ? (
-          <RulesPage
-            loaded={data}
-            rows={rows}
-            drafts={drafts}
-            open={open}
-            current={current}
-            hours={hours}
-            onDrafts={setDrafts}
-            onSaved={(changes) =>
-              setSavedRows((previous) => new Map([...previous, ...changes]))
-            }
-            onReload={settings.reload}
-            heading="h1"
-            headingId="page-title"
-          />
-        ) : (
-          <>
-            <header className="view-head">
-              <h1 id="page-title">Rules</h1>
-            </header>
-            {!settings.error && (
-              <p className="status-line">Loading the rules…</p>
-            )}
-          </>
-        )}
-      </section>
-    );
-  }
+      ) : (
+        <>
+          <header className="view-head">
+            <h1 id="page-title">Rules</h1>
+          </header>
+          {!settings.error && <p className="status-line">Loading the rules…</p>}
+        </>
+      )}
+    </section>
+  );
+}
+
+export function PreferencesScreen({
+  theme,
+  recoverPreferences,
+  onSelectTheme,
+  welcomeCompleted,
+  onToggleWelcomeOnStartup,
+  onOpenWelcome,
+}: {
+  theme: ThemePreference;
+  recoverPreferences: ((settings: readonly SettingView[]) => void) | null;
+  onSelectTheme: (theme: ThemePreference) => void;
+  welcomeCompleted: boolean | null;
+  onToggleWelcomeOnStartup: (showOnStartup: boolean) => void;
+  onOpenWelcome: () => void;
+}) {
+  const [searchParams] = useSearchParams();
+  const welcomeHeading = useRef<HTMLHeadingElement>(null);
+  const welcomeSection = searchParams.get("section") === "welcome";
+
+  // Only fetch settings here when startup failed to load preferences.
+  const recovery = useCommandQuery(
+    recoverPreferences ? "settings-recovery" : null,
+    getSettings,
+  );
+  useEffect(() => {
+    if (recoverPreferences && recovery.currentData) {
+      recoverPreferences(recovery.currentData);
+    }
+  }, [recoverPreferences, recovery.currentData]);
+
+  useEffect(() => {
+    if (!welcomeSection) return;
+    const target = welcomeHeading.current;
+    if (!target) return;
+    target.scrollIntoView({ block: "nearest" });
+    target.focus({ preventScroll: true });
+  }, [welcomeSection]);
 
   return (
     <section className="page page-narrow" aria-labelledby="page-title">
       <div className="set-page">
         <header className="view-head">
           <div>
-            <h1 id="page-title">Appearance</h1>
+            <h1 id="page-title">Preferences</h1>
             <p>Each choice applies and saves automatically.</p>
           </div>
         </header>
 
-        {recoverPreferences && settings.error && (
-          <LoadError message={settings.error} onRetry={settings.reload} />
+        {recoverPreferences && recovery.error && (
+          <LoadError message={recovery.error} onRetry={recovery.reload} />
         )}
         <ThemeChoice theme={theme} onSelectTheme={onSelectTheme} />
-        <RailAndTimingChoice />
-        <WelcomeChoice
+        <WorkspacePreferences
+          welcomeHeadingRef={welcomeHeading}
           welcomeCompleted={welcomeCompleted}
           onToggleWelcomeOnStartup={onToggleWelcomeOnStartup}
           onOpenWelcome={onOpenWelcome}

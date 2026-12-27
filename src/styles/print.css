@@ -281,7 +281,7 @@
       .employee-shifts,
       .people-table ul,
       .people-sheet,
-      .about-notices-text
+      .code-block
     ) {
     max-height: none;
     overflow: visible;
@@ -315,12 +315,9 @@
   }
   .help-quick-reference {
     display: block;
-    columns: 2;
-    column-gap: 20pt;
     color: black;
   }
   .help-quick-reference > h2 {
-    column-span: all;
     margin-bottom: 4pt;
     font-size: 16pt;
     color: black;
