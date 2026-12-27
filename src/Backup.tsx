@@ -37,9 +37,12 @@ import {
 
 function FileResult({ file }: { file: BackupFile }) {
   return (
-    <div className="panel bk-result" aria-label="Completed backup">
+    <div
+      className="notice notice-success bk-result"
+      aria-label="Completed backup"
+    >
       <div className="cluster">
-        <h2>Backup saved and verified</h2>
+        <h3>Backup saved and verified</h3>
         <CopyPath path={file.destination_path} />
       </div>
       <dl className="facts">
@@ -144,11 +147,13 @@ function History({
 }
 export function Backup({
   preservationFilename,
+  stepHeading,
   startup,
   reportedFailureId,
   reportedWarnings,
 }: {
   preservationFilename?: string;
+  stepHeading?: string;
   startup?: StartupReport;
   reportedFailureId?: string | null;
   reportedWarnings?: string | null;
@@ -232,7 +237,7 @@ export function Backup({
     >
       {preservationFilename ? (
         <div className="bk-intro">
-          <h2 id="preservation-title">Save a safety copy</h2>
+          <h2 id="preservation-title">{stepHeading ?? "Save a safety copy"}</h2>
           <p className="muted">
             Save a full copy of your database file before trying anything else.
             Shift Happens will stay paused afterward and won&rsquo;t modify or
@@ -253,46 +258,11 @@ export function Backup({
       {!preservationFilename && startup?.restore && (
         <RestoreOutcomeNotice outcome={startup.restore} />
       )}
-      <section className="fluent-card bk-card">
-        {!preservationFilename && (
-          <div className="fluent-card-head">
-            <h2>Workspace backup</h2>
-            {latest && showStatus && (
-              <BackupFreshnessTag run={latest} today={today} />
-            )}
-          </div>
-        )}
-        <div className="fluent-card-body bk-action">
+      {preservationFilename ? (
+        <div className="bk-block bk-action">
           {file && <FileResult file={file} />}
           <BackupWarnings warnings={warnings} />
-          {screen &&
-            !(
-              file &&
-              (!screen.last_manual_backup ||
-                (screen.last_manual_backup.completed_at === file.completed_at &&
-                  screen.last_manual_backup.destination_path ===
-                    file.destination_path))
-            ) && (
-              <div className="bk-last-run">
-                {screen.last_manual_backup ? (
-                  <History
-                    run={screen.last_manual_backup}
-                    saved={screen.last_successful_backup}
-                    showError={
-                      screen.last_manual_backup.id !== failure?.context.id &&
-                      screen.last_manual_backup.id !== reportedFailureId
-                    }
-                  />
-                ) : (
-                  <p className="muted">
-                    {screen.history_available
-                      ? `${NO_BACKUP}.`
-                      : "Backup history isn't available right now, but you can still save a safety copy."}
-                  </p>
-                )}
-              </div>
-            )}
-          <div className={`bk-action-row${screen ? " rule-top" : ""}`}>
+          <div className="bk-action-row">
             <p className="muted">
               Saves all staff, rules, and schedules in one verified file. Shared
               drives must support file locking.
@@ -300,22 +270,14 @@ export function Backup({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={!preservationFilename && !screen}
-              // Stays focusable while it works, so focus is not lost.
               aria-disabled={waiting}
               onClick={() => {
-                // While a confirmation is open, start() would replace the file.
                 if (!waiting) void start();
               }}
             >
-              {backingUp
-                ? "Backing up…"
-                : preservationFilename
-                  ? "Save a safety copy…"
-                  : "Back up now…"}
+              {backingUp ? "Backing up…" : "Save a safety copy…"}
             </button>
           </div>
-          {loading && <p className="status-line">Loading backup details…</p>}
           {backingUp && (
             <p className="status-line">
               Backing up and checking the copy… Keep Shift Happens open.
@@ -326,18 +288,115 @@ export function Backup({
             location such as an access-controlled department drive or encrypted
             storage.
           </p>
-          {history.error && (
-            <LoadError
-              message={
-                screen
-                  ? "Couldn’t refresh backup history. The backup result is unchanged."
-                  : history.error
-              }
-              onRetry={history.reload}
-            />
+          {notice && <p className="notice notice-info">{notice}</p>}
+          {failure && (
+            <BackupFailure failure={failure}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={waiting}
+                onClick={() => void start()}
+              >
+                Try again
+              </button>
+            </BackupFailure>
           )}
         </div>
-      </section>
+      ) : (
+        <section className="fluent-card bk-card">
+          <div className="fluent-card-head">
+            <h2>Workspace backup</h2>
+            {latest && showStatus && (
+              <BackupFreshnessTag run={latest} today={today} />
+            )}
+          </div>
+          <div className="fluent-card-body bk-action">
+            {file && <FileResult file={file} />}
+            <BackupWarnings warnings={warnings} />
+            {notice && <p className="notice notice-info">{notice}</p>}
+            {failure && (
+              <BackupFailure failure={failure}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={waiting}
+                  onClick={() => void start()}
+                >
+                  Try again
+                </button>
+              </BackupFailure>
+            )}
+            {screen &&
+              !(
+                file &&
+                (!screen.last_manual_backup ||
+                  (screen.last_manual_backup.completed_at ===
+                    file.completed_at &&
+                    screen.last_manual_backup.destination_path ===
+                      file.destination_path))
+              ) && (
+                <div className="bk-last-run">
+                  {screen.last_manual_backup ? (
+                    <History
+                      run={screen.last_manual_backup}
+                      saved={screen.last_successful_backup}
+                      showError={
+                        screen.last_manual_backup.id !== failure?.context.id &&
+                        screen.last_manual_backup.id !== reportedFailureId
+                      }
+                    />
+                  ) : (
+                    <p className="muted">
+                      {screen.history_available
+                        ? `${NO_BACKUP}.`
+                        : "Backup history isn't available right now, but you can still save a safety copy."}
+                    </p>
+                  )}
+                </div>
+              )}
+            <div className={`bk-action-row${screen ? " rule-top" : ""}`}>
+              <p className="muted">
+                Saves all staff, rules, and schedules in one verified file.
+                Shared drives must support file locking.
+              </p>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!screen}
+                // Stays focusable while it works, so focus is not lost.
+                aria-disabled={waiting}
+                onClick={() => {
+                  // While a confirmation is open, start() would replace the file.
+                  if (!waiting) void start();
+                }}
+              >
+                {backingUp ? "Backing up…" : "Back up now…"}
+              </button>
+            </div>
+            {loading && <p className="status-line">Loading backup details…</p>}
+            {backingUp && (
+              <p className="status-line">
+                Backing up and checking the copy… Keep Shift Happens open.
+              </p>
+            )}
+            <p className="fine-print">
+              Backup files are not encrypted. Store them in a hospital-approved
+              location such as an access-controlled department drive or
+              encrypted storage.
+            </p>
+            {history.error && (
+              <LoadError
+                message={
+                  screen
+                    ? "Couldn’t refresh backup history. The backup result is unchanged."
+                    : history.error
+                }
+                onRetry={history.reload}
+              />
+            )}
+          </div>
+        </section>
+      )}
       {confirmation && (
         <Confirmation
           title="Replace this existing backup file?"
@@ -353,50 +412,30 @@ export function Backup({
           <p className="literal">{confirmation.destination_path}</p>
         </Confirmation>
       )}
-      {notice && <p className="notice notice-info">{notice}</p>}
-      {failure && (
-        <BackupFailure failure={failure}>
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={waiting}
-            onClick={() => void start()}
-          >
-            Try again
-          </button>
-        </BackupFailure>
-      )}
       {!preservationFilename && <RestoreSection onStart={save.clearResult} />}
     </section>
   );
 }
 
-function WorkspaceCounts({ summary }: { summary: WorkspaceSummary }) {
-  const {
-    schedule_count: schedules,
-    employee_count: staff,
-    latest_schedule_end_date: latest,
-  } = summary;
-  return (
-    <>
-      <strong>
-        {schedules === null
-          ? "Schedule count unavailable"
-          : `${schedules.toLocaleString()} ${schedules === 1 ? "schedule" : "schedules"}`}
-        {" · "}
-        {staff === null
-          ? "Staff count unavailable"
-          : `${staff.toLocaleString()} active staff`}
-      </strong>
-      <span className="fine-print">
-        {latest
-          ? `Latest ends ${displayLocalDate(latest)}`
-          : schedules === 0
-            ? "No schedules"
-            : "Latest end date unavailable"}
-      </span>
-    </>
-  );
+function formatSummaryMetric(
+  summary: WorkspaceSummary,
+  field: "schedules" | "staff" | "latest",
+): string {
+  if (field === "schedules") {
+    return summary.schedule_count === null
+      ? "Unavailable"
+      : summary.schedule_count.toLocaleString();
+  }
+  if (field === "staff") {
+    return summary.employee_count === null
+      ? "Unavailable"
+      : summary.employee_count.toLocaleString();
+  }
+  return summary.latest_schedule_end_date
+    ? displayLocalDate(summary.latest_schedule_end_date)
+    : summary.schedule_count === 0
+      ? "None"
+      : "Unavailable";
 }
 
 /** Shown after a confirmed restore until the window closes for the restart. A
@@ -494,6 +533,7 @@ function RestoreConfirmation({
   onCancel: () => void;
 }) {
   const [restoreAck, setRestoreAck] = useState(false);
+  const current = blocked ? null : preview.current;
   return (
     <Confirmation
       title={
@@ -506,58 +546,84 @@ function RestoreConfirmation({
       onConfirm={onConfirm}
       onCancel={onCancel}
     >
-      <dl className="facts bk-restore-facts">
-        <dt>File</dt>
-        <dd className="literal">{preview.file_name}</dd>
-        <dt>Size</dt>
-        <dd className="display">{formatFileSize(preview.file_size_bytes)}</dd>
+      <p className="bk-restore-sub">
+        <span className="literal">{preview.file_name}</span>{" "}
+        <span className="muted">
+          ({formatFileSize(preview.file_size_bytes)})
+        </span>
         {preview.will_migrate && (
-          <>
-            <dt>Version</dt>
-            <dd>
-              Made with an earlier version. It will be upgraded when Shift
-              Happens restarts.
-            </dd>
-          </>
+          <span className="tag tag-info">Will upgrade on restart</span>
         )}
-      </dl>
-      <p className="fine-print">
-        Counts exclude archived schedules and inactive or archived staff.
       </p>
-      <div
-        className="bk-tm-compare"
-        role="group"
+      <table
+        className="data-table bk-compare-table"
         aria-label={firstLaunch ? "Backup contents" : "Backup comparison"}
       >
-        <div className="bk-tm-col">
-          <span className="bk-tm-head">This backup</span>
-          <WorkspaceCounts summary={preview} />
-        </div>
-        {!firstLaunch && (
-          <div className="bk-tm-col">
-            <span className="bk-tm-head">Current workspace</span>
-            {blocked || !preview.current ? (
-              <>
-                <strong>Unreadable (startup paused)</strong>
-                <span className="fine-print">
-                  Existing files will be moved aside safely before restoring.
-                </span>
-              </>
-            ) : (
-              <WorkspaceCounts summary={preview.current} />
+        <thead>
+          <tr>
+            <th scope="col">Contents</th>
+            <th scope="col" className="num">
+              This backup
+            </th>
+            {!firstLaunch && (
+              <th scope="col" className="num">
+                Current
+              </th>
             )}
-          </div>
-        )}
-      </div>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">Active schedules</th>
+            <td className="num display">
+              {formatSummaryMetric(preview, "schedules")}
+            </td>
+            {!firstLaunch && (
+              <td className="num display">
+                {current
+                  ? formatSummaryMetric(current, "schedules")
+                  : "Unreadable"}
+              </td>
+            )}
+          </tr>
+          <tr>
+            <th scope="row">Active staff</th>
+            <td className="num display">
+              {formatSummaryMetric(preview, "staff")}
+            </td>
+            {!firstLaunch && (
+              <td className="num display">
+                {current ? formatSummaryMetric(current, "staff") : "Unreadable"}
+              </td>
+            )}
+          </tr>
+          <tr>
+            <th scope="row">Latest schedule end</th>
+            <td className="num display">
+              {formatSummaryMetric(preview, "latest")}
+            </td>
+            {!firstLaunch && (
+              <td className="num display">
+                {current
+                  ? formatSummaryMetric(current, "latest")
+                  : "Moved aside safely"}
+              </td>
+            )}
+          </tr>
+        </tbody>
+      </table>
+      <p className="fine-print bk-compare-footnote">
+        Counts exclude archived schedules and inactive or archived staff.
+      </p>
       {preview.schedules.length > 0 && (
         <details className="bk-tm-staff">
           <summary>
-            Non-archived schedules ({preview.schedules.length}
+            Schedules in backup ({preview.schedules.length}
             {preview.schedule_count !== null &&
             preview.schedule_count > preview.schedules.length
               ? ` of ${preview.schedule_count}`
-              : ""}{" "}
-            shown)
+              : ""}
+            )
           </summary>
           <ul className="bk-tm-list" style={{ marginTop: 6 }}>
             {preview.schedules.map((sched, idx) => (
@@ -565,7 +631,7 @@ function RestoreConfirmation({
                 <span className="bk-tm-sched-name">
                   <strong>{sched.name}</strong>
                   <span
-                    className={`tag ${sched.status === "final" ? "tag-ok" : "tag-warn"}`}
+                    className={`tag ${sched.status === "final" ? "tag-final" : "tag-draft"}`}
                   >
                     {sched.status === "final" ? "Final" : "Draft"}
                   </span>
@@ -589,8 +655,8 @@ function RestoreConfirmation({
             {preview.employee_count !== null &&
             preview.employee_count > preview.employee_names.length
               ? ` of ${preview.employee_count}`
-              : ""}{" "}
-            shown)
+              : ""}
+            )
           </summary>
           <div className="bk-tm-chips">
             {preview.employee_names.map((name, index) => (
@@ -604,19 +670,15 @@ function RestoreConfirmation({
       {firstLaunch ? (
         <p>Shift Happens will restart and open with this data.</p>
       ) : (
-        <>
+        <div className="bk-restore-confirm-box">
           <div className="bk-safety-path-row">
-            <p style={{ margin: 0 }}>
+            <p className="fine-print" style={{ margin: 0 }}>
               {preview.safety_backup
-                ? "Your current data will be saved to "
-                : "Your current database files will be moved to "}
-              <span className="literal">{preview.restore_backups_path}</span>{" "}
-              before restoring.
+                ? "Automatic safety copy saved to "
+                : "Existing database files moved to "}
+              <span className="literal">{preview.restore_backups_path}</span>.
             </p>
-            <CopyPath
-              path={preview.restore_backups_path}
-              label="Copy folder path"
-            />
+            <CopyPath path={preview.restore_backups_path} label="Copy folder" />
           </div>
           <label className="choice-line bk-restore-ack">
             <input
@@ -625,11 +687,11 @@ function RestoreConfirmation({
               onChange={(e) => setRestoreAck(e.target.checked)}
             />
             <span>
-              I understand this will replace my current workspace with{" "}
+              Replace my current workspace with{" "}
               <strong>{preview.file_name}</strong> and restart Shift Happens.
             </span>
           </label>
-        </>
+        </div>
       )}
     </Confirmation>
   );
@@ -672,12 +734,14 @@ export function RestoreSteps({
  * the current data on confirmation, and the next startup installs the copy. */
 export function RestoreSection({
   blocked = false,
+  stepHeading,
   preservationFirst = false,
   outcome,
   onStart,
 }: {
   /** Startup is blocked: the current files are moved aside, not copied. */
   blocked?: boolean;
+  stepHeading?: string;
   /** Suggest saving a preservation backup before restoring. */
   preservationFirst?: boolean;
   /** On blocked startup the restore notice belongs beside the recovery actions. */
@@ -707,14 +771,14 @@ export function RestoreSection({
           : "Restore from backup…"
         : checking
           ? "Inspecting backup…"
-          : "Choose .sqlite file…"}
+          : "Choose backup file…"}
     </button>
   );
   const steps = <RestoreSteps restore={restore} blocked={blocked} />;
   return blocked ? (
     <section className="startup-card" aria-labelledby="restore-title">
       <div className="bk-intro">
-        <h2 id="restore-title">Restore from a backup</h2>
+        <h2 id="restore-title">{stepHeading ?? "Restore from a backup"}</h2>
         <p className="muted">
           Replaces the current database with a backup file. Your existing files
           are kept in a separate folder, and Shift Happens restarts.
@@ -737,14 +801,11 @@ export function RestoreSection({
       </div>
       <div className="fluent-card-body bk-action">
         <div className="bk-action-row">
-          <div>
-            <strong>Inspect a saved backup file before restoring</strong>
-            <p className="muted" style={{ marginTop: 4 }}>
-              Read-only preview first: compare schedules and staff inside before
-              making any change. Shift Happens saves an automatic safety copy of
-              your current workspace before restarting.
-            </p>
-          </div>
+          <p className="muted" style={{ margin: 0 }}>
+            Compare schedules and staff inside a saved backup before making any
+            change. Shift Happens saves an automatic safety copy of your current
+            workspace before restarting.
+          </p>
           {chooseButton}
         </div>
         {steps}

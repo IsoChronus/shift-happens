@@ -228,43 +228,46 @@ export function StartupGate() {
                   ))}
                 </div>
               )}
-              <dl className="facts rule-top">
-                <dt>Version</dt>
-                <dd>{report.version}</dd>
-                <dt>Workspace file</dt>
-                <dd className="cluster">
-                  <span className="literal">
-                    {report.database_path ??
-                      "The data folder couldn't be found."}
-                  </span>
-                  {report.database_path && (
-                    <CopyPath path={report.database_path} />
+              <details className="startup-details rule-top">
+                <summary>Workspace details</summary>
+                <dl className="facts startup-facts">
+                  <dt>Version</dt>
+                  <dd>{report.version}</dd>
+                  <dt>Workspace file</dt>
+                  <dd className="cluster">
+                    <span className="literal">
+                      {report.database_path ??
+                        "The data folder couldn't be found."}
+                    </span>
+                    {report.database_path && (
+                      <CopyPath path={report.database_path} />
+                    )}
+                  </dd>
+                  <dt>Status</dt>
+                  <dd>{classificationLabels[report.classification]}</dd>
+                  {report.pre_migration_backup.status !== "not_attempted" && (
+                    <>
+                      <dt>Pre-upgrade backup</dt>
+                      <dd>
+                        {report.pre_migration_backup.status === "success"
+                          ? "Saved and verified"
+                          : "Failed; upgrade did not run"}
+                      </dd>
+                    </>
                   )}
-                </dd>
-                <dt>Status</dt>
-                <dd>{classificationLabels[report.classification]}</dd>
-                {report.pre_migration_backup.status !== "not_attempted" && (
-                  <>
-                    <dt>Pre-upgrade backup</dt>
-                    <dd>
-                      {report.pre_migration_backup.status === "success"
-                        ? "Saved and verified"
-                        : "Failed; upgrade did not run"}
-                    </dd>
-                  </>
-                )}
-                {report.pre_migration_backup.path && (
-                  <>
-                    <dt>Backup file</dt>
-                    <dd className="cluster">
-                      <span className="literal">
-                        {report.pre_migration_backup.path}
-                      </span>
-                      <CopyPath path={report.pre_migration_backup.path} />
-                    </dd>
-                  </>
-                )}
-              </dl>
+                  {report.pre_migration_backup.path && (
+                    <>
+                      <dt>Backup file</dt>
+                      <dd className="cluster">
+                        <span className="literal">
+                          {report.pre_migration_backup.path}
+                        </span>
+                        <CopyPath path={report.pre_migration_backup.path} />
+                      </dd>
+                    </>
+                  )}
+                </dl>
+              </details>
               <p className="fine-print rule-top">
                 After fixing the problem, restart to check the workspace again.
                 If you need help, copy the support info for IT.
@@ -315,31 +318,25 @@ export function StartupGate() {
           )}
         </section>
         {report?.preservation_available && (
-          <div className="startup-step-wrap">
-            <span className="startup-step-badge">
-              Step 1 · Save a safety copy
-            </span>
-            <Backup
-              preservationFilename={
-                report.preservation_filename ??
-                "shift-happens-preservation.sqlite"
-              }
-            />
-          </div>
+          <Backup
+            stepHeading="Step 1: Save a safety copy"
+            preservationFilename={
+              report.preservation_filename ??
+              "shift-happens-preservation.sqlite"
+            }
+          />
         )}
         {showRestore && (
-          <div className="startup-step-wrap">
-            <span className="startup-step-badge">
-              {report.preservation_available
-                ? "Step 2 · Restore a verified backup"
-                : "Step 1 · Restore a verified backup"}
-            </span>
-            <RestoreSection
-              blocked
-              outcome={report.restore}
-              preservationFirst={report.preservation_available}
-            />
-          </div>
+          <RestoreSection
+            blocked
+            stepHeading={
+              report.preservation_available
+                ? "Step 2: Restore from a backup"
+                : "Step 1: Restore from a backup"
+            }
+            outcome={report.restore}
+            preservationFirst={report.preservation_available}
+          />
         )}
       </div>
     </main>
