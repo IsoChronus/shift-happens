@@ -1,8 +1,8 @@
-@layer components {
+@layer screens {
   /* ---------- First launch (before a database exists) ---------- */
   .first-launch {
     display: grid;
-    grid-template-columns: minmax(320px, 410px) minmax(0, 1fr);
+    grid-template-columns: minmax(320px, 420px) minmax(0, 1fr);
     min-height: 100dvh;
     height: 100dvh;
     overflow: auto;
@@ -31,13 +31,13 @@
   }
   .first-launch h1 {
     color: var(--ink);
-    font-size: clamp(32px, 3.6vw, 42px);
+    font-size: clamp(30px, 3.4vw, 40px);
     line-height: 1.12;
     text-wrap: balance;
   }
   .first-launch-lede {
     margin-top: 14px;
-    font-size: 16px;
+    font-size: 15.5px;
     line-height: 1.55;
   }
   .first-launch-themes {
@@ -47,7 +47,7 @@
   }
   .first-launch-themes-label {
     color: var(--ink-3);
-    font-size: 12px;
+    font-size: var(--text-xs);
     font-weight: 700;
     letter-spacing: 0.04em;
     text-transform: uppercase;
@@ -57,26 +57,10 @@
     flex-wrap: wrap;
     gap: 6px;
   }
-  .first-launch-swatch {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-height: var(--ctrl-sm);
-    padding: 4px 10px;
-    border: 1px solid var(--rule-strong);
-    border-radius: var(--radius-pill);
-    background: var(--board);
-    color: var(--ink);
-    font-size: 12.5px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-  .first-launch-swatch:hover:not(:disabled) {
-    border-color: var(--ink-2);
-  }
   .first-launch-swatch[aria-pressed="true"] {
     border-color: var(--highlight-border);
     background: var(--highlight-soft);
+    color: var(--ink);
     box-shadow: 0 0 0 1px var(--highlight-border);
   }
   .first-launch-dot {
@@ -93,12 +77,12 @@
     display: flex;
     flex-wrap: wrap;
     gap: 10px;
-    margin-top: 26px;
+    margin-top: 24px;
   }
   .first-launch-actions .btn {
     min-height: var(--ctrl-lg);
     padding: 0 20px;
-    border-radius: 8px;
+    border-radius: var(--radius-md);
     font-size: 15px;
   }
   .first-launch-actions .btn-primary {
@@ -106,9 +90,6 @@
   }
   .first-launch-start > .notice {
     margin: 16px 0 0;
-  }
-  .first-launch-hint {
-    margin-top: 14px;
   }
 
   /* Framed responsive preview that never hard-clips rows at 125%/150% DPI. */
@@ -121,7 +102,7 @@
   }
   .first-launch-week {
     width: 100%;
-    max-width: 820px;
+    max-width: 780px;
     min-width: 0;
     overflow: hidden;
     border: 1px solid var(--rule);
@@ -129,7 +110,7 @@
     background: var(--board);
     box-shadow: var(--overlay-shadow);
     color: var(--ink);
-    font-size: 13px;
+    font-size: var(--text-sm);
     user-select: none;
   }
   .first-launch-week-head {
@@ -137,47 +118,21 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px 14px;
+    gap: 6px 14px;
     padding: 12px 18px;
     color: var(--ink-3);
   }
   .first-launch-week-sub {
     margin: 2px 0 0;
-    font-size: 12.5px;
+    font-size: var(--text-xs);
     color: var(--ink-3);
-  }
-  .first-launch-preset-tabs {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 5px;
-  }
-  .first-launch-preset-btn {
-    min-height: var(--ctrl-sm);
-    padding: 3px 10px;
-    border: 1px solid var(--rule-strong);
-    border-radius: var(--radius-pill);
-    background: var(--board-2);
-    color: var(--ink-2);
-    font: inherit;
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-  .first-launch-preset-btn:hover {
-    color: var(--ink);
-    border-color: var(--ink-2);
-  }
-  .first-launch-preset-btn[aria-pressed="true"] {
-    border-color: var(--highlight-border);
-    background: var(--highlight-soft);
-    color: var(--ink);
   }
   .first-launch-week-dates {
     color: var(--ink);
     font-family: var(--font-display);
-    font-size: 19px;
+    font-size: 18px;
     font-weight: 600;
-    line-height: 26px;
+    line-height: 24px;
   }
   .first-launch-grid {
     display: grid;
@@ -199,19 +154,19 @@
     align-content: end;
     padding: 0 10px 8px;
     color: var(--ink-3);
-    font-size: 12px;
+    font-size: var(--text-xs);
     font-weight: 600;
   }
   .first-launch-date {
     padding: 8px 6px 6px;
     color: var(--ink-2);
     font-family: var(--font-display);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
     font-variant-numeric: tabular-nums;
   }
   .first-launch-date > span {
     color: var(--ink);
-    font-size: 17px;
+    font-size: 16px;
     font-weight: 600;
   }
   .first-launch-person {
@@ -223,7 +178,7 @@
   .first-launch-person > span {
     display: block;
     color: var(--ink-3);
-    font-size: 12px;
+    font-size: var(--text-xs);
     font-weight: 400;
   }
   .first-launch-cell {
