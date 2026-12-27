@@ -1,4 +1,4 @@
-@layer components {
+@layer screens {
   /* ---------- Fairness: everyone in one table ---------- */
   .fairness-view {
     --fair-cell: 20px;
@@ -16,25 +16,36 @@
     padding-top: 10px;
     container: fairness / inline-size;
   }
+  .fairness-view[data-weeks="2"] {
+    --fair-cell: 14px;
+  }
+  .fairness-view[data-weeks="3"] {
+    --fair-cell: 11px;
+  }
   .fairness-view[data-weeks="4"] {
-    --fair-cell: 10px;
+    --fair-cell: 9px;
   }
   .fairness-view[data-weeks="5"],
   .fairness-view[data-weeks="6"] {
     --fair-cell: 8px;
-    --fair-track: 70px;
+    --fair-track: 76px;
   }
-  /* The table fills the window and scrolls in its own box, not the page. */
   .board:not(.has-grid) > .fairness-view {
     flex: 1 1 0;
-    min-height: 420px;
+    min-height: 0;
   }
   .fairness-summary-bar {
     display: flex;
     flex-wrap: wrap;
-    align-items: baseline;
+    align-items: center;
     justify-content: space-between;
     gap: 6px 14px;
+  }
+  .fairness-head-left {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 10px;
   }
   .fairness-heading {
     margin: 0;
@@ -47,7 +58,7 @@
     display: inline-flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 6px 14px;
+    gap: 6px 10px;
     color: var(--ink-2);
     font-size: 13px;
     font-variant-numeric: tabular-nums;
@@ -55,17 +66,14 @@
   .fairness-metrics-inline b {
     color: var(--ink);
   }
-  .fairness-metrics-inline .is-warn b {
-    color: var(--warn);
-  }
-  .fairness-metrics-inline .is-danger b {
-    color: var(--danger);
+  .fairness-metrics-inline .pill {
+    gap: 4px;
   }
   .fairness-tools {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 6px 8px;
+    gap: 6px 10px;
   }
   .board-filter-input {
     width: 180px;
@@ -73,6 +81,28 @@
     min-height: 30px;
     padding: 4px 9px;
     font-size: 13px;
+  }
+  .fairness-legend {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    color: var(--ink-2);
+    font-size: 12.5px;
+  }
+  .fairness-legend > span {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .fairness-legend i {
+    flex: none;
+    width: 10px;
+    height: 10px;
+    border-radius: var(--radius-xs);
+  }
+  .fairness-legend i.hatch-off {
+    border: 1px solid var(--rule-strong);
   }
   .fairness-view > .notice {
     margin: 0;
@@ -85,6 +115,7 @@
     min-height: 0;
     overflow: auto;
     overscroll-behavior-x: none;
+    container-type: inline-size;
     scroll-padding-top: 56px;
     scroll-padding-left: 190px;
   }
@@ -125,7 +156,8 @@
     margin-left: -10px;
     padding: 4px 10px;
     border: 0;
-    border-radius: 6px;
+    border-bottom: 2px solid transparent;
+    border-radius: var(--radius-sm) var(--radius-sm) 0 0;
     background: none;
     color: inherit;
     font: inherit;
@@ -136,42 +168,50 @@
     background: var(--cell-hover);
   }
   .fairness-table thead th.is-on button {
-    background: var(--highlight);
-    color: var(--on-highlight);
+    border-bottom-color: var(--accent);
+    color: var(--ink);
   }
-  .fairness-table thead th.is-on small {
-    color: inherit;
+  .fairness-table thead tr > th:first-child button {
+    margin-left: 0;
   }
   .fairness-caret {
     display: inline-block;
     width: 1em;
     margin-left: 3px;
   }
+  .fairness-caret.is-idle {
+    opacity: 0.45;
+    font-weight: 400;
+  }
+  .fairness-table thead button:hover .fairness-caret.is-idle {
+    opacity: 0.85;
+  }
   .fairness-table tbody :is(th, td) {
     height: var(--fair-row);
     border-top: 1px solid var(--cell-line);
   }
-  .fairness-table tbody tr:not(.is-empty, .fairness-detail-row) {
-    cursor: pointer;
-  }
   .fairness-table tbody tr:not(.is-empty, .fairness-detail-row):hover {
-    --board: var(--cell-hover);
     background: var(--cell-hover);
   }
-  .fairness-table tbody td.is-on {
-    background: var(--highlight-soft);
+  .fairness-table
+    tbody
+    tr:not(.is-empty, .fairness-detail-row):hover
+    > th:first-child {
+    background: color-mix(in oklab, var(--board-2) 72%, var(--board));
   }
   /* The names stay put when a narrow window scrolls the table sideways. */
   .fairness-table tr > th:first-child {
     position: sticky;
     left: 0;
     z-index: 1;
-    padding-left: 2px;
+    padding-left: 4px;
     border-right: 1px solid var(--rule);
     background: var(--board);
+    cursor: pointer;
   }
   .fairness-table thead tr > th:first-child {
     z-index: 3;
+    cursor: default;
   }
   .fairness-table tbody th button {
     display: block;
@@ -202,16 +242,13 @@
     display: flex;
     gap: var(--fair-gap);
   }
-  .fairness-strip i,
-  .fairness-strip-head i {
+  .fairness-strip i {
     position: relative;
     flex: none;
     box-sizing: border-box;
-    border-radius: 2px;
-  }
-  .fairness-strip i {
     width: var(--fair-cell);
     height: 22px;
+    border-radius: var(--radius-xs);
     background-color: var(--fair-empty);
   }
   .fairness-strip i.hatch-off {
@@ -221,7 +258,6 @@
     background: none;
     box-shadow: inset 0 0 0 1px var(--cell-line);
   }
-  /* A little stronger than the cards: these are small marks without text. */
   .fairness-view {
     --fair-day: color-mix(in oklab, var(--tod-day), var(--tod-day-line) 30%);
     --fair-evening: color-mix(
@@ -231,13 +267,13 @@
     );
     --fair-night: var(--tod-nig);
   }
-  :is(.fairness-strip, .fairness-strip-head) .tod-day {
+  :is(.fairness-strip, .fairness-legend) .tod-day {
     background: var(--fair-day);
   }
-  :is(.fairness-strip, .fairness-strip-head) .tod-evening {
+  :is(.fairness-strip, .fairness-legend) .tod-evening {
     background: var(--fair-evening);
   }
-  :is(.fairness-strip, .fairness-strip-head) .tod-night {
+  :is(.fairness-strip, .fairness-legend) .tod-night {
     background: var(--fair-night);
     box-shadow: inset 0 0 0 1px var(--tod-nig-line);
   }
@@ -245,7 +281,7 @@
     position: absolute;
     inset: 50% 0 0;
     border-top: 2px solid var(--board);
-    border-radius: 0 0 2px 2px;
+    border-radius: 0 0 var(--radius-xs) var(--radius-xs);
   }
   .fairness-strip i.is-cut::before {
     content: "";
@@ -255,20 +291,6 @@
     left: -5px;
     width: 2px;
     background: var(--ink);
-  }
-  .fairness-strip-head small {
-    display: flex;
-    gap: 10px;
-    margin-top: 2px;
-  }
-  .fairness-strip-head small > span {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-  }
-  .fairness-strip-head i {
-    width: 10px;
-    height: 10px;
   }
 
   .fairness-hours {
@@ -282,7 +304,7 @@
     width: var(--fair-track);
     height: 10px;
     overflow: visible;
-    border-radius: 3px;
+    border-radius: var(--radius-xs);
     background: var(--fair-empty);
   }
   .fairness-track.is-none {
@@ -291,7 +313,7 @@
   .fairness-track > s {
     display: block;
     height: 100%;
-    border-radius: 3px;
+    border-radius: var(--radius-xs);
     background: var(--fair-mark);
   }
   .fairness-track > s.is-low {
@@ -301,7 +323,7 @@
     position: absolute;
     top: 0;
     bottom: 0;
-    border-radius: 0 3px 3px 0;
+    border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
     background: var(--danger);
     text-decoration: none;
   }
@@ -337,59 +359,34 @@
   .fairness-count {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    justify-content: flex-end;
+    min-width: 26px;
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
   }
-  .fairness-count > b {
-    min-width: 20px;
-    text-align: right;
-  }
-  .fairness-prop-track {
-    position: relative;
-    display: inline-block;
-    width: 56px;
-    height: 8px;
-    border-radius: 3px;
-    background: var(--fair-empty);
-  }
-  .fairness-prop-fill {
-    display: block;
-    height: 100%;
-    border-radius: 3px;
-    background: var(--fair-mark);
-  }
-  .fairness-prop-track.is-evening .fairness-prop-fill {
-    background: var(--fair-evening);
-  }
-  .fairness-prop-track.is-night .fairness-prop-fill {
-    background: var(--tod-nig-line);
-  }
-  .fairness-prop-median {
-    position: absolute;
-    top: -2px;
-    bottom: -2px;
-    width: 1.5px;
-    background: var(--ink-2);
-    opacity: 0.7;
+  .fairness-count.is-high {
+    background: var(--warn-soft);
+    color: var(--warn);
   }
   .fairness-chevron {
     display: inline-block;
-    width: 12px;
+    width: 14px;
     color: var(--ink-3);
-    font-size: 11px;
+    font-size: 12px;
   }
   .fairness-table tbody tr.is-expanded > :is(th, td) {
     background: var(--highlight-soft);
   }
-  .fairness-detail-row {
-    cursor: default !important;
-  }
   .fairness-detail-row td {
-    height: auto !important;
-    padding: 0 !important;
-    border-top: 0 !important;
-    white-space: normal !important;
+    height: auto;
+    padding: 0;
+    border-top: 0;
+    white-space: normal;
   }
   .fairness-detail-box {
+    position: sticky;
+    left: 0;
+    max-width: calc(100cqi - 2px);
     display: grid;
     gap: 8px;
     padding: 10px 14px 12px;
@@ -430,14 +427,15 @@
   }
   .fairness-none {
     display: inline-block;
-    min-width: 20px;
+    min-width: 26px;
+    padding-inline: 6px;
     text-align: right;
   }
   .fairness-table td:last-child .fairness-none {
     min-width: 0;
+    padding-inline: 0;
   }
 
-  /* Six weeks still fit beside the counts at 1180 pixels. */
   @container fairness (width < 1200px) {
     .fairness-table :is(th, td) {
       padding-inline: 7px;
@@ -450,10 +448,7 @@
       gap: 7px;
     }
     .fairness-track {
-      width: 44px;
-    }
-    .fairness-count {
-      gap: 7px;
+      width: 56px;
     }
     .fairness-view:is([data-weeks="5"], [data-weeks="6"]) .fairness-strip {
       --fair-cell: 6px;
@@ -461,9 +456,8 @@
     }
   }
 
-  /* Windows contrast themes drop fills, which are all these marks have. */
   @media (forced-colors: active) {
-    :is(.fairness-strip, .fairness-strip-head) i,
+    :is(.fairness-strip, .fairness-legend) i,
     .fairness-track {
       forced-color-adjust: none;
     }

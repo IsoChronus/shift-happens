@@ -1,8 +1,8 @@
 import { useCallback, useMemo, useRef, useState, type RefObject } from "react";
 import type { AssignmentIndex } from "../lib/board";
+import { firstEscape } from "../lib/dialogFocus";
 import { employmentLabels, type EmploymentType } from "../lib/employees";
 import {
-  fairnessHeading,
   fairnessTable,
   isUnderMinimum,
   sortFairness,
@@ -21,6 +21,7 @@ import { useApprovedTimeOff } from "./useAvailabilityOverlay";
 const none: readonly Assignment[] = [];
 
 type Group = "all" | EmploymentType;
+type LoadFilter = "all" | "under_min" | "overtime" | "top_load";
 
 const groupOrder: readonly EmploymentType[] = ["full_time", "part_time", "prn"];
 
@@ -100,12 +101,16 @@ export function FairnessView({
   const [column, setColumn] = useState<FairnessColumn>("weekends");
   const [ascending, setAscending] = useState(startsAscending.weekends);
   const [group, setGroup] = useState<Group>("all");
-  const [outliersOnly, setOutliersOnly] = useState(false);
+  const [loadFilter, setLoadFilter] = useState<LoadFilter>("all");
+  const [showMosaicOverride, setShowMosaicOverride] = useState<boolean | null>(
+    null,
+  );
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const tableWrapRef = useRef<HTMLDivElement>(null);
-  // Takes the focus from buttons that go away when pressed. In the filter box,
-  // one-key shortcuts would be typed instead.
   const everyone = useRef<HTMLButtonElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const restoreFocus = () => {
+    (everyone.current ?? headingRef.current)?.focus();
+  };
 
   const toggleExpand = useCallback((id: string) => {
     setExpandedId((cur) => (cur === id ? null : id));
@@ -127,22 +132,26 @@ export function FairnessView({
       rows.push(table.days.slice(i, i + 7));
     return rows;
   }, [table.days]);
+  const showStrip = showMosaicOverride ?? strip.length <= 2;
 
   const query = foldSearchText(filterText.trim());
+  const groupPeople = useMemo(
+    () =>
+      table.people.filter((p) => group === "all" || p.employmentType === group),
+    [table.people, group],
+  );
   const basePeople = useMemo(
     () =>
-      table.people.filter(
-        (p) =>
-          (group === "all" || p.employmentType === group) &&
-          (exactStaffId
-            ? p.employeeId === exactStaffId
-            : !query ||
-              matchingStaff?.has(p.employeeId) ||
-              foldSearchText(p.displayName).includes(query)),
+      groupPeople.filter((p) =>
+        exactStaffId
+          ? p.employeeId === exactStaffId
+          : !query ||
+            matchingStaff?.has(p.employeeId) ||
+            foldSearchText(p.displayName).includes(query),
       ),
-    [table.people, group, query, matchingStaff, exactStaffId],
+    [groupPeople, query, matchingStaff, exactStaffId],
   );
-  const spreadStats = useMemo(() => {
+  const cohortInfo = useMemo(() => {
     const range = (vals: (number | null)[]) => {
       const nums = vals.filter((v): v is number => v !== null);
       if (!nums.length) return { min: 0, max: 0, text: "—" };
@@ -150,32 +159,34 @@ export function FairnessView({
       const max = Math.max(...nums);
       return { min, max, text: min === max ? String(max) : `${min}–${max}` };
     };
-    const weekends = range(basePeople.map((p) => p.weekends));
-    const nights = range(basePeople.map((p) => p.nights));
-    const underMin = basePeople.filter((p) => isUnderMinimum(p.minimum)).length;
-    const inOt = basePeople.filter((p) => p.overtimeMinutes > 0).length;
-    const isOutlier = (p: FairnessPerson) =>
-      p.overtimeMinutes > 0 ||
-      isUnderMinimum(p.minimum) ||
+    const weekends = range(groupPeople.map((p) => p.weekends));
+    const nights = range(groupPeople.map((p) => p.nights));
+    const isTopLoad = (p: FairnessPerson) =>
       (weekends.max - weekends.min >= 2 && p.weekends === weekends.max) ||
       (nights.max - nights.min >= 2 && p.nights === nights.max);
-    const outlierCount = basePeople.filter(isOutlier).length;
-    return { weekends, nights, underMin, inOt, isOutlier, outlierCount };
-  }, [basePeople]);
+    return {
+      weekendsText: weekends.text,
+      nightsText: nights.text,
+      underMinCount: groupPeople.filter((p) => isUnderMinimum(p.minimum))
+        .length,
+      inOtCount: groupPeople.filter((p) => p.overtimeMinutes > 0).length,
+      topLoadCount: groupPeople.filter(isTopLoad).length,
+      isTopLoad,
+    };
+  }, [groupPeople]);
 
-  const people = useMemo(
-    () =>
-      sortFairness(
-        outliersOnly ? basePeople.filter(spreadStats.isOutlier) : basePeople,
-        column,
-        ascending,
-      ),
-    [basePeople, outliersOnly, spreadStats, column, ascending],
-  );
-  const heading = useMemo(
-    () => fairnessHeading(people, column, table.people),
-    [people, column, table.people],
-  );
+  const people = useMemo(() => {
+    const filtered =
+      loadFilter === "under_min"
+        ? basePeople.filter((p) => isUnderMinimum(p.minimum))
+        : loadFilter === "overtime"
+          ? basePeople.filter((p) => p.overtimeMinutes > 0)
+          : loadFilter === "top_load"
+            ? basePeople.filter(cohortInfo.isTopLoad)
+            : basePeople;
+    return sortFairness(filtered, column, ascending);
+  }, [basePeople, loadFilter, cohortInfo, column, ascending]);
+
   const fullWeeksCount = useMemo(
     () =>
       strip.filter((week) => week.filter((d) => d.counted).length === 7).length,
@@ -187,6 +198,7 @@ export function FairnessView({
         .filter((v): v is number => v !== null)
         .sort((a, b) => a - b);
       const max = nums.length ? Math.max(1, nums[nums.length - 1]!) : 1;
+      const min = nums.length ? nums[0]! : 0;
       const mid = Math.floor(nums.length / 2);
       const median =
         nums.length === 0
@@ -194,16 +206,24 @@ export function FairnessView({
           : nums.length % 2 === 1
             ? nums[mid]!
             : (nums[mid - 1]! + nums[mid]!) / 2;
-      return { max, median };
+      return { min, max, median };
     };
+    const otCapMinutes =
+      policy.weeklyOvertimeThresholdMinutes * Math.max(1, fullWeeksCount);
+    let cohortMaxMinutes = Math.max(1, otCapMinutes);
+    for (const p of groupPeople) {
+      if (p.minutes > cohortMaxMinutes) cohortMaxMinutes = p.minutes;
+      if (p.minimum?.hours && p.minimum.goal > cohortMaxMinutes)
+        cohortMaxMinutes = p.minimum.goal;
+    }
     return {
-      weekends: calc(people.map((p) => p.weekends)),
-      evenings: calc(people.map((p) => p.evenings)),
-      nights: calc(people.map((p) => p.nights)),
-      otCapMinutes:
-        policy.weeklyOvertimeThresholdMinutes * Math.max(1, fullWeeksCount),
+      weekends: calc(groupPeople.map((p) => p.weekends)),
+      evenings: calc(groupPeople.map((p) => p.evenings)),
+      nights: calc(groupPeople.map((p) => p.nights)),
+      otCapMinutes,
+      cohortMaxMinutes,
     };
-  }, [people, policy.weeklyOvertimeThresholdMinutes, fullWeeksCount]);
+  }, [groupPeople, policy.weeklyOvertimeThresholdMinutes, fullWeeksCount]);
 
   const groups = groupOrder
     .map((type) => ({
@@ -228,8 +248,11 @@ export function FairnessView({
         <button type="button" title={columnHelp[id]} onClick={() => sortBy(id)}>
           <span>
             {label}
-            <span aria-hidden="true" className="fairness-caret">
-              {active ? (ascending ? "↑" : "↓") : ""}
+            <span
+              aria-hidden="true"
+              className={`fairness-caret${active ? "" : " is-idle"}`}
+            >
+              {active ? (ascending ? "↑" : "↓") : "↕"}
             </span>
           </span>
           {sub && <small>{sub}</small>}
@@ -238,28 +261,68 @@ export function FairnessView({
     );
   }
 
+  const colSpan = showStrip ? 7 : 6;
+
   return (
-    // Six weeks have the smallest cells; longer schedules use them too.
     <div className="fairness-view" data-weeks={Math.min(strip.length, 6)}>
       <div className="fairness-summary-bar">
-        <h2 className="fairness-heading">{heading}</h2>
+        <div className="fairness-head-left">
+          <h2 ref={headingRef} tabIndex={-1} className="fairness-heading">
+            Workload &amp; fairness
+          </h2>
+          <span className="fine-print">
+            {plural(people.length, "person", "people")} shown
+            {group !== "all" ? ` · ${employmentLabels[group]}` : ""}
+          </span>
+        </div>
         <div
           className="fairness-metrics-inline"
           role="region"
-          aria-label="Fairness summary"
+          aria-label="Cohort summary"
         >
           <span>
-            Weekends <b>{spreadStats.weekends.text}</b>
+            Weekends <b>{cohortInfo.weekendsText}</b>
           </span>
           <span>
-            Nights <b>{spreadStats.nights.text}</b>
+            Nights <b>{cohortInfo.nightsText}</b>
           </span>
-          <span className={spreadStats.underMin > 0 ? "is-warn" : undefined}>
-            Under min <b>{spreadStats.underMin}</b>
-          </span>
-          <span className={spreadStats.inOt > 0 ? "is-danger" : undefined}>
-            In OT <b>{spreadStats.inOt}</b>
-          </span>
+          <button
+            type="button"
+            className={`pill${loadFilter === "under_min" ? " is-selected" : ""}${cohortInfo.underMinCount > 0 ? " is-warn" : ""}`}
+            aria-pressed={loadFilter === "under_min"}
+            onClick={() =>
+              setLoadFilter((cur) =>
+                cur === "under_min" ? "all" : "under_min",
+              )
+            }
+          >
+            Under min <b>{cohortInfo.underMinCount}</b>
+          </button>
+          <button
+            type="button"
+            className={`pill${loadFilter === "overtime" ? " is-selected" : ""}${cohortInfo.inOtCount > 0 ? " is-danger" : ""}`}
+            aria-pressed={loadFilter === "overtime"}
+            onClick={() =>
+              setLoadFilter((cur) => (cur === "overtime" ? "all" : "overtime"))
+            }
+          >
+            In OT <b>{cohortInfo.inOtCount}</b>
+          </button>
+          {(loadFilter === "top_load" || cohortInfo.topLoadCount > 0) && (
+            <button
+              type="button"
+              className={`pill${loadFilter === "top_load" ? " is-selected" : ""}`}
+              aria-pressed={loadFilter === "top_load"}
+              title="Staff at the top of weekend or night load where the group spread is at least 2"
+              onClick={() =>
+                setLoadFilter((cur) =>
+                  cur === "top_load" ? "all" : "top_load",
+                )
+              }
+            >
+              Top nights/wknds <b>{cohortInfo.topLoadCount}</b>
+            </button>
+          )}
         </div>
       </div>
       <div className="fairness-tools">
@@ -272,62 +335,91 @@ export function FairnessView({
             placeholder="Find staff (/)"
             value={filterText}
             onChange={(e) => onFilterChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (!firstEscape(e.nativeEvent)) return;
+              if (filterText) {
+                e.preventDefault();
+                e.stopPropagation();
+                onFilterChange("");
+              } else {
+                e.preventDefault();
+                e.stopPropagation();
+                e.currentTarget.blur();
+              }
+            }}
           />
         )}
-        <div className="segmented" role="group" aria-label="Who is shown">
-          <button
-            ref={everyone}
-            type="button"
-            aria-pressed={group === "all"}
-            onClick={() => setGroup("all")}
-          >
-            All {table.people.length}
-          </button>
-          {groups.map(({ type, count }) => (
+        {groups.length > 1 && (
+          <div className="segmented" role="group" aria-label="Who is shown">
             <button
-              key={type}
+              ref={everyone}
               type="button"
-              aria-pressed={group === type}
-              onClick={() => setGroup(type)}
+              aria-pressed={group === "all"}
+              onClick={() => setGroup("all")}
             >
-              {employmentLabels[type]} {count}
+              All {table.people.length}
             </button>
-          ))}
-        </div>
-        {(outliersOnly || spreadStats.outlierCount > 0) && (
+            {groups.map(({ type, count }) => (
+              <button
+                key={type}
+                type="button"
+                aria-pressed={group === type}
+                onClick={() => setGroup(type)}
+              >
+                {employmentLabels[type]} {count}
+              </button>
+            ))}
+          </div>
+        )}
+        {strip.length > 2 && (
           <button
             type="button"
-            className={`btn btn-sm${outliersOnly ? " btn-primary" : ""}`}
-            aria-pressed={outliersOnly}
-            title="Show only staff in weekly overtime, under minimum, or at the top of weekend/night load"
-            onClick={() => {
-              setOutliersOnly((v) => !v);
-              if (spreadStats.outlierCount === 0) everyone.current?.focus();
-            }}
+            className="btn btn-sm"
+            aria-pressed={showStrip}
+            onClick={() => setShowMosaicOverride(!showStrip)}
           >
-            Outliers ({spreadStats.outlierCount})
+            {showStrip ? "Hide daily strip" : "Show daily strip"}
           </button>
         )}
-        <button type="button" className="btn btn-sm" onClick={onOpenAnalytics}>
+        {showStrip && (
+          <span className="fairness-legend" aria-hidden="true">
+            {TIMES_OF_DAY.map((time) => (
+              <span key={time}>
+                <i className={timeOfDayClass[time]} />
+                {timeOfDayTitle[time]}
+              </span>
+            ))}
+            <span>
+              <i className="hatch-off" />
+              Off
+            </span>
+          </span>
+        )}
+        <button
+          type="button"
+          className="btn btn-sm push"
+          aria-haspopup="dialog"
+          onClick={onOpenAnalytics}
+        >
           History &amp; analytics…
         </button>
       </div>
       {overlay.error && (
-        <p className="notice notice-warn">
+        <p className="notice notice-warn" role="alert">
           Time off could not be loaded, so days off are not marked.{" "}
           <button
             type="button"
             className="btn-link"
             onClick={() => {
               overlay.reload();
-              everyone.current?.focus();
+              restoreFocus();
             }}
           >
             Try again
           </button>
         </p>
       )}
-      <div className="fairness-table-wrap" ref={tableWrapRef}>
+      <div className="fairness-table-wrap">
         <table className="fairness-table">
           <caption className="visually-hidden">
             Shifts, hours, weekends, evenings, nights and preferred time of day
@@ -336,28 +428,18 @@ export function FairnessView({
           <thead>
             <tr>
               {header("name", "Name")}
-              <th scope="col" className="fairness-strip-head">
-                <span>
-                  {(weeks && periodTitles[strip.length - 1]) ??
-                    "The whole schedule"}
-                </span>
-                <small>
-                  {TIMES_OF_DAY.map((time) => (
-                    <span key={time}>
-                      <i className={timeOfDayClass[time]} />
-                      {timeOfDayTitle[time]}
-                    </span>
-                  ))}
+              {showStrip && (
+                <th scope="col" className="fairness-strip-head">
                   <span>
-                    <i className="hatch-off" />
-                    Off
+                    {(weeks && periodTitles[strip.length - 1]) ??
+                      "The whole schedule"}
                   </span>
-                </small>
-              </th>
+                </th>
+              )}
               {header("hours", "Hours", "of the minimum")}
               {header(
                 "weekends",
-                "Weekend shifts",
+                "Weekends",
                 plural(table.weekendDays, "weekend day"),
               )}
               {header(
@@ -379,6 +461,7 @@ export function FairnessView({
                 key={person.employeeId}
                 person={person}
                 weeks={strip}
+                showStrip={showStrip}
                 timeOff={overlay.byPerson.get(person.employeeId)}
                 column={column}
                 columnStats={columnStats}
@@ -390,7 +473,7 @@ export function FairnessView({
             ))}
             {people.length === 0 && (
               <tr className="is-empty">
-                <td colSpan={7}>
+                <td colSpan={colSpan}>
                   {table.people.length
                     ? "Nobody matches the current filters. "
                     : "There are no active staff yet."}
@@ -401,8 +484,8 @@ export function FairnessView({
                       onClick={() => {
                         onFilterChange?.("");
                         setGroup("all");
-                        setOutliersOnly(false);
-                        everyone.current?.focus();
+                        setLoadFilter("all");
+                        restoreFocus();
                       }}
                     >
                       Show everyone

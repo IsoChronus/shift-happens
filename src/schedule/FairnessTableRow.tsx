@@ -23,10 +23,23 @@ import { TIMES_OF_DAY, timeOfDayClass, timeOfDayOf } from "../lib/timeOfDay";
 import type { ApprovedTimeOff } from "./useAvailabilityOverlay";
 
 export interface FairnessColumnStats {
-  readonly weekends: { readonly max: number; readonly median: number };
-  readonly evenings: { readonly max: number; readonly median: number };
-  readonly nights: { readonly max: number; readonly median: number };
+  readonly weekends: {
+    readonly min: number;
+    readonly max: number;
+    readonly median: number;
+  };
+  readonly evenings: {
+    readonly min: number;
+    readonly max: number;
+    readonly median: number;
+  };
+  readonly nights: {
+    readonly min: number;
+    readonly max: number;
+    readonly median: number;
+  };
   readonly otCapMinutes: number;
+  readonly cohortMaxMinutes: number;
 }
 
 function shiftText(a: Assignment) {
@@ -90,17 +103,19 @@ function stripLabel(person: FairnessPerson, daysOff: number) {
   return parts.join(", ") || "No shifts";
 }
 
-/** Bounded proportional bar with a peer-median tick so large counts never overflow. */
+/** Crisp tabular integer with subtle highlight when at the high outlier end. */
 function Count({
   value,
-  kind,
   cannot,
   stats,
 }: {
   value: number | null;
-  kind: "weekend" | "evening" | "night";
   cannot: string;
-  stats: { readonly max: number; readonly median: number };
+  stats: {
+    readonly min: number;
+    readonly max: number;
+    readonly median: number;
+  };
 }) {
   if (value === null)
     return (
@@ -109,25 +124,13 @@ function Count({
         <span className="visually-hidden">{cannot}</span>
       </span>
     );
-  const pct = Math.min(100, Math.round((value / Math.max(1, stats.max)) * 100));
-  const medPct = Math.min(
-    100,
-    Math.round((stats.median / Math.max(1, stats.max)) * 100),
-  );
+  const isHigh = stats.max - stats.min >= 2 && value === stats.max;
   return (
     <span
-      className="fairness-count"
+      className={`fairness-count${isHigh ? " is-high" : ""}`}
       title={`${value} (peer median ${Math.round(stats.median * 10) / 10})`}
     >
       <b className={value ? undefined : "is-zero"}>{value}</b>
-      <span className={`fairness-prop-track is-${kind}`} aria-hidden="true">
-        {value > 0 && (
-          <span className="fairness-prop-fill" style={{ width: `${pct}%` }} />
-        )}
-        {stats.median > 0 && (
-          <i className="fairness-prop-median" style={{ left: `${medPct}%` }} />
-        )}
-      </span>
     </span>
   );
 }
@@ -135,6 +138,7 @@ function Count({
 export const FairnessTableRow = memo(function FairnessTableRow({
   person,
   weeks,
+  showStrip = true,
   timeOff,
   column,
   columnStats,
@@ -146,6 +150,7 @@ export const FairnessTableRow = memo(function FairnessTableRow({
   person: FairnessPerson;
   /** The shown days in rows of seven. */
   weeks: readonly (readonly FairnessDay[])[];
+  showStrip?: boolean;
   timeOff: ReadonlyMap<string, ApprovedTimeOff> | undefined;
   column: FairnessColumn;
   columnStats: FairnessColumnStats;
@@ -169,14 +174,13 @@ export const FairnessTableRow = memo(function FairnessTableRow({
   const low = isUnderMinimum(minimum);
   const on = (c: FairnessColumn) => (column === c ? "is-on" : undefined);
 
-  // Stephen Few bullet bar geometry using true per-workweek overtime
+  // Shared cohort scale so 16h and 40h compare honestly across rows.
   const goalMinutes = minimum?.hours ? minimum.goal : 0;
-  const otCap = columnStats.otCapMinutes;
   const scaleMax = Math.max(
     1,
+    columnStats.cohortMaxMinutes,
     person.minutes,
     goalMinutes,
-    otCap > 0 ? otCap : 0,
   );
   const overMinutes = person.overtimeMinutes;
   const regularMinutes = Math.max(0, person.minutes - overMinutes);
@@ -187,15 +191,19 @@ export const FairnessTableRow = memo(function FairnessTableRow({
           (person.byDate.get(d.date) ?? []).map((a) => ({ day: d, a })),
         )
     : [];
+  const colSpan = showStrip ? 7 : 6;
 
   return (
     <>
       <tr
         data-fairness-person={person.employeeId}
         className={expanded ? "is-expanded" : undefined}
-        onClick={() => onToggleExpand(person.employeeId)}
       >
-        <th scope="row" className={on("name")}>
+        <th
+          scope="row"
+          className={on("name")}
+          onClick={() => onToggleExpand(person.employeeId)}
+        >
           <button
             type="button"
             aria-expanded={expanded}
@@ -216,26 +224,28 @@ export const FairnessTableRow = memo(function FairnessTableRow({
               : "Former staff"}
           </small>
         </th>
-        <td>
-          <div
-            className="fairness-strip"
-            role="img"
-            aria-label={stripLabel(person, daysOff)}
-          >
-            {weeks.map((week) => (
-              <span key={week[0]!.date}>
-                {week.map((day) => (
-                  <DayCell
-                    key={day.date}
-                    day={day}
-                    shifts={person.byDate.get(day.date)}
-                    timeOff={day.counted ? timeOff?.get(day.date) : undefined}
-                  />
-                ))}
-              </span>
-            ))}
-          </div>
-        </td>
+        {showStrip && (
+          <td>
+            <div
+              className="fairness-strip"
+              role="img"
+              aria-label={stripLabel(person, daysOff)}
+            >
+              {weeks.map((week) => (
+                <span key={week[0]!.date}>
+                  {week.map((day) => (
+                    <DayCell
+                      key={day.date}
+                      day={day}
+                      shifts={person.byDate.get(day.date)}
+                      timeOff={day.counted ? timeOff?.get(day.date) : undefined}
+                    />
+                  ))}
+                </span>
+              ))}
+            </div>
+          </td>
+        )}
         <td className={on("hours")}>
           <div className="fairness-hours" title={minimumTitle(person)}>
             <span
@@ -311,7 +321,6 @@ export const FairnessTableRow = memo(function FairnessTableRow({
         <td className={on("weekends")}>
           <Count
             value={person.weekends}
-            kind="weekend"
             cannot="Does not work weekends"
             stats={columnStats.weekends}
           />
@@ -319,7 +328,6 @@ export const FairnessTableRow = memo(function FairnessTableRow({
         <td className={on("evenings")}>
           <Count
             value={person.evenings}
-            kind="evening"
             cannot="Does not work evenings"
             stats={columnStats.evenings}
           />
@@ -327,7 +335,6 @@ export const FairnessTableRow = memo(function FairnessTableRow({
         <td className={on("nights")}>
           <Count
             value={person.nights}
-            kind="night"
             cannot="Does not work nights"
             stats={columnStats.nights}
           />
@@ -349,7 +356,7 @@ export const FairnessTableRow = memo(function FairnessTableRow({
       </tr>
       {expanded && (
         <tr className="fairness-detail-row">
-          <td colSpan={7}>
+          <td colSpan={colSpan}>
             <div className="fairness-detail-box">
               <div className="fairness-detail-head">
                 <strong>
