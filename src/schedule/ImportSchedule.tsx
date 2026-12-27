@@ -7,10 +7,11 @@ import {
   type MouseEvent,
   type RefObject,
 } from "react";
+import { useNavigate } from "react-router";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { useDialogDraft, useWriteGuard } from "../hooks/useWindowDraft";
 import { useAnnouncement } from "../lib/announce";
-import { DirtySwitchDialog } from "../RecordControls";
+import { DirtyPageGuard, DirtySwitchDialog } from "../RecordControls";
 import { desktopInvoke, readCommandResult } from "../lib/ipc";
 import { errorText } from "../lib/recordFeedback";
 import { readWorkbook } from "../lib/fileDetails";
@@ -77,7 +78,6 @@ interface NewPerson {
 interface Issue {
   person: number;
   label: string;
-  /** Whose day it is, given only when the row is split between people. */
   employee: string | null;
   date: string;
   text: string;
@@ -135,15 +135,14 @@ const SKIP = "skip";
 interface RowStatus {
   days: number;
   open: number;
-  /** The target of each person the row's days go to, without "skip". */
   chosen: string[];
 }
 
 const reasons: Record<Reason, string> = {
-  saved: "Remembered from an earlier import",
+  saved: "Remembered",
   same_name: "Same name",
   initials: "Matching initials",
-  prefix: "Name starts the same",
+  prefix: "Similar start",
   similar: "Similar spelling",
 };
 const kindText: Partial<Record<DayKind, string>> = {
@@ -153,10 +152,6 @@ const kindText: Partial<Record<DayKind, string>> = {
 
 const importable = (day: Day) => day.kind !== "off";
 
-/**
- * The sheet label as a first and last name, without notes or a "-ABC" suffix.
- * An all-capitals label keeps its ending, because "MARY-ANN" is a name.
- */
 function suggestedPerson(label: string): NewPerson {
   let text = label
     .replace(/\([^)]*\)/g, " ")
@@ -176,7 +171,6 @@ function newPersonDisplay(p: NewPerson) {
   return p.first_name.trim() + " " + p.last_name.trim();
 }
 
-// Keep the board's labels and the name checks across changes of sheet row.
 function indexStaff(employees: readonly StaffMember[]) {
   const names = new Map(
     staffLabels(employees)
@@ -209,7 +203,6 @@ function undecided(person: Person, targets: Record<string, string>) {
   return person.days.filter((d) => importable(d) && !targets[d.date]);
 }
 
-/** "Row 4 holds" or "Rows 18 to 25, 30 hold". */
 function rowsHold(rows: number[]) {
   const runs = consecutiveRuns(rows).map((run) =>
     run.length === 1 ? `${run[0]}` : `${run[0]} to ${run.at(-1)}`,
@@ -219,7 +212,6 @@ function rowsHold(rows: number[]) {
     : `Rows ${runs.join(", ")} hold`;
 }
 
-/** Every date a calendar row needs, Sunday first. */
 function calendarWeeks(start: string, end: string): string[][] {
   const parsed = parseLocalDate(start);
   if (!parsed.ok) return [];
@@ -238,25 +230,34 @@ function calendarWeeks(start: string, end: string): string[][] {
 
 const importing = "Importing…";
 
+export function ImportSchedulePage() {
+  const navigate = useNavigate();
+  return (
+    <ImportSchedule pageMode onClose={() => void navigate("/schedules")} />
+  );
+}
+
 export function ImportSchedule({
   onCreated,
   onClose,
+  pageMode = false,
 }: {
   onCreated?: (() => void) | undefined;
   onClose: () => void;
+  pageMode?: boolean;
 }) {
   const [bytes, setBytes] = useState<number[] | null>(null);
   const [book, setBook] = useState<Workbook | null>(null);
   const [targets, setTargets] = useState<Targets>([]);
   const [newPeople, setNewPeople] = useState<Record<string, NewPerson>>({});
-  // Unlinked details belong to the sheet row, even when no days are selected.
-  // Only Add and connect moves them into the import.
   const [drafts, setDrafts] = useState<ReadonlyMap<number, NewPerson>>(
     () => new Map(),
   );
   const nextNew = useRef(0);
-  const [current, setCurrent] = useState(0);
-  const [unmatchedOnly, setUnmatchedOnly] = useState(false);
+  // Active row index in the optional right-side Split Dates / New Employee drawer.
+  const [splitIndex, setSplitIndex] = useState<number | null>(null);
+  const [addingRow, setAddingRow] = useState<number | null>(null);
+  const [showMatched, setShowMatched] = useState(false);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const anchor = useRef<string | null>(null);
   const [name, setName] = useState("");
@@ -268,29 +269,31 @@ export function ImportSchedule({
   const [preSkip, setPreSkip] = useState<{
     targets: Targets;
     count: number;
-    current: number;
   } | null>(null);
   const inFlight = useRef(false);
+  const hasUnsavedImport = !!book && !createdId;
   useWriteGuard(busy === importing, "the schedule import", !!error);
   const { requestClose, confirmation } = useDialogDraft(
-    !!book && !createdId,
+    pageMode ? false : hasUnsavedImport,
     "the schedule import",
     onClose,
   );
-  /** Wait for confirmation before discarding matches or a workbook's draft name. */
   const [switching, setSwitching] = useState<{ sheet: string | null } | null>(
     null,
   );
+  const pageHeading = useRef<HTMLHeadingElement>(null);
   const stepStrip = useRef<HTMLOListElement>(null);
   const sheetPicker = useRef<HTMLSelectElement>(null);
   const staffPicker = useRef<HTMLSelectElement>(null);
-  const unmatchedToggle = useRef<HTMLInputElement>(null);
   const selectAllButton = useRef<HTMLButtonElement>(null);
   const reviewButton = useRef<HTMLButtonElement>(null);
   const focusAfterRender = useFocusAfterRender();
-  // Keeps focus in the dialog when the pressed button goes with its step.
   const focusDialog = () =>
-    focusAfterRender(() => stepStrip.current?.closest("dialog"), true);
+    focusAfterRender(
+      () =>
+        pageMode ? pageHeading.current : stepStrip.current?.closest("dialog"),
+      true,
+    );
 
   const employees = book?.employees;
   const staff = useMemo(() => indexStaff(employees ?? []), [employees]);
@@ -354,17 +357,19 @@ export function ImportSchedule({
       setBytes(data);
       setBook(result);
       const first = startingTargets(result);
-      const firstUnmatched = result.people.findIndex(
+      const anyUnmatched = result.people.some(
         (p, i) => undecided(p, first[i] ?? {}).length > 0,
       );
-      setUnmatchedOnly(firstUnmatched >= 0);
+      setShowMatched(!anyUnmatched);
+      setSplitIndex(null);
+      setAddingRow(null);
       setTargets(first);
       setPreSkip(null);
       setNewPeople({});
       setDrafts(new Map());
       setPreview(null);
       setRequest(null);
-      choosePerson(Math.max(0, firstUnmatched), result, first);
+      selectDays();
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -398,6 +403,8 @@ export function ImportSchedule({
     setPreSkip(null);
     setNewPeople({});
     setDrafts(new Map());
+    setSplitIndex(null);
+    setAddingRow(null);
     setPreview(null);
     setRequest(null);
     setError("");
@@ -409,30 +416,45 @@ export function ImportSchedule({
     setSelected(new Set(days.map((d) => d.date)));
   }
 
-  function choosePerson(index: number, from = book, own = targets) {
-    const person = from?.people[index];
-    setCurrent(index);
+  function openSplit(index: number) {
+    const person = book?.people[index];
+    setSplitIndex(index);
+    setAddingRow(null);
     if (!person) return selectDays();
-    const open = undecided(person, own[index] ?? {});
+    const open = undecided(person, targets[index] ?? {});
     selectDays(open.length ? open : person.days.filter(importable));
   }
 
-  function showUnmatched(only: boolean) {
-    setUnmatchedOnly(only);
-    if (!only || statuses[current]?.open) return;
-    const first = statuses.findIndex((s) => s.open > 0);
-    if (first >= 0) choosePerson(first);
-    else selectDays();
+  function pruneUnusedNewPeople(nextTargets: Targets) {
+    const used = new Set(nextTargets.flatMap((t) => Object.values(t)));
+    setNewPeople((all) =>
+      Object.fromEntries(Object.entries(all).filter(([k]) => used.has(k))),
+    );
   }
 
-  // Once every name is resolved, review the import or let the manager
-  // revisit a skipped name if nobody was linked.
-  function nextMatchControl() {
-    if (staffPicker.current) return staffPicker.current;
-    const review = reviewButton.current;
-    return review && !review.disabled
-      ? review
-      : (selectAllButton.current ?? unmatchedToggle.current);
+  function matchWholeRow(index: number, key: string) {
+    const person = book?.people[index];
+    if (!book || !person) return;
+    const dates = person.days.filter(importable).map((d) => d.date);
+    if (!dates.length) return;
+    const next = targets.map((t, i) =>
+      i === index
+        ? { ...t, ...Object.fromEntries(dates.map((d) => [d, key])) }
+        : t,
+    );
+    if (dates.some((d) => targets[index]?.[d]?.startsWith("n:")))
+      pruneUnusedNewPeople(next);
+    setTargets(next);
+    setPreSkip(null);
+    if (addingRow === index) setAddingRow(null);
+    if (splitIndex === index) setSplitIndex(null);
+  }
+
+  function clearRow(index: number) {
+    const next = targets.map((t, i) => (i === index ? {} : t));
+    pruneUnusedNewPeople(next);
+    setTargets(next);
+    setPreSkip(null);
   }
 
   function skipAllUnmatched() {
@@ -448,14 +470,11 @@ export function ImportSchedule({
         ...Object.fromEntries(open.map((d) => [d.date, SKIP])),
       };
     });
-    // Undo must resume on a name the unmatched-only filter can still show.
-    const resume = statuses[current]?.open
-      ? current
-      : statuses.findIndex((s) => s.open > 0);
-    setPreSkip({ targets, count, current: resume });
+    setPreSkip({ targets, count });
     setTargets(next);
+    setSplitIndex(null);
     selectDays();
-    focusAfterRender(nextMatchControl);
+    focusAfterRender(() => reviewButton.current);
   }
 
   function undoSkipAll() {
@@ -463,12 +482,11 @@ export function ImportSchedule({
     const restored = preSkip;
     setPreSkip(null);
     setTargets(restored.targets);
-    choosePerson(restored.current, book, restored.targets);
-    focusAfterRender(nextMatchControl);
   }
 
   function clickDay(date: string, e: MouseEvent) {
-    const person = book?.people[current];
+    if (splitIndex === null) return;
+    const person = book?.people[splitIndex];
     if (!person) return;
     const next = new Set(selected);
     if (e.shiftKey && anchor.current) {
@@ -482,52 +500,46 @@ export function ImportSchedule({
     setSelected(next);
   }
 
-  function connect(key: string) {
-    const person = book?.people[current];
+  function connectSelected(key: string) {
+    if (splitIndex === null) return;
+    const person = book?.people[splitIndex];
     if (!book || !person || !selected.size) return;
     const dates = [...selected];
     const next = targets.map((t, i) =>
-      i === current
+      i === splitIndex
         ? { ...t, ...Object.fromEntries(dates.map((d) => [d, key])) }
         : t,
     );
-    // Only replacing a new employee's dates can leave them without a link.
-    if (dates.some((d) => targets[current]?.[d]?.startsWith("n:"))) {
-      const used = new Set(next.flatMap((t) => Object.values(t)));
-      setNewPeople((all) =>
-        Object.fromEntries(Object.entries(all).filter(([k]) => used.has(k))),
-      );
-    }
+    if (dates.some((d) => targets[splitIndex]?.[d]?.startsWith("n:")))
+      pruneUnusedNewPeople(next);
     setTargets(next);
     setPreSkip(null);
-    // The pressed button usually leaves or turns off here, so move on to the
-    // next choice.
-    focusAfterRender(nextMatchControl);
-    const left = undecided(person, next[current] ?? {});
+    const left = undecided(person, next[splitIndex] ?? {});
     if (left.length) return selectDays(left);
-    // Only the current row changed. Reuse the other rows' open counts.
-    for (let offset = 1; offset < statuses.length; offset++) {
-      const index = (current + offset) % statuses.length;
-      if (statuses[index]!.open) return choosePerson(index, book, next);
-    }
     selectDays();
+    setSplitIndex(null);
   }
 
-  function editPerson(person: NewPerson | null) {
+  function editPerson(index: number, person: NewPerson | null) {
     setDrafts((previous) => {
-      if (!person && !previous.has(current)) return previous;
+      if (!person && !previous.has(index)) return previous;
       const next = new Map(previous);
-      if (person) next.set(current, person);
-      else next.delete(current);
+      if (person) next.set(index, person);
+      else next.delete(index);
       return next;
     });
   }
 
-  function addPerson(person: NewPerson) {
+  function addPersonForRow(
+    index: number,
+    person: NewPerson,
+    wholeRow: boolean,
+  ) {
     const key = "n:" + nextNew.current++;
-    editPerson(null);
+    editPerson(index, null);
     setNewPeople((all) => ({ ...all, [key]: person }));
-    connect(key);
+    if (wholeRow) matchWholeRow(index, key);
+    else connectSelected(key);
   }
 
   function buildRequest(): ImportRequest | null {
@@ -536,7 +548,6 @@ export function ImportSchedule({
     const new_employees: NewPerson[] = [];
     const people = book.people.flatMap((person, index) => {
       const groups = new Map<string, string[]>();
-      // Use sheet order even when the dates were connected out of order.
       const own = targets[index];
       for (const { date } of person.days) {
         const key = own?.[date];
@@ -589,7 +600,6 @@ export function ImportSchedule({
           request: next,
         }),
       );
-      // Review the names that will be saved, including after a stale preview.
       const matched = new Map(result.matched_employees.map((e) => [e.id, e]));
       setBook(
         (current) =>
@@ -613,8 +623,6 @@ export function ImportSchedule({
   function backToNames() {
     setPreview(null);
     setRequest(null);
-    // Review has no unmatched rows. Reveal the names and keep selected days.
-    setUnmatchedOnly(false);
   }
 
   async function create() {
@@ -628,7 +636,6 @@ export function ImportSchedule({
           request: { request, token: preview.token },
         }),
       );
-      // Retire the draft before the router checks for unsaved edits.
       setCreatedId(plan.id);
     } catch (e) {
       setError(errorText(e));
@@ -640,36 +647,78 @@ export function ImportSchedule({
     }
   }
 
-  const visiblePeople = useMemo(() => {
-    if (!book) return [];
-    return book.people
-      .map((p, i) => ({ person: p, index: i, status: statuses[i] }))
-      .filter(
-        (item) => !unmatchedOnly || (item.status && item.status.open > 0),
-      );
-  }, [book, statuses, unmatchedOnly]);
+  const { needsReview, matchedRows } = useMemo(() => {
+    const needs: { person: Person; index: number; status: RowStatus }[] = [];
+    const done: { person: Person; index: number; status: RowStatus }[] = [];
+    if (!book) return { needsReview: needs, matchedRows: done };
+    book.people.forEach((p, i) => {
+      const status = statuses[i]!;
+      if (status.open > 0) needs.push({ person: p, index: i, status });
+      else done.push({ person: p, index: i, status });
+    });
+    return { needsReview: needs, matchedRows: done };
+  }, [book, statuses]);
 
-  // While names are being matched, the footer's summary line is a lasting
-  // status region that already reads progress out; announce it elsewhere.
+  const workbookWarnings = useMemo(() => {
+    if (!book) return [];
+    const list: string[] = [];
+    if (book.unknown_codes.length > 0) {
+      list.push(
+        `Unrecognized codes: ${book.unknown_codes.join(", ")}. Days with only these codes appear in the Review step.`,
+      );
+    }
+    if (book.shared_codes.length > 0) {
+      list.push(
+        `Skipped ambiguous codes (${book.shared_codes.join(", ")}). Give each position a distinct code in Weekly needs, then re-import.`,
+      );
+    }
+    if (book.unread_rows.length > 0) {
+      list.push(
+        `${rowsHold(book.unread_rows)} unread codes. Each shift row needs a name in the first column before any blank-row break.`,
+      );
+    }
+    return list;
+  }, [book]);
+
   useAnnouncement(book && !preview ? null : busy || null);
   useAnnouncement(error || null, "assertive");
 
   if (createdId)
     return (
-      <OpenCreated id={createdId} onCreated={onCreated} onClose={onClose} />
+      <OpenCreated
+        id={createdId}
+        onCreated={onCreated}
+        onClose={pageMode ? () => {} : onClose}
+      />
     );
-  const person =
-    unmatchedOnly && !statuses[current]?.open
-      ? undefined
-      : book?.people[current];
+
+  const splitPerson =
+    splitIndex !== null ? book?.people[splitIndex] : undefined;
   const resolvedCount = book ? book.people.length - waiting : 0;
   const step: 1 | 2 | 3 = !book ? 1 : preview ? 3 : 2;
   const errorNotice = error && <p className="notice notice-error">{error}</p>;
+
   const footer = (
     <div className="import-footer-bar">
       {book && !preview && (
         <>
+          <span className="summary-line" role="status">
+            {busy ||
+              (waiting
+                ? `${plural(waiting, "name")} still need${waiting === 1 ? "s" : ""} a match.`
+                : connected
+                  ? `Matched ${connected} of ${plural(resolvedCount, "name")}.`
+                  : "Match at least one name to continue.")}
+          </span>
           <div className="cluster">
+            <button
+              type="button"
+              className="btn btn-quiet"
+              disabled={!!busy}
+              onClick={() => requestSwitch(null)}
+            >
+              Choose another file…
+            </button>
             <button
               ref={reviewButton}
               type="button"
@@ -679,36 +728,13 @@ export function ImportSchedule({
             >
               Review import
             </button>
-            <button
-              type="button"
-              className="btn btn-quiet"
-              disabled={!!busy}
-              onClick={() => requestSwitch(null)}
-            >
-              Choose another file…
-            </button>
           </div>
-          <span className="summary-line" role="status">
-            {busy ||
-              (waiting
-                ? `${plural(waiting, "name")} still need${waiting === 1 ? "s" : ""} a match.`
-                : connected
-                  ? `Linked ${connected} of ${plural(resolvedCount, "name")}.`
-                  : "Connect at least one name.")}
-          </span>
         </>
       )}
       {preview && (
         <>
+          <span className="summary-line">{busy}</span>
           <div className="cluster">
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={!!busy}
-              onClick={() => void create()}
-            >
-              Import as a draft
-            </button>
             <button
               type="button"
               className="btn"
@@ -718,32 +744,48 @@ export function ImportSchedule({
                 focusDialog();
               }}
             >
-              Back to names
+              Back to staff matching
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!!busy}
+              onClick={() => void create()}
+            >
+              Import as a draft
             </button>
           </div>
-          {busy && <span className="summary-line">{busy}</span>}
         </>
       )}
       {!book && busy && <span className="summary-line">{busy}</span>}
     </div>
   );
-  return (
-    <ReviewDialog
-      title="Import a schedule"
-      className="schedule-import"
-      busy={!!busy}
-      footer={
-        book || busy ? (
-          <>
-            {/* The names and calendar scroll, so an error below them could be
-                out of sight. */}
-            {book && errorNotice}
-            {footer}
-          </>
-        ) : undefined
-      }
-      onClose={requestClose}
-    >
+
+  const stepStripEl = (
+    <ol className="import-step-strip" aria-label="Import steps" ref={stepStrip}>
+      <li
+        className={step === 1 ? "is-current" : "is-done"}
+        aria-current={step === 1 ? "step" : undefined}
+      >
+        1. File
+      </li>
+      <li
+        className={step === 2 ? "is-current" : step > 2 ? "is-done" : undefined}
+        aria-current={step === 2 ? "step" : undefined}
+      >
+        2. Match staff
+      </li>
+      <li
+        className={step === 3 ? "is-current" : undefined}
+        aria-current={step === 3 ? "step" : undefined}
+      >
+        3. Review
+      </li>
+    </ol>
+  );
+
+  const importContent = (
+    <>
       {confirmation && <DirtySwitchDialog {...confirmation} />}
       {switching && (
         <DirtySwitchDialog
@@ -758,45 +800,24 @@ export function ImportSchedule({
           onDiscard={() => switchTo(switching.sheet)}
         />
       )}
-      <ol
-        className="import-step-strip"
-        aria-label="Import steps"
-        ref={stepStrip}
-      >
-        <li
-          className={step === 1 ? "is-current" : "is-done"}
-          aria-current={step === 1 ? "step" : undefined}
-        >
-          1. File
-        </li>
-        <li
-          className={
-            step === 2 ? "is-current" : step > 2 ? "is-done" : undefined
-          }
-          aria-current={step === 2 ? "step" : undefined}
-        >
-          2. Match staff
-        </li>
-        <li
-          className={step === 3 ? "is-current" : undefined}
-          aria-current={step === 3 ? "step" : undefined}
-        >
-          3. Review
-        </li>
-      </ol>
+      {!pageMode && stepStripEl}
       {!book ? (
-        <>
-          <p>
-            Choose an Excel schedule with names down the side and days across
-            the top. Excel exports from Shift Happens list one shift per row. To
-            reuse a saved week, choose <strong>Copy a week</strong>.
-          </p>
-          <p>
-            Position codes become shifts. Blue cells become days off and grey
-            cells become unavailable. Very pale tints count as decoration, and
-            so does a pale shade along most of a row or column. Comments are
-            never read.
-          </p>
+        <div className="import-file-step">
+          <ul className="import-checklist">
+            <li>
+              <strong>Grid layout:</strong> Staff names down the left column and
+              dates across the top row.
+            </li>
+            <li>
+              <strong>Codes &amp; shading:</strong> Position codes import as
+              shifts; blue cells become days off; grey cells become unavailable.
+            </li>
+            <li>
+              <strong>Reusing an existing week?</strong> Use{" "}
+              <strong>Copy a week</strong> instead of importing a Shift Happens
+              export.
+            </li>
+          </ul>
           <ImportFilePicker
             accept=".xlsx"
             label="Drop an Excel schedule here, or click to browse"
@@ -804,19 +825,18 @@ export function ImportSchedule({
             busy={!!busy}
             onFile={(file) => void load(file, null)}
           />
-        </>
+        </div>
       ) : preview ? (
         <>
           {drafts.size > 0 && (
             <p className="notice notice-warn" role="status">
               <span>
-                The new employee details for{" "}
+                Unsaved new-employee details for{" "}
                 {[...drafts.keys()]
                   .map((i) => book.people[i]!.label)
                   .join(", ")}{" "}
-                won’t be imported. Use <strong>Back to names</strong>, select
-                the days and choose <strong>Add and connect</strong> to include
-                them.
+                won&rsquo;t be included unless you click{" "}
+                <strong>Add &amp; match</strong> first.
               </span>
             </p>
           )}
@@ -828,205 +848,580 @@ export function ImportSchedule({
           />
         </>
       ) : (
-        <>
-          <fieldset className="review-fields" disabled={!!busy}>
-            {book.sheets.length > 1 && (
-              <label>
-                Sheet
-                <select
-                  ref={sheetPicker}
-                  value={book.sheet}
-                  onChange={(e) => requestSwitch(e.target.value)}
-                >
-                  {book.sheets.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            <label>
-              New draft name
-              <input
-                value={name}
-                maxLength={240}
-                placeholder={book.sheet.trim()}
-                onChange={(e) => setName(e.target.value)}
-              />
-            </label>
-          </fieldset>
-          <p className="fine-print">
-            {displayLocalDate(book.start_date)} to{" "}
-            {displayLocalDate(book.end_date)} ·{" "}
-            {plural(book.people.length, "name")} on this sheet. Connect each
-            name to someone on the staff list, or select some of their days and
-            connect those to someone else.
-          </p>
-          {book.unknown_codes.length > 0 && (
-            <p className="notice notice-warn">
-              <span>
-                Codes not recognized: {book.unknown_codes.join(", ")}. Days with
-                only these codes are listed in the review.
-              </span>
-            </p>
-          )}
-          {book.shared_codes.length > 0 && (
-            <p className="notice notice-warn">
-              <span>
-                Skipped {book.shared_codes.join(", ")} because each code has
-                more than one meaning.{" "}
-                {book.shared_codes.some(
-                  (code) => code === "OFF" || code === "PTO",
-                ) && "OFF means no shift and PTO means time off. "}
-                Give each position a distinct code in Weekly needs, then choose
-                the file again.
-              </span>
-            </p>
-          )}
-          {book.unread_rows.length > 0 && (
-            <p className="notice notice-warn">
-              <span>
-                {rowsHold(book.unread_rows)} codes that are not read. Each row
-                needs a name in the employee column. Names end after two blank
-                rows or at a row of other dates. If these are shifts, fix the
-                sheet, then choose the file again.
-              </span>
-            </p>
-          )}
-          <div className="import-match" inert={!!busy}>
-            <div className="import-names-col">
-              <div className="import-names-head">
-                <span className="display">
-                  {resolvedCount} of {book.people.length} resolved
-                </span>
-                <label className="import-unmatched-toggle">
-                  <input
-                    ref={unmatchedToggle}
-                    type="checkbox"
-                    checked={unmatchedOnly}
-                    onChange={(e) => showUnmatched(e.target.checked)}
-                  />
-                  <span>
-                    Unmatched only{waiting > 0 ? ` (${waiting})` : ""}
-                  </span>
+        <div className="import-step2">
+          <div className="import-meta-bar">
+            <fieldset className="review-fields" disabled={!!busy}>
+              {book.sheets.length > 1 && (
+                <label>
+                  Sheet
+                  <select
+                    ref={sheetPicker}
+                    value={book.sheet}
+                    onChange={(e) => requestSwitch(e.target.value)}
+                  >
+                    {book.sheets.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
                 </label>
-              </div>
-              {preSkip && (
-                <div
-                  className="notice notice-info import-preskip-bar"
-                  role="status"
+              )}
+              <label>
+                New draft name
+                <input
+                  value={name}
+                  maxLength={240}
+                  placeholder={book.sheet.trim()}
+                  onChange={(e) => setName(e.target.value)}
+                />
+              </label>
+            </fieldset>
+            <div className="import-meta-summary">
+              <span className="display">
+                {displayLocalDate(book.start_date)} –{" "}
+                {displayLocalDate(book.end_date)} ·{" "}
+                {plural(book.people.length, "name")}
+              </span>
+              {waiting > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-quiet"
+                  disabled={!!busy || connected === 0}
+                  title={
+                    connected === 0
+                      ? "Match at least one staff member before skipping the rest."
+                      : undefined
+                  }
+                  onClick={skipAllUnmatched}
                 >
-                  <span>
-                    Skipped {plural(preSkip.count, "unmatched name")}.
-                  </span>
+                  Skip remaining ({waiting})
+                </button>
+              )}
+            </div>
+          </div>
+
+          {workbookWarnings.length > 0 && (
+            <details className="notice notice-warn import-warnings-fold">
+              <summary>Workbook warnings ({workbookWarnings.length})</summary>
+              <ul>
+                {workbookWarnings.map((w, i) => (
+                  <li key={i}>{w}</li>
+                ))}
+              </ul>
+            </details>
+          )}
+
+          {preSkip && (
+            <div
+              className="notice notice-info import-preskip-bar"
+              role="status"
+            >
+              <span>Skipped {plural(preSkip.count, "unmatched name")}.</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!!busy}
+                onClick={undoSkipAll}
+              >
+                Undo
+              </button>
+            </div>
+          )}
+
+          <div
+            className={`import-workspace${splitPerson ? " has-split" : ""}`}
+            inert={!!busy}
+          >
+            <div className="import-mapping-pane">
+              {waiting === 0 && (
+                <div className="import-done-card" role="status">
+                  <div>
+                    <strong>
+                      All {plural(book.people.length, "name")} matched
+                    </strong>
+                    <p className="fine-print">
+                      {connected > 0
+                        ? `${plural(connected, "staff member")} ready for review.`
+                        : "All rows are currently skipped. Match at least one person below to import."}
+                    </p>
+                  </div>
                   <button
                     type="button"
-                    className="btn btn-sm"
-                    disabled={!!busy}
-                    onClick={undoSkipAll}
+                    className="btn btn-primary"
+                    disabled={!!busy || !connected}
+                    onClick={() => void review()}
                   >
-                    Undo
+                    Review import →
                   </button>
                 </div>
               )}
-              {waiting > 0 && (
-                <div className="import-skip-all">
+
+              {needsReview.length > 0 && (
+                <section className="import-group">
+                  <h3 className="import-group-title">
+                    Needs review ({needsReview.length})
+                  </h3>
+                  <div className="import-row-list">
+                    {needsReview.map(({ person, index, status }) => (
+                      <MappingRow
+                        key={index}
+                        person={person}
+                        index={index}
+                        status={status}
+                        staff={staff}
+                        additions={additions}
+                        targetName={targetName}
+                        isSplitting={splitIndex === index}
+                        isAdding={addingRow === index}
+                        draft={drafts.get(index)}
+                        onMatch={(key) => matchWholeRow(index, key)}
+                        onSkip={() => matchWholeRow(index, SKIP)}
+                        onToggleAdd={() =>
+                          setAddingRow((cur) => (cur === index ? null : index))
+                        }
+                        onEditDraft={(d) => editPerson(index, d)}
+                        onAddPerson={(p) => addPersonForRow(index, p, true)}
+                        onSplit={() => openSplit(index)}
+                      />
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {matchedRows.length > 0 && (
+                <details
+                  className="import-group import-matched-fold"
+                  open={showMatched}
+                  onToggle={(e) => setShowMatched(e.currentTarget.open)}
+                >
+                  <summary className="import-group-title">
+                    Matched &amp; skipped ({matchedRows.length})
+                  </summary>
+                  <div className="import-row-list">
+                    {matchedRows.map(({ person, index, status }) => (
+                      <div key={index} className="import-map-row is-done">
+                        <div className="import-map-name">
+                          <strong>{person.label}</strong>
+                          <span className="fine-print">
+                            {plural(status.days, "day")}
+                          </span>
+                        </div>
+                        <div className="import-map-status">
+                          <PersonStatus status={status} name={targetName} />
+                        </div>
+                        <div className="import-map-actions">
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-quiet"
+                            onClick={() => clearRow(index)}
+                          >
+                            Change
+                          </button>
+                          {status.days > 1 && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-quiet"
+                              aria-pressed={splitIndex === index}
+                              onClick={() => openSplit(index)}
+                            >
+                              Split dates…
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
+            </div>
+
+            {splitPerson && splitIndex !== null && (
+              <aside
+                className="import-split-drawer"
+                aria-label={`Split dates for ${splitPerson.label}`}
+              >
+                <div className="import-split-head">
+                  <div>
+                    <h3>Split dates · {splitPerson.label}</h3>
+                    <p className="fine-print">
+                      Assign subsets of dates to different staff members.
+                    </p>
+                  </div>
                   <button
                     type="button"
                     className="btn btn-sm btn-quiet"
-                    style={{ width: "100%" }}
-                    disabled={!!busy || connected === 0}
-                    title={
-                      connected === 0
-                        ? "Link at least one staff member before skipping the rest."
-                        : undefined
-                    }
-                    onClick={skipAllUnmatched}
+                    onClick={() => setSplitIndex(null)}
                   >
-                    Skip all {waiting} unmatched &amp; continue
+                    Done
                   </button>
-                  {connected === 0 && (
-                    <span className="fine-print">
-                      Link at least one staff member before skipping the rest.
-                    </span>
-                  )}
                 </div>
-              )}
-              <ul className="import-names" aria-label="Names on the sheet">
-                {visiblePeople.length === 0 ? (
-                  <li className="import-names-empty">
-                    No names left to match.
-                  </li>
-                ) : (
-                  visiblePeople.map(({ person: p, index: i, status: s }) => (
-                    <li key={i}>
-                      <button
-                        type="button"
-                        aria-current={i === current}
-                        onClick={() => choosePerson(i)}
-                      >
-                        <strong>{p.label}</strong>
-                        <PersonStatus status={s} name={targetName} />
-                      </button>
-                    </li>
-                  ))
-                )}
-              </ul>
-            </div>
-            {person && (
-              <div className="import-person">
                 <Calendar
                   book={book}
-                  person={person}
-                  targets={targets[current] ?? {}}
+                  person={splitPerson}
+                  targets={targets[splitIndex] ?? {}}
                   selected={selected}
                   targetName={targetName}
                   onClick={clickDay}
                 />
                 <div className="cluster">
-                  <span>{plural(selected.size, "day")} selected</span>
+                  <span className="fine-print">
+                    {plural(selected.size, "day")} selected
+                  </span>
                   <button
                     ref={selectAllButton}
                     type="button"
                     className="btn btn-sm"
-                    disabled={!person.days.some(importable)}
-                    onClick={() => selectDays(person.days.filter(importable))}
+                    disabled={!splitPerson.days.some(importable)}
+                    onClick={() =>
+                      selectDays(splitPerson.days.filter(importable))
+                    }
                   >
-                    Select all days
+                    Select all
                   </button>
                   <button
                     type="button"
-                    className="btn btn-sm"
+                    className="btn btn-sm btn-quiet"
                     disabled={!selected.size}
                     onClick={() => {
                       selectDays();
                       focusAfterRender(() => selectAllButton.current);
                     }}
                   >
-                    Clear selection
+                    Clear
                   </button>
                 </div>
-                {selected.size > 0 && (
+                {selected.size > 0 ? (
                   <Connect
-                    key={`${current}:${book.sheet}`}
-                    person={person}
-                    edited={drafts.get(current)}
-                    onEdit={editPerson}
+                    key={`${splitIndex}:${book.sheet}`}
+                    person={splitPerson}
+                    edited={drafts.get(splitIndex)}
+                    onEdit={(d) => editPerson(splitIndex, d)}
                     staff={staff}
                     additions={additions}
                     picker={staffPicker}
-                    onConnect={connect}
-                    onAdd={addPerson}
+                    onConnect={connectSelected}
+                    onAdd={(p) => addPersonForRow(splitIndex, p, false)}
                   />
+                ) : (
+                  <p className="fine-print">
+                    Select one or more days above to match or skip them.
+                  </p>
                 )}
-              </div>
+              </aside>
             )}
           </div>
-        </>
+        </div>
       )}
       {!book && errorNotice}
+    </>
+  );
+
+  if (pageMode) {
+    return (
+      <section
+        className="page schedule-import-page"
+        aria-labelledby="page-title"
+      >
+        <DirtyPageGuard
+          dirty={hasUnsavedImport}
+          subject="the schedule import"
+        />
+        <header className="import-page-header">
+          <div className="import-page-header-left">
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              disabled={!!busy}
+              onClick={onClose}
+            >
+              <span aria-hidden="true">‹</span> All schedules
+            </button>
+            <h1 id="page-title" ref={pageHeading} tabIndex={-1}>
+              Import schedule
+            </h1>
+          </div>
+          {stepStripEl}
+        </header>
+        <div className="import-page-body">{importContent}</div>
+        {(book || busy) && (
+          <footer className="import-page-footer">
+            {book && errorNotice}
+            {footer}
+          </footer>
+        )}
+      </section>
+    );
+  }
+
+  return (
+    <ReviewDialog
+      title="Import schedule"
+      className="schedule-import"
+      busy={!!busy}
+      footer={
+        book || busy ? (
+          <>
+            {book && errorNotice}
+            {footer}
+          </>
+        ) : undefined
+      }
+      onClose={requestClose}
+    >
+      {importContent}
     </ReviewDialog>
+  );
+}
+
+function MappingRow({
+  person,
+  index,
+  status,
+  staff,
+  additions,
+  targetName,
+  isSplitting,
+  isAdding,
+  draft: edited,
+  onMatch,
+  onSkip,
+  onToggleAdd,
+  onEditDraft,
+  onAddPerson,
+  onSplit,
+}: {
+  person: Person;
+  index: number;
+  status: RowStatus;
+  staff: ReturnType<typeof indexStaff>;
+  additions: readonly { key: string; name: string; normalized: string }[];
+  targetName: (key: string) => string;
+  isSplitting: boolean;
+  isAdding: boolean;
+  draft: NewPerson | undefined;
+  onMatch: (key: string) => void;
+  onSkip: () => void;
+  onToggleAdd: () => void;
+  onEditDraft: (person: NewPerson | null) => void;
+  onAddPerson: (person: NewPerson) => void;
+  onSplit: () => void;
+}) {
+  const [filter, setFilter] = useState("");
+  const suggestions = person.matched.suggestions.filter((s) =>
+    staff.names.has(s.employee_id),
+  );
+  const needle = staffNameKey(filter);
+  const filteredStaff = staff.find(filter);
+  const filteredNew = needle
+    ? additions.filter((p) => p.normalized.includes(needle))
+    : additions;
+  const firstMatch =
+    filteredNew[0]?.key ?? (filteredStaff[0] ? "e:" + filteredStaff[0].id : "");
+
+  const initial = suggestedPerson(person.label);
+  const draft = edited ?? initial;
+  const draftName = newPersonDisplay(draft);
+  const problem =
+    nameError(draft.first_name, "First name") ||
+    nameError(draft.last_name, "Last name") ||
+    nameError(draftName, "Display name");
+  const display = staffNameKey(draftName);
+  const taken =
+    staff.full.has(
+      staffNameKey(draft.first_name) + "\n" + staffNameKey(draft.last_name),
+    ) ||
+    staff.shown.has(display) ||
+    additions.some((p) => p.normalized === display);
+
+  function changeDraft(patch: Partial<NewPerson>) {
+    const next = { ...draft, ...patch };
+    onEditDraft(
+      next.first_name === initial.first_name &&
+        next.last_name === initial.last_name &&
+        next.employment_type === initial.employment_type
+        ? null
+        : next,
+    );
+  }
+
+  return (
+    <div className={`import-map-row${isSplitting ? " is-splitting" : ""}`}>
+      <div className="import-map-main">
+        <div className="import-map-name">
+          <strong>{person.label}</strong>
+          <span className="fine-print">
+            {plural(status.days, "day")}
+            {status.open < status.days ? ` · ${status.open} left` : ""}
+          </span>
+          {status.chosen.length > 0 && (
+            <PersonStatus status={status} name={targetName} />
+          )}
+        </div>
+        <div className="import-map-controls">
+          {suggestions.length > 0 && (
+            <div className="import-row-suggestions">
+              {suggestions.slice(0, 2).map((s) => (
+                <button
+                  key={s.employee_id}
+                  type="button"
+                  className="pill"
+                  title={`${reasons[s.reason]} — click to match all days`}
+                  onClick={() => onMatch("e:" + s.employee_id)}
+                >
+                  Match {staff.names.get(s.employee_id)}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="import-row-picker">
+            {staff.names.size + additions.length >= 10 && (
+              <input
+                type="search"
+                className="import-inline-search"
+                aria-label={`Search staff for ${person.label}`}
+                placeholder="Filter…"
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+                onKeyDown={(e) => {
+                  if (
+                    e.key === "Enter" &&
+                    !e.nativeEvent.isComposing &&
+                    firstMatch
+                  ) {
+                    e.preventDefault();
+                    onMatch(firstMatch);
+                  }
+                }}
+              />
+            )}
+            <select
+              aria-label={`Match ${person.label} to staff member`}
+              value=""
+              onChange={(e) => {
+                if (e.target.value) onMatch(e.target.value);
+              }}
+            >
+              <option value="">
+                {needle &&
+                filteredNew.length === 0 &&
+                filteredStaff.length === 0
+                  ? "No staff match"
+                  : "Match to staff…"}
+              </option>
+              {filteredNew.length > 0 && (
+                <optgroup label="New in this import">
+                  {filteredNew.map(({ key, name }) => (
+                    <option key={key} value={key}>
+                      {name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {filteredStaff.length > 0 && (
+                <optgroup label="Staff list">
+                  {filteredStaff.map(({ id }) => (
+                    <option key={id} value={"e:" + id}>
+                      {staff.names.get(id)}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
+          </div>
+          <div className="import-map-actions">
+            <button
+              type="button"
+              className="btn btn-sm"
+              aria-expanded={isAdding}
+              onClick={onToggleAdd}
+            >
+              New…
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              onClick={onSkip}
+            >
+              Skip
+            </button>
+            {status.days > 1 && (
+              <button
+                type="button"
+                className="btn btn-sm btn-quiet"
+                aria-pressed={isSplitting}
+                onClick={onSplit}
+              >
+                Split dates…
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {isAdding && (
+        <fieldset className="import-new import-inline-new">
+          <legend>New employee for {person.label}</legend>
+          <div className="import-new-fields">
+            <label>
+              First name
+              <input
+                value={draft.first_name}
+                maxLength={240}
+                onChange={(e) => changeDraft({ first_name: e.target.value })}
+              />
+            </label>
+            <label>
+              Last name
+              <input
+                value={draft.last_name}
+                maxLength={240}
+                onChange={(e) => changeDraft({ last_name: e.target.value })}
+              />
+            </label>
+            <label>
+              Employment type
+              <select
+                value={draft.employment_type}
+                onChange={(e) =>
+                  changeDraft({
+                    employment_type: e.target.value as EmploymentType,
+                  })
+                }
+              >
+                {Object.entries(employmentLabels).map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!!problem || taken}
+              onClick={() => onAddPerson(draft)}
+            >
+              Add &amp; match
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              onClick={onToggleAdd}
+            >
+              Cancel
+            </button>
+          </div>
+          {problem && <p className="field-help">{problem}</p>}
+          {!problem && taken && (
+            <p className="field-help">
+              Someone with this name is already on the staff list. Match to them
+              instead (row {index + 1}).
+            </p>
+          )}
+        </fieldset>
+      )}
+    </div>
   );
 }
 
@@ -1045,7 +1440,7 @@ function PersonStatus({
       <span className="tag tag-warn">
         {status.open < status.days
           ? `${plural(status.open, "day")} left`
-          : "Needs a match"}
+          : "Needs match"}
       </span>
     );
   if (!status.chosen.length)
@@ -1054,7 +1449,7 @@ function PersonStatus({
     <span className="tag tag-ok">
       {status.chosen[0] && status.chosen.length === 1
         ? name(status.chosen[0])
-        : `Split between ${status.chosen.length} people`}
+        : `Split (${status.chosen.length} people)`}
     </span>
   );
 }
@@ -1086,7 +1481,7 @@ function Calendar({
     <>
       <div className="import-calendar">
         <table>
-          <caption>{person.label}</caption>
+          <caption className="visually-hidden">{person.label}</caption>
           <thead>
             <tr>
               {shortWeekdays.map((d) => (
@@ -1145,9 +1540,7 @@ function Calendar({
         </table>
       </div>
       <div className="import-calendar-foot">
-        <p className="fine-print">
-          Click a day to select or clear it. Shift+click selects a run of days.
-        </p>
+        <p className="fine-print">Click to select; Shift+click for a range.</p>
         <div className="import-calendar-legend" aria-label="Cell color key">
           <span>
             <i className="import-swatch is-shift" aria-hidden="true" /> Shift
@@ -1189,10 +1582,8 @@ function Connect({
   onConnect: (key: string) => void;
   onAdd: (person: NewPerson) => void;
 }) {
-  // A new filter suggests its first match. An explicit empty choice stays empty.
   const [choice, setChoice] = useState<string | null>(null);
   const [adding, setAdding] = useState(!!edited);
-  // The panel stays open when days are left, so start each choice afresh.
   const done = (act: () => void) => {
     setChoice(null);
     setStaffFilter("");
@@ -1238,22 +1629,22 @@ function Connect({
   return (
     <section
       className="import-connect"
-      aria-label={`Connect the selected days for ${person.label}`}
+      aria-label={`Match the selected days for ${person.label}`}
     >
       {suggestions.length > 0 && (
         <div className="import-suggestions">
-          <span>Quick match (1 click to link)</span>
+          <span className="fine-print">Suggestions:</span>
           {suggestions.map((s) => {
             const key = "e:" + s.employee_id;
             return (
               <button
                 key={s.employee_id}
                 type="button"
-                className="btn btn-sm btn-primary"
+                className="pill"
+                title={reasons[s.reason]}
                 onClick={() => done(() => onConnect(key))}
               >
-                Link {staff.names.get(s.employee_id)}
-                <small>{reasons[s.reason]}</small>
+                Match {staff.names.get(s.employee_id)}
               </button>
             );
           })}
@@ -1262,10 +1653,10 @@ function Connect({
       <div className="cluster import-connect-row">
         {staff.names.size + additions.length >= 8 && (
           <label className="import-staff-filter">
-            Filter staff
+            Filter
             <input
               type="search"
-              placeholder="Name (Enter to link)…"
+              placeholder="Name (Enter)…"
               value={staffFilter}
               onChange={(e) => {
                 setChoice(null);
@@ -1281,7 +1672,7 @@ function Connect({
           </label>
         )}
         <label>
-          Manual staff link
+          Staff member
           <select
             ref={picker}
             value={effectiveChoice}
@@ -1290,7 +1681,7 @@ function Connect({
             <option value="">
               {needle && filteredNew.length === 0 && filteredStaff.length === 0
                 ? "No staff match"
-                : "Choose staff member…"}
+                : "Choose staff…"}
             </option>
             {filteredNew.length > 0 && (
               <optgroup label="New in this import">
@@ -1314,35 +1705,28 @@ function Connect({
         </label>
         <button
           type="button"
-          className="btn btn-primary"
+          className="btn btn-sm"
           disabled={!effectiveChoice}
           onClick={() => done(() => onConnect(effectiveChoice))}
         >
-          Link staff
+          Match
         </button>
         <button
           type="button"
-          className="btn"
+          className="btn btn-sm"
           aria-expanded={adding}
           onClick={() => setAdding((a) => !a)}
         >
-          New employee…
+          New…
         </button>
         <button
           type="button"
-          className="btn btn-quiet"
-          title="Omit these days without creating a permanent staff link"
+          className="btn btn-sm btn-quiet"
           onClick={() => done(() => onConnect(SKIP))}
         >
-          Skip linking (omit)
+          Skip
         </button>
       </div>
-      {needle && filteredNew.length === 0 && filteredStaff.length === 0 && (
-        <p className="fine-print">
-          No staff match “{staffFilter.trim()}”. Clear the filter or add a new
-          employee.
-        </p>
-      )}
       {adding && (
         <fieldset className="import-new">
           <legend>New employee</legend>
@@ -1380,25 +1764,25 @@ function Connect({
             </label>
             <button
               type="button"
-              className="btn btn-primary"
+              className="btn btn-sm"
               disabled={!!problem || taken}
               onClick={() => done(() => onAdd(draft))}
             >
-              Add and connect
+              Add &amp; match
             </button>
             <button
               type="button"
-              className="btn btn-quiet"
+              className="btn btn-sm btn-quiet"
               aria-disabled={!edited}
               onClick={edited ? () => onEdit(null) : undefined}
             >
-              Reset details
+              Reset
             </button>
           </div>
           {problem && <p className="field-help">{problem}</p>}
           {!problem && taken && (
             <p className="field-help">
-              Someone with this name is already on the list. Connect to them
+              Someone with this name is already on the list. Match to them
               instead.
             </p>
           )}
@@ -1408,23 +1792,23 @@ function Connect({
   );
 }
 
-function issueText(issue: Issue) {
+function issueReason(issue: Issue) {
   const reasons = issue.codes
     .map((c) => exclusionLabels[c] ?? editorFindingLabel(c))
     .join("; ");
   switch (issue.kind) {
     case "not_imported":
-      return `${issue.position} not imported: ${reasons}`;
+      return `${issue.position}: ${reasons}`;
     case "no_shift_time":
-      return `${issue.position} not imported: no shift time is set up for it`;
+      return `${issue.position}: no shift time is configured`;
     case "no_coverage":
-      return `${issue.position} not imported: no coverage is set up for this day`;
+      return `${issue.position}: no coverage is set up for this day`;
     case "unknown_code":
-      return `Not recognized: ${issue.codes.join(", ")}`;
+      return `Unrecognized code: ${issue.codes.join(", ")}`;
     case "shared_code":
-      return `Skipped ${issue.codes.join(", ")} because the meaning is unclear`;
+      return `Ambiguous code: ${issue.codes.join(", ")}`;
     case "warning":
-      return `Imported with a warning: ${reasons}`;
+      return reasons;
   }
 }
 
@@ -1439,17 +1823,15 @@ function ReviewStep({
   statuses: RowStatus[];
   personName: (key: string) => string;
 }) {
-  // The preview's own names are display names, which two people can share.
+  const [tab, setTab] = useState<"people" | "issues">("people");
   const importedAs = (row: number) =>
     (statuses[row]?.chosen ?? []).map(personName).join(", ");
-  // The same label can also appear on separate rows linked to different staff.
   const issueName = (issue: Issue) => {
     const name = personName(targets[issue.person]?.[issue.date] ?? "");
     return issue.employee || name !== issue.label
       ? `${issue.label} (${name})`
       : issue.label;
   };
-  // A new match is saved only when all its rows went to one person.
   const byLabel = new Map(preview.people.map((p) => [p.label, p.person]));
   return (
     <>
@@ -1460,8 +1842,7 @@ function ReviewStep({
         </strong>
         {preview.extras > 0 && (
           <span className="tag tag-muted">
-            {preview.extras} as one-off{" "}
-            {preview.extras === 1 ? "shift" : "shifts"}
+            {preview.extras} one-off {preview.extras === 1 ? "shift" : "shifts"}
           </span>
         )}
       </p>
@@ -1494,66 +1875,83 @@ function ReviewStep({
           <span>
             Importing will remove the saved{" "}
             {preview.forgotten.length === 1 ? "match" : "matches"} for{" "}
-            {preview.forgotten.map((name) => `“${name}”`).join(", ")}. A name
-            that matches exactly one active employee can still connect
-            automatically next time.
+            {preview.forgotten.map((name) => `“${name}”`).join(", ")}.
           </span>
         </p>
       )}
-      <ReviewTable
-        headers={[
-          "Sheet name",
-          "Imported as",
-          "Shifts",
-          "Days off",
-          "Unavailable",
-        ]}
-        rows={preview.people}
-        render={(p) => (
-          <>
-            <td>{p.label}</td>
-            <td>{importedAs(p.person)}</td>
-            <td>{p.shifts}</td>
-            <td>{p.days_off}</td>
-            <td>{p.unavailable}</td>
-          </>
-        )}
-      />
-      {preview.issues.length > 0 && (
-        <details open>
-          <summary>{plural(preview.issues.length, "issue")} to look at</summary>
-          <ReviewTable
-            headers={["Sheet name", "Date", "Cell", "What happens"]}
-            rows={preview.issues}
-            render={(i) => (
-              <>
-                <td>{issueName(i)}</td>
-                <td>{dayTitle(i.date)}</td>
-                <td>{i.text}</td>
-                <td>
-                  <span className="cluster" style={{ gap: 6 }}>
-                    <span
-                      className={
-                        i.kind === "warning" ? "tag tag-warn" : "tag tag-danger"
-                      }
-                    >
-                      {i.kind === "warning" ? "Warning" : "Not imported"}
-                    </span>
-                    <span>{issueText(i)}</span>
-                  </span>
-                </td>
-              </>
-            )}
-          />
-        </details>
+      <div
+        className="segmented"
+        role="tablist"
+        aria-label="Import review tables"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "people"}
+          onClick={() => setTab("people")}
+        >
+          People ({preview.people.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "issues"}
+          disabled={preview.issues.length === 0}
+          onClick={() => setTab("issues")}
+        >
+          Issues ({preview.issues.length})
+        </button>
+      </div>
+      {tab === "people" ? (
+        <ReviewTable
+          headers={[
+            "Sheet name",
+            "Imported as",
+            "Shifts",
+            "Days off",
+            "Unavailable",
+          ]}
+          rows={preview.people}
+          render={(p) => (
+            <>
+              <td>{p.label}</td>
+              <td>{importedAs(p.person)}</td>
+              <td className="num display">{p.shifts}</td>
+              <td className="num display">{p.days_off}</td>
+              <td className="num display">{p.unavailable}</td>
+            </>
+          )}
+        />
+      ) : (
+        <ReviewTable
+          headers={["Sheet name", "Date", "Cell", "Status", "Detail"]}
+          rows={preview.issues}
+          render={(i) => (
+            <>
+              <td>{issueName(i)}</td>
+              <td>{dayTitle(i.date)}</td>
+              <td>{i.text}</td>
+              <td>
+                <span
+                  className={
+                    i.kind === "warning" ? "tag tag-warn" : "tag tag-danger"
+                  }
+                >
+                  {i.kind === "warning" ? "Warning" : "Not imported"}
+                </span>
+              </td>
+              <td>{issueReason(i)}</td>
+            </>
+          )}
+        />
       )}
       {preview.remembered.length > 0 && (
         <p className="fine-print">
-          Next time, these names will match on their own:{" "}
+          Saved for future imports:{" "}
           {preview.remembered
             .map((r) => {
               const row = byLabel.get(r.label);
-              return `${r.label} as ${row === undefined ? r.employee : importedAs(row)}`;
+              return `${r.label} → ${row === undefined ? r.employee : importedAs(row)}`;
             })
             .join(", ")}
           .
@@ -1561,7 +1959,7 @@ function ReviewStep({
       )}
       <p className="fine-print">
         Days off become approved time off and unavailable days become
-        availability entries. Slots nobody could take stay open.
+        availability entries. Unfilled slots remain open.
       </p>
     </>
   );
