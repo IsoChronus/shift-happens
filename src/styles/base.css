@@ -1,5 +1,5 @@
 @layer base {
-  /* Minimal deterministic reset replacing unused Tailwind Preflight */
+  /* Minimal deterministic reset */
   *,
   *::before,
   *::after {

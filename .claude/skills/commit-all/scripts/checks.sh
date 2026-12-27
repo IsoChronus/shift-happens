@@ -145,8 +145,8 @@ else
 fi
 release=
 if [[ -n $rust && -d dist && ${#failed[@]} == 0 ]]; then
-    # The Tauri macro embeds the file names and contents, including assets
-    # discovered by Tailwind outside src/. Compare the actual build output.
+    # The Tauri macro embeds the file names and contents. Compare the actual
+    # build output.
     assets=$(find dist -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)
     release=$rust-${assets%% *}
 fi
