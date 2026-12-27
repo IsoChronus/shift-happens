@@ -1,14 +1,13 @@
 import { Link } from "react-router";
-import type { CSSProperties } from "react";
 import { LoadError } from "../RecordControls";
-import { rangeWithYear, shortMonths, shortWeekdays } from "../lib/calendar";
+import { rangeWithYear, weekdayLabels, weekdayOffset } from "../lib/calendar";
 import { formatHours } from "../lib/duration";
 import { dayTitle } from "../lib/handoffWeeks";
+import type { Weekday } from "../lib/ipc";
 import {
   addLocalDays,
   daysBetween,
   formatLocalDate,
-  localWeekday,
   parseLocalDate,
 } from "../lib/localDate";
 import { scheduleHref } from "../lib/schedules";
@@ -196,36 +195,31 @@ function RunsChart({
   if (most === 0) return null;
   return (
     <figure className="rules-chart">
-      <figcaption>Stretches longer than each number of days</figcaption>
+      <figcaption>
+        Click a day limit to test how many stretches exceed it
+      </figcaption>
       <div
-        className="rules-chart-plot"
-        style={
-          {
-            "--rule-at": limit - first,
-            "--columns": countCols,
-          } as CSSProperties
-        }
+        className="rules-chart-strip"
+        role="group"
+        aria-label="Test consecutive day limits"
       >
-        <div className="rules-chart-rule" aria-hidden="true">
-          <span>{limit} d</span>
-        </div>
         {columns.map(({ days, count }) => (
           <button
             key={days}
             type="button"
-            className="rules-chart-column"
+            className="rules-chart-pill"
             aria-pressed={days === limit}
             aria-label={`Set limit to ${plural(days, "day")}. ${count === 1 ? "1 stretch is" : `${count} stretches are`} longer.`}
             onClick={() => onPick(days)}
           >
-            <span className="rules-chart-area">
-              <span className="rules-chart-count">{count}</span>
+            <span className="rules-chart-count">{count}</span>
+            <span className="rules-chart-meter" aria-hidden="true">
               <span
                 className="rules-chart-bar"
-                style={{ height: `${(count / most) * 84}%` }}
+                style={{ height: `${Math.max(8, (count / most) * 100)}%` }}
               />
             </span>
-            <span className="rules-chart-label">{days} d</span>
+            <span className="rules-chart-label">{days}d</span>
           </button>
         ))}
       </div>
@@ -458,6 +452,7 @@ export function HoursEffect({
         <TwoWeekBoundaryPreview
           anchorDate={policy.twoWeekAnchorDate}
           referenceDate={roster.schedule.start_date}
+          workweekStart={policy.workweekStart}
         />
       )}
       {week ? (
@@ -484,13 +479,15 @@ export function HoursEffect({
   );
 }
 
-/** Visual 28-day mini-calendar showing Pay Period 1 vs Pay Period 2 blocks projected onto the active schedule or today. */
+/** Compact pay-period boundary range chips projected onto the active schedule or today. */
 export function TwoWeekBoundaryPreview({
   anchorDate,
   referenceDate,
+  workweekStart,
 }: {
   anchorDate: string;
   referenceDate?: string | undefined;
+  workweekStart?: Weekday | undefined;
 }) {
   const parsedAnchor = parseLocalDate(anchorDate);
   if (!parsedAnchor.ok) return null;
@@ -501,59 +498,47 @@ export function TwoWeekBoundaryPreview({
     const shifted = addLocalDays(parsedAnchor.value, periodsShift * 14);
     if (shifted.ok) start = shifted.value;
   }
-  const days = Array.from({ length: 28 }, (_, i) => {
-    const next = addLocalDays(start, i);
-    if (!next.ok) return null;
-    const iso = formatLocalDate(next.value);
-    const dayNum = Number(iso.slice(8));
-    const monthNum = Number(iso.slice(5, 7));
-    return {
-      iso,
-      dayNum,
-      label:
-        i === 0 || dayNum === 1
-          ? `${shortMonths[monthNum - 1]} ${dayNum}`
-          : String(dayNum),
-      period: i < 14 ? 1 : 2,
-      isStart: i === 0 || i === 14,
-    };
-  }).filter((d): d is NonNullable<typeof d> => d !== null);
-  if (days.length < 28) return null;
-  const startDow = localWeekday(start);
-  const headers = [
-    ...shortWeekdays.slice(startDow),
-    ...shortWeekdays.slice(0, startDow),
-  ];
+  const p1End = addLocalDays(start, 13);
+  const p2Start = addLocalDays(start, 14);
+  const p2End = addLocalDays(start, 27);
+  if (!p1End.ok || !p2Start.ok || !p2End.ok) return null;
+  const p1Range = rangeWithYear(
+    formatLocalDate(start),
+    formatLocalDate(p1End.value),
+    dayTitle,
+  );
+  const p2Range = rangeWithYear(
+    formatLocalDate(p2Start.value),
+    formatLocalDate(p2End.value),
+    dayTitle,
+  );
+  const aligned =
+    workweekStart !== undefined
+      ? weekdayOffset(parsedAnchor.value, workweekStart) === 0
+      : null;
   return (
     <div
       className="rules-period-cal"
       role="region"
-      aria-label="Two-week pay period boundary preview"
+      aria-label="Two-week pay period boundaries"
     >
       <div className="rules-period-cal-head">
         <strong>Pay-period boundaries</strong>
-        <span className="rules-period-legend fine-print">
-          <i className="is-p1" aria-hidden="true" /> P1:{" "}
-          {rangeWithYear(days[0]!.iso, days[13]!.iso, dayTitle)} ·{" "}
-          <i className="is-p2" aria-hidden="true" /> P2:{" "}
-          {rangeWithYear(days[14]!.iso, days[27]!.iso, dayTitle)}
-        </span>
+        {aligned !== null && workweekStart && (
+          <span className={`tag ${aligned ? "tag-ok" : "tag-warn"}`}>
+            {aligned
+              ? `Aligned with ${weekdayLabels[workweekStart]} workweek`
+              : `Offset from ${weekdayLabels[workweekStart]} workweek`}
+          </span>
+        )}
       </div>
-      <div className="rules-period-grid" aria-hidden="true">
-        {headers.map((h, i) => (
-          <span key={`${h}-${i}`} className="rules-period-dow">
-            {h}
-          </span>
-        ))}
-        {days.map((d) => (
-          <span
-            key={d.iso}
-            className={`rules-period-day is-p${d.period}${d.isStart ? " is-anchor" : ""}`}
-            title={`${dayTitle(d.iso)} (Period ${d.period})`}
-          >
-            {d.label}
-          </span>
-        ))}
+      <div className="rules-period-chips">
+        <span className="rules-period-chip is-p1">
+          <strong>Period 1</strong> {p1Range}
+        </span>
+        <span className="rules-period-chip is-p2">
+          <strong>Period 2</strong> {p2Range}
+        </span>
       </div>
     </div>
   );

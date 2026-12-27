@@ -39,16 +39,14 @@ import {
 import { publicationLead } from "./lib/schedules";
 import { policyFromSettings } from "./lib/schedulingPolicy";
 import { plural } from "./lib/text";
-import { Confirmation } from "./RecordControls";
+import { Confirmation, SaveStatusPill } from "./RecordControls";
 import {
   allRests,
   allRuns,
-  longRunCount,
   publicationPreview,
   payPeriodLine,
   restLine,
   runLine,
-  shortRestCount,
   weekLine,
   type PeriodCheck,
 } from "./rules/effects";
@@ -163,11 +161,13 @@ function useWorkloadPreview(
 function RuleRow({
   label,
   selected,
+  wasText,
   onSelect,
   children,
 }: {
   label: string;
   selected: boolean;
+  wasText?: string | undefined;
   onSelect: () => void;
   children: ReactNode;
 }) {
@@ -177,8 +177,21 @@ function RuleRow({
       aria-label={label}
       data-selected={selected || undefined}
       onFocus={onSelect}
-      onClick={onSelect}
     >
+      <div className="rules-row-head">
+        <span className="rules-row-title">{label}</span>
+        <div className="cluster">
+          {wasText && <span className="tag tag-warn">was {wasText}</span>}
+          <button
+            type="button"
+            className="btn btn-sm btn-quiet rules-preview-btn"
+            aria-pressed={selected}
+            onClick={onSelect}
+          >
+            {selected ? "Previewing" : "Preview impact"}
+          </button>
+        </div>
+      </div>
       {children}
     </section>
   );
@@ -669,6 +682,7 @@ export function RulesPage({
         more={more}
         invalid={!parse(key).ok && shown.has(key)}
         disabled={disabled || saving}
+        inputMode={key === REST ? "decimal" : "numeric"}
         describedBy={noteId(key)}
         onText={(typed) => edit(key, typed, false)}
         onStep={(direction) => step(key, direction)}
@@ -730,15 +744,23 @@ export function RulesPage({
       "Publication reminder lead time",
       <>
         <p className="rules-sentence">
-          Publish each schedule{" "}
-          {stepper(
-            PUBLISH,
-            "Days before the start to publish",
-            "Publish one day later",
-            "Publish one day earlier",
-            lead === null && text(PUBLISH) === REMINDERS_OFF,
-          )}{" "}
-          before it starts.
+          {lead === null && text(PUBLISH) === REMINDERS_OFF ? (
+            <>
+              Publication reminders are{" "}
+              <span className="tag">Reminders off</span>.
+            </>
+          ) : (
+            <>
+              Publish each schedule{" "}
+              {stepper(
+                PUBLISH,
+                "Days before the start to publish",
+                "Publish one day later",
+                "Publish one day earlier",
+              )}{" "}
+              before it starts.
+            </>
+          )}
         </p>
         <label className="rules-check">
           <input
@@ -747,7 +769,7 @@ export function RulesPage({
             checked={text(PUBLISH) !== REMINDERS_OFF}
             onChange={(event) => remind(event.target.checked)}
           />
-          Remind me
+          Remind me before a schedule starts
         </label>
         {note(PUBLISH)}
       </>,
@@ -795,17 +817,26 @@ export function RulesPage({
           .
         </p>
         {note(PERIOD)}
-        {policy.twoWeekAnchorDate === null && (
-          <p className="notice notice-warn">
-            Enter the first day of any two-week pay period. Your payroll office
-            can confirm the date. Schedules for staff with two-week minimums,
-            maximums or set schedules need it before you generate.
-          </p>
-        )}
         {mismatch && <p className="notice notice-warn">{mismatch}</p>}
       </>,
     ],
   ];
+
+  const rowWasText = (g: Group): string | undefined => {
+    const keys: readonly RuleKey[] =
+      g === "rest"
+        ? [REST, REST_AFTER]
+        : g === "days"
+          ? [DAYS]
+          : g === "publish"
+            ? [PUBLISH]
+            : g === "week"
+              ? [WEEK]
+              : [PERIOD];
+    const modified = keys.filter((k) => open.includes(k));
+    if (!modified.length) return undefined;
+    return modified.map((k) => ruleWords(k, savedValue(k))).join(", ");
+  };
 
   function effect() {
     if (group === "publish" && publication)
@@ -829,6 +860,7 @@ export function RulesPage({
             <TwoWeekBoundaryPreview
               anchorDate={policy.twoWeekAnchorDate}
               referenceDate={today}
+              workweekStart={policy.workweekStart}
             />
             <p className="fine-print">
               No current schedule yet. Once you create one, two-week hour checks
@@ -907,43 +939,6 @@ export function RulesPage({
     }
   }
 
-  const bundleDiffs: {
-    key: RuleKey;
-    label: string;
-    before: string;
-    after: string;
-    impact?: string | undefined;
-  }[] = [];
-  for (const key of open) {
-    const parsed = parse(key);
-    if (!parsed.ok) continue;
-    const before = ruleWords(key, savedValue(key));
-    const after = ruleWords(key, parsed.value);
-    let impact: string | undefined;
-    if ((key === REST || key === REST_AFTER) && counted) {
-      const beforeShort = shortRestCount(
-        restsAfter(savedPolicy.quickTurnaroundRuleEnabled),
-        savedPolicy.minimumRestMinutes,
-      );
-      const afterShort = shortRestCount(rests, minimumRestMinutes);
-      impact =
-        beforeShort === afterShort
-          ? `${plural(afterShort, "short rest")} (no change)`
-          : `Short rests: ${beforeShort} → ${afterShort}`;
-    } else if (key === DAYS && counted) {
-      const beforeLong = longRunCount(
-        counted.runs,
-        savedPolicy.maxConsecutiveWorkdays,
-      );
-      const afterLong = longRunCount(counted.runs, maxConsecutiveWorkdays);
-      impact =
-        beforeLong === afterLong
-          ? `${plural(afterLong, "long stretch", "long stretches")} (no change)`
-          : `Long stretches: ${beforeLong} → ${afterLong}`;
-    }
-    bundleDiffs.push({ key, label: ruleNames[key], before, after, impact });
-  }
-
   return (
     <form
       className="rules"
@@ -955,43 +950,47 @@ export function RulesPage({
       }}
     >
       <header className="view-head rules-head">
-        <Heading id={headingId}>Rules</Heading>
-        <div className="push cluster">
-          <p className="rules-state" data-failed={outcome?.failed || undefined}>
-            {outcome?.text ??
-              (open.length ? `${plural(open.length, "change")} not saved` : "")}
+        <div>
+          <Heading id={headingId}>Rules</Heading>
+          <p>
+            Change a rule to preview its effect on the current schedule. Nothing
+            is saved until you press Save.
           </p>
         </div>
+        <div className="push cluster">
+          <SaveStatusPill
+            dirty={open.length > 0}
+            feedback={
+              outcome
+                ? {
+                    message: outcome.text,
+                    stale: false,
+                    failed: outcome.failed,
+                  }
+                : null
+            }
+          />
+        </div>
       </header>
-      <DirtyBar
-        dirty={open.length > 0}
-        busy={saving}
-        saveLabel={
-          open.length === 1 ? "Save rule" : `Save ${open.length} rules`
-        }
-        onDiscard={putBack}
-      />
-      <p className="rules-intro">
-        Change a rule to see what it does to the current schedule. Nothing is
-        saved until you press Save.
-      </p>
-      {policy.twoWeekAnchorDate === null && group !== "period" && (
+      {policy.twoWeekAnchorDate === null && (
         <div className="notice notice-warn rules-top-anchor-warn">
           <p style={{ margin: 0 }}>
-            <strong>Two-week pay-period anchor date is not set.</strong> Staff
-            with two-week minimums, maximums, or 2-week set schedules require it
-            before generating a schedule.
+            <strong>Two-week pay-period anchor date is not set.</strong> Enter
+            the first day of any two-week pay period before generating schedules
+            for staff with two-week limits or 2-week set schedules.
           </p>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => {
-              setGroup("period");
-              focusRule(PERIOD);
-            }}
-          >
-            Set anchor date →
-          </button>
+          {group !== "period" && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                setGroup("period");
+                focusRule(PERIOD);
+              }}
+            >
+              Set anchor date →
+            </button>
+          )}
         </div>
       )}
       <div className="rules-body">
@@ -1001,6 +1000,7 @@ export function RulesPage({
               key={key}
               label={label}
               selected={key === group}
+              wasText={rowWasText(key)}
               onSelect={() => setGroup(key)}
             >
               {content}
@@ -1011,36 +1011,6 @@ export function RulesPage({
             : [row];
         })}
         <div className="rules-fixed">
-          {bundleDiffs.length > 0 && (
-            <section
-              className="rules-bundle-diff"
-              aria-label="Combined unsaved rule changes"
-            >
-              <div className="rules-bundle-head">
-                <strong>
-                  Pending changes ({plural(bundleDiffs.length, "rule")})
-                </strong>
-                {roster && (
-                  <span className="fine-print">
-                    Previewed against current schedule
-                  </span>
-                )}
-              </div>
-              <ul className="rules-bundle-list">
-                {bundleDiffs.map((item) => (
-                  <li key={item.key}>
-                    <span className="rules-bundle-name">{item.label}</span>
-                    <span className="rules-bundle-change">
-                      {item.before} → <strong>{item.after}</strong>
-                    </span>
-                    {item.impact && (
-                      <span className="tag tag-warn">{item.impact}</span>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
           <h2>Set by the app</h2>
           <p>
             Overtime starts after{" "}
@@ -1052,6 +1022,14 @@ export function RulesPage({
           </p>
         </div>
       </div>
+      <DirtyBar
+        dirty={open.length > 0}
+        busy={saving}
+        saveLabel={
+          open.length === 1 ? "Save rule" : `Save ${open.length} rules`
+        }
+        onDiscard={putBack}
+      />
       {confirming && (
         <Confirmation
           title={

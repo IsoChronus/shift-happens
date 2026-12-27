@@ -13,6 +13,7 @@ export function Stepper({
   more,
   invalid,
   disabled = false,
+  inputMode = "decimal",
   describedBy,
   onText,
   onStep,
@@ -32,6 +33,7 @@ export function Stepper({
   more: string;
   invalid: boolean;
   disabled?: boolean;
+  inputMode?: "decimal" | "numeric" | undefined;
   describedBy: string;
   onText: (text: string) => void;
   onStep: (direction: 1 | -1) => void;
@@ -68,7 +70,7 @@ export function Stepper({
         <input
           id={id}
           type="text"
-          inputMode="decimal"
+          inputMode={inputMode}
           autoComplete="off"
           role="spinbutton"
           size={Math.max(2, text.length)}

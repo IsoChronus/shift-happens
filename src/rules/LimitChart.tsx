@@ -1,19 +1,17 @@
-import type { CSSProperties } from "react";
-import { hoursText } from "../lib/duration";
 import { plural } from "../lib/text";
 import { shortRestCount, type Rest } from "./effects";
 
-const HOURS = 9;
+const HOURS = 7;
 
-/** The first hour drawn: 8 h to 16 h, or around a rule outside that. */
+/** Seven whole hours centered around the current rest rule (8 h–14 h by default). */
 function firstHour(hours: number) {
-  if (hours >= 8 && hours <= 16) return 8;
-  return Math.min(40, Math.max(0, Math.floor(hours) - 4));
+  if (hours >= 8 && hours <= 14) return 8;
+  return Math.min(42, Math.max(0, Math.floor(hours) - 3));
 }
 
 /**
- * How many rests would be too short at each hour, with a band for the rule.
- * Pressing a column sets the rule to that hour.
+ * Compact clickable sensitivity strip showing how many rests are shorter than
+ * each hour threshold. Clicking a pill updates the draft rule.
  */
 export function LimitChart({
   rests,
@@ -35,40 +33,29 @@ export function LimitChart({
   if (most === 0) return null;
   return (
     <figure className="rules-chart">
-      <figcaption>Rests shorter than each number of hours</figcaption>
+      <figcaption>Click an hour to test how many rests fall short</figcaption>
       <div
-        className="rules-chart-plot"
-        style={
-          {
-            "--rule-at": limit / 60 - first,
-            "--columns": HOURS,
-          } as CSSProperties
-        }
+        className="rules-chart-strip"
+        role="group"
+        aria-label="Test rest thresholds"
       >
-        <div
-          className="rules-chart-rule"
-          data-between={limit % 60 !== 0 || undefined}
-          aria-hidden="true"
-        >
-          <span>{hoursText(limit)} h</span>
-        </div>
         {columns.map(({ minutes, count }) => (
           <button
             key={minutes}
             type="button"
-            className="rules-chart-column"
+            className="rules-chart-pill"
             aria-pressed={minutes === limit}
             aria-label={`Set to ${plural(minutes / 60, "hour")}. ${count === 1 ? "1 rest is" : `${count} rests are`} shorter.`}
             onClick={() => onPick(minutes)}
           >
-            <span className="rules-chart-area">
-              <span className="rules-chart-count">{count}</span>
+            <span className="rules-chart-count">{count}</span>
+            <span className="rules-chart-meter" aria-hidden="true">
               <span
                 className="rules-chart-bar"
-                style={{ height: `${(count / most) * 84}%` }}
+                style={{ height: `${Math.max(8, (count / most) * 100)}%` }}
               />
             </span>
-            <span className="rules-chart-label">{minutes / 60} h</span>
+            <span className="rules-chart-label">{minutes / 60}h</span>
           </button>
         ))}
       </div>

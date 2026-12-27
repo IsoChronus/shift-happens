@@ -21,19 +21,26 @@ export function EffectList<T>({
   format: (item: T) => EffectItem;
 }) {
   const [all, setAll] = useState(false);
+  const listId = useId();
   const visible = all ? count : Math.min(count, MOST);
   const shown = visible === items.length ? items : items.slice(0, visible);
+  if (shown.length === 0) return null;
   return (
     <>
-      <ul className="rules-effect-list">
+      <ul id={listId} className="rules-effect-list">
         {shown.map((item) => {
           const { id, name, detail, to } = format(item);
           return (
             <li key={id}>
               {to ? (
                 <Link className="rules-effect-link" to={to}>
-                  <strong>{name}</strong>
-                  <span>{detail}</span>
+                  <span className="rules-effect-link-text">
+                    <strong>{name}</strong>
+                    <span>{detail}</span>
+                  </span>
+                  <span className="rules-effect-arrow" aria-hidden="true">
+                    ›
+                  </span>
                 </Link>
               ) : (
                 <>
@@ -50,6 +57,7 @@ export function EffectList<T>({
           type="button"
           className="btn btn-quiet"
           aria-expanded={all}
+          aria-controls={listId}
           onClick={() => setAll(!all)}
         >
           {all ? "Show fewer" : `Show all ${count}`}
