@@ -1,7 +1,14 @@
-/* Container query root for Setup pages inside the horizontal SetupLayout. */
-@layer components {
+/* Container query root and uniform page padding across Setup tabs. */
+@layer screens {
   .setup-pane {
     position: relative;
     container: setup-pane / inline-size;
+  }
+  .setup-pane > .page {
+    padding: 20px 28px 40px;
+  }
+  .setup-subnav-badge {
+    font-size: var(--text-xs);
+    padding: 1px 6px;
   }
 }

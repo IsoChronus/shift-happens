@@ -49,16 +49,20 @@ export function SetupLayout({ children }: { children: ReactNode }) {
   const lines = useSetupLines();
   const dirty = Boolean(useDraftSubject());
   const pane = useRef<HTMLDivElement>(null);
+  const subnav = useRef<HTMLElement>(null);
 
   const here = pathname === "/settings" ? routeByKey.settings.path : pathname;
 
   useLayoutEffect(() => {
     pane.current?.scrollTo(0, 0);
+    subnav.current
+      ?.querySelector<HTMLElement>('[aria-current="page"]')
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [here]);
 
   return (
     <div className="setup-shell">
-      <nav className="setup-subnav" aria-label="Setup sections">
+      <nav ref={subnav} className="setup-subnav" aria-label="Setup sections">
         <ul className="setup-subnav-list">
           {SETUP_ENTRIES.map((entry) => {
             const active = entry.to === here;
@@ -77,19 +81,18 @@ export function SetupLayout({ children }: { children: ReactNode }) {
                 >
                   <NavIcon routeKey={entry.icon} />
                   <span className="setup-subnav-label">{entry.label}</span>
-                  {line?.text && (
-                    <span className="setup-subnav-meta">{line.text}</span>
-                  )}
-                  {(isDirty || line?.alert) && (
+                  {isDirty ? (
+                    <span className="tag tag-warn setup-subnav-badge">
+                      Unsaved
+                    </span>
+                  ) : line?.alert ? (
                     <span
-                      className={`setup-subnav-dot${isDirty ? "" : " is-alert"}`}
-                      role="img"
-                      aria-label={
-                        isDirty ? "Unsaved changes" : (line?.alert ?? "")
-                      }
-                      title={isDirty ? "Unsaved changes" : (line?.alert ?? "")}
-                    />
-                  )}
+                      className="tag tag-danger setup-subnav-badge"
+                      title={line.alert}
+                    >
+                      Check
+                    </span>
+                  ) : null}
                 </Link>
               </li>
             );

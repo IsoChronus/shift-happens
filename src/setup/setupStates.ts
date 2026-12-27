@@ -1,15 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { onLocalMinute } from "../hooks/useLocalToday";
 import { onAppEvent } from "../lib/appEvents";
-import {
-  BACKUP_FAILED,
-  BACKUP_TOO_LARGE,
-  NO_BACKUP,
-  BACKUP_STALE_DAYS,
-  backupAgeDays,
-  getBackupScreen,
-} from "../lib/backup";
-import { shortMonths } from "../lib/calendar";
 import { formatHours } from "../lib/duration";
 import {
   followingHolidayYears,
@@ -28,6 +19,8 @@ import { loadWeeklySummary } from "../shift-templates/shiftUsage";
 /** The line under one entry of the Setup list. */
 export interface SetupLine {
   readonly text?: string;
+  /** Compact inline count shown in the horizontal sub-nav tab. */
+  readonly short?: string;
   /** What needs a look, in words. */
   readonly alert?: string;
 }
@@ -46,6 +39,7 @@ const loaders = {
       : 0;
     return {
       text: plural(shifts.length, "shift time"),
+      short: String(shifts.length),
       ...(unused > 0 && { alert: `${unused} not used` }),
     };
   },
@@ -55,7 +49,10 @@ const loaders = {
     const usage = await weekly;
     return usage.total === 0
       ? { alert: "No shifts set" }
-      : { text: `${plural(usage.total, "shift")} a week` };
+      : {
+          text: `${plural(usage.total, "shift")} a week`,
+          short: `${usage.total}/wk`,
+        };
   },
   rules: async (): Promise<SetupLine> => {
     const policy = policyFromSettings(readCommandResult(await getSettings()));
@@ -65,6 +62,10 @@ const loaders = {
         : `${formatHours(policy.minimumRestMinutes)} rest${policy.quickTurnaroundRuleEnabled ? "" : " after marked shifts"}`;
     return {
       text: `${rest}, ${plural(policy.maxConsecutiveWorkdays, "day")} in a row`,
+      short:
+        policy.minimumRestMinutes === 0
+          ? `${policy.maxConsecutiveWorkdays}d max`
+          : `${formatHours(policy.minimumRestMinutes)} · ${policy.maxConsecutiveWorkdays}d`,
       ...(policy.twoWeekAnchorDate === null && {
         alert: "Pay-period start not set",
       }),
@@ -90,38 +91,18 @@ const loaders = {
     const collisions = [...byDate.values()].filter((n) => n > 1).length;
     return {
       text: `${rows.length} in ${year}${groups === 2 ? ", two groups" : ""}`,
+      short: String(rows.length),
       ...(collisions > 0 && {
         alert: plural(collisions, "date collision"),
       }),
     };
   },
-  backup: async (): Promise<SetupLine> => {
-    const backups = readCommandResult(await getBackupScreen());
-    if (!backups.history_available) return {};
-    const saved = backups.last_successful_backup;
-    if (backups.last_manual_backup?.status === "failed")
-      return { alert: BACKUP_FAILED };
-    if (backups.restore_size_warning) return { alert: BACKUP_TOO_LARGE };
-    if (!saved) return { alert: NO_BACKUP };
-    const at = new Date(saved.completed_at);
-    const age = backupAgeDays(saved.completed_at);
-    if (age === null) return {};
-    const year =
-      at.getFullYear() === new Date().getFullYear()
-        ? ""
-        : `, ${at.getFullYear()}`;
-    const text = `Saved ${shortMonths[at.getMonth()]} ${at.getDate()}${year}`;
-    return age > BACKUP_STALE_DAYS
-      ? { alert: `${text}, ${age} days ago` }
-      : { text };
-  },
 };
 type LoadedKey = keyof typeof loaders;
-export type SetupKey = LoadedKey | "about" | "appearance";
+export type SetupKey = LoadedKey;
 type SetupLines = Readonly<Partial<Record<SetupKey, SetupLine>>>;
 
-const about: SetupLines = { about: { text: `Version ${__APP_VERSION__}` } };
-let lines = about;
+let lines: SetupLines = {};
 const listeners = new Set<() => void>();
 // A token covers an in-flight or successful read across Setup page changes.
 const newest = new Map<LoadedKey, symbol>();
@@ -129,11 +110,7 @@ const newest = new Map<LoadedKey, symbol>();
 function show(next: SetupLines) {
   lines = next;
   // The rail stays mounted after Save & continue. Inbox owns backup warnings.
-  setShellSetupAlert(
-    Object.entries(lines).some(
-      ([key, line]) => key !== "backup" && Boolean(line?.alert),
-    ),
-  );
+  setShellSetupAlert(Object.values(lines).some((line) => Boolean(line?.alert)));
   for (const listener of listeners) listener();
 }
 
@@ -142,7 +119,7 @@ function load(key: LoadedKey, result: Promise<SetupLine>) {
   newest.set(key, request);
   const write = (line: SetupLine) => {
     if (newest.get(key) !== request) return;
-    // Retry failures and unavailable backup history on the next visit.
+    // Retry failures on the next visit.
     if (!line.text && !line.alert) newest.delete(key);
     show({ ...lines, [key]: line });
   };
@@ -159,14 +136,6 @@ function loadWeeklyLines() {
   load("shifts", loaders.shifts(weeklySummary));
 }
 
-function refreshBackup() {
-  if (listeners.size) load("backup", loaders.backup());
-  else {
-    newest.delete("backup");
-    show({ ...lines, backup: {} });
-  }
-}
-
 let watching = false;
 let today = localToday();
 let weeklyTimer: number | undefined;
@@ -177,7 +146,6 @@ function checkDay() {
   if (next === today) return;
   if (next.slice(0, 4) !== today.slice(0, 4))
     load("holidays", loaders.holidays());
-  refreshBackup();
   today = next;
 }
 
@@ -187,23 +155,9 @@ function watch() {
   onLocalMinute(checkDay);
   onAppEvent(
     "operation",
-    ({
-      command,
-      id,
-      status,
-      origin,
-      changesBackupHistory,
-      keepWeeklyLines,
-    }) => {
-      if (
-        !changesBackupHistory &&
-        status !== "success" &&
-        status !== "stale_revision"
-      )
-        return;
-      if (changesBackupHistory) {
-        refreshBackup();
-      } else if (command === "update_manager_setting") {
+    ({ command, id, status, origin, keepWeeklyLines }) => {
+      if (status !== "success" && status !== "stale_revision") return;
+      if (command === "update_manager_setting") {
         if (
           id === "minimum_rest_minutes_between_shifts" ||
           id === "quick_turnaround_rule_enabled" ||
@@ -254,7 +208,6 @@ function subscribe(listener: () => void) {
       load("rules", loaders.rules());
     }
     if (!newest.has("holidays")) load("holidays", loaders.holidays());
-    if (!newest.has("backup")) load("backup", loaders.backup());
   }
   return () => {
     listeners.delete(listener);
