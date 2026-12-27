@@ -13,7 +13,8 @@ import type { GenerationReadiness } from "../lib/generation";
 import { dayAndTime, dayTitle } from "../lib/handoffWeeks";
 import { inclusiveEnd } from "../lib/localDate";
 import { plural } from "../lib/text";
-import { HowItWorks, LoadError } from "../RecordControls";
+import { Popover } from "../Popover";
+import { LoadError } from "../RecordControls";
 import { periodLabelWithYear, periodOf } from "../year/yearPlan";
 import { FatalDetails } from "./BuildNotes";
 import {
@@ -78,69 +79,50 @@ function StaysOpen({ ready }: { ready: GenerationReadiness }) {
       }
     >
       <span>
-        {open > 0
-          ? `${plural(daily_shortfalls.length, "day needs", "days need")} more shifts than you have people, and nobody gets two shifts on one day.`
-          : `${worst!.required} are needed at once on ${dayAndTime(worst!.at)}, and you have ${staff}.`}
+        {open > 0 && worst
+          ? `${plural(daily_shortfalls.length, "day needs", "days need")} more shifts than you have people, and ${worst.required} are needed at once on ${dayAndTime(worst.at)}.`
+          : open > 0
+            ? `${plural(daily_shortfalls.length, "day needs", "days need")} more shifts than you have people, and nobody gets two shifts on one day.`
+            : `${worst!.required} are needed at once on ${dayAndTime(worst!.at)}, and you have ${staff}.`}
       </span>
       <details>
-        <summary>Which days</summary>
-        <ul className="draft-days">
-          {daily_shortfalls.map((day) => (
-            <li key={day.date}>
-              <Link to={needsDay(day.date)}>{dayTitle(day.date)}</Link>{" "}
-              {day.open + staff} shifts, at least {day.open} open
-            </li>
-          ))}
-          {gaps.map((gap) => (
-            <li key={gap.at}>
-              {dayAndTime(gap.at)}: {gap.required} needed at once.{" "}
-              {gap.coverage_dates.map((date, index) => (
-                <Fragment key={date}>
-                  {index > 0 && ", "}
-                  <Link to={needsDay(date)}>{dayTitle(date)}</Link>
-                </Fragment>
+        <summary>See shortfall details</summary>
+        {daily_shortfalls.length > 0 && (
+          <>
+            {gaps.length > 0 && (
+              <p className="fine-print">Daily shift shortfalls</p>
+            )}
+            <ul className="draft-days">
+              {daily_shortfalls.map((day) => (
+                <li key={day.date}>
+                  <Link to={needsDay(day.date)}>{dayTitle(day.date)}</Link>{" "}
+                  {day.open + staff} shifts, at least {day.open} open
+                </li>
               ))}
-            </li>
-          ))}
-        </ul>
+            </ul>
+          </>
+        )}
+        {gaps.length > 0 && (
+          <>
+            {daily_shortfalls.length > 0 && (
+              <p className="fine-print">Peak simultaneous coverage gaps</p>
+            )}
+            <ul className="draft-days">
+              {gaps.map((gap) => (
+                <li key={gap.at}>
+                  {dayAndTime(gap.at)}: {gap.required} needed at once.{" "}
+                  {gap.coverage_dates.map((date, index) => (
+                    <Fragment key={date}>
+                      {index > 0 && ", "}
+                      <Link to={needsDay(date)}>{dayTitle(date)}</Link>
+                    </Fragment>
+                  ))}
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
       </details>
-    </Item>
-  );
-}
-
-function Shifts({ ready }: { ready: GenerationReadiness }) {
-  if (ready.planned_slot_count === 0)
-    return (
-      <Item tone="needed" title="No shifts planned for these dates">
-        <span>
-          Add weekly coverage needs before building a draft.{" "}
-          <Link to="/positions-coverage">Open Coverage</Link>
-        </span>
-      </Item>
-    );
-  const changed = ready.adjusted_dates;
-  const week = shiftsAWeek(ready.weeks);
-  return (
-    <Item tone="ok" title={plural(ready.planned_slot_count, "shift")}>
-      <span>
-        {week && ready.weeks.length > 1
-          ? `${week}, from your weekly needs`
-          : "From your weekly needs"}
-      </span>
-      {changed.length > 0 && (
-        <details>
-          <summary>
-            With {plural(changed.length, "date")} changed just for that day
-          </summary>
-          <ul className="draft-days">
-            {changed.map((date) => (
-              <li key={date}>
-                <Link to={needsDay(date)}>{dayTitle(date)}</Link>
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
     </Item>
   );
 }
@@ -149,128 +131,6 @@ interface Named {
   ready: GenerationReadiness;
   /** What to call each active person in a list. */
   names: ReadonlyMap<string, string>;
-}
-
-function People({ ready, names }: Named) {
-  const staff = ready.active_employee_count;
-  const nights = ready.night_employees;
-  if (staff === 0)
-    return (
-      <Item tone="needed" title="Nobody to schedule">
-        <span>
-          Every shift would stay open. <Link to="/employees">Add people</Link>
-        </span>
-      </Item>
-    );
-  if (ready.night_shift_count > 0 && nights.length === 0)
-    return (
-      <Item tone="check" title={`${plural(staff, "person", "people")}`}>
-        <span>
-          Nobody can work nights, so{" "}
-          {plural(ready.night_shift_count, "night shift")} will stay open.{" "}
-          <Link to="/employees">Open People</Link>
-        </span>
-      </Item>
-    );
-  return (
-    <Item tone="ok" title={plural(staff, "person", "people")}>
-      <span>
-        {ready.night_shift_count === 0
-          ? "No night shifts on these dates"
-          : nights.length === staff
-            ? "Everyone can work nights"
-            : `${nights.length} can work nights: ${peopleList(nights, names)}`}
-      </span>
-    </Item>
-  );
-}
-
-function TimeOff({ ready, names }: Named) {
-  const {
-    approved_time_off: approved,
-    requested_time_off: requested,
-    requested_time_off_elsewhere: elsewhere,
-  } = ready;
-  return (
-    <>
-      <Item
-        tone="ok"
-        title={
-          approved.entry_count === 0
-            ? "No approved time off in these weeks"
-            : `Time off for ${plural(approved.employees.length, "person", "people")}`
-        }
-      >
-        <span>
-          {approved.entry_count > 0
-            ? `${peopleList(approved.employees, names)}. Shifts cannot overlap approved time off.`
-            : requested.entry_count === 0
-              ? (requestsElsewhere(elsewhere) ?? "No requests are waiting")
-              : null}
-        </span>
-      </Item>
-      {requested.entry_count > 0 && (
-        <Item
-          tone="check"
-          title={plural(
-            requested.entry_count,
-            "request is waiting",
-            "requests are waiting",
-          )}
-        >
-          <span>
-            {peopleList(requested.employees, names)}. Avoided where possible,
-            but not promised until you answer.{" "}
-            <Link
-              to={calendarHref({
-                employee_id: null,
-                start_date: requested.start_date,
-              })}
-            >
-              Open Time off
-            </Link>
-          </span>
-        </Item>
-      )}
-    </>
-  );
-}
-
-function Minimums({ ready }: { ready: GenerationReadiness }) {
-  const words = minimumsAgainstHours(ready);
-  const partial = ready.partial_minimum_periods;
-  return (
-    <>
-      {words && (
-        <Item tone={words.belowAverage ? "check" : "ok"} title={words.title}>
-          <span>{words.detail}</span>
-        </Item>
-      )}
-      {partial.length > 0 && (
-        <Item tone="ok" title="Some minimum periods are cut off">
-          <span>
-            They reach past these dates, so their full minimum is not aimed for.
-            Limits still count.
-          </span>
-          <details>
-            <summary>Which periods</summary>
-            <ul className="draft-days">
-              {partial.map((p) => (
-                <li key={`${p.period}/${p.start_date}`}>
-                  {p.period === "week" ? "Workweek" : "Two weeks"},{" "}
-                  {periodLabelWithYear({
-                    start: p.start_date,
-                    end: inclusiveEnd(p.end_exclusive) ?? p.end_exclusive,
-                  })}
-                  , {plural(p.employee_count, "person", "people")}
-                </li>
-              ))}
-            </ul>
-          </details>
-        </Item>
-      )}
-    </>
-  );
 }
 
 /** The seam with the schedule before. Nothing is carried over from it. */
@@ -314,46 +174,231 @@ export function WhatGoesIn({
   checking: boolean;
   onRetry: () => void;
 }) {
+  const setupMissing =
+    ready !== null &&
+    (ready.planned_slot_count === 0 || ready.active_employee_count === 0);
+
+  const minWords = ready ? minimumsAgainstHours(ready) : null;
+  const weekText = ready ? shiftsAWeek(ready.weeks) : null;
+  const elsewhereText = ready
+    ? requestsElsewhere(ready.requested_time_off_elsewhere)
+    : null;
+  const nightsNeededMissing =
+    ready !== null &&
+    ready.active_employee_count > 0 &&
+    ready.night_shift_count > 0 &&
+    ready.night_employees.length === 0;
+
   return (
     <>
-      <h2>What goes in</h2>
+      <div className="cluster-between">
+        <h2>What goes in</h2>
+        <div className="cluster">
+          {checking && ready && <span className="fine-print">Updating…</span>}
+          {ready && !message && !setupMissing && (
+            <Popover
+              className="btn btn-sm btn-quiet"
+              align="left"
+              panelLabel="How a draft is built"
+              panelClassName="draft-how-popover"
+              label="How it builds"
+            >
+              <p>
+                Nobody gets two shifts on one schedule day, less rest than your
+                rules ask for, or more days in a row than they allow. A shift
+                that cannot be filled within the rules stays open for you.
+              </p>
+              <p>
+                Hours, minimums, limits and overtime count this schedule only,
+                not other schedules or your payroll system. The shifts hold{" "}
+                {formatHours(ready.capacity.paid_minutes)} in all, with{" "}
+                {ready.capacity.peak} people needed at the busiest time.
+              </p>
+              <p>
+                Days in a row count by schedule date, even when a shift starts
+                the next day. Overlap and rest use local clock times without
+                adjusting for daylight saving time.
+              </p>
+            </Popover>
+          )}
+        </div>
+      </div>
       {message && <LoadError message={message} onRetry={onRetry} />}
       {error && <FatalDetails error={error} />}
       {loading && (
         <LoadingLine text="Checking your weekly needs, people and rules…" />
       )}
-      {ready && (
-        <ul
-          className={`draft-list${checking ? " is-refreshing" : ""}`}
+      {ready && !message && (
+        <div
+          className={checking ? "is-refreshing" : undefined}
+          inert={checking || undefined}
           aria-busy={checking}
         >
-          <Shifts ready={ready} />
-          <People ready={ready} names={names} />
-          <TimeOff ready={ready} names={names} />
-          <Minimums ready={ready} />
-          <StaysOpen ready={ready} />
-          <Before ready={ready} />
-        </ul>
-      )}
-      {ready && (
-        <HowItWorks label="How a draft is built">
-          <p>
-            Nobody gets two shifts on one schedule day, less rest than your
-            rules ask for, or more days in a row than they allow. A shift that
-            cannot be filled within the rules stays open for you.
-          </p>
-          <p>
-            Hours, minimums, limits and overtime count this schedule only, not
-            other schedules or your payroll system. The shifts hold{" "}
-            {formatHours(ready.capacity.paid_minutes)} in all, with{" "}
-            {ready.capacity.peak} people needed at the busiest time.
-          </p>
-          <p>
-            Days in a row count by schedule date, even when a shift starts the
-            next day. Overlap and rest use local clock times without adjusting
-            for daylight saving time.
-          </p>
-        </HowItWorks>
+          {setupMissing ? (
+            <ul className="draft-list">
+              {ready.planned_slot_count === 0 && (
+                <Item tone="needed" title="No shifts planned for these dates">
+                  <span>
+                    Add weekly coverage needs first.{" "}
+                    <Link to="/positions-coverage">Open Weekly needs</Link>
+                  </span>
+                </Item>
+              )}
+              {ready.active_employee_count === 0 && (
+                <Item tone="needed" title="Nobody to schedule">
+                  <span>
+                    Add at least one active person.{" "}
+                    <Link to="/employees">Add people</Link>
+                  </span>
+                </Item>
+              )}
+            </ul>
+          ) : (
+            <>
+              <ul className="draft-list">
+                <StaysOpen ready={ready} />
+                <Before ready={ready} />
+                {nightsNeededMissing && (
+                  <Item tone="check" title="Nobody can work nights">
+                    <span>
+                      {plural(ready.night_shift_count, "night shift")} will stay
+                      open. <Link to="/employees">Open Staff</Link>
+                    </span>
+                  </Item>
+                )}
+                {ready.requested_time_off.entry_count > 0 && (
+                  <Item
+                    tone="check"
+                    title={plural(
+                      ready.requested_time_off.entry_count,
+                      "request is waiting",
+                      "requests are waiting",
+                    )}
+                  >
+                    <span>
+                      {peopleList(ready.requested_time_off.employees, names)}.
+                      Avoided where possible, not promised until answered.{" "}
+                      <Link
+                        to={calendarHref({
+                          employee_id: null,
+                          start_date: ready.requested_time_off.start_date,
+                        })}
+                      >
+                        Open Time off
+                      </Link>
+                    </span>
+                  </Item>
+                )}
+                {minWords?.belowAverage && (
+                  <Item tone="check" title={minWords.title}>
+                    <span>{minWords.detail}</span>
+                  </Item>
+                )}
+              </ul>
+
+              <div className="draft-summary-ok" aria-label="Ready inputs">
+                <div className="draft-summary-ok-line">
+                  <CheckIcon />
+                  <span>
+                    <strong>{plural(ready.planned_slot_count, "shift")}</strong>
+                    {" · "}
+                    <strong>
+                      {plural(ready.active_employee_count, "person", "people")}
+                    </strong>
+                    {ready.night_shift_count > 0 && !nightsNeededMissing
+                      ? ` (${ready.night_employees.length === ready.active_employee_count ? "all nights" : `${ready.night_employees.length} nights`})`
+                      : ""}
+                    {" · "}
+                    {ready.approved_time_off.entry_count > 0
+                      ? `${plural(ready.approved_time_off.employees.length, "person", "people")} on PTO`
+                      : "No approved PTO"}
+                  </span>
+                </div>
+                <details className="draft-ok-details">
+                  <summary>Input details</summary>
+                  <ul className="draft-days">
+                    <li>
+                      <strong>Shifts:</strong>{" "}
+                      {weekText && ready.weeks.length > 1
+                        ? `${weekText}, from weekly needs`
+                        : "From weekly needs"}{" "}
+                      ({formatHours(ready.capacity.paid_minutes)} total, peak{" "}
+                      {ready.capacity.peak})
+                      {ready.adjusted_dates.length > 0 && (
+                        <>
+                          {" · "}
+                          {plural(ready.adjusted_dates.length, "date override")}
+                          :{" "}
+                          {ready.adjusted_dates.map((date, idx) => (
+                            <Fragment key={date}>
+                              {idx > 0 && ", "}
+                              <Link to={needsDay(date)}>{dayTitle(date)}</Link>
+                            </Fragment>
+                          ))}
+                        </>
+                      )}
+                    </li>
+                    {ready.night_shift_count > 0 &&
+                      !nightsNeededMissing &&
+                      ready.night_employees.length <
+                        ready.active_employee_count && (
+                        <li>
+                          <strong>Night-eligible:</strong>{" "}
+                          {peopleList(ready.night_employees, names)}
+                        </li>
+                      )}
+                    {ready.approved_time_off.entry_count > 0 && (
+                      <li>
+                        <strong>Approved time off:</strong>{" "}
+                        {peopleList(ready.approved_time_off.employees, names)}
+                      </li>
+                    )}
+                    {elsewhereText &&
+                      ready.requested_time_off.entry_count === 0 && (
+                        <li>
+                          {elsewhereText}{" "}
+                          <Link
+                            to={calendarHref({
+                              employee_id: null,
+                              start_date:
+                                ready.requested_time_off_elsewhere.start_date,
+                            })}
+                          >
+                            Open Time off
+                          </Link>
+                        </li>
+                      )}
+                    {minWords && !minWords.belowAverage && (
+                      <li>
+                        <strong>{minWords.title}:</strong> {minWords.detail}
+                      </li>
+                    )}
+                    {ready.partial_minimum_periods.length > 0 && (
+                      <li>
+                        <strong>Partial minimum periods:</strong>{" "}
+                        {ready.partial_minimum_periods.map((p, idx) => (
+                          <Fragment key={`${p.period}/${p.start_date}`}>
+                            {idx > 0 && "; "}
+                            {p.period === "week"
+                              ? "Workweek"
+                              : "Two weeks"}{" "}
+                            {periodLabelWithYear({
+                              start: p.start_date,
+                              end:
+                                inclusiveEnd(p.end_exclusive) ??
+                                p.end_exclusive,
+                            })}{" "}
+                            ({plural(p.employee_count, "person", "people")})
+                          </Fragment>
+                        ))}
+                      </li>
+                    )}
+                  </ul>
+                </details>
+              </div>
+            </>
+          )}
+        </div>
       )}
     </>
   );

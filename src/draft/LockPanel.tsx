@@ -9,6 +9,7 @@ import {
   positionTitleWithSlot,
   positionWithSlot,
 } from "../lib/board";
+import { formatHours } from "../lib/duration";
 import {
   exclusionLabels,
   rebuildReasonLabels,
@@ -24,6 +25,7 @@ import type { Assignment } from "../lib/schedules";
 import { plural } from "../lib/text";
 import { MenuChevron, Popover } from "../Popover";
 import { Confirmation } from "../RecordControls";
+import { LockIcon } from "../schedule/Magnet";
 import { dayNumber } from "../year/yearPlan";
 import { BuildNotes } from "./BuildNotes";
 import type { DraftPlan } from "./useDraftPlan";
@@ -73,43 +75,6 @@ function Lines<T extends { readonly assignment_id: string }>({
   );
 }
 
-/** Shifts a rebuild may well change against the manager's wish. */
-function NotLocked({
-  shifts,
-  one,
-  many,
-  label,
-  busy,
-  onLock,
-}: {
-  shifts: readonly Assignment[];
-  one: string;
-  many: string;
-  label: string;
-  busy: boolean;
-  onLock: (shifts: readonly Assignment[]) => void;
-}) {
-  if (shifts.length === 0) return null;
-  return (
-    <div className="notice notice-warn">
-      <p>
-        {plural(shifts.length, one, many)}. Rebuilding can change{" "}
-        {shifts.length === 1 ? "it" : "them"} too.
-      </p>
-      <button
-        type="button"
-        className="btn btn-sm"
-        aria-disabled={busy}
-        onClick={() => {
-          if (!busy) onLock(shifts);
-        }}
-      >
-        {label}
-      </button>
-    </div>
-  );
-}
-
 /** The locked shifts, and rebuilding everything around them. */
 export function LockPanel({
   plan,
@@ -119,6 +84,8 @@ export function LockPanel({
   today,
   issuesHref,
   ordinary = false,
+  fresh = false,
+  overtimeMinutes,
 }: {
   plan: DraftPlan;
   busy: boolean;
@@ -129,6 +96,8 @@ export function LockPanel({
   today: string;
   issuesHref: string;
   ordinary?: boolean;
+  fresh?: boolean;
+  overtimeMinutes?: number | undefined;
 }) {
   const { roster, rebuilt, canUndo } = plan;
   const focusAfterRender = useFocusAfterRender();
@@ -224,10 +193,19 @@ export function LockPanel({
       </b>
     );
   };
-  const hasBulkActions =
+  const hasLockChoices =
+    counts.past.length > 0 ||
+    counts.byHand.length > 0 ||
     counts.unlockedNights.length > 0 ||
-    counts.unlockedWeek1.length > 0 ||
-    counts.locked > 0;
+    counts.unlockedWeek1.length > 0;
+  const hasBulkActions = hasLockChoices || counts.locked > 0;
+  const protectHint = [
+    counts.past.length > 0 && plural(counts.past.length, "past shift"),
+    counts.byHand.length > 0 && plural(counts.byHand.length, "manual edit"),
+  ]
+    .filter(Boolean)
+    .join(" and ");
+
   return (
     <section className="draft-locks" aria-labelledby="draft-locks">
       <div className="draft-locks-head">
@@ -250,6 +228,26 @@ export function LockPanel({
               </>
             }
           >
+            {counts.past.length > 0 && (
+              <button
+                type="button"
+                className="menu-item"
+                disabled={busy}
+                onClick={() => lockAll(counts.past)}
+              >
+                Lock past shifts ({counts.past.length})
+              </button>
+            )}
+            {counts.byHand.length > 0 && (
+              <button
+                type="button"
+                className="menu-item"
+                disabled={busy}
+                onClick={() => lockAll(counts.byHand)}
+              >
+                Lock manual edits ({counts.byHand.length})
+              </button>
+            )}
             {counts.unlockedNights.length > 0 && (
               <button
                 type="button"
@@ -272,10 +270,7 @@ export function LockPanel({
             )}
             {counts.locked > 0 && (
               <>
-                {(counts.unlockedNights.length > 0 ||
-                  counts.unlockedWeek1.length > 0) && (
-                  <hr className="menu-sep" />
-                )}
+                {hasLockChoices && <hr className="menu-sep" />}
                 <button
                   type="button"
                   className="menu-item"
@@ -295,28 +290,38 @@ export function LockPanel({
       </div>
       <p>
         {ordinary
-          ? "Click an assigned shift to lock or unlock it; everything else can move when you rebuild and saves as you go."
-          : "Click an assigned shift to lock or unlock it. Click an open shift to check cover options."}
+          ? "Click an assigned shift to lock or unlock it; everything else can move when you rebuild."
+          : "Click an assigned shift to lock or unlock it. Click an open shift to see cover options."}
       </p>
-      <NotLocked
-        shifts={counts.past}
-        one="unlocked shift is before today"
-        many="unlocked shifts are before today"
-        label="Lock past shifts"
-        busy={busy}
-        onLock={lockAll}
-      />
-      <NotLocked
-        shifts={counts.byHand}
-        one="shift placed by hand is not locked"
-        many="shifts placed by hand are not locked"
-        label={`Lock ${counts.byHand.length === 1 ? "it" : "them"}`}
-        busy={busy}
-        onLock={lockAll}
-      />
+      <div className="draft-stats-row">
+        <span>
+          Open <b>{open}</b>
+        </span>
+        {overtimeMinutes !== undefined && (
+          <span>
+            OT <b>{formatHours(overtimeMinutes)}</b>
+          </span>
+        )}
+        <span className="draft-key" aria-hidden="true">
+          <span>
+            <LockIcon /> Locked
+          </span>
+          {plan.changed.size > 0 && (
+            <span>
+              <span className="draft-swatch is-inline" /> Changed
+            </span>
+          )}
+        </span>
+      </div>
+      {protectHint && (
+        <p className="draft-protect-hint">
+          {protectHint} unlocked. Use <b>Lock…</b> above to protect before
+          rebuilding.
+        </p>
+      )}
       <button
         type="button"
-        className="btn btn-primary draft-rebuild"
+        className={`btn${ordinary ? " btn-primary" : ""} draft-rebuild`}
         aria-disabled={still}
         onClick={() => {
           if (!still) plan.rebuild();
@@ -455,6 +460,7 @@ export function LockPanel({
           built={notes}
           roster={roster}
           issuesHref={issuesHref}
+          fresh={fresh}
           onClose={() => setNotesOpen(false)}
         />
       )}

@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -7,7 +8,6 @@ import {
 } from "react";
 import { Link } from "react-router";
 import { SearchIcon } from "../components/icons";
-import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { useAnnouncement } from "../lib/announce";
 import {
   assignmentsInRange,
@@ -58,88 +58,50 @@ const noMoves: ComponentProps<typeof WeekGrid>["moves"] = [];
 const noIds: ReadonlySet<string> = new Set();
 const nothing = () => undefined;
 
-/**
- * An assigned shift toggles its lock. An open shift shows build notes
- * and current cover options, with a separate lock button.
- */
-export function DraftBoard({
+/** Open-shift cover inspector rendered in .draft-side so WeekGrid never jumps. */
+export function DraftOpenInspector({
   schedule,
-  others,
   roster,
+  shift,
   warnings,
   policy,
-  weeks,
-  onWeeks,
-  changed,
-  today,
   busy,
   candidateRefresh,
+  fresh,
   onReload,
-  besideFailed,
-  onReloadNeighbors,
   onToggle,
-  fresh = false,
+  onClose,
 }: {
   schedule: Schedule;
-  /** The schedules beside a short draft complete the weeks of a long view. */
-  others: readonly Schedule[];
   roster: AssignmentIndex;
+  shift: Assignment;
   warnings: readonly GenerationWarning[] | undefined;
   policy: SchedulingPolicy;
-  weeks: PeriodWeeks;
-  /** Set when the board pages through the weeks instead of showing all. */
-  onWeeks: ((weeks: PeriodWeeks) => void) | undefined;
-  /** What the last rebuild changed. */
-  changed: ReadonlySet<string>;
-  today: string;
-  /** Clicks do nothing while a draft is built. */
   busy: boolean;
-  /** Pause checks even when more lock clicks can still be queued. */
   candidateRefresh: number | null;
+  fresh: boolean;
   onReload: () => void;
-  besideFailed: boolean;
-  onReloadNeighbors: (() => void) | null;
   onToggle: (shift: Assignment) => void;
-  /** True when the draft has not been kept yet. */
-  fresh?: boolean;
+  onClose: () => void;
 }) {
-  const wrapRef = useRef<HTMLDivElement>(null);
-  const inspection = useRef<HTMLElement>(null);
-  const focusAfterRender = useFocusAfterRender();
-  const { start_date: start, end_date: end } = schedule;
-  const [anchor, setAnchor] = useState(start);
-  const [openCollapsed, setOpenCollapsed] = useState(false);
-  const toggleOpenCollapsed = useCallback(
-    () => setOpenCollapsed((value) => !value),
-    [],
-  );
-  const [pickedId, setPickedId] = useState<string | null>(null);
-  const [inspectedOpenId, setInspectedOpenId] = useState<string | null>(null);
-  const inspectedOpen = useMemo(() => {
-    if (!inspectedOpenId) return null;
-    const found = roster.get(inspectedOpenId);
-    return found && isOpen(found) ? found : null;
-  }, [inspectedOpenId, roster]);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    headingRef.current?.focus();
+  }, [shift.id]);
 
   const autoReasons = useMemo(
     () =>
-      inspectedOpen
-        ? openReasons(inspectedOpen, warnings).map(
-            ({ label, count }) => `${label} (${peopleCount(count)})`,
-          )
-        : [],
-    [inspectedOpen, warnings],
+      openReasons(shift, warnings).map(
+        ({ label, count }) => `${label} (${peopleCount(count)})`,
+      ),
+    [shift, warnings],
   );
-  const openCheck = useAssignmentCandidates(
-    schedule,
-    inspectedOpen,
-    candidateRefresh,
-  );
+  const openCheck = useAssignmentCandidates(schedule, shift, candidateRefresh);
   const openExplainer = useMemo(() => {
-    if (!inspectedOpen || !openCheck.data) return null;
+    if (!openCheck.data) return null;
     const ranked = rankCandidates(
       openCheck.data.candidates,
-      inspectedOpen,
+      shift,
       roster,
       policy,
     );
@@ -165,8 +127,177 @@ export function DraftBoard({
       ]
         .filter(Boolean)
         .join(", ") || noFreeCandidates(ranked);
-    return { summary, topReasons, sample: ranked.slice(0, 4) };
-  }, [inspectedOpen, openCheck.data, roster, policy]);
+    return { summary, topReasons, sample: ranked.slice(0, 5) };
+  }, [shift, openCheck.data, roster, policy]);
+
+  useAnnouncement(
+    `Open shift: ${positionWithSlot(shift)}, ${dayTitle(shift.schedule_date)} ${boardShiftClock(shift)}. ${openExplainer ? openExplainer.summary : ""}`,
+    "polite",
+    shift.id,
+  );
+
+  return (
+    <section className="draft-open-panel" aria-label="Open shift cover details">
+      <div className="draft-locks-head">
+        <h2 ref={headingRef} tabIndex={-1}>
+          Open shift
+        </h2>
+        <button
+          type="button"
+          className="btn btn-sm btn-quiet"
+          onClick={onClose}
+        >
+          Back to locks
+        </button>
+      </div>
+      <p className="draft-open-meta">
+        <strong title={positionTitleWithSlot(shift)}>
+          {positionWithSlot(shift)}
+        </strong>
+        {" · "}
+        {dayTitle(shift.schedule_date)} {boardShiftClock(shift)}
+      </p>
+      {shift.locked && (
+        <p className="fine-print">
+          Locked open. Unlock it to check manual cover.
+        </p>
+      )}
+      {openCheck.error && (
+        <LoadError
+          message={openCheck.error}
+          retryLabel={openCheck.outdated ? "Reload the draft" : undefined}
+          disabled={candidateRefresh === null}
+          onRetry={openCheck.outdated ? onReload : openCheck.reload}
+        />
+      )}
+      {openCheck.loading && <p className="muted">Checking manual cover…</p>}
+      <div className="draft-open-actions">
+        <Link
+          className="btn btn-sm"
+          to={`${scheduleHref(schedule.id)}&assignment=${encodeURIComponent(shift.id)}`}
+          state={KEEP_DRAFT}
+        >
+          {fresh
+            ? shift.locked
+              ? "Keep draft & view shift"
+              : "Keep draft & open shift"
+            : shift.locked
+              ? "View on board"
+              : "Open to assign"}{" "}
+          →
+        </Link>
+        <button
+          type="button"
+          className="btn btn-sm"
+          aria-disabled={busy}
+          onClick={() => {
+            if (!busy) onToggle(shift);
+          }}
+        >
+          {shift.locked ? "Unlock open shift" : "Lock as open"}
+        </button>
+      </div>
+      {autoReasons.length > 0 && (
+        <div className="draft-open-block">
+          <b>Why auto-scheduling left it open</b>
+          <p>{autoReasons.slice(0, 3).join(" · ")}</p>
+          {autoReasons.length > 3 && (
+            <details key={shift.id}>
+              <summary>{plural(autoReasons.length - 3, "more reason")}</summary>
+              <p>{autoReasons.slice(3).join(" · ")}</p>
+            </details>
+          )}
+        </div>
+      )}
+      {openExplainer && (
+        <div className="draft-open-block">
+          <b>Manual cover now</b>
+          <p>{openExplainer.summary}</p>
+          {openExplainer.topReasons.length > 0 && (
+            <div className="draft-open-tags">
+              {openExplainer.topReasons.map(([reason, count]) => (
+                <span key={reason} className="tag tag-warn prewrap">
+                  {reason} ({count})
+                </span>
+              ))}
+            </div>
+          )}
+          {openExplainer.sample.length > 0 && (
+            <ul className="ruled-list draft-lines">
+              {openExplainer.sample.map((c) => (
+                <li key={c.employeeId}>
+                  <b>{c.name}</b>
+                  <small>
+                    {c.tone === "ready"
+                      ? `Can assign · ${c.summary}`
+                      : c.tone === "caution"
+                        ? `Warning · ${c.summary}`
+                        : whyNot(c)}
+                  </small>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/**
+ * An assigned shift toggles its lock. An open shift opens cover details
+ * in the sidebar without shifting the board grid.
+ */
+export function DraftBoard({
+  schedule,
+  others,
+  roster,
+  policy,
+  weeks,
+  onWeeks,
+  changed,
+  today,
+  busy,
+  besideFailed,
+  onReloadNeighbors,
+  onToggle,
+  inspectedOpenId,
+  onInspectOpen,
+}: {
+  schedule: Schedule;
+  /** The schedules beside a short draft complete the weeks of a long view. */
+  others: readonly Schedule[];
+  roster: AssignmentIndex;
+  policy: SchedulingPolicy;
+  weeks: PeriodWeeks;
+  /** Set when the board pages through the weeks instead of showing all. */
+  onWeeks: ((weeks: PeriodWeeks) => void) | undefined;
+  /** What the last rebuild changed. */
+  changed: ReadonlySet<string>;
+  today: string;
+  /** Clicks do nothing while a draft is built. */
+  busy: boolean;
+  besideFailed: boolean;
+  onReloadNeighbors: (() => void) | null;
+  onToggle: (shift: Assignment) => void;
+  inspectedOpenId: string | null;
+  onInspectOpen: (id: string | null) => void;
+}) {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const { start_date: start, end_date: end } = schedule;
+  const [anchor, setAnchor] = useState(start);
+  const [openCollapsed, setOpenCollapsed] = useState(false);
+  const toggleOpenCollapsed = useCallback(
+    () => setOpenCollapsed((value) => !value),
+    [],
+  );
+  const [pickedId, setPickedId] = useState<string | null>(null);
+  const inspectedOpen = useMemo(() => {
+    if (!inspectedOpenId) return null;
+    const found = roster.get(inspectedOpenId);
+    return found && isOpen(found) ? found : null;
+  }, [inspectedOpenId, roster]);
+
   const neighbors = useMemo(
     () => neighboringSchedules(others, schedule),
     [others, schedule],
@@ -269,9 +400,7 @@ export function DraftBoard({
   const toggle = useStableHandler((shift: Assignment) => {
     if (busy) return;
     if (isOpen(shift)) {
-      const showing = inspectedOpenId === shift.id;
-      setInspectedOpenId(showing ? null : shift.id);
-      if (!showing) focusAfterRender(() => inspection.current);
+      onInspectOpen(inspectedOpenId === shift.id ? null : shift.id);
       return;
     }
     onToggle(shift);
@@ -289,13 +418,6 @@ export function DraftBoard({
   const lit = useMemo(
     () => (pickedId === null ? null : new Set([pickedId])),
     [pickedId],
-  );
-  useAnnouncement(
-    inspectedOpen
-      ? `Open shift: ${positionWithSlot(inspectedOpen)}, ${dayTitle(inspectedOpen.schedule_date)} ${boardShiftClock(inspectedOpen)}. ${openExplainer ? openExplainer.summary : ""}`
-      : null,
-    "polite",
-    inspectedOpen?.id,
   );
   const span = dateSpanLabel(dates[0] ?? start, dates.at(-1) ?? end);
   return (
@@ -327,127 +449,6 @@ export function DraftBoard({
           message={`Time off could not be shown on the board. ${overlay.error}`}
           onRetry={overlay.reload}
         />
-      )}
-      {inspectedOpen && (
-        <div
-          className="draft-conflict-bar prewrap"
-          role="region"
-          aria-label="Open shift cover details"
-        >
-          <div className="draft-conflict-head">
-            <div>
-              <strong ref={inspection} tabIndex={-1}>
-                Open shift ·{" "}
-                <span title={positionTitleWithSlot(inspectedOpen)}>
-                  {positionWithSlot(inspectedOpen)}
-                </span>
-                {" · "}
-                {dayTitle(inspectedOpen.schedule_date)}{" "}
-                {boardShiftClock(inspectedOpen)}
-              </strong>
-              {inspectedOpen.locked && (
-                <span className="fine-print">
-                  {" "}
-                  Locked open. Unlock it to check manual cover.
-                </span>
-              )}
-              {openCheck.error && (
-                <LoadError
-                  message={openCheck.error}
-                  retryLabel={
-                    openCheck.outdated ? "Reload the draft" : undefined
-                  }
-                  disabled={candidateRefresh === null}
-                  onRetry={openCheck.outdated ? onReload : openCheck.reload}
-                />
-              )}
-              {openCheck.loading && (
-                <span className="muted"> · Checking manual cover…</span>
-              )}
-            </div>
-            <div className="cluster">
-              <Link
-                className="btn btn-sm btn-primary"
-                to={`${scheduleHref(schedule.id)}&assignment=${encodeURIComponent(inspectedOpen.id)}`}
-                state={KEEP_DRAFT}
-              >
-                {fresh
-                  ? inspectedOpen.locked
-                    ? "Keep draft & view shift"
-                    : "Keep draft & open shift"
-                  : inspectedOpen.locked
-                    ? "View on board"
-                    : "Open to assign"}{" "}
-                →
-              </Link>
-              <button
-                type="button"
-                className="btn btn-sm"
-                aria-disabled={busy}
-                onClick={() => {
-                  if (!busy) onToggle(inspectedOpen);
-                }}
-              >
-                {inspectedOpen.locked ? "Unlock open shift" : "Lock as open"}
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-quiet"
-                onClick={() => {
-                  setInspectedOpenId(null);
-                  focusAfterRender(
-                    () =>
-                      wrapRef.current?.querySelector<HTMLButtonElement>(
-                        `button[data-assignment-id="${CSS.escape(inspectedOpen.id)}"]`,
-                      ) ?? wrapRef.current,
-                  );
-                }}
-              >
-                Close
-              </button>
-            </div>
-          </div>
-          {autoReasons.length > 0 && (
-            <div>
-              <b>Why auto-scheduling left it open</b>
-              {" · "}
-              {autoReasons.slice(0, 3).join(" · ")}
-              {autoReasons.length > 3 && (
-                <details key={inspectedOpen.id}>
-                  <summary>
-                    {plural(autoReasons.length - 3, "more reason")}
-                  </summary>
-                  {autoReasons.slice(3).join(" · ")}
-                </details>
-              )}
-            </div>
-          )}
-          {openExplainer && (
-            <div className="draft-conflict-tags">
-              <b>Manual cover now</b>
-              <span>{openExplainer.summary}</span>
-              {openExplainer.topReasons.map(([reason, count]) => (
-                <span key={reason} className="tag tag-warn prewrap">
-                  {reason} ({count})
-                </span>
-              ))}
-            </div>
-          )}
-          {openExplainer && openExplainer.sample.length > 0 && (
-            <ul className="draft-conflict-list">
-              {openExplainer.sample.map((c) => (
-                <li key={c.employeeId}>
-                  <b>{c.name}</b>{" "}
-                  {c.tone === "ready"
-                    ? `can be assigned manually · ${c.summary}`
-                    : c.tone === "caution"
-                      ? `has a warning · ${c.summary}`
-                      : whyNot(c)}
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
       )}
       <WeekGrid
         wrapRef={wrapRef}

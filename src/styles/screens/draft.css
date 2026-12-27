@@ -1,9 +1,9 @@
 /*
  * Building a schedule: what goes in on the left, the board with the draft on
- * the right. Locked shifts have an outline and a dot, shifts the last rebuild
- * changed have the bright ring.
+ * the right. Locked shifts show the standard lock icon and outline; shifts the
+ * last rebuild changed have the highlight ring.
  */
-@layer components {
+@layer screens {
   .draft-page {
     display: flex;
     flex-direction: column;
@@ -26,14 +26,30 @@
     margin: 0 4px 0 2px;
     font-size: 21px;
   }
+  .draft-stage-cue {
+    color: var(--ink-2);
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
   .draft-top .btn {
     min-height: 34px;
     padding-block: 5px;
     font-size: 14px;
     white-space: nowrap;
   }
+  .draft-top .btn.is-active {
+    border-color: var(--highlight);
+    background: var(--highlight-soft);
+  }
   .draft-pick b {
     font-size: 15px;
+  }
+  .draft-meta-group {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 10px;
   }
   .draft-which {
     margin: 0;
@@ -48,31 +64,106 @@
     font-size: 13.5px;
   }
   @container draft (max-width: 1190px) {
-    .draft-reason {
+    .draft-meta-group {
       flex-basis: 100%;
       order: 1;
     }
   }
   .draft-end {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
     margin-left: auto;
   }
   .draft-dates {
-    width: min(352px, calc(100vw - 24px));
+    width: min(360px, calc(100vw - 24px));
     padding: 12px;
   }
   .draft-dates:popover-open {
     display: grid;
     gap: 10px;
-    justify-items: start;
+    justify-items: stretch;
   }
   .draft-dates p {
     margin: 0;
   }
+  .draft-dates-presets {
+    display: grid;
+    gap: 8px;
+  }
   .draft-dates-fields {
     display: grid;
     gap: 10px;
+  }
+  .draft-dates-foot {
+    display: flex;
+    justify-content: flex-end;
+    padding-top: 4px;
+    border-top: 1px solid var(--rule);
+  }
+  .draft-how-popover {
+    width: min(360px, calc(100vw - 24px));
+    padding: 12px 14px;
+    font-size: 13.5px;
+  }
+  .draft-how-popover:popover-open {
+    display: grid;
+    gap: 8px;
+  }
+  .draft-how-popover p {
+    margin: 0;
+    color: var(--ink-2);
+  }
+
+  /* Compare popover */
+  .draft-compare-popover {
+    width: min(340px, calc(100vw - 24px));
+    padding: 12px;
+  }
+  .draft-compare-popover:popover-open {
+    display: grid;
+    gap: 10px;
+  }
+  .draft-compare-body {
+    display: grid;
+    gap: 10px;
+  }
+  .draft-compare-body p {
+    margin: 0;
+  }
+  .draft-compare-list {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .draft-compare-diff {
+    display: grid;
+    gap: 8px;
+    padding: 8px 10px;
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-md);
+    background: var(--board-2);
+    font-size: 13px;
+  }
+  .draft-snap-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .draft-snap-del {
+    border: 0;
+    background: transparent;
+    color: var(--ink-3);
+    font-size: 15px;
+    line-height: 1;
+    padding: 2px 6px;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+  }
+  .draft-snap-del:hover {
+    color: var(--danger);
+    background: var(--danger-soft);
   }
 
   /*
@@ -109,7 +200,7 @@
       --draft-side-columns: minmax(0, 1fr);
       --draft-items: minmax(0, 1fr);
       --draft-line: 1px solid var(--rule);
-      --draft-side-gap: 20px;
+      --draft-side-gap: 16px;
     }
   }
   @container draft (min-width: 1280px) {
@@ -119,14 +210,14 @@
       --draft-side-columns: minmax(0, 1fr);
       --draft-items: minmax(0, 1fr);
       --draft-line: 1px solid var(--rule);
-      --draft-side-gap: 20px;
+      --draft-side-gap: 16px;
     }
   }
   .draft-side {
     display: grid;
     grid-template-columns: var(--draft-side-columns);
     align-content: start;
-    gap: var(--draft-side-gap, 20px) 24px;
+    gap: var(--draft-side-gap, 16px) 24px;
     min-height: 0;
     padding: 8px 8px 4px 2px;
     overflow: auto;
@@ -160,11 +251,17 @@
     padding: 0;
     list-style: none;
   }
+  .draft-list:empty {
+    margin-top: 0;
+  }
   .draft-list > li {
     display: flex;
     gap: 10px;
     padding: 9px 0;
     border-top: var(--draft-line);
+  }
+  .draft-list > li:first-child {
+    border-top: 0;
   }
   .draft-list > li > svg {
     flex: none;
@@ -186,27 +283,53 @@
     font-size: 13.5px;
   }
   .draft-list > .is-check {
-    margin: 0 -2px 6px;
-    padding: 8px;
+    margin: 0 0 6px;
+    padding: 8px 10px;
     border: 0;
-    border-radius: 7px;
+    border-radius: var(--radius-md);
     background: var(--warn-soft);
   }
   .draft-list > .is-check > svg {
     color: var(--warn);
   }
   .draft-list > .is-needed {
-    margin: 0 -2px 6px;
-    padding: 8px;
+    margin: 0 0 6px;
+    padding: 8px 10px;
     border: 1px solid color-mix(in oklab, var(--danger) 35%, transparent);
-    border-radius: 7px;
+    border-radius: var(--radius-md);
     background: var(--danger-soft);
   }
   .draft-list > .is-needed > svg {
     color: var(--danger);
   }
-  .draft-list > :is(.is-check, .is-needed) :is(span, details) {
+  .draft-list > :is(.is-check, .is-needed) :is(span, details, summary) {
     color: var(--ink);
+  }
+  .draft-summary-ok {
+    margin-top: 8px;
+    padding: 9px 10px;
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-md);
+    background: var(--board-2);
+    font-size: 13.5px;
+  }
+  .draft-summary-ok-line {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    color: var(--ink);
+  }
+  .draft-summary-ok-line > svg {
+    flex: none;
+    width: 15px;
+    height: 15px;
+    margin-top: 2px;
+    color: var(--ok);
+  }
+  .draft-ok-details {
+    margin-top: 6px;
+    color: var(--ink-2);
+    font-size: 13px;
   }
   .draft-days {
     margin: 4px 0 0;
@@ -217,7 +340,7 @@
     padding: 3px 0;
   }
 
-  /* Locks and rebuilding: clean responsive stack avoiding multi-column overlap */
+  /* Locks, rebuilding, and open-shift inspector */
   .draft-side-tabs {
     display: flex;
     width: 100%;
@@ -227,16 +350,84 @@
     flex: 1;
     font-size: 12.5px;
   }
-  .draft-locks {
+  .draft-locks,
+  .draft-open-panel {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 6px;
   }
   .draft-locks-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+  }
+  .draft-stats-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 12px;
+    padding: 6px 9px;
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-md);
+    background: var(--board-2);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-2);
+  }
+  .draft-stats-row b {
+    color: var(--ink);
+  }
+  .draft-key {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+    font-size: 12px;
+  }
+  .draft-key > span {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .draft-key svg {
+    width: 12px;
+    height: 12px;
+  }
+  .draft-protect-hint {
+    padding: 6px 9px;
+    border-radius: var(--radius-md);
+    background: var(--warn-soft);
+    color: var(--ink);
+    font-size: 13px;
+  }
+  .draft-open-meta {
+    color: var(--ink-2);
+    font-size: 13.5px;
+  }
+  .draft-open-meta strong {
+    color: var(--ink);
+  }
+  .draft-open-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .draft-open-block {
+    display: grid;
+    gap: 4px;
+    padding-top: 8px;
+    border-top: 1px solid var(--rule);
+    font-size: 13.5px;
+  }
+  .draft-open-block > p {
+    color: var(--ink-2);
+  }
+  .draft-open-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 2px;
   }
   .draft-keep-popover {
     width: min(340px, calc(100vw - 24px));
@@ -258,40 +449,48 @@
     gap: 2px;
   }
   .draft-locks > p {
-    margin: 4px 0 10px;
     color: var(--ink-2);
   }
   .draft-locks > .notice {
-    margin: 0 0 10px;
+    margin: 0 0 6px;
   }
   .draft-rebuild {
     width: 100%;
-    min-height: 40px;
+    min-height: 38px;
   }
   .draft-rebuild ~ .notice {
-    margin-top: 10px;
+    margin-top: 8px;
   }
   .draft-locks > .draft-result {
     display: flex;
     gap: 9px;
-    margin: 11px 0 0;
+    margin: 6px 0 0;
   }
   .draft-swatch {
     flex: none;
     width: 12px;
     height: 12px;
     margin: 4px 0 0 4px;
-    border-radius: 3px;
+    border-radius: var(--radius-xs);
     background: var(--cell);
     box-shadow:
       0 0 0 2.5px var(--highlight),
       0 0 0 3.5px var(--ink-2);
   }
+  .draft-swatch.is-inline {
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    margin: 0;
+    box-shadow:
+      0 0 0 2px var(--highlight),
+      0 0 0 3px var(--ink-2);
+  }
   .draft-locks > .cluster {
-    margin-top: 9px;
+    margin-top: 6px;
   }
   .draft-more {
-    margin-top: 12px;
+    margin-top: 8px;
   }
   .draft-lines {
     margin: 6px 0 0;
@@ -305,120 +504,39 @@
     color: var(--ink-2);
     font-size: 12.5px;
   }
-  /* Slim KPI and session-snapshot strip above DraftBoard */
-  .draft-studio-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px 12px;
-    margin-bottom: 8px;
-    padding: 6px 10px;
-    border: 1px solid var(--rule);
-    border-radius: 8px;
-    background: var(--board-2);
-    font-size: 12.5px;
-  }
-  .draft-studio-bar.is-slim {
-    padding: 4px 10px;
-  }
-  .draft-studio-group,
-  .draft-studio-metrics {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px 10px;
-  }
-  .draft-metric-chip {
-    color: var(--ink-2);
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-  }
-  .draft-metric-chip b {
-    color: var(--ink);
-  }
-  .draft-snap-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-  }
-  .draft-snap-del {
-    border: 0;
-    background: transparent;
-    color: var(--ink-3);
-    font-size: 15px;
-    line-height: 1;
-    padding: 2px 5px;
-    border-radius: 4px;
-    cursor: pointer;
-  }
-  .draft-snap-del:hover {
-    color: var(--danger);
-    background: var(--danger-soft);
-  }
-
-  /* Compact Open-Shift Conflict Explainer */
-  .draft-conflict-bar {
-    display: grid;
-    gap: 6px;
-    max-height: 150px;
-    overflow: auto;
-    margin-bottom: 8px;
-    padding: 8px 12px;
-    border: 1px solid color-mix(in oklab, var(--warn) 45%, var(--rule));
-    border-left: 4px solid var(--warn);
-    border-radius: 8px;
-    background: color-mix(in oklab, var(--warn-soft) 45%, var(--board));
-    font-size: 13px;
-  }
-  .draft-conflict-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .draft-conflict-tags {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .draft-conflict-list {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px 16px;
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    font-size: 12.5px;
-    color: var(--ink-2);
-  }
-  .draft-conflict-list b {
-    color: var(--ink);
-  }
 
   /* Nothing is built yet */
   .draft-empty {
     display: grid;
     flex: 1;
     place-content: center;
+    justify-items: center;
     min-height: 180px;
     padding: 24px;
     border: 1.5px dashed var(--rule-strong);
-    border-radius: 9px;
+    border-radius: var(--radius-lg);
     color: var(--ink-2);
     text-align: center;
   }
   .draft-empty p {
     max-width: 46ch;
-    margin: 0 0 4px;
+    margin: 0 0 6px;
   }
   .draft-empty strong {
     color: var(--ink);
     font-size: 16px;
   }
+  .draft-empty-actions {
+    margin-top: 8px;
+  }
 
   /* Notes from building */
+  .draft-counts {
+    margin-top: 12px;
+  }
+  .draft-notes-subhead {
+    margin: 14px 0 4px;
+  }
   .draft-counts li {
     display: flex;
     justify-content: space-between;
@@ -431,15 +549,19 @@
   }
   .draft-note-details .cluster {
     margin-top: 10px;
+    margin-bottom: 8px;
+  }
+  .unkept-drafts-list {
+    max-height: 220px;
+    overflow-y: auto;
+    padding-right: 4px;
   }
 
-  /* The board. A pressed card is a locked one here, not a selected one. */
+  /* The board. A locked card uses the standard LockIcon plus a crisp rim. */
   .draft-board .sb-card.is-locked {
     outline: 2px solid currentcolor;
     outline-offset: -2px;
   }
-  /* On a dark board a dark frame at the edge would only make a pale card look
-     smaller, so a rim of the card stays around it. */
   :where(:root:not([data-color-scheme="light"]))
     .draft-board
     .sb-card.is-locked {
@@ -447,16 +569,6 @@
   }
   .draft-board .sb-card.is-locked:not(.is-changed) {
     box-shadow: none;
-  }
-  .draft-board .sb-card.is-locked::after {
-    position: absolute;
-    top: 3px;
-    right: 4px;
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: currentcolor;
-    content: "";
   }
   /* Six weeks leave little room around three letters. */
   .draft-board .is-w6 .sb-card.is-locked {
@@ -469,15 +581,8 @@
     .sb-card.is-locked {
     outline-offset: -2.5px;
   }
-  .draft-board .is-w6 .sb-card.is-locked::after {
-    top: 2px;
-    right: 2px;
-    width: 4px;
-    height: 4px;
-  }
-  /* The full text color would be a glaring frame on a dark card. */
   .draft-board .sb-card.is-locked.tod-night {
-    outline-color: color-mix(in oklab, currentcolor 65%, transparent);
+    outline-color: color-mix(in oklab, currentcolor 80%, transparent);
   }
   .draft-board .sb-card.is-locked:focus-visible {
     outline: 3px solid var(--focus, var(--accent));
@@ -499,7 +604,7 @@
       padding-inline: 3px 0;
     }
     .draft-board .is-w2 .sb-card small {
-      font-size: 11px;
+      font-size: var(--text-xs);
       letter-spacing: -0.02em;
     }
   }
@@ -535,7 +640,7 @@
     }
   }
 
-  /* A small window scrolls as a whole, with the board before the list. */
+  /* A small window scrolls as a whole, with the board before the sidebar. */
   @media (max-width: 960px) {
     .draft-page {
       height: auto;
@@ -547,13 +652,8 @@
     .draft-side {
       overflow: visible;
     }
-    .draft-body:not(.is-setup, .is-fresh) > .draft-side {
-      display: contents;
-    }
-    .draft-body:not(.is-setup, .is-fresh) .draft-in {
-      order: 1;
-    }
     .draft-body:not(.is-setup) > .draft-main {
+      order: -1;
       height: calc(100dvh - 60px);
       min-height: 320px;
     }

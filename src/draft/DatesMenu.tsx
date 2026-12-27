@@ -70,7 +70,7 @@ export function DatesMenu({
             />
           </label>
         </div>
-        <div className="cluster">
+        <div className="draft-dates-presets">
           {suggested && !samePeriod(suggested, typed) && (
             <button
               type="button"
@@ -90,7 +90,7 @@ export function DatesMenu({
                 disabled={!end}
                 onClick={() => type({ ...typed, end })}
               >
-                {weeks === 1 ? "1 week" : `${weeks} weeks`}
+                {weeks === 1 ? "1w" : `${weeks}w`}
               </button>
             );
           })}
@@ -105,7 +105,7 @@ export function DatesMenu({
                 })
               }
             >
-              Next whole month
+              Next month
             </button>
           )}
         </div>
@@ -113,17 +113,19 @@ export function DatesMenu({
       {!valid && <p className="field-error">{message}</p>}
       {replaces && (
         <p className="fine-print">
-          Other dates build a new draft in place of this one.
+          Changing dates builds a new draft in place of this one.
         </p>
       )}
-      <button
-        type="button"
-        className="btn btn-primary"
-        disabled={!valid || samePeriod(typed, period)}
-        onClick={() => onPick(typed)}
-      >
-        Use these dates
-      </button>
+      <div className="draft-dates-foot">
+        <button
+          type="button"
+          className="btn btn-primary btn-sm"
+          disabled={!valid || samePeriod(typed, period)}
+          onClick={() => onPick(typed)}
+        >
+          Apply dates
+        </button>
+      </div>
     </Popover>
   );
 }

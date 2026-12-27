@@ -18,7 +18,7 @@ import {
   useWriteGuard,
 } from "../hooks/useWindowDraft";
 import { announce, useAnnouncement } from "../lib/announce";
-import type { AssignmentIndex } from "../lib/board";
+import { isOpen, type AssignmentIndex } from "../lib/board";
 import { hasPrimaryModifier, isTypingTarget } from "../lib/dialogFocus";
 import { formatHours } from "../lib/duration";
 import { listEmployees } from "../lib/employees";
@@ -66,7 +66,7 @@ import {
 } from "../year/yearPlan";
 import { FatalDetails } from "./BuildNotes";
 import { DatesMenu } from "./DatesMenu";
-import { DraftBoard } from "./DraftBoard";
+import { DraftBoard, DraftOpenInspector } from "./DraftBoard";
 import { boardLength, nameFor, validPeriod } from "./draftText";
 import { computeDraftMetrics, type DraftSnapshot } from "./draftMetrics";
 import { LockPanel } from "./LockPanel";
@@ -188,17 +188,18 @@ export function DraftPage({
   );
   const waiting = useUnkeptDrafts(list);
   const [start, end] = [params.get("start"), params.get("end")];
+  const startNew = params.get("new") === "1";
   const asked =
     start && end && validPeriod({ start, end }) ? { start, end } : null;
-  const shownId =
-    params.get("id") ??
-    (asked
-      ? waiting.find(
-          (s) => s.start_date === asked.start && s.end_date === asked.end,
-        )
-      : waiting[0]
-    )?.id ??
-    null;
+  const implicitUnkept =
+    !startNew && !params.get("id")
+      ? asked
+        ? waiting.find(
+            (s) => s.start_date === asked.start && s.end_date === asked.end,
+          )
+        : waiting[0]
+      : undefined;
+  const shownId = params.get("id") ?? implicitUnkept?.id ?? null;
   useEffect(() => registerDraft(shownId), [shownId]);
   const plan = useDraftPlan(
     shownId,
@@ -263,7 +264,7 @@ export function DraftPage({
     staff.reload();
     settings.reload();
   });
-  const ready = check.stale ? null : (check.data?.data ?? null);
+  const ready = check.stale || check.error ? null : (check.data?.data ?? null);
 
   // ---------- Doing something ----------
   const [doing, setDoing] = useState<"build" | "keep" | "discard" | null>(null);
@@ -288,7 +289,19 @@ export function DraftPage({
     shownId,
     null,
   );
-  const [sideTab, setSideTab] = useState<"locks" | "readiness">("locks");
+  const [sideTab, setSideTab] = useStateOf<"locks" | "readiness">(
+    `${shownId ?? ""}:${mode}`,
+    "locks",
+  );
+  const [inspectedOpenId, setInspectedOpenId] = useStateOf<string | null>(
+    shownId,
+    null,
+  );
+  const inspectedOpen = useMemo(() => {
+    if (!inspectedOpenId || !plan.roster) return null;
+    const found = plan.roster.get(inspectedOpenId);
+    return found && isOpen(found) ? found : null;
+  }, [inspectedOpenId, plan.roster]);
   // Pending lock clicks change neither staffing nor the comparison metrics.
   const savedRoster = plan.detail?.roster;
   const liveMetrics = useMemo(
@@ -655,7 +668,8 @@ export function DraftPage({
       <EmptyBoard
         period={period}
         hasOthers={others.length > 0}
-        blockedReason={setupBlockedReason}
+        missingShifts={ready !== null && ready.planned_slot_count === 0}
+        missingStaff={ready !== null && ready.active_employee_count === 0}
       />
     );
   else if (closed)
@@ -674,21 +688,17 @@ export function DraftPage({
         schedule={plan.detail.schedule}
         others={others}
         roster={plan.roster}
-        warnings={
-          plan.reading ? undefined : (plan.rebuilt ?? shownBuilt)?.warnings
-        }
         policy={plan.detail.policy}
         weeks={weeks}
         onWeeks={pages ? setChosenWeeks : undefined}
         changed={highlightedChanges}
         today={today}
         busy={doing !== null || (plan.busy && !plan.saving)}
-        candidateRefresh={held ? null : plan.currentRefresh}
-        onReload={plan.reload}
         besideFailed={!!plan.detail.besideError}
         onReloadNeighbors={canReloadNeighbors ? reloadNeighbors : null}
         onToggle={plan.toggle}
-        fresh={mode === "fresh"}
+        inspectedOpenId={inspectedOpen?.id ?? null}
+        onInspectOpen={setInspectedOpenId}
       />
     );
   else if (plan.error)
@@ -747,6 +757,12 @@ export function DraftPage({
         <h1 id="page-title" ref={titleRef} tabIndex={-1}>
           {title}
         </h1>
+        {mode !== "ordinary" && (
+          <span className="draft-stage-cue">
+            {mode === "setup" ? "1. Dates & readiness" : "2. Review & keep"}
+          </span>
+        )}
+        {mode === "fresh" && <span className="tag tag-warn">Unkept draft</span>}
         {mode === "ordinary" ? (
           period && (
             <p className="draft-which">
@@ -766,15 +782,137 @@ export function DraftPage({
                 onPick={changeDates}
               />
             )}
-            {period && schedules && (
-              <span className="muted draft-reason">
-                {startReason(period, others, today)}
+            {period && (schedules || detail) && (
+              <span className="draft-meta-group">
+                {schedules && (
+                  <span className="muted draft-reason">
+                    {startReason(period, others, today)}
+                  </span>
+                )}
+                {detail && <span className="draft-which">{detail}</span>}
               </span>
             )}
-            {detail && <span className="draft-which">{detail}</span>}
           </>
         )}
         <div className="draft-end">
+          {shown && !building && !closed && liveMetrics && (
+            <Popover
+              className={`btn${activeSnapshot ? " is-active" : ""}`}
+              align="right"
+              disabled={held}
+              panelLabel="Compare session snapshots"
+              panelClassName="draft-compare-popover"
+              label={
+                <>
+                  {activeSnapshot
+                    ? `Diff vs ${activeSnapshot.label}`
+                    : snapshots.length > 0
+                      ? `Compare (${snapshots.length})`
+                      : "Compare"}
+                  <MenuChevron />
+                </>
+              }
+            >
+              <div data-popover-keep-open className="draft-compare-body">
+                <p className="fine-print">
+                  Save session-only snapshots before rebuilding to highlight
+                  which shifts changed.
+                </p>
+                {snapshots.length > 0 && (
+                  <div className="draft-compare-list">
+                    <button
+                      type="button"
+                      className={`pill${compareId === null ? " is-selected" : ""}`}
+                      aria-pressed={compareId === null}
+                      onClick={() => setCompareId(null)}
+                    >
+                      Live
+                    </button>
+                    {snapshots.map((snap) => {
+                      const active = snap.id === compareId;
+                      return (
+                        <span key={snap.id} className="draft-snap-chip">
+                          <button
+                            type="button"
+                            className={`pill${active ? " is-selected" : ""}`}
+                            aria-pressed={active}
+                            onClick={() =>
+                              setCompareId(active ? null : snap.id)
+                            }
+                          >
+                            {snap.label}
+                          </button>
+                          <button
+                            type="button"
+                            className="draft-snap-del"
+                            aria-label={`Remove ${snap.label}`}
+                            onClick={() => removeSnapshot(snap.id)}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+                {activeSnapshot && snapshotDiffIds && (
+                  <div className="draft-compare-diff">
+                    <p>
+                      Highlighting diffs vs <b>{activeSnapshot.label}</b>:{" "}
+                      {plural(
+                        snapshotDiffIds.size,
+                        "shift differs",
+                        "shifts differ",
+                      )}
+                      . Open {activeSnapshot.openCount} →{" "}
+                      {liveMetrics.openCount}, OT{" "}
+                      {formatHours(activeSnapshot.overtimeMinutes)} →{" "}
+                      {formatHours(liveMetrics.overtimeMinutes)}.
+                    </p>
+                    <div className="cluster">
+                      {snapshotDiffIds.size > 0 && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={held}
+                          onClick={() => setRestoreConfirm(activeSnapshot)}
+                        >
+                          Restore {activeSnapshot.label}…
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-quiet"
+                        onClick={() => setCompareId(null)}
+                      >
+                        Exit compare
+                      </button>
+                    </div>
+                  </div>
+                )}
+                <div className="cluster">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={snapshots.length >= 3 || held}
+                    onClick={saveSnapshot}
+                  >
+                    + Save snapshot
+                    {snapshots.length > 0 ? ` (${snapshots.length}/3)` : ""}
+                  </button>
+                  {removedSnapshot && snapshots.length < 3 && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-quiet"
+                      onClick={undoRemoveSnapshot}
+                    >
+                      Undo remove {removedSnapshot.snapshot.label}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </Popover>
+          )}
           {mode === "setup" ? (
             <button
               type="button"
@@ -866,13 +1004,79 @@ export function DraftPage({
             </>
           ) : (
             shownId && (
-              <Link className="btn btn-primary" to={scheduleHref(shownId)}>
+              <Link className="btn" to={scheduleHref(shownId)}>
                 Done
               </Link>
             )
           )}
         </div>
       </header>
+      {implicitUnkept && mode === "fresh" && (
+        <div className="notice notice-info notice-inline">
+          <p>
+            Resumed your unkept draft for{" "}
+            <strong>{periodLabelWithYear(periodOf(implicitUnkept))}</strong>.
+          </p>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void go("/?open=generate&new=1", true)}
+          >
+            Start different dates
+          </button>
+        </div>
+      )}
+      {mode === "setup" && waiting.length > 0 && (
+        <div className="notice notice-info notice-inline">
+          <p>You have {plural(waiting.length, "unkept draft")} waiting.</p>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() =>
+              void go(
+                `/?open=generate&id=${encodeURIComponent(waiting[0]!.id)}`,
+                true,
+              )
+            }
+          >
+            Resume unkept draft
+          </button>
+        </div>
+      )}
+      {activeSnapshot && snapshotDiffIds && (
+        <div className="notice notice-info notice-inline">
+          <p>
+            Highlighting{" "}
+            <strong>
+              {plural(
+                snapshotDiffIds.size,
+                "shift differing",
+                "shifts differing",
+              )}
+            </strong>{" "}
+            from {activeSnapshot.label} (board still shows Live).
+          </p>
+          <div className="cluster">
+            {snapshotDiffIds.size > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={held}
+                onClick={() => setRestoreConfirm(activeSnapshot)}
+              >
+                Restore {activeSnapshot.label}…
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              onClick={() => setCompareId(null)}
+            >
+              Exit compare
+            </button>
+          </div>
+        </div>
+      )}
       {typeof failure === "string" && <Failure message={failure} />}
       {failure && typeof failure === "object" && (
         <FatalDetails error={failure} />
@@ -936,183 +1140,88 @@ export function DraftPage({
           }`}
         >
           <aside className="draft-side" ref={showOpenedLists}>
-            {shown && !building && mode === "fresh" && (
-              <div
-                className="segmented draft-side-tabs"
-                role="group"
-                aria-label="Draft workbench panel"
-              >
-                <button
-                  type="button"
-                  aria-pressed={sideTab === "locks"}
-                  onClick={() => setSideTab("locks")}
-                >
-                  Lock &amp; rebuild
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={sideTab === "readiness"}
-                  onClick={() => setSideTab("readiness")}
-                >
-                  Readiness
-                </button>
-              </div>
-            )}
-            {(mode === "setup" || building || sideTab === "readiness") && (
-              <div className="draft-in">
-                <WhatGoesIn
-                  ready={ready}
-                  names={names}
-                  error={check.stale ? null : (check.data?.error ?? null)}
-                  message={check.error}
-                  loading={!ready && check.loading}
-                  checking={check.loading}
-                  onRetry={check.reload}
-                />
-              </div>
-            )}
-            {shown &&
-              !building &&
-              (mode !== "fresh" || sideTab === "locks") && (
-                <div className="draft-do">
-                  <LockPanel
-                    plan={plan}
-                    busy={held}
-                    built={shownBuilt}
-                    first={
-                      mode === "fresh" &&
-                      !plan.rebuilt &&
-                      plan.detail?.history.undo_count === 0
-                    }
-                    today={today}
-                    issuesHref={`${scheduleHref(shown.id)}&open=issues`}
-                    ordinary={mode === "ordinary"}
-                  />
-                </div>
-              )}
-          </aside>
-          <div className="draft-main">
-            {shown && !building && !closed && liveMetrics && (
-              <div
-                className={`draft-studio-bar${snapshots.length === 0 ? " is-slim" : ""}`}
-                role="region"
-                aria-label="Draft metrics and session snapshots"
-              >
-                {snapshots.length > 0 && (
-                  <div className="draft-studio-group">
+            {inspectedOpen && plan.detail && plan.roster && !building ? (
+              <DraftOpenInspector
+                schedule={plan.detail.schedule}
+                roster={plan.roster}
+                shift={inspectedOpen}
+                warnings={
+                  plan.reading
+                    ? undefined
+                    : (plan.rebuilt ?? shownBuilt)?.warnings
+                }
+                policy={plan.detail.policy}
+                busy={doing !== null || (plan.busy && !plan.saving)}
+                candidateRefresh={held ? null : plan.currentRefresh}
+                fresh={mode === "fresh"}
+                onReload={plan.reload}
+                onToggle={plan.toggle}
+                onClose={() => setInspectedOpenId(null)}
+              />
+            ) : (
+              <>
+                {shown && !building && mode === "fresh" && (
+                  <div
+                    className="segmented draft-side-tabs"
+                    role="group"
+                    aria-label="Draft workbench panel"
+                  >
                     <button
                       type="button"
-                      className={`pill${compareId === null ? " is-selected" : ""}`}
-                      aria-pressed={compareId === null}
-                      onClick={() => setCompareId(null)}
+                      aria-pressed={sideTab === "locks"}
+                      onClick={() => setSideTab("locks")}
                     >
-                      Live
+                      Lock &amp; rebuild
                     </button>
-                    {snapshots.map((snap) => {
-                      const active = snap.id === compareId;
-                      return (
-                        <span key={snap.id} className="draft-snap-chip">
-                          <button
-                            type="button"
-                            className={`pill${active ? " is-selected" : ""}`}
-                            aria-pressed={active}
-                            onClick={() =>
-                              setCompareId(active ? null : snap.id)
-                            }
-                          >
-                            {snap.label}
-                          </button>
-                          <button
-                            type="button"
-                            className="draft-snap-del"
-                            aria-label={`Remove ${snap.label}`}
-                            onClick={() => removeSnapshot(snap.id)}
-                          >
-                            ×
-                          </button>
-                        </span>
-                      );
-                    })}
-                    <span className="fine-print">Session only</span>
+                    <button
+                      type="button"
+                      aria-pressed={sideTab === "readiness"}
+                      onClick={() => setSideTab("readiness")}
+                    >
+                      Readiness
+                    </button>
                   </div>
                 )}
-
-                <div className="draft-studio-metrics">
-                  <span className="draft-metric-chip">
-                    Open:{" "}
-                    <b>
-                      {activeSnapshot
-                        ? `${activeSnapshot.openCount} → ${liveMetrics.openCount}`
-                        : liveMetrics.openCount}
-                    </b>
-                  </span>
-                  <span className="draft-metric-chip">
-                    OT:{" "}
-                    <b>
-                      {activeSnapshot
-                        ? `${formatHours(activeSnapshot.overtimeMinutes)} → ${formatHours(liveMetrics.overtimeMinutes)}`
-                        : formatHours(liveMetrics.overtimeMinutes)}
-                    </b>
-                  </span>
-                  <span className="draft-metric-chip">
-                    Night spread:{" "}
-                    <b>
-                      {activeSnapshot
-                        ? `${activeSnapshot.nightSpread} → ${liveMetrics.nightSpread}`
-                        : liveMetrics.nightSpread}
-                    </b>
-                  </span>
-                  {activeSnapshot && snapshotDiffIds && (
-                    <span className="tag tag-info">
-                      Comparing {activeSnapshot.label}:{" "}
-                      {plural(
-                        snapshotDiffIds.size,
-                        "shift differs",
-                        "shifts differ",
-                      )}
-                    </span>
+                {(mode === "setup" ||
+                  building ||
+                  (mode === "fresh" && sideTab === "readiness")) && (
+                  <div className="draft-in">
+                    <WhatGoesIn
+                      ready={ready}
+                      names={names}
+                      error={check.stale ? null : (check.data?.error ?? null)}
+                      message={check.error}
+                      loading={!ready && check.loading}
+                      checking={check.loading}
+                      onRetry={check.reload}
+                    />
+                  </div>
+                )}
+                {shown &&
+                  !building &&
+                  (mode !== "fresh" || sideTab === "locks") && (
+                    <div className="draft-do">
+                      <LockPanel
+                        plan={plan}
+                        busy={held}
+                        built={shownBuilt}
+                        first={
+                          mode === "fresh" &&
+                          !plan.rebuilt &&
+                          plan.detail?.history.undo_count === 0
+                        }
+                        today={today}
+                        issuesHref={`${scheduleHref(shown.id)}&open=issues`}
+                        ordinary={mode === "ordinary"}
+                        fresh={mode === "fresh"}
+                        overtimeMinutes={liveMetrics?.overtimeMinutes}
+                      />
+                    </div>
                   )}
-                  {activeSnapshot &&
-                    snapshotDiffIds &&
-                    snapshotDiffIds.size > 0 && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        disabled={held}
-                        onClick={() => setRestoreConfirm(activeSnapshot)}
-                      >
-                        Restore {activeSnapshot.label}…
-                      </button>
-                    )}
-                </div>
-
-                <div className="draft-studio-group">
-                  {removedSnapshot && snapshots.length < 3 && (
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-quiet"
-                      onClick={undoRemoveSnapshot}
-                    >
-                      Undo remove {removedSnapshot.snapshot.label}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={snapshots.length >= 3 || held}
-                    onClick={saveSnapshot}
-                    title="Save a session-only snapshot before rebuilding so you can compare and restore outcomes"
-                  >
-                    + Save snapshot
-                    {snapshots.length > 0
-                      ? ` (${snapshots.length}/3)`
-                      : " (session only)"}
-                  </button>
-                </div>
-              </div>
+              </>
             )}
-            {main}
-          </div>
+          </aside>
+          <div className="draft-main">{main}</div>
         </div>
       )}
       {restoreConfirm && restoreStats && (
@@ -1186,31 +1295,52 @@ function Failure({ message }: { message: string }) {
 function EmptyBoard({
   period,
   hasOthers,
-  blockedReason,
+  missingShifts,
+  missingStaff,
 }: {
   period: Period | null;
   hasOthers: boolean;
-  blockedReason: string | null;
+  missingShifts: boolean;
+  missingStaff: boolean;
 }) {
+  const blocked = missingShifts || missingStaff;
   return (
     <div className="draft-empty">
       <p>
         <strong>
-          {blockedReason
-            ? "Setup needed before building."
-            : "Nothing is built yet."}
+          {blocked ? "Setup needed before building." : "Nothing is built yet."}
         </strong>
       </p>
-      <p>
-        {blockedReason ?? (
-          <>
-            {period &&
-              `The draft for ${periodLabelWithYear(period)} appears here. `}
-            It is saved while you decide
-            {hasOthers && ", and your other schedules stay as they are"}.
-          </>
-        )}
-      </p>
+      {blocked ? (
+        <>
+          <p>
+            {missingShifts && missingStaff
+              ? "Add weekly coverage needs and at least one active staff member before building a draft."
+              : missingShifts
+                ? "Add weekly coverage needs for these dates before building a draft."
+                : "Add at least one active person before building a draft."}
+          </p>
+          <div className="cluster draft-empty-actions">
+            {missingShifts && (
+              <Link className="btn btn-sm" to="/positions-coverage">
+                Open Weekly needs
+              </Link>
+            )}
+            {missingStaff && (
+              <Link className="btn btn-sm" to="/employees">
+                Open Staff
+              </Link>
+            )}
+          </div>
+        </>
+      ) : (
+        <p>
+          {period &&
+            `The draft for ${periodLabelWithYear(period)} appears here. `}
+          It is saved while you decide
+          {hasOthers && ", and your other schedules stay as they are"}.
+        </p>
+      )}
     </div>
   );
 }

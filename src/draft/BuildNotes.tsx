@@ -1,5 +1,6 @@
 import { useId, useMemo, useState } from "react";
 import { Link } from "react-router";
+import { CloseIcon } from "../components/icons";
 import { ModalDialog } from "../components/ModalDialog";
 import { useReviewPages } from "../hooks/useReviewPages";
 import { useAnnouncement } from "../lib/announce";
@@ -63,7 +64,7 @@ export function FatalDetails({ error }: { error: AppError }) {
       {c.dependency_ids && (
         <ul className="bullets">
           {c.dependency_ids.map((id, i) => (
-            <li key={id}>{c.dependency_names?.[i] ?? id}</li>
+            <li key={id}>{c.dependency_names?.[i] ?? `Record ${i + 1}`}</li>
           ))}
         </ul>
       )}
@@ -74,7 +75,7 @@ export function FatalDetails({ error }: { error: AppError }) {
         </p>
       ) : null}
       {error.code === "two_week_anchor_required" ? (
-        <Link className="btn btn-sm" to="/settings?tab=rules">
+        <Link className="btn btn-sm" to="/rules">
           Set the two-week pay period start in Rules
         </Link>
       ) : error.code === "holiday_collision" ? (
@@ -91,9 +92,9 @@ export function FatalDetails({ error }: { error: AppError }) {
             Open Weekly needs
           </Link>
           <Link className="btn btn-sm" to="/employees">
-            Open People
+            Open Staff
           </Link>
-          <Link className="btn btn-sm" to="/settings?tab=rules">
+          <Link className="btn btn-sm" to="/rules">
             Open Rules
           </Link>
         </div>
@@ -107,17 +108,22 @@ const coverageKey = (date: string, item: string | null, index: number) =>
 function WarningDetail({
   warning,
   shift,
+  employeeName,
   extra,
 }: {
   warning: GenerationWarning;
   shift: Assignment | undefined;
+  employeeName: string | null;
   extra: number | undefined;
 }) {
   const { slot, facts } = warning.context;
   const excessMinutes = facts?.excess_minutes;
   return (
     <li>
-      <strong>{warningLabels[warning.code]}</strong>
+      <strong>
+        {warningLabels[warning.code]}
+        {employeeName && ` · ${employeeName}`}
+      </strong>
       {slot && (
         <p>
           {dayTitle(slot.schedule_date)},{" "}
@@ -152,7 +158,9 @@ function WarningDetail({
               <div key={code} className="finding-fact-chip">
                 <dt>{exclusionLabels[code] ?? code.replaceAll("_", " ")}</dt>
                 <dd>
-                  {typeof count === "number" ? count : JSON.stringify(count)}
+                  {typeof count === "number"
+                    ? `${count} ${count === 1 ? "person" : "staff"}`
+                    : JSON.stringify(count)}
                 </dd>
               </div>
             ))}
@@ -167,11 +175,13 @@ export function BuildNotes({
   built,
   roster,
   issuesHref,
+  fresh = false,
   onClose,
 }: {
   built: GenerationResult | RebuildResult;
   roster: AssignmentIndex;
   issuesHref: string;
+  fresh?: boolean | undefined;
   onClose: () => void;
 }) {
   const titleId = useId();
@@ -226,6 +236,14 @@ export function BuildNotes({
     <ModalDialog aria-labelledby={titleId} busy={false} onClose={onClose}>
       <div className="dialog-head">
         <h2 id={titleId}>Notes from building</h2>
+        <button
+          type="button"
+          className="btn btn-sm btn-quiet modal-close-btn"
+          aria-label="Close"
+          onClick={onClose}
+        >
+          <CloseIcon />
+        </button>
       </div>
       <p className="fine-print">
         These notes explain choices made while building the draft. The schedule
@@ -248,56 +266,76 @@ export function BuildNotes({
       </ul>
       {reasons.length > 0 && (
         <>
-          <h3>Why people could not take a shift</h3>
+          <h3 className="draft-notes-subhead">
+            Why people could not take a shift
+          </h3>
+          {built.details_truncated && (
+            <p className="fine-print">
+              Counts below reflect the {details.length.toLocaleString()} shown
+              notes only.
+            </p>
+          )}
           <ul className="ruled-list draft-counts">
             {reasons.map(([code, count]) => (
               <li key={code}>
                 <span>
                   {exclusionLabels[code] ?? code.replaceAll("_", " ")}
                 </span>{" "}
-                <span className="display">{count}</span>
+                <span className="display">
+                  {count} {count === 1 ? "check" : "checks"}
+                </span>
               </li>
             ))}
           </ul>
         </>
       )}
-      <details className="draft-note-details">
-        <summary>Shift by shift ({details.length})</summary>
-        {pages.top}
-        <ul className="finding-list is-warning">
-          {pages.visible.map((warning) => {
-            const { assignment_id, slot } = warning.context;
-            const shift = assignment_id
-              ? roster.get(assignment_id)
-              : slot &&
-                coverage.get(
-                  coverageKey(
-                    slot.schedule_date,
-                    slot.coverage_item_id,
-                    slot.slot_index,
-                  ),
-                );
-            return (
-              <WarningDetail
-                key={
-                  assignment_id
-                    ? `${assignment_id}:${warning.code}`
-                    : warning.warning_id
-                }
-                warning={warning}
-                shift={shift}
-                extra={assignment_id ? extras.get(assignment_id) : undefined}
-              />
-            );
-          })}
-        </ul>
-        {pages.bottom}
-      </details>
+      {details.length > 0 && (
+        <details className="draft-note-details">
+          <summary>Shift by shift ({details.length})</summary>
+          {pages.top}
+          <ul className="finding-list is-warning">
+            {pages.visible.map((warning) => {
+              const { assignment_id, slot, employee_id } = warning.context;
+              const shift = assignment_id
+                ? roster.get(assignment_id)
+                : slot &&
+                  coverage.get(
+                    coverageKey(
+                      slot.schedule_date,
+                      slot.coverage_item_id,
+                      slot.slot_index,
+                    ),
+                  );
+              const employeeName = employee_id
+                ? (roster.employeeNames.get(employee_id) ??
+                  roster.employeesById.get(employee_id)?.display_name ??
+                  null)
+                : null;
+              return (
+                <WarningDetail
+                  key={
+                    assignment_id
+                      ? `${assignment_id}:${warning.code}`
+                      : warning.warning_id
+                  }
+                  warning={warning}
+                  shift={shift}
+                  employeeName={employeeName}
+                  extra={assignment_id ? extras.get(assignment_id) : undefined}
+                />
+              );
+            })}
+          </ul>
+          {pages.bottom}
+        </details>
+      )}
       <div className="dialog-actions">
         <Link className="btn" to={issuesHref} state={KEEP_DRAFT}>
-          Open the schedule check
+          {fresh
+            ? "Keep draft & open schedule check"
+            : "Open the schedule check"}
         </Link>
-        <button type="button" className="btn btn-primary" onClick={onClose}>
+        <button type="button" className="btn" onClick={onClose}>
           Close
         </button>
       </div>
