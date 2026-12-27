@@ -3,6 +3,10 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { createHashRouter, RouterProvider } from "react-router";
+import {
+  AppErrorBoundary,
+  RouteErrorFallback,
+} from "./components/AppErrorBoundary";
 import { StartupGate } from "./StartupGate";
 import { WindowCloseGuard } from "./WindowCloseGuard";
 import { openOnInbox } from "./lib/launch";
@@ -84,11 +88,15 @@ openOnInbox();
 
 // Keep desktop hash URLs while allowing editors to block navigation,
 // including Back and Find, before their draft is unmounted.
-const router = createHashRouter([{ path: "*", element: <StartupGate /> }]);
+const router = createHashRouter([
+  { path: "*", element: <StartupGate />, errorElement: <RouteErrorFallback /> },
+]);
 createRoot(root).render(
   <StrictMode>
-    <WindowCloseGuard />
-    <RouterProvider router={router} />
+    <AppErrorBoundary>
+      <WindowCloseGuard />
+      <RouterProvider router={router} />
+    </AppErrorBoundary>
   </StrictMode>,
 );
 
