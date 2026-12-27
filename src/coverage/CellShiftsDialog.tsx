@@ -51,7 +51,7 @@ export function CellShiftsDialog({
   /** When its last digit was typed, if it was. More digits may follow. */
   typedAt: number | undefined;
   shifts: readonly CoverageShift[];
-  onUse: (lines: readonly NeedLine[]) => void;
+  onUse: (lines: readonly NeedLine[]) => string | void;
   onClose: () => void;
 }) {
   const titleId = useId();
@@ -149,7 +149,8 @@ export function CellShiftsDialog({
       setProblem("The same shift is listed twice. Put the people on one line.");
       return;
     }
-    onUse(complete);
+    const rejected = onUse(complete);
+    if (rejected) setProblem(rejected);
   }
   return (
     <ModalDialog

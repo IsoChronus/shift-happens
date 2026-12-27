@@ -155,44 +155,122 @@ export function useWeeklyNeeds({
     return !plan || !!plan.error;
   }
   const savedAt = (key: string) => saved.get(key) ?? noLines;
-  const { changed, overtaken, current } = useMemo(() => {
-    const changed = new Map<string, CellEdit>();
-    const overtaken: string[] = [];
-    const current = new Map(saved);
-    for (const [key, edit] of edits) {
-      const plan = week?.[cellOf(key).day];
-      // A failed read has no rows. It cannot confirm a pending deletion.
-      if (plan && !plan.error) {
-        const base = fingerprint(saved.get(key) ?? noLines);
-        if (fingerprint(edit.lines) === base) continue;
-        if (edit.base !== base) overtaken.push(key);
+  const { changed, orphaned, overtaken, current, retainedEdits } =
+    useMemo(() => {
+      const changed = new Map<string, CellEdit>();
+      const orphaned: string[] = [];
+      const overtaken: string[] = [];
+      const current = new Map(saved);
+      const retainedEdits = new Map<string, CellEdit>();
+      for (const [key, edit] of edits) {
+        const plan = week?.[cellOf(key).day];
+        // Preserve unresolved edits under their original plan identity instead of
+        // applying them to a replacement default plan or silently discarding them.
+        if (!plan || plan.template.id !== edit.templateId) {
+          orphaned.push(key);
+          retainedEdits.set(key, edit);
+          continue;
+        }
+        // A failed read has no rows. It cannot confirm a pending deletion.
+        if (!plan.error) {
+          const base = fingerprint(saved.get(key) ?? noLines);
+          if (fingerprint(edit.lines) === base) continue;
+          if (edit.base !== base) overtaken.push(key);
+        }
+        changed.set(key, edit);
+        retainedEdits.set(key, edit);
+        current.set(key, edit.lines);
       }
-      changed.set(key, edit);
-      current.set(key, edit.lines);
-    }
-    return { changed, overtaken, current };
-  }, [edits, saved, week]);
+      return { changed, orphaned, overtaken, current, retainedEdits };
+    }, [edits, saved, week]);
 
-  // A save in Coverage plans can satisfy an edit made here. Retire it
-  // once confirmed so another change to that plan can't bring it back.
-  if (!saving && query.currentData && changed.size < edits.size)
-    setEdits(changed);
+  // Only retire an edit automatically when the same original plan's saved rows match it.
+  if (!saving && query.currentData && retainedEdits.size < edits.size)
+    setEdits(retainedEdits);
 
   function edit(cells: ReadonlyMap<string, readonly NeedLine[]>) {
-    if (saving) return;
+    if (saving || !week) return;
     setEdits((previous) => {
       const next = new Map(previous);
       for (const [key, lines] of cells) {
+        const plan = week[cellOf(key).day];
+        if (!plan || plan.error) continue;
+        // Never overwrite an unresolved edit belonging to a replaced default plan.
+        const existing = previous.get(key);
+        if (existing && existing.templateId !== plan.template.id) continue;
         const base = fingerprint(savedAt(key));
         if (!unread(key) && fingerprint(lines) === base) next.delete(key);
-        else next.set(key, { lines, base });
+        else next.set(key, { templateId: plan.template.id, lines, base });
       }
+      return next;
+    });
+  }
+
+  function applyEdits(
+    entries: ReadonlyMap<
+      string,
+      {
+        readonly templateId: string;
+        readonly base: string;
+        readonly openedSaved: string;
+        readonly lines: readonly NeedLine[];
+      }
+    >,
+  ): string | null {
+    if (saving)
+      return "Wait for the current save to finish before applying changes.";
+    if (!query.currentData)
+      return "Weekly needs are refreshing. Wait for the week to finish loading, or cancel.";
+    for (const [key, entry] of entries) {
+      const plan = query.currentData[cellOf(key).day];
+      if (!plan)
+        return "That weekday no longer has a default coverage plan. Cancel to review the updated week without applying these changes.";
+      if (plan.error)
+        return "That weekday could not be loaded. Reload it first, or cancel.";
+      if (plan.template.id !== entry.templateId)
+        return "That weekday’s default coverage plan changed while this dialog was open. Cancel to review the new default plan without applying these changes.";
+      const existing = edits.get(key);
+      if (existing && existing.templateId !== entry.templateId)
+        return "This cell has an unresolved edit for another default plan. Cancel and discard it first.";
+      const liveSaved = fingerprint(savedAt(key));
+      const submitted = fingerprint(entry.lines);
+      if (liveSaved !== entry.openedSaved && submitted !== liveSaved)
+        return "Saved coverage for this target changed while the dialog was open. Cancel to review the updated numbers.";
+    }
+    setEdits((previous) => {
+      const next = new Map(previous);
+      for (const [key, entry] of entries) {
+        const plan = query.currentData?.[cellOf(key).day];
+        if (!plan || plan.error || plan.template.id !== entry.templateId)
+          continue;
+        const existing = previous.get(key);
+        if (existing && existing.templateId !== entry.templateId) continue;
+        const liveBase = fingerprint(savedAt(key));
+        if (fingerprint(entry.lines) === liveBase) next.delete(key);
+        else
+          next.set(key, {
+            templateId: entry.templateId,
+            lines: entry.lines,
+            base: existing?.base ?? entry.base,
+          });
+      }
+      return next;
+    });
+    return null;
+  }
+
+  function discardKeys(keys: readonly string[]) {
+    if (saving || !keys.length) return;
+    setEdits((previous) => {
+      const next = new Map(previous);
+      for (const key of keys) next.delete(key);
       return next;
     });
   }
 
   const ready =
     query.currentData !== null &&
+    orphaned.length === 0 &&
     sundayFirst.every((day) => !query.currentData?.[day]?.error) &&
     ![...changed.keys()].some(unread);
 
@@ -236,12 +314,16 @@ export function useWeeklyNeeds({
         setEdits(
           (previous) =>
             new Map(
-              [...previous].flatMap(([key, { lines }]) =>
+              [...previous].flatMap(([key, { templateId, lines }]) =>
                 failures.has(key)
                   ? [
                       [
                         key,
-                        { lines, base: fingerprint(now.get(key) ?? noLines) },
+                        {
+                          templateId,
+                          lines,
+                          base: fingerprint(now.get(key) ?? noLines),
+                        },
                       ],
                     ]
                   : [],
@@ -260,11 +342,20 @@ export function useWeeklyNeeds({
     }
   }
 
+  /** True only when the latest read succeeded for `day` with a live plan. */
+  const canCopyDay = (day: Weekday) => {
+    const plan = query.currentData?.[day];
+    return Boolean(plan && !plan.error);
+  };
+
   return {
     week,
+    currentWeek: query.currentData,
+    canCopyDay,
     saved,
     current,
     changed,
+    orphaned,
     overtaken,
     saving,
     /** Every day has been read since the last refresh, so a save is safe. */
@@ -279,7 +370,11 @@ export function useWeeklyNeeds({
     },
     linesAt: (day: Weekday, positionId: string) =>
       current.get(cellKey({ day, positionId })) ?? noLines,
+    savedLinesAt: (day: Weekday, positionId: string) =>
+      saved.get(cellKey({ day, positionId })) ?? noLines,
     edit,
+    applyEdits,
+    discardKeys,
     putBack: () => setEdits(noEdits),
     save,
   };

@@ -13,16 +13,17 @@ import { isActive as isActivePosition } from "../lib/records";
 import { timeOfDayClass } from "../lib/timeOfDay";
 import {
   cellHours,
-  cellKey,
   cellTotal,
   hoursNote,
   mainLine,
   MAX_NEEDED,
+  planCellKey,
   shiftTimeOfDay,
   TYPING_GAP_MS,
   type Cell,
   type CoveragePosition,
   type NeedLine,
+  type PlanMatrixCell,
   type ShiftsById,
 } from "./weeklyNeeds";
 
@@ -34,6 +35,457 @@ export interface DayTotals {
   readonly plan: string;
   readonly shifts: number;
   readonly minutes: number;
+}
+
+export interface PlanMatrixColumn {
+  readonly id: string;
+  readonly label: string;
+  readonly srLabel?: string | undefined;
+  readonly title?: string | undefined;
+  readonly badge?: string | undefined;
+  readonly missing?: string | undefined;
+  readonly locked?: boolean | undefined;
+  readonly isWeekend?: boolean | undefined;
+  readonly isSelected?: boolean | undefined;
+  readonly shifts: number;
+  readonly minutes: number;
+  readonly onSelectHeader?: (() => void) | undefined;
+}
+
+/**
+ * Shared Position × Plan matrix grid used for both Normal week (7 weekdays)
+ * and Holiday / Alternative coverage plans.
+ */
+export function PlanMatrixGrid({
+  gridRef,
+  ariaLabel,
+  positions,
+  columns,
+  linesAt,
+  savedTotal,
+  shifts,
+  active,
+  onActive,
+  onNumber,
+  onFillRow,
+  onOpen,
+  locked,
+  showTotalColumn = false,
+  hoursNoteFor,
+}: {
+  gridRef: RefObject<HTMLTableElement | null>;
+  ariaLabel: string;
+  positions: readonly CoveragePosition[];
+  columns: readonly PlanMatrixColumn[];
+  linesAt: (columnId: string, positionId: string) => readonly NeedLine[];
+  savedTotal: (cell: PlanMatrixCell) => number | null;
+  shifts: ShiftsById;
+  active: PlanMatrixCell | null;
+  onActive: (cell: PlanMatrixCell) => void;
+  onNumber: (
+    cell: PlanMatrixCell,
+    total: number,
+    from: readonly NeedLine[],
+    typedAt?: number,
+  ) => void;
+  onFillRow:
+    | ((
+        positionId: string,
+        fromColumnId: string,
+        targetColumnIds: readonly string[],
+      ) => void)
+    | undefined;
+  onOpen: (cell: PlanMatrixCell) => void;
+  locked: boolean;
+  showTotalColumn?: boolean | undefined;
+  hoursNoteFor?: ((positionId: string) => string) | undefined;
+}) {
+  const typed = useRef<{
+    key: string;
+    text: string;
+    at: number;
+    from: readonly NeedLine[];
+  } | null>(null);
+  useLayoutEffect(() => {
+    if (locked) typed.current = null;
+  }, [locked]);
+  const [fillDrag, setFillDrag] = useState<{
+    pointerId: number;
+    positionId: string;
+    fromIdx: number;
+    toIdx: number;
+  } | null>(null);
+  useLayoutEffect(() => {
+    if (!fillDrag) return;
+    const cancel = () => setFillDrag(null);
+    const finish = (event: PointerEvent) => {
+      const cur = fillDrag;
+      if (event.pointerId !== cur.pointerId) return;
+      cancel();
+      if (
+        locked ||
+        event.type !== "pointerup" ||
+        !onFillRow ||
+        cur.fromIdx === cur.toIdx
+      )
+        return;
+      const lo = Math.min(cur.fromIdx, cur.toIdx);
+      const hi = Math.max(cur.fromIdx, cur.toIdx);
+      const fromCol = columns[cur.fromIdx];
+      if (!fromCol || fromCol.missing || fromCol.locked) return;
+      const targets = columns
+        .slice(lo, hi + 1)
+        .filter((c) => !c.missing && !c.locked && c.id !== fromCol.id)
+        .map((c) => c.id);
+      if (targets.length > 0) onFillRow(cur.positionId, fromCol.id, targets);
+    };
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+    window.addEventListener("blur", cancel);
+    return () => {
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      window.removeEventListener("blur", cancel);
+    };
+  }, [fillDrag, columns, onFillRow, locked]);
+
+  const openCols = columns.filter((c) => !c.missing).map((c) => c.id);
+  const colById = new Map(columns.map((c) => [c.id, c]));
+  const incomplete = columns.some((c) => c.missing === "Not loaded");
+  const stop =
+    active ??
+    (positions[0] && openCols[0]
+      ? { positionId: positions[0].id, columnId: openCols[0] }
+      : null);
+
+  function focusCell(cell: PlanMatrixCell) {
+    gridRef.current
+      ?.querySelector<HTMLElement>(
+        `[data-cell="${CSS.escape(planCellKey(cell))}"]`,
+      )
+      ?.focus();
+  }
+  function isCellLocked(columnId: string) {
+    return locked || Boolean(colById.get(columnId)?.locked);
+  }
+  function step(cell: PlanMatrixCell, by: number) {
+    typed.current = null;
+    const lines = linesAt(cell.columnId, cell.positionId);
+    const total = cellTotal(lines) + by;
+    if (
+      !isCellLocked(cell.columnId) &&
+      total >= 0 &&
+      (by < 0 || total <= MAX_NEEDED)
+    )
+      onNumber(cell, total, lines);
+  }
+  function move(cell: PlanMatrixCell, down: number, across: number) {
+    const row = positions.findIndex((p) => p.id === cell.positionId) + down;
+    const column = openCols.indexOf(cell.columnId) + across;
+    const position =
+      positions[Math.min(positions.length - 1, Math.max(0, row))];
+    const columnId =
+      openCols[Math.min(openCols.length - 1, Math.max(0, column))];
+    if (position && columnId) focusCell({ positionId: position.id, columnId });
+  }
+  function onKeyDown(event: KeyboardEvent, cell: PlanMatrixCell) {
+    if (event.altKey || event.metaKey) return;
+    const far = event.ctrlKey ? positions.length : 0;
+    const width = openCols.length;
+    const cellLocked = isCellLocked(cell.columnId);
+    switch (event.key) {
+      case "ArrowUp":
+        move(cell, -Math.max(1, far), 0);
+        break;
+      case "ArrowDown":
+        move(cell, Math.max(1, far), 0);
+        break;
+      case "ArrowLeft":
+        move(cell, 0, event.ctrlKey ? -width : -1);
+        break;
+      case "ArrowRight":
+        move(cell, 0, event.ctrlKey ? width : 1);
+        break;
+      case "Home":
+        move(cell, -far, -width);
+        break;
+      case "End":
+        move(cell, far, width);
+        break;
+      case "F2":
+        if (!cellLocked) onOpen(cell);
+        break;
+      default: {
+        if (event.ctrlKey) return;
+        const lines = linesAt(cell.columnId, cell.positionId);
+        if (/^\d$/.test(event.key)) {
+          if (cellLocked) return;
+          const key = planCellKey(cell);
+          const now = event.timeStamp;
+          const last = typed.current;
+          const goesOn = last?.key === key && now - last.at < TYPING_GAP_MS;
+          const text = goesOn ? last.text + event.key : event.key;
+          if (Number(text) > MAX_NEEDED) {
+            event.preventDefault();
+            return;
+          }
+          const from = goesOn ? last.from : lines;
+          typed.current = { key, text, at: now, from };
+          onNumber(cell, Number(text), from, now);
+        } else if (event.key === "+" || event.key === "=") step(cell, 1);
+        else if (event.key === "-" || event.key === "_") step(cell, -1);
+        else if (event.key === "Backspace" || event.key === "Delete") {
+          typed.current = null;
+          if (!cellLocked) onNumber(cell, 0, lines);
+        } else return;
+      }
+    }
+    event.preventDefault();
+  }
+
+  return (
+    <div className="wn-grid-box">
+      <div className="wn-grid-scroll">
+        <table
+          ref={gridRef}
+          className={`wn-grid${fillDrag ? " is-filling" : ""}${showTotalColumn ? "" : " is-plan-matrix"}`}
+          role="grid"
+          aria-label={ariaLabel}
+          onBlur={() => {
+            typed.current = null;
+          }}
+        >
+          <colgroup>
+            <col className="wn-col-position" />
+            {columns.map((col) => (
+              <col key={col.id} />
+            ))}
+            {showTotalColumn && <col className="wn-col-week" />}
+          </colgroup>
+          <thead>
+            <tr>
+              <th scope="col">Position</th>
+              {columns.map((col) => (
+                <th
+                  key={col.id}
+                  scope="col"
+                  className={
+                    [
+                      col.isWeekend ? "is-weekend" : "",
+                      col.isSelected ? "is-selected-plan" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ") || undefined
+                  }
+                  title={col.title || undefined}
+                >
+                  {col.onSelectHeader ? (
+                    <button
+                      type="button"
+                      className="wn-plan-head-btn"
+                      aria-pressed={col.isSelected}
+                      onClick={col.onSelectHeader}
+                    >
+                      <span>{col.label}</span>
+                      {col.badge && (
+                        <small className="wn-plan-badge">{col.badge}</small>
+                      )}
+                    </button>
+                  ) : (
+                    <>
+                      {col.srLabel ? (
+                        <>
+                          <span aria-hidden="true">{col.label}</span>
+                          <span className="visually-hidden">{col.srLabel}</span>
+                        </>
+                      ) : (
+                        <span>{col.label}</span>
+                      )}
+                      {col.badge && (
+                        <small className="wn-plan-badge">{col.badge}</small>
+                      )}
+                    </>
+                  )}
+                  {col.missing && <small>{col.missing}</small>}
+                </th>
+              ))}
+              {showTotalColumn && <th scope="col">Week</th>}
+            </tr>
+          </thead>
+          <tbody>
+            {positions.map((position) => {
+              const rowTotal = columns.reduce(
+                (sum, col) => sum + cellTotal(linesAt(col.id, position.id)),
+                0,
+              );
+              const code = position.columnLabel;
+              const name = positionName(position);
+              const retired = !isActivePosition(position);
+              const note = hoursNoteFor ? hoursNoteFor(position.id) : "";
+              return (
+                <tr key={position.id}>
+                  <th
+                    scope="row"
+                    className={rowTotal || incomplete ? undefined : "is-unused"}
+                  >
+                    <span className="wn-position">
+                      <b
+                        title={position.optionLabel}
+                        className={code.length > 4 ? "is-name" : undefined}
+                      >
+                        {code}
+                        {!code.includes(name) && (
+                          <span className="visually-hidden">, {name}</span>
+                        )}
+                      </b>
+                      {note && (
+                        <small>
+                          {incomplete && !rowTotal
+                            ? ""
+                            : note.replaceAll("–", "\u2060–\u2060")}
+                        </small>
+                      )}
+                    </span>
+                  </th>
+                  {columns.map((col, colIdx) => {
+                    const cell: PlanMatrixCell = {
+                      columnId: col.id,
+                      positionId: position.id,
+                    };
+                    const isActive =
+                      active?.columnId === col.id &&
+                      active.positionId === position.id;
+                    const inFillPreview =
+                      fillDrag !== null &&
+                      fillDrag.positionId === position.id &&
+                      colIdx >= Math.min(fillDrag.fromIdx, fillDrag.toIdx) &&
+                      colIdx <= Math.max(fillDrag.fromIdx, fillDrag.toIdx) &&
+                      colIdx !== fillDrag.fromIdx &&
+                      !col.locked;
+                    const cellLocked = locked || Boolean(col.locked);
+                    return (
+                      <td
+                        key={col.id}
+                        className={
+                          [
+                            col.isWeekend ? "is-weekend" : "",
+                            col.isSelected ? "is-selected-plan" : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" ") || undefined
+                        }
+                        onPointerEnter={(event) => {
+                          if (
+                            fillDrag?.pointerId === event.pointerId &&
+                            fillDrag.positionId === position.id &&
+                            !col.missing &&
+                            !col.locked
+                          ) {
+                            setFillDrag((cur) =>
+                              cur ? { ...cur, toIdx: colIdx } : cur,
+                            );
+                          }
+                        }}
+                      >
+                        {col.missing ? (
+                          <span className="wn-missing">–</span>
+                        ) : (
+                          <NeedCell
+                            id={planCellKey(cell)}
+                            label={`${position.columnTitle}, ${col.srLabel ?? col.label}`}
+                            lines={linesAt(col.id, position.id)}
+                            before={savedTotal(cell)}
+                            shifts={shifts}
+                            isActive={isActive}
+                            isFillPreview={inFillPreview}
+                            isStop={
+                              stop?.columnId === col.id &&
+                              stop.positionId === position.id
+                            }
+                            locked={cellLocked}
+                            retired={retired}
+                            onFocus={() => {
+                              if (!isActive) onActive(cell);
+                            }}
+                            onKeyDown={(event) => onKeyDown(event, cell)}
+                            onOpen={() => {
+                              focusCell(cell);
+                              if (!cellLocked) onOpen(cell);
+                            }}
+                            onStep={(by) => {
+                              step(cell, by);
+                              focusCell(cell);
+                            }}
+                            onStartFill={
+                              onFillRow &&
+                              !cellLocked &&
+                              !retired &&
+                              columns.length > 1
+                                ? (pointerId) =>
+                                    setFillDrag({
+                                      pointerId,
+                                      positionId: position.id,
+                                      fromIdx: colIdx,
+                                      toIdx: colIdx,
+                                    })
+                                : undefined
+                            }
+                          />
+                        )}
+                      </td>
+                    );
+                  })}
+                  {showTotalColumn && (
+                    <td className="wn-week">{incomplete ? "–" : rowTotal}</td>
+                  )}
+                </tr>
+              );
+            })}
+          </tbody>
+          <tfoot>
+            <tr>
+              <th scope="row">Shifts needed</th>
+              {columns.map((col) => (
+                <td
+                  key={col.id}
+                  className={col.isWeekend ? "is-weekend" : undefined}
+                >
+                  {col.missing ? "–" : col.shifts}
+                </td>
+              ))}
+              {showTotalColumn && (
+                <td className="wn-week">
+                  {incomplete
+                    ? "–"
+                    : columns.reduce((sum, col) => sum + col.shifts, 0)}
+                </td>
+              )}
+            </tr>
+            <tr>
+              <th scope="row">Hours needed</th>
+              {columns.map((col) => (
+                <td
+                  key={col.id}
+                  className={col.isWeekend ? "is-weekend" : undefined}
+                >
+                  {col.missing ? "–" : hoursText(col.minutes)}
+                </td>
+              ))}
+              {showTotalColumn && (
+                <td className="wn-week">
+                  {incomplete
+                    ? "–"
+                    : hoursText(
+                        columns.reduce((sum, col) => sum + col.minutes, 0),
+                      )}
+                </td>
+              )}
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+    </div>
+  );
 }
 
 /** Positions down, days across, one number in each cell, with weekday drag-fill. */
@@ -61,10 +513,6 @@ export function NeedsGrid({
   shifts: ShiftsById;
   active: Cell | null;
   onActive: (cell: Cell) => void;
-  /**
-   * `from` is what the cell held before a number typed in several digits, and
-   * `typedAt` when the last of them came.
-   */
   onNumber: (
     cell: Cell,
     total: number,
@@ -79,336 +527,64 @@ export function NeedsGrid({
       ) => void)
     | undefined;
   onOpen: (cell: Cell) => void;
-  /** While a save runs, numbers can be read but not changed. */
   locked: boolean;
 }) {
-  const typed = useRef<{
-    key: string;
-    text: string;
-    at: number;
-    from: readonly NeedLine[];
-  } | null>(null);
-  // Ctrl+S saves without moving focus. It also ends the current number.
-  useLayoutEffect(() => {
-    if (locked) typed.current = null;
-  }, [locked]);
-  const [fillDrag, setFillDrag] = useState<{
-    pointerId: number;
-    positionId: string;
-    fromIdx: number;
-    toIdx: number;
-  } | null>(null);
-  useLayoutEffect(() => {
-    if (!fillDrag) return;
-    const cancel = () => setFillDrag(null);
-    const finish = (event: PointerEvent) => {
-      const cur = fillDrag;
-      if (event.pointerId !== cur.pointerId) return;
-      cancel();
-      if (
-        locked ||
-        event.type !== "pointerup" ||
-        !onFillRow ||
-        cur.fromIdx === cur.toIdx
-      )
-        return;
-      const lo = Math.min(cur.fromIdx, cur.toIdx);
-      const hi = Math.max(cur.fromIdx, cur.toIdx);
-      const fromDay = days[cur.fromIdx]?.day;
-      if (!fromDay || days[cur.fromIdx]?.missing) return;
-      const targets = days
-        .slice(lo, hi + 1)
-        .filter((d) => !d.missing && d.day !== fromDay)
-        .map((d) => d.day);
-      if (targets.length > 0) onFillRow(cur.positionId, fromDay, targets);
-    };
-    window.addEventListener("pointerup", finish);
-    window.addEventListener("pointercancel", finish);
-    window.addEventListener("blur", cancel);
-    return () => {
-      window.removeEventListener("pointerup", finish);
-      window.removeEventListener("pointercancel", finish);
-      window.removeEventListener("blur", cancel);
-    };
-  }, [fillDrag, days, onFillRow, locked]);
-
-  const open = days.filter((day) => !day.missing).map(({ day }) => day);
-  const incomplete = days.some((day) => day.missing === "Not loaded");
-  // Tab stops at one cell: the last one used, or else the first.
-  const stop =
-    active ??
-    (positions[0] && open[0]
-      ? { positionId: positions[0].id, day: open[0] }
-      : null);
-
-  function focusCell(cell: Cell) {
-    gridRef.current
-      ?.querySelector<HTMLElement>(`[data-cell="${CSS.escape(cellKey(cell))}"]`)
-      ?.focus();
-  }
-  function step(cell: Cell, by: number) {
-    typed.current = null;
-    const lines = linesAt(cell.day, cell.positionId);
-    const total = cellTotal(lines) + by;
-    // Shifts added up can pass the limit of one shift, and can still go down.
-    if (!locked && total >= 0 && (by < 0 || total <= MAX_NEEDED))
-      onNumber(cell, total, lines);
-  }
-  function move(cell: Cell, down: number, across: number) {
-    const row = positions.findIndex((p) => p.id === cell.positionId) + down;
-    const column = open.indexOf(cell.day) + across;
-    const position =
-      positions[Math.min(positions.length - 1, Math.max(0, row))];
-    const day = open[Math.min(open.length - 1, Math.max(0, column))];
-    if (position && day) focusCell({ positionId: position.id, day });
-  }
-  function onKeyDown(event: KeyboardEvent, cell: Cell) {
-    if (event.altKey || event.metaKey) return;
-    const far = event.ctrlKey ? positions.length : 0;
-    const width = open.length;
-    switch (event.key) {
-      case "ArrowUp":
-        move(cell, -Math.max(1, far), 0);
-        break;
-      case "ArrowDown":
-        move(cell, Math.max(1, far), 0);
-        break;
-      case "ArrowLeft":
-        move(cell, 0, event.ctrlKey ? -width : -1);
-        break;
-      case "ArrowRight":
-        move(cell, 0, event.ctrlKey ? width : 1);
-        break;
-      case "Home":
-        move(cell, -far, -width);
-        break;
-      case "End":
-        move(cell, far, width);
-        break;
-      case "F2":
-        onOpen(cell);
-        break;
-      default: {
-        if (event.ctrlKey) return;
-        const lines = linesAt(cell.day, cell.positionId);
-        if (/^\d$/.test(event.key)) {
-          if (locked) return;
-          const key = cellKey(cell);
-          const now = event.timeStamp;
-          const last = typed.current;
-          const goesOn = last?.key === key && now - last.at < TYPING_GAP_MS;
-          const text = goesOn ? last.text + event.key : event.key;
-          // Match the shift picker. An extra digit must not replace 100 with 0.
-          if (Number(text) > MAX_NEEDED) {
-            event.preventDefault();
-            return;
-          }
-          const from = goesOn ? last.from : lines;
-          typed.current = { key, text, at: now, from };
-          onNumber(cell, Number(text), from, now);
-        } else if (event.key === "+" || event.key === "=") step(cell, 1);
-        else if (event.key === "-" || event.key === "_") step(cell, -1);
-        else if (event.key === "Backspace" || event.key === "Delete") {
-          typed.current = null;
-          if (!locked) onNumber(cell, 0, lines);
-        } else return;
-      }
-    }
-    event.preventDefault();
-  }
+  const columns: PlanMatrixColumn[] = days.map((d) => ({
+    id: d.day,
+    label: shortWeekdays[sundayFirst.indexOf(d.day)]!,
+    srLabel: weekdayLabels[d.day],
+    title: d.plan || undefined,
+    missing: d.missing || undefined,
+    isWeekend: d.day === "saturday" || d.day === "sunday",
+    shifts: d.shifts,
+    minutes: d.minutes,
+  }));
 
   return (
-    <div className="wn-grid-box">
-      <div className="wn-grid-scroll">
-        <table
-          ref={gridRef}
-          className={`wn-grid${fillDrag ? " is-filling" : ""}`}
-          role="grid"
-          aria-label="People needed in a normal week"
-          // A number ends when its cell is left, also for the shift picker.
-          onBlur={() => {
-            typed.current = null;
-          }}
-        >
-          <colgroup>
-            <col className="wn-col-position" />
-            {days.map(({ day }) => (
-              <col key={day} />
-            ))}
-            <col className="wn-col-week" />
-          </colgroup>
-          <thead>
-            <tr>
-              <th scope="col">Position</th>
-              {days.map(({ day, missing, plan }) => (
-                <th
-                  key={day}
-                  scope="col"
-                  className={weekendClass(day)}
-                  title={plan || undefined}
-                >
-                  <span aria-hidden="true">
-                    {shortWeekdays[sundayFirst.indexOf(day)]}
-                  </span>
-                  <span className="visually-hidden">{weekdayLabels[day]}</span>
-                  {missing && <small>{missing}</small>}
-                </th>
-              ))}
-              <th scope="col">Week</th>
-            </tr>
-          </thead>
-          <tbody>
-            {positions.map((position) => {
-              const week = days.reduce(
-                (sum, { day }) => sum + cellTotal(linesAt(day, position.id)),
-                0,
-              );
-              const code = position.columnLabel;
-              const name = positionName(position);
-              const retired = !isActivePosition(position);
-              return (
-                <tr key={position.id}>
-                  <th
-                    scope="row"
-                    className={week || incomplete ? undefined : "is-unused"}
-                  >
-                    <span className="wn-position">
-                      <b
-                        title={position.optionLabel}
-                        className={code.length > 4 ? "is-name" : undefined}
-                      >
-                        {code}
-                        {!code.includes(name) && (
-                          <span className="visually-hidden">, {name}</span>
-                        )}
-                      </b>
-                      <small>
-                        {incomplete && !week
-                          ? ""
-                          : hoursNote(
-                              (day) => linesAt(day, position.id),
-                              shifts,
-                              // Word joiners keep a shift's times on one line.
-                            ).replaceAll("–", "\u2060–\u2060")}
-                      </small>
-                    </span>
-                  </th>
-                  {days.map(({ day, missing }, dayIdx) => {
-                    const cell = { day, positionId: position.id };
-                    const isActive =
-                      active?.day === day && active.positionId === position.id;
-                    const inFillPreview =
-                      fillDrag !== null &&
-                      fillDrag.positionId === position.id &&
-                      dayIdx >= Math.min(fillDrag.fromIdx, fillDrag.toIdx) &&
-                      dayIdx <= Math.max(fillDrag.fromIdx, fillDrag.toIdx) &&
-                      dayIdx !== fillDrag.fromIdx;
-                    return (
-                      <td
-                        key={day}
-                        className={weekendClass(day)}
-                        onPointerEnter={(event) => {
-                          if (
-                            fillDrag?.pointerId === event.pointerId &&
-                            fillDrag.positionId === position.id &&
-                            !missing
-                          ) {
-                            setFillDrag((cur) =>
-                              cur ? { ...cur, toIdx: dayIdx } : cur,
-                            );
-                          }
-                        }}
-                      >
-                        {missing ? (
-                          <span className="wn-missing">–</span>
-                        ) : (
-                          <NeedCell
-                            id={cellKey(cell)}
-                            label={`${position.columnTitle}, ${weekdayLabels[day]}`}
-                            lines={linesAt(day, position.id)}
-                            before={savedTotal(cell)}
-                            shifts={shifts}
-                            isActive={isActive}
-                            isFillPreview={inFillPreview}
-                            isStop={
-                              stop?.day === day &&
-                              stop.positionId === position.id
-                            }
-                            locked={locked}
-                            retired={retired}
-                            onFocus={() => {
-                              if (!isActive) onActive(cell);
-                            }}
-                            onKeyDown={(event) => onKeyDown(event, cell)}
-                            onOpen={() => {
-                              // Has focus again once the shifts are closed.
-                              focusCell(cell);
-                              onOpen(cell);
-                            }}
-                            onStep={(by) => {
-                              step(cell, by);
-                              // Back to the number, so it can be typed over.
-                              focusCell(cell);
-                            }}
-                            onStartFill={
-                              onFillRow && !locked && !retired
-                                ? (pointerId) =>
-                                    setFillDrag({
-                                      pointerId,
-                                      positionId: position.id,
-                                      fromIdx: dayIdx,
-                                      toIdx: dayIdx,
-                                    })
-                                : undefined
-                            }
-                          />
-                        )}
-                      </td>
-                    );
-                  })}
-                  <td className="wn-week">{incomplete ? "–" : week}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-          <tfoot>
-            <tr>
-              <th scope="row">Shifts needed</th>
-              {days.map(({ day, missing, shifts: count }) => (
-                <td key={day} className={weekendClass(day)}>
-                  {missing ? "–" : count}
-                </td>
-              ))}
-              <td className="wn-week">
-                {incomplete
-                  ? "–"
-                  : days.reduce((sum, day) => sum + day.shifts, 0)}
-              </td>
-            </tr>
-            <tr>
-              <th scope="row">Hours needed</th>
-              {days.map(({ day, missing, minutes }) => (
-                <td key={day} className={weekendClass(day)}>
-                  {missing ? "–" : hoursText(minutes)}
-                </td>
-              ))}
-              <td className="wn-week">
-                {incomplete
-                  ? "–"
-                  : hoursText(days.reduce((sum, day) => sum + day.minutes, 0))}
-              </td>
-            </tr>
-          </tfoot>
-        </table>
-      </div>
-    </div>
+    <PlanMatrixGrid
+      gridRef={gridRef}
+      ariaLabel="People needed in a normal week"
+      positions={positions}
+      columns={columns}
+      linesAt={(colId, posId) => linesAt(colId as Weekday, posId)}
+      savedTotal={(cell) =>
+        savedTotal({
+          day: cell.columnId as Weekday,
+          positionId: cell.positionId,
+        })
+      }
+      shifts={shifts}
+      active={
+        active ? { columnId: active.day, positionId: active.positionId } : null
+      }
+      onActive={(cell) =>
+        onActive({ day: cell.columnId as Weekday, positionId: cell.positionId })
+      }
+      onNumber={(cell, total, from, typedAt) =>
+        onNumber(
+          { day: cell.columnId as Weekday, positionId: cell.positionId },
+          total,
+          from,
+          typedAt,
+        )
+      }
+      onFillRow={
+        onFillRow
+          ? (posId, fromId, targetIds) =>
+              onFillRow(posId, fromId as Weekday, targetIds as Weekday[])
+          : undefined
+      }
+      onOpen={(cell) =>
+        onOpen({ day: cell.columnId as Weekday, positionId: cell.positionId })
+      }
+      locked={locked}
+      showTotalColumn
+      hoursNoteFor={(posId) => hoursNote((day) => linesAt(day, posId), shifts)}
+    />
   );
 }
 
-const weekendClass = (day: Weekday) =>
-  day === "saturday" || day === "sunday" ? "is-weekend" : undefined;
-
-function NeedCell({
+export function NeedCell({
   id,
   label,
   lines,
@@ -451,6 +627,7 @@ function NeedCell({
     isActive && "is-active",
     isFillPreview && "is-fill-preview",
     before !== null && "is-changed",
+    lines.length > 1 && "has-split",
   ]
     .filter(Boolean)
     .join(" ");
@@ -486,13 +663,12 @@ function NeedCell({
         onKeyDown={onKeyDown}
         onClick={(event) => {
           event.currentTarget.focus();
-          // Enter or Space opens the shifts. A mouse press only picks the cell.
           if (event.detail === 0) onOpen();
         }}
         onDoubleClick={onOpen}
       >
         {total === 0 && !isActive ? "·" : total}
-        {lines.length > 1 && (
+        {lines.length > 1 && !isActive && (
           <span className="wn-split-badge" aria-hidden="true">
             ×{lines.length}
           </span>
@@ -514,12 +690,11 @@ function NeedCell({
         <span
           role="presentation"
           className="wn-fill-handle"
-          title="Drag across weekdays to copy this cell"
+          title="Drag across columns to copy this cell"
           onPointerDown={(e) => {
             e.preventDefault();
             e.stopPropagation();
             if (!e.isPrimary || e.button !== 0) return;
-            // Let the cells receive pointerenter on touch screens too.
             if (e.currentTarget.hasPointerCapture(e.pointerId))
               e.currentTarget.releasePointerCapture(e.pointerId);
             onStartFill(e.pointerId);

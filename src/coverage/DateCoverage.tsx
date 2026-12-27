@@ -138,7 +138,6 @@ export function DateCoverage({
     initialDate && parseLocalDate(initialDate).ok ? initialDate : today,
   );
   const [saveEpoch, setSaveEpoch] = useState(0);
-  const [showAllExceptions, setShowAllExceptions] = useState(false);
   const savingRef = useRef(false);
   // A typed date that hasn't been chosen yet. Every key makes a whole date, so
   // an unfinished year waits here, and with unsaved counts every typed date
@@ -294,45 +293,26 @@ export function DateCoverage({
             ›
           </button>
         </div>
-      </div>
-      {!!query.data?.saved_dates.length && (
-        <div
-          className="pill-row wn-exception-chips"
-          role="group"
-          aria-label="Saved single-date exceptions"
-        >
-          <span className="fine-print" style={{ alignSelf: "center" }}>
-            Saved exceptions ({query.data.saved_dates.length}):
-          </span>
-          {(showAllExceptions
-            ? query.data.saved_dates
-            : query.data.saved_dates.slice(0, 8)
-          ).map((value) => (
-            <button
-              key={value}
-              type="button"
-              className="pill"
+        {!!query.data?.saved_dates.length && (
+          <label className="date-exceptions-select">
+            <span>Saved exceptions ({query.data.saved_dates.length})</span>
+            <select
+              value={query.data.saved_dates.includes(date) ? date : ""}
               disabled={mutation.busy}
-              aria-pressed={value === date}
-              onClick={() => choose(value)}
+              onChange={(e) => {
+                if (e.target.value) choose(e.target.value);
+              }}
             >
-              {displayFriendlyDate(value)}
-            </button>
-          ))}
-          {query.data.saved_dates.length > 8 && (
-            <button
-              type="button"
-              className="btn btn-sm btn-quiet"
-              aria-expanded={showAllExceptions}
-              onClick={() => setShowAllExceptions((v) => !v)}
-            >
-              {showAllExceptions
-                ? "Show fewer"
-                : `+${query.data.saved_dates.length - 8} more`}
-            </button>
-          )}
-        </div>
-      )}
+              <option value="">Jump to date…</option>
+              {query.data.saved_dates.map((value) => (
+                <option key={value} value={value}>
+                  {displayFriendlyDate(value)}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>
       <RecordFeedback
         feedback={mutation.feedback}
         busy={mutation.busy}
@@ -463,16 +443,10 @@ function DayEditor({
     if (changesOnly) setEdited(touched);
     setValues(next);
   }
-  function resetAllToBase() {
-    clearFeedback();
-    setEdited(new Set());
-    setValues(day.lines.map((line) => String(line.base_count)));
-  }
   function discard() {
     setEdited(new Set());
     setValues(initial);
     clearFeedback();
-    // Both discard buttons go away with the edits.
     headingRef.current?.focus({ preventScroll: true });
   }
   const count = Object.keys(changes).length;
@@ -490,16 +464,6 @@ function DayEditor({
       aria-busy={refreshing}
       aria-label="Coverage for one date"
     >
-      {!stale && (
-        <DirtyBar
-          dirty={edits.dirty}
-          busy={busy}
-          saveLabel={`Save for ${dateLabel}`}
-          saveDisabled={!valid || !total}
-          onSave={() => save(changes)}
-          onDiscard={discard}
-        />
-      )}
       <div className="cluster">
         <h3 ref={headingRef} tabIndex={-1} className="pc-title">
           {day.template}
@@ -554,18 +518,6 @@ function DayEditor({
               onClick={() => adjustAll(-1)}
             >
               {changesOnly ? "−1 visible" : "−1 all"}
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-quiet"
-              disabled={busy}
-              // Stays focusable once nothing is left to reset.
-              aria-disabled={busy || count === 0}
-              onClick={() => {
-                if (count > 0) resetAllToBase();
-              }}
-            >
-              Reset draft to default
             </button>
           </div>
         )}
@@ -727,10 +679,20 @@ function DayEditor({
             disabled={busy}
             onClick={() => setConfirm("reset")}
           >
-            Erase saved overrides…
+            Restore weekday default…
           </button>
         )}
       </div>
+      {!stale && (
+        <DirtyBar
+          dirty={edits.dirty}
+          busy={busy}
+          saveLabel={`Save for ${dateLabel}`}
+          saveDisabled={!valid || !total}
+          onSave={() => save(changes)}
+          onDiscard={discard}
+        />
+      )}
       {confirm && (
         <Confirmation
           title={

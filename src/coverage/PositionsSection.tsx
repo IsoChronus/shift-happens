@@ -247,23 +247,7 @@ export function PositionsSection({
     }
   }
   return (
-    <section className="section" aria-labelledby="positions-title">
-      <header className="section-header">
-        <div>
-          <h2 id="positions-title">All positions</h2>
-          <p className="section-lede">Listed in board order.</p>
-        </div>
-        <div className="cluster">
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={busy}
-            onClick={() => requestSwitch({ kind: "new" })}
-          >
-            Add position
-          </button>
-        </div>
-      </header>
+    <section className="section" aria-label="Positions">
       <div className="toolbar">
         <label>
           Search
@@ -276,7 +260,7 @@ export function PositionsSection({
           />
         </label>
         <RecordFilterSelect
-          label="Position status"
+          label="Status"
           value={filter}
           disabled={busy}
           onChange={setFilter}
@@ -288,13 +272,22 @@ export function PositionsSection({
             onClick={() => {
               setFilter("current");
               setSearch("");
-              // This button goes away with the filters.
               searchInput.current?.focus();
             }}
           >
             Reset filters
           </button>
         )}
+        <div className="toolbar-end">
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={busy}
+            onClick={() => requestSwitch({ kind: "new" })}
+          >
+            Add position
+          </button>
+        </div>
       </div>
       <RecordFeedback
         feedback={feedback}
@@ -511,12 +504,6 @@ function PositionForm({
           </button>
         </div>
       </div>
-      <DirtyBar
-        dirty={dirty}
-        busy={busy}
-        saveLabel="Save position"
-        onDiscard={() => setData(initial)}
-      />
       <fieldset className="form-section" disabled={busy || archived}>
         <legend>Position details</legend>
         <div className="fields">
@@ -582,6 +569,14 @@ function PositionForm({
           </>
         )}
       </div>
+      {row && (
+        <DirtyBar
+          dirty={dirty}
+          busy={busy}
+          saveLabel="Save position"
+          onDiscard={() => setData(initial)}
+        />
+      )}
     </form>
   );
 }

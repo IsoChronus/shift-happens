@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { ModalDialog } from "../components/ModalDialog";
+import { useAnnouncement } from "../lib/announce";
 import { shortWeekdays, sundayFirst, weekdayLabels } from "../lib/calendar";
 import type { Weekday } from "../lib/ipc";
 
@@ -15,12 +16,14 @@ export function CopyDayDialog({
   /** The days that can be read and changed. */
   days: readonly Weekday[];
   disabled: boolean;
-  onCopy: (from: Weekday, to: readonly Weekday[]) => void;
+  onCopy: (from: Weekday, to: readonly Weekday[]) => string | void;
   onClose: () => void;
 }) {
   const titleId = useId();
   const [from, setFrom] = useState(start);
   const [chosen, setChosen] = useState<ReadonlySet<Weekday>>(new Set());
+  const [problem, setProblem] = useState("");
+  useAnnouncement(problem, "assertive");
   const to = days.filter((day) => day !== from && chosen.has(day));
   const hasSource = days.includes(from);
   const canCopy = !disabled && hasSource && to.length > 0;
@@ -34,7 +37,9 @@ export function CopyDayDialog({
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          if (canCopy) onCopy(from, to);
+          if (!canCopy) return;
+          const rejected = onCopy(from, to);
+          if (rejected) setProblem(rejected);
         }}
       >
         <header className="dialog-head">
@@ -47,7 +52,10 @@ export function CopyDayDialog({
             disabled={disabled}
             onChange={(event) => {
               const day = days.find((d) => d === event.target.value);
-              if (day) setFrom(day);
+              if (day) {
+                setProblem("");
+                setFrom(day);
+              }
             }}
           >
             {!hasSource && (
@@ -68,37 +76,42 @@ export function CopyDayDialog({
             <button
               type="button"
               className="btn btn-sm btn-quiet"
-              onClick={() =>
+              onClick={() => {
+                setProblem("");
                 setChosen(
                   new Set(
                     days.filter(
                       (d) => d !== from && d !== "saturday" && d !== "sunday",
                     ),
                   ),
-                )
-              }
+                );
+              }}
             >
               Weekdays
             </button>
             <button
               type="button"
               className="btn btn-sm btn-quiet"
-              onClick={() =>
+              onClick={() => {
+                setProblem("");
                 setChosen(
                   new Set(
                     days.filter(
                       (d) => d !== from && (d === "saturday" || d === "sunday"),
                     ),
                   ),
-                )
-              }
+                );
+              }}
             >
               Weekend
             </button>
             <button
               type="button"
               className="btn btn-sm btn-quiet"
-              onClick={() => setChosen(new Set(days.filter((d) => d !== from)))}
+              onClick={() => {
+                setProblem("");
+                setChosen(new Set(days.filter((d) => d !== from)));
+              }}
             >
               All other days
             </button>
@@ -111,25 +124,28 @@ export function CopyDayDialog({
                   type="checkbox"
                   checked={chosen.has(day)}
                   aria-label={weekdayLabels[day]}
-                  onChange={(event) =>
+                  onChange={(event) => {
+                    setProblem("");
                     setChosen((previous) => {
                       const next = new Set(previous);
                       if (event.target.checked) next.add(day);
                       else next.delete(day);
                       return next;
-                    })
-                  }
+                    });
+                  }}
                 />
                 {shortWeekdays[sundayFirst.indexOf(day)]}
               </label>
             ))}
         </fieldset>
-        <p>
-          {disabled
-            ? "Wait for the week to load or cancel to review unavailable shifts."
-            : !hasSource
-              ? "Choose an available day to copy."
-              : `Those days get the same numbers and shifts as ${weekdayLabels[from]}. Nothing is saved until you press Save.`}
+        <p className={problem ? "wn-shift-problem" : undefined}>
+          {problem
+            ? problem
+            : disabled
+              ? "Wait for the week to load or cancel to review unavailable shifts."
+              : !hasSource
+                ? "Choose an available day to copy."
+                : `Those days get the same numbers and shifts as ${weekdayLabels[from]}. Nothing is saved until you press Save.`}
         </p>
         <div className="dialog-actions">
           <button type="button" className="btn" onClick={onClose}>

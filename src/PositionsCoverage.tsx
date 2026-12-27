@@ -1,9 +1,7 @@
-import { positionRestrictions } from "./components/restrictionTargets";
 import { Activity, useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "react-router";
+import { Navigate, useLocation, useSearchParams } from "react-router";
 import { DirtyPageGuard, DirtySwitchDialog, LoadError } from "./RecordControls";
 import { UnsavedIndicator } from "./components/RecordStatusTag";
-import { RestrictionsPanel } from "./components/RestrictionsPanel";
 import { useDraftSwitch } from "./hooks/useDraftSwitch";
 import { useFocusAfterRender } from "./hooks/useFocusAfterRender";
 import { tabProps, useTablistKeys } from "./hooks/useTablistKeys";
@@ -11,10 +9,9 @@ import { hasDialogDraft } from "./hooks/useWindowDraft";
 import { useAnnouncement } from "./lib/announce";
 import { getSettings } from "./lib/ipc";
 import { policyFromSettings } from "./lib/schedulingPolicy";
-import { CoverageTemplates } from "./coverage/CoverageTemplates";
 import { DateCoverage } from "./coverage/DateCoverage";
 import { PositionsSection } from "./coverage/PositionsSection";
-import { WeeklyNeeds } from "./coverage/WeeklyNeeds";
+import { WeeklyNeeds, type NeedsScope } from "./coverage/WeeklyNeeds";
 import { useWeeklyNeeds } from "./coverage/useWeeklyNeeds";
 import { useCommandQuery } from "./hooks/useCommandQuery";
 import { useOtherScreenChanges } from "./hooks/useOtherScreenChanges";
@@ -26,61 +23,108 @@ import {
   listPositions,
 } from "./lib/positionsCoverage";
 
-/** The week, and the rarer things reached from it. */
-type View = "week" | "date" | "plans" | "positions" | "restrictions";
+/** Streamlined 3-tab Coverage setup (A-197):
+ * Weekly & holiday needs (normal week + holiday & alternative plans),
+ * Single-date overrides, and Positions. */
+type View = "week" | "date" | "positions";
 
 const titles: Record<Exclude<View, "week">, string> = {
-  date: "Change one date",
-  plans: "Coverage plans and holidays",
+  date: "Single-date overrides",
   positions: "Positions",
-  restrictions: "Who can't work a position",
 };
 const intros: Record<Exclude<View, "week">, string> = {
   date: "Ask for more or fewer people on a single date.",
-  plans: "Other plans for a weekday, and the ones holidays use.",
   positions: "Names, codes and the order on the board.",
-  restrictions: "Keep someone off a position.",
 };
 /** What the open view's unsaved changes are to, for the question before leaving. */
 const subjects: Record<View, string> = {
-  week: "",
+  week: "coverage plan numbers",
   date: "the numbers for one date",
-  plans: "this coverage plan",
   positions: "",
-  restrictions: "this restriction",
 };
 
+function scopeForParam(plansParam: string | null): NeedsScope {
+  if (plansParam === "holiday") return "holiday";
+  if (plansParam) return "alternatives";
+  return "normal";
+}
+
+function cleanedFromKey(state: unknown): string | null {
+  if (
+    typeof state === "object" &&
+    state !== null &&
+    "coverageCleanedFromKey" in state &&
+    typeof (state as { coverageCleanedFromKey?: unknown })
+      .coverageCleanedFromKey === "string"
+  ) {
+    return (state as { coverageCleanedFromKey: string }).coverageCleanedFromKey;
+  }
+  return null;
+}
+
 export function PositionsCoverage() {
-  const edits = useDraftSwitch();
-  const [positionDirty, setPositionDirty] = useState(false);
-  // Switching views can hide the position editor or replace a plan or date.
-  // Keep the active view in place until its write has settled.
-  const [savingCoverage, setSavingCoverage] = useState(false);
   const [params, setParams] = useSearchParams();
   const employeeParam = params.get("employee");
+  // Legacy position-restriction links go straight to People, where RoleMatrix
+  // and PersonSheet share StaffTargetMatrix (A-173 / A-197).
+  if (employeeParam) {
+    return (
+      <Navigate
+        replace
+        to={`/employees?employee=${encodeURIComponent(employeeParam)}`}
+      />
+    );
+  }
+  return <PositionsCoverageScreen params={params} setParams={setParams} />;
+}
+
+function PositionsCoverageScreen({
+  params,
+  setParams,
+}: {
+  params: URLSearchParams;
+  setParams: ReturnType<typeof useSearchParams>[1];
+}) {
+  const location = useLocation();
+  const edits = useDraftSwitch();
+  const [positionDirty, setPositionDirty] = useState(false);
+  const [savingCoverage, setSavingCoverage] = useState(false);
   const dateParam = params.get("date");
-  /** "holiday" opens the plans that holidays use. */
+  /** "holiday" opens holiday plans directly inside Weekly & holiday needs. */
   const plansParam = params.get("plans");
-  const linked: View = employeeParam
-    ? "restrictions"
-    : dateParam
-      ? "date"
-      : plansParam
-        ? "plans"
-        : "week";
+  const linked: View = dateParam ? "date" : "week";
   const [view, setView] = useState<View>(linked);
-  // A link to one date or plan doesn't need every weekday. Once opened,
-  // keep the week and any staged counts alive across tab changes.
+  const [needsScope, setNeedsScope] = useState<NeedsScope>(() =>
+    scopeForParam(plansParam),
+  );
   const [weekOpened, setWeekOpened] = useState(view === "week");
   if (view === "week" && !weekOpened) setWeekOpened(true);
-  const [seen, setSeen] = useState({ employeeParam, dateParam, plansParam });
-  const otherView =
-    dateParam !== seen.dateParam || plansParam !== seen.plansParam;
-  if (employeeParam !== seen.employeeParam || otherView) {
-    setSeen({ employeeParam, dateParam, plansParam });
-    // Clearing the employee picker leaves the restrictions open.
-    if (employeeParam || otherView) setView(linked);
+  const [seen, setSeen] = useState({
+    key: location.key,
+    dateParam,
+    plansParam,
+  });
+  // Distinguish our own one-time query-param cleanup from incoming deep links
+  // or browser Back/Forward so clearing ?date= or ?plans= never overrides the
+  // tab the user just selected.
+  if (
+    location.key !== seen.key ||
+    dateParam !== seen.dateParam ||
+    plansParam !== seen.plansParam
+  ) {
+    const isOwnCleanup = cleanedFromKey(location.state) === seen.key;
+    const prevPlansParam = seen.plansParam;
+    const paramsChanged =
+      dateParam !== seen.dateParam || plansParam !== seen.plansParam;
+    setSeen({ key: location.key, dateParam, plansParam });
+    if (paramsChanged && !isOwnCleanup) {
+      setView(linked);
+      if (plansParam !== prevPlansParam) {
+        setNeedsScope(scopeForParam(plansParam));
+      }
+    }
   }
+
   // Changes to linked records invalidate the coverage views together.
   const [version, setVersion] = useState(0);
   const key = String(version);
@@ -100,32 +144,29 @@ export function PositionsCoverage() {
     () => (positions.data ? positions.data.filter(isActive).length : null),
     [positions.data],
   );
-  const plansCount = templates.data?.length ?? null;
   const error =
-    (view !== "restrictions" && positions.error) ||
+    positions.error ||
     templates.error ||
     shifts.error ||
     (view === "week" && settings.error);
   const refreshSources = () => setVersion((v) => v + 1);
   useOtherScreenChanges(refreshSources);
-  // Held here, so numbers changed in the week outlast a look at another view.
   const needs = useWeeklyNeeds({
-    // A plan-only refresh can keep the week until its default IDs change.
-    // A new source version must wait for its own plan list.
     templates: weekOpened && !templates.stale ? templates.data : null,
     planLabels,
     version,
   });
-  const weekDirty = needs.changed.size > 0;
+  const weekDirty = needs.changed.size > 0 || needs.orphaned.length > 0;
   const loading =
     !error &&
     (view === "week"
-      ? !positions.data || !shifts.data || (!needs.week && !needs.error)
-      : view === "plans"
-        ? !positions.data || !shifts.data || !templates.data
-        : view === "positions" && !positions.data);
+      ? !positions.data ||
+        !shifts.data ||
+        !templates.data ||
+        (needsScope === "normal" && !needs.week && !needs.error)
+      : view === "positions" && !positions.data);
   const loadingText =
-    view === "week" ? "Reading the week…" : `Reading ${view}…`;
+    view === "week" ? "Reading coverage needs…" : `Reading ${view}…`;
   useAnnouncement(loading ? loadingText : null);
 
   const focusAfterRender = useFocusAfterRender();
@@ -136,33 +177,42 @@ export function PositionsCoverage() {
       focusAfterRender(() => document.getElementById("page-title"));
     });
   }
-  // Leaves the date, person or plans of a link behind, so stale query params
-  // never linger across tabs.
+  function changeScope(next: NeedsScope) {
+    if (next === needsScope || savingCoverage || needs.saving) return;
+    edits.change(() => {
+      setNeedsScope(next);
+    });
+  }
+
+  // Clear one-shot query params once consumed on another tab.
   useEffect(() => {
     if (!params.size || edits.dirty) return;
     const next = new URLSearchParams(params);
     let changed = false;
-    if (view !== "restrictions" && next.has("employee")) {
-      next.delete("employee");
-      changed = true;
-    }
     if (view !== "date" && next.has("date")) {
       next.delete("date");
       changed = true;
     }
-    if (view !== "plans" && next.has("plans")) {
+    if ((view !== "week" || needsScope === "normal") && next.has("plans")) {
       next.delete("plans");
       changed = true;
     }
-    if (changed) setParams(next, { replace: true });
-  }, [view, params, edits.dirty, setParams]);
+    if (changed) {
+      setParams(next, {
+        replace: true,
+        state: { coverageCleanedFromKey: location.key },
+      });
+    }
+  }, [view, needsScope, params, edits.dirty, setParams, location.key]);
+
   const unsaved = [
     weekDirty && "the week's numbers",
     positionDirty && "this position",
     edits.dirty && subjects[view],
-  ].filter((subject) => !!subject);
+  ].filter((subject): subject is string => Boolean(subject));
   const hiddenEdits =
-    (weekDirty && view !== "week") || (positionDirty && view !== "positions");
+    (weekDirty && (view !== "week" || needsScope !== "normal")) ||
+    (positionDirty && view !== "positions");
   const loadError = error && (
     <LoadError message={error} onRetry={refreshSources} />
   );
@@ -172,16 +222,18 @@ export function PositionsCoverage() {
     count?: number | null;
     dirty?: boolean;
   }[] = [
-    { id: "week", label: "Normal week", dirty: weekDirty && view !== "week" },
-    { id: "date", label: "Single date" },
-    { id: "plans", label: "Coverage plans", count: plansCount },
+    {
+      id: "week",
+      label: "Weekly & holiday needs",
+      dirty: (weekDirty || (edits.dirty && view === "week")) && view !== "week",
+    },
+    { id: "date", label: "Single-date overrides" },
     {
       id: "positions",
       label: "Positions",
       count: activePositionsCount,
       dirty: positionDirty && view !== "positions",
     },
-    { id: "restrictions", label: "Restrictions" },
   ];
   const onTabsKeyDown = useTablistKeys(
     navTabs.map((t) => t.id),
@@ -243,10 +295,14 @@ export function PositionsCoverage() {
           onDiscard={edits.discard}
         />
       )}
-      {subNav}
       {view === "week" ? (
         <WeeklyNeeds
           needs={needs}
+          scope={needsScope}
+          onScopeChange={changeScope}
+          edits={edits}
+          templates={templates.data}
+          planLabels={planLabels}
           positions={positions.data}
           shifts={shifts.data}
           workweekStart={policy.workweekStart}
@@ -255,12 +311,14 @@ export function PositionsCoverage() {
           }
           version={version}
           refreshSources={refreshSources}
+          onSavingChange={setSavingCoverage}
           onOpenPositions={() => open("positions")}
           sourcesCurrent={
             !!positions.currentData &&
             !!shifts.currentData &&
             !!templates.currentData
           }
+          subNav={subNav}
         >
           {loadError}
           {loading && <p className="status-line">{loadingText}</p>}
@@ -275,6 +333,7 @@ export function PositionsCoverage() {
               <p>{intros[view]}</p>
             </div>
           </header>
+          {subNav}
           {loadError}
           {loading && <p className="status-line">{loadingText}</p>}
         </>
@@ -291,13 +350,6 @@ export function PositionsCoverage() {
           />
         </Activity>
       )}
-      {view === "restrictions" && (
-        <RestrictionsPanel
-          edits={edits}
-          target={positionRestrictions}
-          targets={positions}
-        />
-      )}
       {view === "date" && (
         <DateCoverage
           key={dateParam}
@@ -307,23 +359,6 @@ export function PositionsCoverage() {
           planLabels={planLabels}
           edits={edits}
           onSavingChange={setSavingCoverage}
-        />
-      )}
-      {view === "plans" && positions.data && templates.data && shifts.data && (
-        <CoverageTemplates
-          key={plansParam}
-          initialDay={plansParam === "holiday" ? "holiday_custom" : "monday"}
-          edits={edits}
-          positions={positions.data}
-          saving={savingCoverage}
-          onSavingChange={setSavingCoverage}
-          onItemsSaved={needs.reload}
-          onPlanSaved={templates.reload}
-          templates={templates.data}
-          planLabels={planLabels}
-          shifts={shifts.data}
-          sourceRefresh={version}
-          refreshSources={refreshSources}
         />
       )}
     </section>

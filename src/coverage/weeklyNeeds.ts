@@ -39,6 +39,15 @@ export interface Cell {
   readonly positionId: string;
 }
 
+/** One position on one column of any plan matrix (weekday or holiday/alternative plan). */
+export interface PlanMatrixCell {
+  readonly columnId: string;
+  readonly positionId: string;
+}
+
+export const planCellKey = ({ columnId, positionId }: PlanMatrixCell) =>
+  `${columnId}|${positionId}`;
+
 export const cellKey = ({ day, positionId }: Cell) => `${day}|${positionId}`;
 export function cellOf(key: string): Cell {
   const split = key.indexOf("|");
@@ -57,8 +66,9 @@ export interface DayPlan {
 }
 export type WeekPlans = Readonly<Record<Weekday, DayPlan | null>>;
 
-/** A changed cell, with what was saved when the change began. */
+/** A changed cell, bound to the coverage template it was edited against. */
 export interface CellEdit {
+  readonly templateId: string;
   readonly lines: readonly NeedLine[];
   readonly base: string;
 }
@@ -493,10 +503,10 @@ export function saveSteps(
       appendToGroup(originals, key, item);
     }
   }
-  for (const [key, { lines }] of changed) {
+  for (const [key, { templateId, lines }] of changed) {
     const { day, positionId } = cellOf(key);
     const plan = week[day];
-    if (!plan) continue;
+    if (!plan || plan.template.id !== templateId) continue;
     const wanted = new Map(lines.map((line) => [lineKey(line), line]));
     const spare: CoverageItem[] = [];
     for (const item of originals.get(key) ?? []) {

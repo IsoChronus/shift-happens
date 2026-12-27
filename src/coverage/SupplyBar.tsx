@@ -1,4 +1,4 @@
-import { memo, useMemo, type ReactNode } from "react";
+import { memo, useMemo } from "react";
 import { Link } from "react-router";
 import { LoadError } from "../RecordControls";
 import { useCommandQuery } from "../hooks/useCommandQuery";
@@ -23,8 +23,8 @@ function straightTimeCapacityMinutes(
 }
 
 /**
- * The hours in the week's shifts beside the hours the staff's weekly minimums
- * add up to, plus straight-time bench capacity.
+ * Compact 1-row KPI summary comparing weekly shift demand with combined
+ * staff minimums and straight-time capacity.
  */
 export const SupplyBar = memo(function SupplyBar({
   overtimeThreshold,
@@ -64,90 +64,67 @@ export const SupplyBar = memo(function SupplyBar({
   const spare = minutes - needed;
   const overCapacity =
     !noActiveStaff && capacity !== null && minutes > capacity;
-  const scale = Math.max(minutes, needed, capacity ?? 0, 1);
+  const belowMin = known && needed > 0 && spare < 0;
   const uncounted = minimums?.countedInShifts ?? 0;
+
+  let statusTag: { cls: string; text: string } | null = null;
+  if (noActiveStaff) {
+    statusTag = { cls: "tag-warn", text: "No active staff" };
+  } else if (known) {
+    if (belowMin) {
+      statusTag = {
+        cls: "tag-warn",
+        text: `${formatHours(-spare)} below staff minimums`,
+      };
+    } else if (overCapacity && capacity !== null) {
+      statusTag = {
+        cls: "tag-danger",
+        text: `${formatHours(minutes - capacity)} over straight-time cap`,
+      };
+    } else if (needed > 0) {
+      statusTag = { cls: "tag-ok", text: "Within staff capacity" };
+    }
+  }
+
   return (
-    <section
-      className={`wn-supply${known && (spare < 0 || overCapacity) ? " is-short" : ""}`}
-      aria-label="Hours in the week"
-    >
-      <p className="wn-supply-amount">
-        <b>{complete ? formatHours(minutes) : "–"}</b> in {shifts}{" "}
-        {shifts === 1 ? "shift" : "shifts"}
-      </p>
-      <div className="wn-meter" aria-hidden="true">
-        {known && (
-          <>
-            <span
-              className="wn-meter-fill"
-              style={{ width: `${(minutes / scale) * 100}%` }}
-            />
-            {spare < 0 && <span className="wn-meter-gap" />}
-            {spare > 0 && needed > 0 && (
-              <span
-                className="wn-meter-mark"
-                style={{ left: `${(needed / scale) * 100}%` }}
-                title="Staff weekly minimums"
-              />
-            )}
-            {capacity !== null && capacity > 0 && (
-              <span
-                className="wn-meter-cap"
-                style={{ left: `${Math.min(100, (capacity / scale) * 100)}%` }}
-                title="Straight-time capacity"
-              />
-            )}
-          </>
+    <section className="wn-supply" aria-label="Weekly demand vs staff hours">
+      <div className="wn-supply-item">
+        <span className="wn-supply-label">Demand</span>
+        <strong className="display">
+          {complete ? formatHours(minutes) : "–"}
+        </strong>
+        <span className="fine-print">
+          ({shifts} {shifts === 1 ? "shift" : "shifts"})
+        </span>
+      </div>
+      <div className="wn-supply-item">
+        <span className="wn-supply-label">Staff minimums</span>
+        <strong className="display">
+          {minimums ? formatHours(needed) : "–"}
+        </strong>
+        {uncounted > 0 && (
+          <span
+            className="fine-print"
+            title={`${uncounted} ${uncounted === 1 ? "person uses" : "people use"} shift-count minimums`}
+          >
+            (+{uncounted} by shift)
+          </span>
         )}
       </div>
-      <p className="wn-supply-amount">
-        <b>{minimums ? formatHours(needed) : "–"}</b> min
-        {capacity !== null && !noActiveStaff && (
-          <>
-            {" · "}
-            <b>{formatHours(capacity)}</b> cap
-          </>
+      {capacity !== null && !noActiveStaff && (
+        <div className="wn-supply-item">
+          <span className="wn-supply-label">Straight-time cap</span>
+          <strong className="display">{formatHours(capacity)}</strong>
+        </div>
+      )}
+      <div className="wn-supply-end">
+        {statusTag && (
+          <span className={`tag ${statusTag.cls}`}>{statusTag.text}</span>
         )}
-      </p>
-      <p className="wn-supply-line">
-        {noActiveStaff ? (
-          <strong>No active staff yet.</strong>
-        ) : known ? (
-          <strong>
-            {needed > 0
-              ? verdict(spare)
-              : "Nobody has a weekly minimum in hours."}
-            {overCapacity && capacity !== null
-              ? ` Exceeds straight-time capacity by ${formatHours(minutes - capacity)}.`
-              : ""}
-          </strong>
-        ) : complete ? (
-          "Reading everyone's weekly minimum…"
-        ) : (
-          "These can be compared once every day has loaded."
-        )}
-        {uncounted > 0 && (
-          <Note>
-            {uncounted === 1
-              ? "1 person's minimum is a number of shifts, so it isn't in the hours."
-              : `${uncounted} people's minimums are a number of shifts, so they aren't in the hours.`}
-          </Note>
-        )}{" "}
         <Link className="btn-link" to="/employees">
-          {noActiveStaff ? "Add staff →" : "Review staff hours →"}
+          {noActiveStaff ? "Add staff →" : "Review staff →"}
         </Link>
-      </p>
+      </div>
     </section>
   );
 });
-
-function Note({ children }: { children: ReactNode }) {
-  return <span className="wn-supply-note"> {children}</span>;
-}
-
-function verdict(spare: number) {
-  if (spare < 0)
-    return `${formatHours(-spare)} short. Weekly demand falls below the combined minimum hours.`;
-  if (spare === 0) return "Demand matches the combined minimum hours.";
-  return `${formatHours(spare)} above the combined minimum hours.`;
-}
