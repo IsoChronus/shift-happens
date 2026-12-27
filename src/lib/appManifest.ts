@@ -309,15 +309,15 @@ export const howTo = [
     title: "Fill open shifts",
     text: [
       "Shifts filled, along the bottom of the schedule, gives the filled and needed shifts of each day. 5/6 means one shift is still open. Choose an open day to see who can take its open shift.",
-      "In Staff view, choose an open shift to sort everyone into ready, possible with a trade-off, and not possible. Choose the hours in a person’s row to assign it. Show as a list opens the same people in a panel, sometimes with a move for two people.",
+      "Choose an open shift to open the Shift inspector beside the board. Candidates are grouped into ready, possible with a trade-off, and not possible, along with two-person swap moves when available. Choose a person to assign the shift.",
       "To fill several in a row, press B or choose Stamp beside Open shifts. Only people who could take the shift stay lit. Select one to give it to them, and the next open shift is picked up for you. Press Escape to stop. Each one is saved at once, and Undo takes it back.",
     ],
   },
   {
     title: "Type a change",
     text: [
-      "Press Ctrl+K or choose Find in the left rail on any screen to open the command bar. On an open schedule, type a name, a day and a shift, such as “maria fri t1”, to preview changes live on the board before pressing Enter, or press Shift+Enter to stage multiple changes in a row.",
-      "You can also type time off, a call-off, a swap or taking someone off a shift, jump to a person or a date, or prefix with ? to search Help. If something could mean two things, you are asked which one.",
+      "Press Ctrl+K or choose Command in the left rail on any screen to open the Command palette and jump to a person, schedule, screen, action, or help guide (prefix with ? to search Help).",
+      "On an open schedule, press Ctrl+Shift+K (or choose Quick edit shifts on this board in the Command palette) to open the Quick edit bar. Type a name, a day and a shift, such as “maria fri t1”, to preview changes live on the board before pressing Enter, or press Shift+Enter to stage multiple changes in a row. You can also type time off, a call-off, a swap or taking someone off a shift. If something could mean two things, you are asked which one.",
     ],
   },
   {
@@ -412,7 +412,7 @@ export const shortcuts: readonly {
   {
     keys: "Ctrl+K",
     action:
-      "Type a change on an open schedule, or jump to a person, schedule, screen, action, or help guide",
+      "Open the Command palette to jump to a person, schedule, screen, action, or help guide",
     category: "Navigation",
   },
   {
@@ -469,8 +469,14 @@ export const shortcuts: readonly {
     category: "Board editing",
   },
   {
+    keys: "Ctrl+Shift+K",
+    action:
+      "Open the Quick edit bar on an open schedule to type assignments, swaps, time off, or call-offs",
+    category: "Board editing",
+  },
+  {
     keys: "Shift+Enter",
-    action: "Stage a typed change in the command bar to apply as a batch",
+    action: "Stage a typed change in the Quick edit bar to apply as a batch",
     category: "Board editing",
   },
   {

@@ -1,5 +1,41 @@
 import { useEffect, useMemo, useRef, type RefObject } from "react";
+import { BoltIcon, HelpIcon, NavIcon, WelcomeIcon } from "../components/icons";
 import type { CommandItem } from "./commands";
+
+function CommandGroupIcon({ group }: { group: CommandItem["group"] }) {
+  switch (group) {
+    case "Quick actions":
+      return <BoltIcon />;
+    case "People":
+      return <NavIcon routeKey="employees" />;
+    case "Schedules":
+      return <NavIcon routeKey="schedule" />;
+    case "Help answers":
+      return <HelpIcon />;
+    case "Screens":
+      return <WelcomeIcon />;
+  }
+}
+
+export function CommandHelpPreview({
+  item,
+}: {
+  item: CommandItem | undefined;
+}) {
+  if (!item || item.group !== "Help answers") return null;
+  const text = item.previewParagraphs?.[0] ?? item.detail;
+  if (!text) return null;
+  return (
+    <div
+      className="cmdk-help-preview"
+      role="region"
+      aria-label="Help answer preview"
+    >
+      <strong>{item.label}</strong>
+      <p>{text}</p>
+    </div>
+  );
+}
 
 function highlightPattern(query: string) {
   const cleaned = query.trim().replace(/^\?+/, "").trim();
@@ -125,21 +161,13 @@ export function CommandOptions({
                 }}
                 onClick={() => onChoose(item)}
               >
+                <span className="cmdk-item-icon" aria-hidden="true">
+                  <CommandGroupIcon group={item.group} />
+                </span>
                 <div className="cmdk-item-main">
                   <strong>{label}</strong>
                   <span className="cmdk-item-detail">{detail}</span>
                 </div>
-                {item.swatches && (
-                  <span className="cmdk-swatches" aria-hidden="true">
-                    {item.swatches.map((color, i) => (
-                      <span
-                        key={i}
-                        className="cmdk-swatch"
-                        style={{ backgroundColor: color }}
-                      />
-                    ))}
-                  </span>
-                )}
                 {item.shortcut && <kbd>{item.shortcut}</kbd>}
               </button>
             ))}

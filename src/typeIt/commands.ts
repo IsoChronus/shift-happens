@@ -19,7 +19,7 @@ import {
 import { staffLabels } from "../lib/staffLabels";
 import { THEMES } from "../lib/themes";
 import type { CommandActions } from "./commandActions";
-import { displayedDraftId } from "./opener";
+import { displayedDraftId, hasTypeIt, openTypeIt } from "./opener";
 import { fold } from "./words";
 
 /** Earlier screen names and other words people search for. */
@@ -65,7 +65,6 @@ export interface CommandItem {
   readonly detail: string;
   readonly keywords: string;
   readonly shortcut?: string | undefined;
-  readonly swatches?: readonly [string, string, string, string] | undefined;
   readonly previewParagraphs?: readonly string[] | undefined;
   readonly run: () => void;
 }
@@ -113,6 +112,26 @@ export function useCommandItems(
       visit("/?" + params.toString());
     };
     const quickActions: CommandItem[] = [
+      ...(hasTypeIt()
+        ? [
+            {
+              id: "action-quick-edit",
+              group: "Quick actions" as const,
+              label: "Quick edit shifts on this board",
+              detail:
+                "Type shift assignments, swaps, locks, or opens on the active schedule",
+              keywords:
+                "type edit quick shift assign swap lock open command bar",
+              shortcut: "Ctrl+Shift+K",
+              run: () => {
+                onNavigate();
+                window.setTimeout(() => {
+                  openTypeIt();
+                }, 0);
+              },
+            },
+          ]
+        : []),
       {
         id: "action-calloff",
         group: "Quick actions",
@@ -136,6 +155,38 @@ export function useCommandItems(
         detail: "Problems and warnings on the schedule, grouped by cause",
         keywords: "issues validation errors warnings review rules",
         run: scheduleAction("issues"),
+      },
+      {
+        id: "action-import-schedule",
+        group: "Quick actions",
+        label: "Import schedule…",
+        detail: "Bring an Excel workbook schedule in as a draft",
+        keywords: "import excel xlsx workbook upload schedule",
+        run: go("/schedules/import"),
+      },
+      {
+        id: "action-compare-drafts",
+        group: "Quick actions",
+        label: "Compare drafts…",
+        detail: "Compare two active drafts covering the same dates",
+        keywords: "compare diff drafts alternatives side by side",
+        run: go("/schedules?tool=compare"),
+      },
+      {
+        id: "action-copy-week",
+        group: "Quick actions",
+        label: "Copy a week…",
+        detail: "Reuse seven days of assignments in a new draft",
+        keywords: "copy clone duplicate week template schedule",
+        run: go("/schedules?tool=copy"),
+      },
+      {
+        id: "action-history",
+        group: "Quick actions",
+        label: "History & analytics…",
+        detail: "Review fairness, coverage gaps, and publication lead times",
+        keywords: "history analytics fairness coverage publications report csv",
+        run: go("/schedules?tool=history"),
       },
       {
         id: "action-rail",
@@ -214,7 +265,7 @@ export function useCommandItems(
     const screenItems: CommandItem[] = managerRoutes.map((route) => ({
       id: `route-${route.key}`,
       group: "Screens",
-      label: route.key === "employees" ? "People" : route.label,
+      label: route.label,
       detail: route.detail,
       keywords: `open go to show ${route.label} ${route.path} ${screenKeywords[route.key] ?? ""}`,
       shortcut: route.key === "inbox" ? "Ctrl+I" : undefined,

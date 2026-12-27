@@ -8,7 +8,7 @@ import {
 import { CloseIcon, SearchIcon } from "./components/icons";
 import { ModalDialog } from "./components/ModalDialog";
 import type { CommandActions } from "./typeIt/commandActions";
-import { CommandOptions } from "./typeIt/CommandOptions";
+import { CommandHelpPreview, CommandOptions } from "./typeIt/CommandOptions";
 import {
   readRecents,
   recordRecent,
@@ -133,15 +133,16 @@ export function CommandPalette({ onClose, actions }: CommandPaletteProps) {
           {query && (
             <button
               type="button"
-              className="btn btn-quiet btn-sm"
+              className="btn btn-quiet btn-sm modal-close-btn"
               aria-label="Clear search"
+              title="Clear search"
               onClick={() => {
                 setQuery("");
                 setSelectedId(null);
                 inputRef.current?.focus();
               }}
             >
-              Clear
+              <CloseIcon />
             </button>
           )}
           <button
@@ -173,21 +174,23 @@ export function CommandPalette({ onClose, actions }: CommandPaletteProps) {
           onChoose={choose}
           keyboardNavRef={keyboardNavRef}
         />
-        {activeItem?.previewParagraphs && (
-          <div className="cmdk-help-preview" aria-label="Help summary">
-            <strong>{activeItem.label}</strong>
-            <p>{activeItem.previewParagraphs[0]}</p>
-          </div>
-        )}
+        <CommandHelpPreview item={activeItem} />
         <footer className="cmdk-footer">
           <span>
-            {isLoading
-              ? "Refreshing staff & schedules…"
-              : hasFailed
-                ? "Some staff or schedule records couldn’t load."
-                : "Type a staff name, schedule, or “? overtime”"}
+            {isLoading ? (
+              "Refreshing staff & schedules…"
+            ) : hasFailed ? (
+              "Some staff or schedule records couldn’t load."
+            ) : (
+              <>
+                <kbd>?</kbd> search help
+              </>
+            )}
           </span>
-          <span>↑↓ move · Enter select · Esc clear/close</span>
+          <span className="cmdk-footer-keys">
+            <kbd>↑↓</kbd> move · <kbd>Enter</kbd> open · <kbd>Esc</kbd>{" "}
+            {query ? "clear" : "close"}
+          </span>
         </footer>
       </div>
     </ModalDialog>

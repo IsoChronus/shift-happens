@@ -12,6 +12,9 @@ export function registerTypeIt(open: () => void) {
   };
 }
 
+/** True when the active schedule board has registered its quick-edit bar. */
+export const hasTypeIt = () => opener !== null;
+
 /** False when no schedule can take it, or a dialog is in front of it. */
 export function openTypeIt() {
   if (!opener || document.querySelector("dialog:modal")) return false;

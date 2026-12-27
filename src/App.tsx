@@ -855,7 +855,7 @@ export function App({
 
   const openQuickJump = useCallback(() => {
     if (document.querySelector("dialog:modal")) return;
-    if (!openTypeIt()) setCmdkOpen(true);
+    setCmdkOpen(true);
   }, []);
 
   const onGlobalKeydown = useEffectEvent((event: KeyboardEvent) => {
@@ -903,6 +903,14 @@ export function App({
       }
       return;
     }
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.shiftKey) {
+      if (event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        if (event.repeat || modalOpen) return;
+        openTypeIt();
+      }
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
       const key = event.key.toLowerCase();
       if (key === "k") {
@@ -913,7 +921,7 @@ export function App({
           return;
         }
         if (modalOpen) return;
-        if (!openTypeIt()) setCmdkOpen(true);
+        setCmdkOpen(true);
       } else if (key === "i") {
         if (modalOpen || isTypingTarget(event.target)) return;
         event.preventDefault();

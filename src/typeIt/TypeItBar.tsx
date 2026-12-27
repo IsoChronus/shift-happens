@@ -16,7 +16,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { useNavigate } from "react-router";
-import { SearchIcon } from "../components/icons";
+import { ChevronDownIcon, CloseIcon, SearchIcon } from "../components/icons";
 import { useCommandQuery } from "../hooks/useCommandQuery";
 import { useLocalToday } from "../hooks/useLocalToday";
 import { announce, useAnnouncement } from "../lib/announce";
@@ -31,7 +31,7 @@ import type { useAssignmentEdits } from "../schedule/useAssignmentEdits";
 import type { BoardView } from "../schedule/useBoardPreferences";
 import type { RunOperation } from "../schedule/useWorkspaceOperation";
 import { CommandActionsContext } from "./commandActions";
-import { CommandOptions } from "./CommandOptions";
+import { CommandHelpPreview, CommandOptions } from "./CommandOptions";
 import {
   hasWord,
   isHelpQuery,
@@ -564,11 +564,13 @@ export function TypeItBar({
       ? []
       : hasChoices
         ? choices
-        : examples.map((example): Option => ({
-            id: `example-${encodeURIComponent(example.text)}`,
-            label: example.label,
-            run: () => write(example.text),
-          }));
+        : typed === ""
+          ? examples.map((example): Option => ({
+              id: `example-${encodeURIComponent(example.text)}`,
+              label: example.label,
+              run: () => write(example.text),
+            }))
+          : [];
 
   const shown = isListOpen ? matches : options;
   const count = shown.length;
@@ -811,6 +813,21 @@ export function TypeItBar({
               onKeyDown={onFieldKey}
             />
           </label>
+          {text && !applyingBatch && (
+            <button
+              type="button"
+              className="type-it-clear"
+              aria-label="Clear text"
+              title="Clear text"
+              onMouseDown={keepFocus}
+              onClick={() => {
+                write("");
+                field.current?.focus();
+              }}
+            >
+              <CloseIcon />
+            </button>
+          )}
           <button
             type="button"
             className="type-it-more"
@@ -826,7 +843,7 @@ export function TypeItBar({
               setList(isListOpen ? "closed" : "open");
             }}
           >
-            <span aria-hidden="true">▾</span>
+            <ChevronDownIcon />
           </button>
           {isListOpen && (
             <div className="type-it-pages" onMouseDown={keepFocus}>
@@ -839,17 +856,7 @@ export function TypeItBar({
                 onChoose={choose}
                 keyboardNavRef={isKeyboard}
               />
-              {activeCommandItem?.group === "Help answers" &&
-                activeCommandItem.detail && (
-                  <div
-                    className="cmdk-help-preview"
-                    role="region"
-                    aria-label="Help answer preview"
-                  >
-                    <strong>{activeCommandItem.label}</strong>
-                    <p>{activeCommandItem.detail}</p>
-                  </div>
-                )}
+              <CommandHelpPreview item={activeCommandItem} />
               {(isLoading || hasFailed) && (
                 <p>
                   {isLoading
@@ -939,6 +946,24 @@ export function TypeItBar({
             )}
           </button>
         )}
+        <button
+          type="button"
+          className="btn btn-sm btn-quiet modal-close-btn type-it-close"
+          aria-label={
+            staged.length
+              ? "Close command bar and keep staged changes (Esc)"
+              : "Close command bar (Esc)"
+          }
+          title={
+            staged.length
+              ? "Close and keep staged changes (Esc)"
+              : "Close (Esc)"
+          }
+          disabled={applyingBatch}
+          onClick={leave}
+        >
+          <CloseIcon />
+        </button>
       </div>
       {staged.length > 0 && (
         <div
@@ -993,14 +1018,14 @@ export function TypeItBar({
                         );
                       }}
                     >
-                      ×
+                      <CloseIcon />
                     </button>
                   )}
                 </span>
               );
             })}
           </div>
-          <div className="cluster" style={{ gap: 6 }}>
+          <div className="cluster-tight">
             <button
               type="button"
               className="btn btn-sm btn-quiet"
@@ -1028,46 +1053,31 @@ export function TypeItBar({
           </div>
         </div>
       )}
-      <div className="type-it-try">
-        {options.length > 0 && (
-          <>
-            {!hasChoices && <span id={`${id}-try`}>Also try</span>}
-            <div
-              id={`${id}-options`}
-              role="listbox"
-              aria-labelledby={hasChoices ? `${id}-result` : `${id}-try`}
-              onMouseDown={keepFocus}
-            >
-              {options.map((option, index) => (
-                <button
-                  key={option.id}
-                  id={`${id}-option-${option.id}`}
-                  type="button"
-                  role="option"
-                  tabIndex={-1}
-                  aria-selected={!isListOpen && index === at}
-                  onClick={option.run}
-                >
-                  {option.label}
-                </button>
-              ))}
-            </div>
-          </>
-        )}
-        <button
-          type="button"
-          className="btn btn-sm btn-quiet"
-          title={
-            staged.length
-              ? "Close and keep staged changes (Esc)"
-              : "Close (Esc)"
-          }
-          disabled={applyingBatch}
-          onClick={leave}
-        >
-          Close
-        </button>
-      </div>
+      {options.length > 0 && (
+        <div className="type-it-try">
+          {!hasChoices && <span id={`${id}-try`}>Try</span>}
+          <div
+            id={`${id}-options`}
+            role="listbox"
+            aria-labelledby={hasChoices ? `${id}-result` : `${id}-try`}
+            onMouseDown={keepFocus}
+          >
+            {options.map((option, index) => (
+              <button
+                key={option.id}
+                id={`${id}-option-${option.id}`}
+                type="button"
+                role="option"
+                tabIndex={-1}
+                aria-selected={!isListOpen && index === at}
+                onClick={option.run}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
     </section>
   );
 }
