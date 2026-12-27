@@ -6,8 +6,11 @@ import {
   restrictionConflict,
   targetBlockChange,
 } from "../components/restrictionTargets";
+import {
+  StaffMatrixToggleCell,
+  StaffTargetMatrix,
+} from "../components/StaffTargetMatrix";
 import { useAsyncQuery, type useCommandQuery } from "../hooks/useCommandQuery";
-import { useColumnHover } from "../hooks/useColumnHover";
 import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
 import { useWriteGuard } from "../hooks/useWindowDraft";
 import {
@@ -36,6 +39,7 @@ type CapKey =
   | "can_work_day_shift"
   | "can_work_evening_shift"
   | "can_work_night_shift"
+  | "can_work_weekdays"
   | "can_work_weekends"
   | "can_work_holidays"
   | "can_work_ortho_or";
@@ -44,6 +48,7 @@ const CAP_COLS: readonly { key: CapKey; short: string; label: string }[] = [
   { key: "can_work_day_shift", short: "Day", label: "Day shifts" },
   { key: "can_work_evening_shift", short: "Evening", label: "Evening shifts" },
   { key: "can_work_night_shift", short: "Night", label: "Night shifts" },
+  { key: "can_work_weekdays", short: "Weekdays", label: "Weekdays" },
   { key: "can_work_weekends", short: "Weekends", label: "Weekends" },
   { key: "can_work_holidays", short: "Holidays", label: "Holidays" },
   { key: "can_work_ortho_or", short: "ORTHO", label: "ORTHO & OR" },
@@ -99,7 +104,6 @@ export function RoleMatrix({
   const [spofOnly, setSpofOnly] = useState(false);
   const [thinFirst, setThinFirst] = useState(false);
   const [posQuery, setPosQuery] = useState("");
-  const columnHover = useColumnHover(".rm-group-row");
   const [localPatch, setLocalPatch] = useState<{
     base: EmployeeRestrictions | null;
     entries: EmployeeRestrictions;
@@ -509,19 +513,15 @@ export function RoleMatrix({
           </div>
         </div>
       ) : (
-        <div
-          className="role-matrix-wrap"
-          role="region"
-          aria-label="Who can work what"
-        >
-          <table
-            {...tableProps}
-            className="role-matrix-table"
-            {...columnHover}
-            role="grid"
-            aria-label="Shifts and positions each person can work"
-          >
-            <thead>
+        <StaffTargetMatrix
+          regionLabel="Who can work what"
+          tableLabel="Shifts and positions each person can work"
+          wrapClassName="role-matrix-wrap"
+          tableClassName="role-matrix-table"
+          ignoreHoverSelector=".rm-group-row"
+          tableProps={tableProps}
+          head={
+            <>
               <tr className="rm-group-row">
                 <th scope="col" className="rm-staff-col rm-group-head">
                   <span className="visually-hidden">Name</span>
@@ -582,91 +582,89 @@ export function RoleMatrix({
                   );
                 })}
               </tr>
-            </thead>
-            <tbody>
-              {editableEmployees.map((emp, r) => (
-                <MatrixRow
-                  key={emp.id}
-                  employee={emp}
-                  label={label(emp.id, emp.display_name)}
-                  positions={visiblePositions}
-                  restrictions={restrictionRows.get(emp.id)}
-                  stopCol={r === stop.r ? stop.c : -1}
-                  pendingCapability={pendingCapabilities.get(emp.id)}
-                  pendingPositions={pendingPositions.get(emp.id)}
-                  capabilitiesLocked={!staffReady}
-                  positionsLocked={positionsLocked}
-                  onSelect={selectEmployee}
-                  onToggleCapability={toggleCapability}
-                  onTogglePosition={togglePosition}
-                />
-              ))}
-            </tbody>
-            <tfoot>
-              <tr>
-                <th
-                  scope="row"
-                  className="rm-staff-head"
-                  tabIndex={tabStop(totalsRow, 0)}
-                >
-                  {isStaffFiltered ? "Bench (shown / all)" : "Bench count"}
-                </th>
-                {CAP_COLS.map((cap, idx) => {
-                  const count = capabilityCounts.get(cap.key) ?? 0;
-                  const shown = shownCapabilityCounts.get(cap.key) ?? 0;
-                  const colIdx = 1 + idx;
-                  return (
-                    <td
-                      key={cap.key}
-                      className={[
-                        "rm-foot-count",
-                        idx === CAP_COLS.length - 1 ? "rm-group-end" : "",
-                        count <= 1 ? "is-low" : "",
-                      ]
-                        .filter(Boolean)
-                        .join(" ")}
-                      title={
-                        isStaffFiltered
-                          ? `${shown} shown of ${count} eligible active staff`
-                          : `${count} eligible active staff`
-                      }
-                      tabIndex={tabStop(totalsRow, colIdx)}
-                    >
-                      {count <= 1 && <span aria-hidden="true">! </span>}
-                      {isStaffFiltered ? `${shown}/${count}` : count}
-                      {count <= 1 && (
-                        <span className="visually-hidden"> (low)</span>
-                      )}
-                    </td>
-                  );
-                })}
-                {visiblePositions.map((pos, idx) => {
-                  const count = positionBenchCounts.get(pos.id) ?? 0;
-                  const shown = shownPositionBenchCounts.get(pos.id) ?? 0;
-                  const colIdx = 1 + CAP_COLS.length + idx;
-                  return (
-                    <td
-                      key={pos.id}
-                      className={`rm-foot-count${count <= 1 ? " is-low" : ""}`}
-                      title={
-                        isStaffFiltered
-                          ? `${shown} shown of ${count} eligible active staff`
-                          : `${count} eligible active staff`
-                      }
-                      tabIndex={tabStop(totalsRow, colIdx)}
-                    >
-                      {count <= 1 && <span aria-hidden="true">! </span>}
-                      {isStaffFiltered ? `${shown}/${count}` : count}
-                      {count <= 1 && (
-                        <span className="visually-hidden"> (low)</span>
-                      )}
-                    </td>
-                  );
-                })}
-              </tr>
-            </tfoot>
-          </table>
-        </div>
+            </>
+          }
+          body={editableEmployees.map((emp, r) => (
+            <MatrixRow
+              key={emp.id}
+              employee={emp}
+              label={label(emp.id, emp.display_name)}
+              positions={visiblePositions}
+              restrictions={restrictionRows.get(emp.id)}
+              stopCol={r === stop.r ? stop.c : -1}
+              pendingCapability={pendingCapabilities.get(emp.id)}
+              pendingPositions={pendingPositions.get(emp.id)}
+              capabilitiesLocked={!staffReady}
+              positionsLocked={positionsLocked}
+              onSelect={selectEmployee}
+              onToggleCapability={toggleCapability}
+              onTogglePosition={togglePosition}
+            />
+          ))}
+          foot={
+            <tr>
+              <th
+                scope="row"
+                className="rm-staff-head"
+                tabIndex={tabStop(totalsRow, 0)}
+              >
+                {isStaffFiltered ? "Bench (shown / all)" : "Bench count"}
+              </th>
+              {CAP_COLS.map((cap, idx) => {
+                const count = capabilityCounts.get(cap.key) ?? 0;
+                const shown = shownCapabilityCounts.get(cap.key) ?? 0;
+                const colIdx = 1 + idx;
+                return (
+                  <td
+                    key={cap.key}
+                    className={[
+                      "rm-foot-count",
+                      idx === CAP_COLS.length - 1 ? "rm-group-end" : "",
+                      count <= 1 ? "is-low" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ")}
+                    title={
+                      isStaffFiltered
+                        ? `${shown} shown of ${count} eligible active staff`
+                        : `${count} eligible active staff`
+                    }
+                    tabIndex={tabStop(totalsRow, colIdx)}
+                  >
+                    {count <= 1 && <span aria-hidden="true">! </span>}
+                    {isStaffFiltered ? `${shown}/${count}` : count}
+                    {count <= 1 && (
+                      <span className="visually-hidden"> (low)</span>
+                    )}
+                  </td>
+                );
+              })}
+              {visiblePositions.map((pos, idx) => {
+                const count = positionBenchCounts.get(pos.id) ?? 0;
+                const shown = shownPositionBenchCounts.get(pos.id) ?? 0;
+                const colIdx = 1 + CAP_COLS.length + idx;
+                return (
+                  <td
+                    key={pos.id}
+                    className={`rm-foot-count${count <= 1 ? " is-low" : ""}`}
+                    title={
+                      isStaffFiltered
+                        ? `${shown} shown of ${count} eligible active staff`
+                        : `${count} eligible active staff`
+                    }
+                    tabIndex={tabStop(totalsRow, colIdx)}
+                  >
+                    {count <= 1 && <span aria-hidden="true">! </span>}
+                    {isStaffFiltered ? `${shown}/${count}` : count}
+                    {count <= 1 && (
+                      <span className="visually-hidden"> (low)</span>
+                    )}
+                  </td>
+                );
+              })}
+            </tr>
+          }
+        />
       )}
     </div>
   );
@@ -730,61 +728,53 @@ const MatrixRow = memo(function MatrixRow({
         const isBusy = pendingCapability === cap.key;
         const colIdx = 1 + idx;
         return (
-          <td
+          <StaffMatrixToggleCell
             key={cap.key}
-            className={idx === CAP_COLS.length - 1 ? "rm-group-end" : undefined}
-          >
-            <button
-              type="button"
-              className={`rm-cell-btn${allowed ? "" : " hatch-off"}`}
-              tabIndex={tabStop(colIdx)}
-              role="checkbox"
-              aria-checked={allowed}
-              aria-disabled={
-                capabilitiesLocked || pendingCapability !== undefined
-              }
-              aria-label={`${label} · ${cap.label}`}
-              title={`${label} ${allowed ? "works" : "does not work"} ${inSentence(cap.label)}`}
-              onClick={() =>
-                void onToggleCapability(emp, label, cap.key, cap.label)
-              }
-            >
-              {isBusy ? "…" : allowed ? "✓" : ""}
-            </button>
-          </td>
+            state={allowed ? "allowed" : "blocked"}
+            busy={isBusy}
+            disabled={capabilitiesLocked || pendingCapability !== undefined}
+            tabIndex={tabStop(colIdx)}
+            tdClassName={
+              idx === CAP_COLS.length - 1 ? "rm-group-end" : undefined
+            }
+            ariaLabel={`${label} · ${cap.label}`}
+            title={`${label} ${allowed ? "works" : "does not work"} ${inSentence(cap.label)}`}
+            onToggle={() =>
+              void onToggleCapability(emp, label, cap.key, cap.label)
+            }
+          />
         );
       })}
       {positions.map((pos, idx) => {
         const restriction = restrictions?.get(pos.id)?.find(isActive);
         const trained = positionRestrictions.profileAllows(emp, pos);
-        const allowed = trained && !restriction;
+        const state = !trained
+          ? "excluded"
+          : restriction
+            ? "blocked"
+            : "allowed";
         const isBusy = pendingPositions?.has(pos.id) ?? false;
         const posName = pos.title;
         const colIdx = 1 + CAP_COLS.length + idx;
         return (
-          <td key={pos.id}>
-            <button
-              type="button"
-              className={`rm-cell-btn${allowed ? "" : " hatch-off"}`}
-              tabIndex={tabStop(colIdx)}
-              role="checkbox"
-              aria-checked={allowed}
-              aria-disabled={!trained || positionsLocked || isBusy}
-              aria-label={`${label} · ${posName}${trained ? "" : " · Requires ORTHO & OR training"}`}
-              title={
-                !trained
-                  ? `${label} needs ORTHO & OR training. Enable ORTHO before editing ${posName}.`
-                  : restriction
-                    ? `${label} does not work ${posName}${restriction.notes ? `: ${restriction.notes}` : ""}`
-                    : `${label} works ${posName}`
-              }
-              onClick={() => {
-                if (trained) void onTogglePosition(emp, label, pos.id, posName);
-              }}
-            >
-              {isBusy ? "…" : allowed ? "✓" : trained ? "" : "—"}
-            </button>
-          </td>
+          <StaffMatrixToggleCell
+            key={pos.id}
+            state={state}
+            busy={isBusy}
+            disabled={positionsLocked || isBusy}
+            tabIndex={tabStop(colIdx)}
+            ariaLabel={`${label} · ${posName}${trained ? "" : " · Requires ORTHO & OR training"}`}
+            title={
+              !trained
+                ? `${label} needs ORTHO & OR training. Enable ORTHO before editing ${posName}.`
+                : restriction
+                  ? `${label} does not work ${posName}${restriction.notes ? `: ${restriction.notes}` : ""}`
+                  : `${label} works ${posName}`
+            }
+            onToggle={() => {
+              if (trained) void onTogglePosition(emp, label, pos.id, posName);
+            }}
+          />
         );
       })}
     </tr>

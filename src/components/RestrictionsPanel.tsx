@@ -3,7 +3,6 @@ import {
   type ActiveStatus,
   type RecordFilter,
   isActive,
-  matchesFilter,
   statusSuffix,
 } from "../lib/records";
 import { capitalize, textSearchKey } from "../lib/text";
@@ -11,7 +10,7 @@ import { StatusAndNotesFields } from "./RecordFields";
 import { useGuardedDraft, type DraftSwitch } from "../hooks/useDraftSwitch";
 import { useWriteGuard } from "../hooks/useWindowDraft";
 import { useMatrixKeys } from "../hooks/useMatrixKeys";
-import { useColumnHover } from "../hooks/useColumnHover";
+import { StaffMatrixToggleCell, StaffTargetMatrix } from "./StaffTargetMatrix";
 import { useStableHandler } from "../schedule/useStableHandler";
 import {
   memo,
@@ -27,12 +26,7 @@ import {
 import { staffLabels, staffSearchIndex } from "../lib/staffLabels";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { Link, useSearchParams } from "react-router";
-import {
-  Confirmation,
-  LoadError,
-  RecordFeedback,
-  RecordFilterSelect,
-} from "../RecordControls";
+import { Confirmation, LoadError, RecordFeedback } from "../RecordControls";
 import { RecordStatusTag } from "./RecordStatusTag";
 import { useAsyncQuery, useCommandQuery } from "../hooks/useCommandQuery";
 import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
@@ -387,7 +381,6 @@ function RestrictionsMatrix<
 }) {
   const [search, setSearch] = useState("");
   const [targetSearch, setTargetSearch] = useState("");
-  const columnHover = useColumnHover();
   // Only one target can be saving per employee.
   const [pending, setPending] = useState<ReadonlyMap<string, string>>(
     () => new Map(),
@@ -590,57 +583,48 @@ function RestrictionsMatrix<
         </div>
       )}
       {loadError}
-      <div
-        className="table-wrap restriction-matrix-wrap"
-        role="region"
-        aria-label={`Who can work each ${target.noun}`}
-      >
-        <table
-          className="data-table restriction-matrix"
-          {...columnHover}
-          aria-busy={refresh || matrixQuery.loading}
-          role="grid"
-          aria-label={`Who can work each ${target.noun}`}
-          {...tableProps}
-        >
-          <thead>
-            <tr>
-              <th scope="col" className="rm-staff-col">
-                Person
-              </th>
-              {visibleTargets.map((t) => {
-                const available = availableByTarget.get(t.id) ?? 0;
-                return (
-                  <th key={t.id} scope="col" className="rm-target-col">
-                    {t.name}
-                    <span
-                      className={`rm-col-count${available < employees.length ? " is-blocked" : ""}`}
-                    >
-                      {available}/{employees.length} eligible here
-                    </span>
-                  </th>
-                );
-              })}
-            </tr>
-          </thead>
-          <tbody>
-            {filteredEmployees.map((emp, r) => (
-              <MatrixRow
-                stopCol={r === stop.r ? stop.c : -1}
-                key={emp.id}
-                target={target}
-                employee={emp}
-                rows={rowsFor(emp.id)}
-                targets={visibleTargets}
-                ready={ready}
-                pendingTarget={pending.get(emp.id)}
-                onToggle={onToggle}
-                onOpenEmployee={onOpenEmployee}
-              />
-            ))}
-          </tbody>
-        </table>
-      </div>
+      <StaffTargetMatrix
+        regionLabel={`Who can work each ${target.noun}`}
+        tableLabel={`Who can work each ${target.noun}`}
+        wrapClassName="table-wrap restriction-matrix-wrap"
+        tableClassName="data-table restriction-matrix"
+        busy={refresh || matrixQuery.loading}
+        tableProps={tableProps}
+        head={
+          <tr>
+            <th scope="col" className="rm-staff-col">
+              Person
+            </th>
+            {visibleTargets.map((t) => {
+              const available = availableByTarget.get(t.id) ?? 0;
+              return (
+                <th key={t.id} scope="col" className="rm-target-col">
+                  {t.name}
+                  <span
+                    className={`rm-col-count${available < employees.length ? " is-blocked" : ""}`}
+                  >
+                    {available}/{employees.length} eligible here
+                  </span>
+                </th>
+              );
+            })}
+          </tr>
+        }
+        body={filteredEmployees.map((emp, r) => (
+          <MatrixRow
+            stopCol={r === stop.r ? stop.c : -1}
+            key={emp.id}
+            target={target}
+            employee={emp}
+            rows={rowsFor(emp.id)}
+            targets={visibleTargets}
+            ready={ready}
+            pendingTarget={pending.get(emp.id)}
+            onToggle={onToggle}
+            onOpenEmployee={onOpenEmployee}
+          />
+        ))}
+      />
     </div>
   );
 }
@@ -698,6 +682,8 @@ function MatrixRowView<
         const activeRow = activeByTarget.get(t.id);
         const isBlocked = Boolean(activeRow);
         const eligible = target.profileAllows(employee, t);
+        const profileExcluded = !eligible && !isBlocked;
+        const state = isBlocked ? "blocked" : eligible ? "allowed" : "excluded";
         const status = isBlocked
           ? "Blocked"
           : eligible
@@ -705,28 +691,27 @@ function MatrixRowView<
             : "Excluded by staff profile";
         const cellBusy = pendingTarget === t.id;
         return (
-          <td key={t.id} className="rm-cell">
-            {/* The text names the state, so no aria-pressed. */}
-            <button
-              type="button"
-              className={`rm-toggle${isBlocked || !eligible ? " is-blocked hatch-off" : " is-allowed"}`}
-              tabIndex={stopCol === column + 1 ? 0 : -1}
-              aria-disabled={!ready || pendingTarget !== undefined}
-              title={
-                isBlocked
-                  ? `${employee.display_name} never works ${t.name}.${activeRow?.notes ? ` Note: ${activeRow.notes}` : ""}`
-                  : eligible
-                    ? `${employee.display_name} can work ${t.name}.`
-                    : `${employee.display_name}’s profile excludes ${t.name}. Click to add a separate block.`
-              }
-              onClick={() => onToggle(employee, t)}
-            >
-              {cellBusy ? "…" : isBlocked ? "✕" : eligible ? "✓" : "—"}
-              <span className="visually-hidden">
-                {status}: {employee.display_name} on {t.name}
-              </span>
-            </button>
-          </td>
+          <StaffMatrixToggleCell
+            key={t.id}
+            state={state}
+            busy={cellBusy}
+            disabled={!ready || pendingTarget !== undefined}
+            tabIndex={stopCol === column + 1 ? 0 : -1}
+            tdClassName="rm-cell"
+            buttonClassName="rm-toggle"
+            blockedGlyph="✕"
+            title={
+              isBlocked
+                ? `${employee.display_name} never works ${t.name}.${activeRow?.notes ? ` Note: ${activeRow.notes}` : ""}`
+                : eligible
+                  ? `${employee.display_name} can work ${t.name}.`
+                  : `${employee.display_name}’s profile already excludes ${t.name}.`
+            }
+            srText={`${status}: ${employee.display_name} on ${t.name}`}
+            onToggle={() => {
+              if (!profileExcluded) onToggle(employee, t);
+            }}
+          />
         );
       })}
     </tr>
@@ -813,8 +798,8 @@ function RestrictionManager<
 }) {
   const { busy, feedback, setFeedback, run } = mutation;
   useWriteGuard(busy, "this restriction", feedback?.failed);
-  const [filter, setFilter] = useState<RecordFilter>("current");
-  const scope = filter === "archived" || filter === "all" ? "all" : "current";
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const scope = historyOpen ? "all" : "current";
   const local = useCommandQuery(
     sharedRows ? null : JSON.stringify([employee.id, scope]),
     () => target.list(employee.id, scope),
@@ -829,9 +814,21 @@ function RestrictionManager<
       ? "Loading restrictions…"
       : null,
   );
-  const visible = useMemo(
-    () => rows.data?.filter((r) => matchesFilter(r, filter)) ?? [],
-    [rows.data, filter],
+  const employeeActive = isActive(employee);
+  const activeTargets = targets.filter(isActive);
+  const activeTargetIds = useMemo(
+    () => new Set(targets.filter(isActive).map((t) => t.id)),
+    [targets],
+  );
+  // Active rows on active targets are rendered directly on the toggle board.
+  // Keep paused, archived, or inactive-target records in the history disclosure.
+  const historyRows = useMemo(
+    () =>
+      (rows.data ?? []).filter((r) => {
+        if (!employeeActive) return true;
+        return !isActive(r) || !activeTargetIds.has(target.targetOf(r));
+      }),
+    [rows.data, employeeActive, activeTargetIds, target],
   );
   const [draft, setDraft] = useState<{
     row: R | null;
@@ -844,8 +841,6 @@ function RestrictionManager<
   const togglingRef = useRef(false);
   const focusAfterRender = useFocusAfterRender();
   const focusHeading = () => focusAfterRender(() => heading.current);
-  const employeeActive = isActive(employee);
-  const activeTargets = targets.filter(isActive);
 
   const activeByTarget = useMemo(
     () => activeRestrictions(rows.data ?? NO_ROWS, target.targetOf),
@@ -976,7 +971,7 @@ function RestrictionManager<
         </div>
       )}
 
-      {/* Instant click-to-toggle board for active targets */}
+      {/* Single toggle list for active targets with inline note editing */}
       {employeeActive &&
         activeTargets.length > 0 &&
         rows.data &&
@@ -985,31 +980,37 @@ function RestrictionManager<
             <div className="restriction-quick-head">
               <span className="field-label">
                 {blockedCount === 0
-                  ? "Nothing is blocked"
+                  ? `No ${target.noun}s blocked`
                   : `${blockedCount} of ${activeTargets.length} blocked`}
               </span>
               <span className="fine-print">
-                Press a {target.noun} to add or remove a block. Profile settings
-                stay the same.
+                Click a {target.noun} to toggle a block.
               </span>
             </div>
             <div className="restriction-chip-grid">
               {activeTargets.map((t) => {
                 const activeRow = activeByTarget.get(t.id);
                 const blocked = Boolean(activeRow);
+                const profileAllows = target.profileAllows(employee, t);
+                const excluded = !profileAllows && !blocked;
                 return (
                   <div
                     key={t.id}
-                    className={`restriction-chip${blocked ? " hatch-off" : ""}`}
+                    className={`restriction-chip${blocked || excluded ? " hatch-off" : ""}`}
                   >
-                    {/* The tag names the state, so no aria-pressed. */}
                     <button
                       type="button"
                       className="restriction-chip-toggle"
-                      aria-disabled={busy || !ready}
-                      // A saved toggle closes the open form, so unsaved edits ask first.
+                      aria-disabled={busy || !ready || excluded}
+                      title={
+                        excluded
+                          ? `Already excluded by ${employee.display_name}’s profile`
+                          : activeRow?.notes
+                            ? `Note: ${activeRow.notes}`
+                            : undefined
+                      }
                       onClick={() => {
-                        if (!busy && ready)
+                        if (!busy && ready && !excluded)
                           edits.change(() => void quickToggleTarget(t));
                       }}
                     >
@@ -1018,7 +1019,7 @@ function RestrictionManager<
                       <span className={blocked ? "tag" : "fine-print"}>
                         {blocked
                           ? "Blocked"
-                          : target.profileAllows(employee, t)
+                          : profileAllows
                             ? "Allowed"
                             : "Excluded by profile"}
                       </span>
@@ -1041,7 +1042,7 @@ function RestrictionManager<
                           })
                         }
                       >
-                        {activeRow.notes ? "Note" : "Add note"}
+                        {activeRow.notes ? "Edit note" : "Add note"}
                       </button>
                     )}
                   </div>
@@ -1051,39 +1052,6 @@ function RestrictionManager<
           </div>
         )}
 
-      <div className="toolbar">
-        <RecordFilterSelect
-          label="Status"
-          value={filter}
-          disabled={busy}
-          onChange={(next) => {
-            sharedRows?.onFilterChange(next);
-            setFilter(next);
-          }}
-        />
-        <div className="toolbar-end">
-          <button
-            className="btn"
-            type="button"
-            disabled={
-              busy || !ready || !employeeActive || activeTargets.length === 0
-            }
-            onClick={() => {
-              const first =
-                activeTargets.find((t) => !restricted.has(t.id)) ??
-                activeTargets[0];
-              if (first)
-                open(null, {
-                  targetId: first.id,
-                  active_status: "active",
-                  notes: null,
-                });
-            }}
-          >
-            Add with note
-          </button>
-        </div>
-      </div>
       {activeTargets.length === 0 && (
         <p className="fine-print restrictions-hint">
           No {target.noun} is in use yet, so there is nothing to block.
@@ -1099,82 +1067,6 @@ function RestrictionManager<
         }}
         reloadLabel="Reload restrictions and discard edits"
       />
-      {rows.error ? (
-        <LoadError message={rows.error} onRetry={rows.reload} />
-      ) : rows.data === null || rows.stale ? (
-        <p className="status-line">Loading restrictions…</p>
-      ) : visible.length === 0 ? (
-        <div className="empty">
-          <p>
-            {filter === "current" || filter === "all"
-              ? `No ${target.noun} is blocked.`
-              : `No ${target.noun} restrictions match this filter.`}
-          </p>
-        </div>
-      ) : (
-        <ul
-          className={`ruled-list${rows.loading ? " is-refreshing" : ""}`}
-          inert={rows.loading}
-          aria-busy={rows.loading}
-          aria-label={`${Noun} restrictions for ${employee.display_name}`}
-        >
-          {visible.map((r) => {
-            const targetId = target.targetOf(r);
-            const effect = inEffectStatus(r);
-            return (
-              <li key={r.id} className="emp-restriction">
-                <div className="emp-restriction-body">
-                  <p className="emp-restriction-title">
-                    <strong>{targetName(targetId)}</strong>
-                    {!isActive(r) && <RecordStatusTag record={r} />}
-                    {effect && <span className="tag">{effect}</span>}
-                  </p>
-                  {r.notes && <p className="prewrap emp-note">{r.notes}</p>}
-                </div>
-                {!r.archived_at && (
-                  <div className="cluster">
-                    <button
-                      className="btn btn-sm"
-                      type="button"
-                      disabled={busy}
-                      onClick={() =>
-                        open(r, {
-                          targetId,
-                          active_status: r.active_status,
-                          notes: r.notes,
-                        })
-                      }
-                    >
-                      Edit
-                      <span className="visually-hidden">
-                        {" "}
-                        {restrictionLabel(r)}
-                      </span>
-                    </button>
-                    <button
-                      className="btn btn-sm btn-danger"
-                      type="button"
-                      disabled={busy}
-                      onClick={() =>
-                        edits.change(() => {
-                          setDraft(null);
-                          setArchive(r);
-                        })
-                      }
-                    >
-                      Archive
-                      <span className="visually-hidden">
-                        {" "}
-                        {restrictionLabel(r)}
-                      </span>
-                    </button>
-                  </div>
-                )}
-              </li>
-            );
-          })}
-        </ul>
-      )}
       {draft && (
         <RestrictionForm
           formRef={form}
@@ -1196,6 +1088,93 @@ function RestrictionManager<
             focusHeading();
           }}
         />
+      )}
+      {rows.error ? (
+        <LoadError message={rows.error} onRetry={rows.reload} />
+      ) : rows.data === null || rows.stale ? (
+        <p className="status-line">Loading restrictions…</p>
+      ) : (
+        <details
+          className="restriction-history-fold"
+          open={historyOpen || !employeeActive}
+          onToggle={(e) => {
+            const isOpen = e.currentTarget.open;
+            setHistoryOpen(isOpen);
+            sharedRows?.onFilterChange(isOpen ? "all" : "current");
+          }}
+        >
+          <summary>
+            {employeeActive
+              ? `Paused & archived history${historyRows.length > 0 ? ` (${historyRows.length})` : ""}`
+              : `Restrictions (${historyRows.length})`}
+          </summary>
+          {historyRows.length === 0 ? (
+            <p className="fine-print">No paused or archived restrictions.</p>
+          ) : (
+            <ul
+              className={`ruled-list${rows.loading ? " is-refreshing" : ""}`}
+              inert={rows.loading}
+              aria-busy={rows.loading}
+              aria-label={`${Noun} restriction history for ${employee.display_name}`}
+            >
+              {historyRows.map((r) => {
+                const targetId = target.targetOf(r);
+                const effect = inEffectStatus(r);
+                return (
+                  <li key={r.id} className="emp-restriction">
+                    <div className="emp-restriction-body">
+                      <p className="emp-restriction-title">
+                        <strong>{targetName(targetId)}</strong>
+                        {!isActive(r) && <RecordStatusTag record={r} />}
+                        {effect && <span className="tag">{effect}</span>}
+                      </p>
+                      {r.notes && <p className="prewrap emp-note">{r.notes}</p>}
+                    </div>
+                    {!r.archived_at && (
+                      <div className="cluster">
+                        <button
+                          className="btn btn-sm"
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            open(r, {
+                              targetId,
+                              active_status: r.active_status,
+                              notes: r.notes,
+                            })
+                          }
+                        >
+                          Edit
+                          <span className="visually-hidden">
+                            {" "}
+                            {restrictionLabel(r)}
+                          </span>
+                        </button>
+                        <button
+                          className="btn btn-sm btn-danger"
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            edits.change(() => {
+                              setDraft(null);
+                              setArchive(r);
+                            })
+                          }
+                        >
+                          Archive
+                          <span className="visually-hidden">
+                            {" "}
+                            {restrictionLabel(r)}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </details>
       )}
       {archive && (
         <Confirmation

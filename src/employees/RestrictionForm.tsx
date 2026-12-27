@@ -1,6 +1,7 @@
 import { TimeInput, StatusAndNotesFields } from "../components/RecordFields";
 import { useGuardedDraft, type DraftSwitch } from "../hooks/useDraftSwitch";
-import { useEffect, useId, useState, type RefObject } from "react";
+import { useEffect, useId, useMemo, useState, type RefObject } from "react";
+import { isSaveShortcut } from "../lib/dialogFocus";
 import {
   restrictionKindLabels,
   type EmployeeRestriction,
@@ -11,41 +12,11 @@ import { useAnnouncement } from "../lib/announce";
 import { isActive } from "../lib/records";
 import { plural } from "../lib/text";
 import { TIMES_OF_DAY, timeOfDayTitle } from "../lib/timeOfDay";
-import { localTimeMinutes, parseLocalTime } from "../lib/localTime";
 import { useRevealOnMount } from "../lib/reveal";
-import { mondayFirst, weekdayLabels } from "../lib/calendar";
-import { isWholeDayBlock } from "./format";
+import { sundayFirst, weekdayLabels } from "../lib/calendar";
+import { endsNextDay, isWholeDayBlock, WHOLE_DAY } from "./format";
 import { dayNames, sameRule } from "./restrictionWeek";
 import type { Weekday } from "../lib/ipc";
-
-function timeWindowBars(start: string | null, end: string | null) {
-  if (!start || !end) return { overnight: false, sameDay: [], nextDay: [] };
-  if (isWholeDayBlock(start, end)) {
-    return {
-      overnight: false,
-      sameDay: [{ left: 0, width: 100 }],
-      nextDay: [],
-    };
-  }
-  if (start === end) return { overnight: false, sameDay: [], nextDay: [] };
-  const s = parseLocalTime(start);
-  const e = parseLocalTime(end);
-  if (!s.ok || !e.ok) return { overnight: false, sameDay: [], nextDay: [] };
-  const sm = localTimeMinutes(s.value);
-  const em = localTimeMinutes(e.value);
-  if (em > sm) {
-    return {
-      overnight: false,
-      sameDay: [{ left: (sm / 1440) * 100, width: ((em - sm) / 1440) * 100 }],
-      nextDay: [],
-    };
-  }
-  return {
-    overnight: true,
-    sameDay: [{ left: (sm / 1440) * 100, width: ((1440 - sm) / 1440) * 100 }],
-    nextDay: em > 0 ? [{ left: 0, width: (em / 1440) * 100 }] : [],
-  };
-}
 
 export function RestrictionForm({
   formRef,
@@ -54,6 +25,7 @@ export function RestrictionForm({
   editingId,
   current,
   saved,
+  workweekStart = "sunday",
   busy,
   onSave,
   onSaveMany,
@@ -65,6 +37,7 @@ export function RestrictionForm({
   editingId: string | null;
   current: readonly EmployeeRestriction[] | null;
   saved: readonly RestrictionData[];
+  workweekStart?: Weekday;
   busy: boolean;
   onSave: (data: RestrictionData) => void;
   onSaveMany: (
@@ -74,9 +47,16 @@ export function RestrictionForm({
   onCancel: () => void;
 }) {
   const isNew = editingId === null;
+  const orderedWeekdays = useMemo(() => {
+    const startIdx = sundayFirst.indexOf(workweekStart);
+    return Array.from(
+      { length: 7 },
+      (_, i) => sundayFirst[(startIdx + i) % 7]!,
+    );
+  }, [workweekStart]);
   const [data, setData] = useGuardedDraft(initial, edits);
   const [selectedDays, setSelectedDays] = useState<readonly Weekday[]>(() => [
-    initial.weekday ?? "monday",
+    initial.weekday ?? workweekStart,
   ]);
   const [savedClock, setSavedClock] = useState<{ start: string; end: string }>(
     () => ({
@@ -99,8 +79,6 @@ export function RestrictionForm({
   const dayLabelId = useId();
   const noticeId = useId();
   useRevealOnMount(formRef);
-  // Opening the form disables the button that opened it, so focus moves here.
-  // The line above already scrolls to the form.
   useEffect(() => {
     formRef.current?.querySelector("button")?.focus({ preventScroll: true });
   }, [formRef]);
@@ -112,7 +90,7 @@ export function RestrictionForm({
       ...d,
       restriction_kind: kind,
       time_of_day: byTime ? null : "day",
-      weekday: byTime ? (selectedDays[0] ?? "monday") : null,
+      weekday: byTime ? (selectedDays[0] ?? workweekStart) : null,
       start_time: byTime ? "0900" : null,
       end_time: byTime ? "1700" : null,
     }));
@@ -129,12 +107,11 @@ export function RestrictionForm({
     const next = has
       ? selectedDays.filter((d) => d !== day)
       : [...selectedDays, day];
-    const ordered = mondayFirst.filter((d) => next.includes(d));
+    const ordered = orderedWeekdays.filter((d) => next.includes(d));
     setSelectedDays(ordered);
-    setData((d) => ({ ...d, weekday: ordered[0] ?? "monday" }));
+    setData((d) => ({ ...d, weekday: ordered[0] ?? workweekStart }));
   }
 
-  const bars = timeWindowBars(data.start_time, data.end_time);
   const recurring = data.restriction_kind === "recurring_day_time_block";
   const multiDay = isNew && recurring && selectedDays.length > 1;
   const items = multiDay
@@ -143,7 +120,6 @@ export function RestrictionForm({
   const pending: RestrictionData[] = [];
   const existing: RestrictionData[] = [];
   for (const item of items) {
-    // A partial save can include inactive rows, even after narrowing to one day.
     const alreadySaved = saved.some(
       (r) =>
         sameRule(r, item) &&
@@ -168,10 +144,25 @@ export function RestrictionForm({
         : "This shift type already has an active restriction.";
   useAnnouncement(notice);
 
+  const summaryDays = (isNew ? selectedDays : [data.weekday ?? workweekStart])
+    .map((d) => weekdayLabels[d].slice(0, 3))
+    .join(", ");
+  const clockSummary = wholeDay
+    ? "All day"
+    : data.start_time && data.end_time
+      ? `${data.start_time}–${data.end_time}${endsNextDay(data) ? " (next day)" : ""}`
+      : "";
+
   return (
     <form
       ref={formRef}
       className="panel-quiet emp-restriction-form"
+      onKeyDown={(e) => {
+        if (isSaveShortcut(e.nativeEvent)) {
+          e.preventDefault();
+          if (!e.repeat) e.currentTarget.requestSubmit();
+        }
+      }}
       onSubmit={(e) => {
         e.preventDefault();
         if (cannotSave) return;
@@ -180,9 +171,7 @@ export function RestrictionForm({
       }}
     >
       <fieldset className="form-section" disabled={busy}>
-        <legend>
-          {isNew ? "New time restriction" : "Edit time restriction"}
-        </legend>
+        <legend>{isNew ? "New time block" : "Edit time block"}</legend>
         <div className="fields">
           <div className="field-group span-all">
             <span className="field-label" id={kindLabelId}>
@@ -193,7 +182,7 @@ export function RestrictionForm({
               role="group"
               aria-labelledby={kindLabelId}
             >
-              {(["time_of_day_block", "recurring_day_time_block"] as const).map(
+              {(["recurring_day_time_block", "time_of_day_block"] as const).map(
                 (kind) => (
                   <button
                     key={kind}
@@ -229,6 +218,10 @@ export function RestrictionForm({
                   </button>
                 ))}
               </div>
+              <p className="field-help">
+                To disable a whole shift type for this person, prefer the Works
+                toggles on the Overview tab.
+              </p>
             </div>
           ) : (
             <>
@@ -241,15 +234,16 @@ export function RestrictionForm({
                   role="group"
                   aria-labelledby={dayLabelId}
                 >
-                  {mondayFirst.map((day) => {
+                  {orderedWeekdays.map((day) => {
                     const active = isNew
                       ? selectedDays.includes(day)
-                      : (data.weekday ?? "monday") === day;
+                      : (data.weekday ?? workweekStart) === day;
                     return (
                       <button
                         key={day}
                         type="button"
                         className="btn btn-sm"
+                        aria-label={weekdayLabels[day]}
                         aria-pressed={active}
                         onClick={() => toggleDay(day)}
                       >
@@ -274,8 +268,8 @@ export function RestrictionForm({
                         }
                         setData((d) => ({
                           ...d,
-                          start_time: "0000",
-                          end_time: "0000",
+                          start_time: WHOLE_DAY.start,
+                          end_time: WHOLE_DAY.end,
                         }));
                       } else {
                         setData((d) => ({
@@ -286,7 +280,7 @@ export function RestrictionForm({
                       }
                     }}
                   />
-                  <span>All day (0000–0000)</span>
+                  <span>All day</span>
                 </label>
               </div>
               {!wholeDay && (
@@ -316,51 +310,10 @@ export function RestrictionForm({
                   </div>
                 </>
               )}
-              {wholeDay && (
-                <p id={endHelpId} className="field-help span-all">
-                  This blocks the whole day, including the last minute before
-                  midnight.
+              {clockSummary && (
+                <p className="span-all emp-block-summary display">
+                  Blocks: <strong>{summaryDays}</strong> · {clockSummary}
                 </p>
-              )}
-              {(bars.sameDay.length > 0 || bars.nextDay.length > 0) && (
-                <div className="span-all emp-block-clock" aria-hidden="true">
-                  {bars.overnight && (
-                    <span className="emp-block-clock-day">Same day</span>
-                  )}
-                  <div className="emp-block-clock-track">
-                    {bars.sameDay.map((bar, i) => (
-                      <span
-                        key={i}
-                        className="emp-block-clock-fill"
-                        style={{ left: `${bar.left}%`, width: `${bar.width}%` }}
-                      />
-                    ))}
-                  </div>
-                  {bars.overnight && (
-                    <>
-                      <span className="emp-block-clock-day">Next day</span>
-                      <div className="emp-block-clock-track">
-                        {bars.nextDay.map((bar, i) => (
-                          <span
-                            key={i}
-                            className="emp-block-clock-fill"
-                            style={{
-                              left: `${bar.left}%`,
-                              width: `${bar.width}%`,
-                            }}
-                          />
-                        ))}
-                      </div>
-                    </>
-                  )}
-                  <div className="emp-block-clock-ticks">
-                    <span>0000</span>
-                    <span>0600</span>
-                    <span>1200</span>
-                    <span>1800</span>
-                    <span>2400</span>
-                  </div>
-                </div>
               )}
             </>
           )}
@@ -389,9 +342,9 @@ export function RestrictionForm({
           {busy
             ? "Saving…"
             : !multiDay || waiting
-              ? "Save restriction"
+              ? "Save block"
               : pending.length
-                ? `Save ${plural(pending.length, "restriction")}`
+                ? `Save ${plural(pending.length, "block")}`
                 : "Nothing to save"}
         </button>
         <button

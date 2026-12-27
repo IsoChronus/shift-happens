@@ -576,51 +576,51 @@
     color: var(--warn);
   }
 
-  /* ---------- Plain field sets ---------- */
-  .emp-plain-fieldset {
-    border: 0;
-    margin: 0;
-    padding: 0;
-    min-width: 0;
-  }
-
-  /* ---------- Restrictions Hub & 24h Blocked Clock ---------- */
-  .emp-restriction-tabs {
-    margin-bottom: 14px;
-  }
-  .emp-block-clock {
+  /* ---------- Flattened Restrictions Sections ---------- */
+  .emp-restrictions-flat {
     display: grid;
-    gap: 4px;
-    padding: 8px 10px;
-    border: 1px solid var(--rule-alpha);
-    border-radius: 8px;
+    gap: 14px;
+  }
+  .emp-subhead {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 700;
+  }
+  .emp-restriction-fold {
+    padding-top: 10px;
+    border-top: 1px solid var(--rule-alpha);
+  }
+  .emp-restriction-fold > summary {
+    cursor: pointer;
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .emp-restriction-fold-body {
+    margin-top: 10px;
+  }
+  .emp-block-summary {
+    margin: 0;
+    padding: 6px 10px;
+    border-radius: var(--radius-md);
     background: var(--board);
-  }
-  .emp-block-clock-track {
-    position: relative;
-    height: 16px;
-    border-radius: 5px;
-    background: var(--well);
     border: 1px solid var(--rule-alpha);
-    overflow: hidden;
+    font-size: 13px;
+    color: var(--ink-2);
   }
-  .emp-block-clock-fill {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    background: var(--danger);
-    opacity: 0.75;
+  .restriction-history-fold {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--rule-alpha);
   }
-  .emp-block-clock-day {
-    font-size: 11px;
+  .restriction-history-fold > summary {
+    cursor: pointer;
+    font-size: 12.5px;
     font-weight: 600;
     color: var(--ink-2);
   }
-  .emp-block-clock-ticks {
-    display: flex;
-    justify-content: space-between;
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--ink-3);
+  .restriction-history-fold > .ruled-list,
+  .restriction-history-fold > p {
+    margin-top: 8px;
   }
 }
