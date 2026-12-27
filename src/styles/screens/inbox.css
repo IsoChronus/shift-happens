@@ -1,11 +1,18 @@
-/* The Inbox: what waits for a decision, and the place where work stopped. */
-@layer components {
+/* The Inbox: single-column urgency-sorted queue and compact Resume strip. */
+@layer screens {
   .inbox-page {
-    padding: 22px 28px 28px;
+    padding: 22px 28px 32px;
+  }
+  .inbox-container {
+    max-width: 860px;
+    margin-inline: auto;
+    display: grid;
+    gap: 18px;
   }
   .inbox-head {
     align-items: center;
     justify-content: space-between;
+    margin-bottom: 0;
   }
   .inbox-head-title {
     display: flex;
@@ -15,7 +22,7 @@
   }
   .inbox-head-date {
     color: var(--ink-2);
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 500;
   }
   .inbox-head-actions {
@@ -24,48 +31,38 @@
     align-items: center;
     gap: 8px;
   }
-  .inbox-columns {
+  .inbox-queue {
     display: grid;
-    grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr);
-    align-items: start;
-    gap: 24px 32px;
-    margin-top: 18px;
-  }
-  .inbox-columns h2 {
-    margin: 0 0 10px;
-    font-family: var(--font-display);
-    font-size: 19px;
-    font-weight: 700;
-    line-height: 1.3;
+    gap: 14px;
   }
   .inbox-line {
-    margin: 0 0 14px;
+    margin: 0;
     color: var(--ink-2);
     font-size: 15px;
   }
 
-  /* ---------- Waiting for you ---------- */
+  /* ---------- Waiting queue cards ---------- */
   .inbox-card {
-    margin-bottom: 14px;
     overflow: hidden;
     border: 1px solid var(--rule);
-    border-radius: 10px;
+    border-radius: var(--radius-lg);
+    background: var(--board);
   }
   .inbox-card > h3 {
     display: flex;
     align-items: center;
     gap: 8px;
     margin: 0;
-    padding: 11px 18px;
+    padding: 10px 16px;
     background: var(--board-2);
-    font-size: 14.5px;
+    font-size: 14px;
     font-weight: 700;
   }
   .inbox-card:is(.is-tier-danger, .is-tier-warn, .is-tier-ok) > h3::before {
     content: "";
     width: 8px;
     height: 8px;
-    border-radius: 999px;
+    border-radius: var(--radius-pill);
     flex: none;
   }
   .inbox-card.is-tier-danger > h3::before {
@@ -85,13 +82,12 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px 10px;
-    padding: 13px 18px;
-    cursor: pointer;
+    gap: 8px 12px;
+    padding: 12px 16px;
     transition: background-color 110ms ease;
   }
   .inbox-row:hover {
-    background: color-mix(in oklab, var(--board-2) 65%, transparent);
+    background: color-mix(in oklab, var(--board-2) 60%, transparent);
   }
   .inbox-card > * + .inbox-row {
     border-top: 1px solid var(--rule);
@@ -99,12 +95,7 @@
   .inbox-row:focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: -3px;
-    border-radius: 9px;
-  }
-  .inbox-row:focus-within,
-  .inbox-row.is-selected {
-    background: color-mix(in oklab, var(--highlight-soft) 55%, transparent);
-    box-shadow: inset 3px 0 0 var(--highlight);
+    border-radius: var(--radius-md);
   }
   .inbox-row.is-decided {
     background: var(--board-2);
@@ -118,11 +109,50 @@
   .inbox-note {
     margin: 5px 0 0;
     padding: 5px 9px;
-    border-radius: 6px;
+    border-radius: var(--radius-md);
     background: var(--board-2);
     color: var(--ink-2);
     font-size: 13px;
     line-height: 1.4;
+  }
+  .inbox-inline-shifts {
+    margin-top: 6px;
+  }
+  .inbox-inline-shifts > summary {
+    color: var(--marker);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .inbox-inline-shifts ul {
+    display: grid;
+    gap: 5px;
+    margin: 6px 0 0;
+    padding: 0;
+    list-style: none;
+  }
+  .inbox-inline-shifts a {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    padding: 6px 10px;
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-md);
+    background: var(--board-2);
+    color: var(--ink);
+    font-size: 13px;
+    text-decoration: none;
+  }
+  .inbox-inline-shifts a:hover {
+    border-color: var(--highlight);
+    background: var(--highlight-soft);
+  }
+  .inbox-inline-shifts em {
+    margin-left: auto;
+    font-style: normal;
+    font-weight: 600;
+    color: var(--marker);
   }
   .inbox-progress-group {
     display: inline-flex;
@@ -135,30 +165,15 @@
     font-size: 12.5px;
     font-weight: 600;
   }
-  .inbox-keys-bar {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px 14px;
-    margin: 6px 0 0;
-    padding: 8px 12px;
-    border-radius: 8px;
-    background: var(--board-2);
-    color: var(--ink-3);
-    font-size: 12px;
-  }
-  .inbox-keys-bar kbd {
-    font-size: 11px;
-    padding: 0 5px;
-  }
   .inbox-row-text {
-    flex: 1 1 220px;
+    flex: 1 1 240px;
     min-width: 0;
     overflow-wrap: anywhere;
   }
   .inbox-row-text p,
   .inbox-row-text h3 {
     margin: 0;
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 400;
     line-height: 1.4;
   }
@@ -172,7 +187,7 @@
   .inbox-row-text small {
     display: block;
     color: var(--ink-2);
-    font-size: 14px;
+    font-size: 13.5px;
     line-height: 1.45;
   }
   .inbox-name {
@@ -186,20 +201,20 @@
   .inbox-row-actions {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     margin-left: auto;
   }
   .inbox-row-actions .btn {
-    min-height: 36px;
+    min-height: 34px;
   }
   .inbox-progress {
     display: flex;
     flex: none;
-    width: 110px;
-    height: 8px;
-    margin-right: 8px;
+    width: 96px;
+    height: 7px;
+    margin-right: 4px;
     overflow: hidden;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
   }
   .inbox-progress > span {
     background: color-mix(in oklab, var(--ink) 48%, var(--board));
@@ -209,354 +224,121 @@
     background: var(--open-line);
   }
 
-  /* ---------- Where you stopped ---------- */
+  /* ---------- Compact Resume last edit strip ---------- */
+  .stopped-section {
+    display: grid;
+    gap: 8px;
+    padding-top: 6px;
+  }
+  .stopped-section h2 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ink-2);
+  }
   .stopped-panel {
-    padding: 16px;
+    padding: 14px 16px;
     border: 1px solid var(--rule);
-    border-radius: 10px;
+    border-radius: var(--radius-lg);
     background: var(--board-2);
   }
   .stopped-panel.is-refreshing {
     opacity: 0.72;
   }
+  .stopped-resume-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 16px;
+  }
+  .stopped-resume-main {
+    flex: 1 1 280px;
+    min-width: 0;
+    display: grid;
+    gap: 4px;
+  }
   .stopped-schedule-bar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
     gap: 8px;
-    margin-bottom: 8px;
-    padding-bottom: 8px;
-    border-bottom: 1px solid var(--rule);
   }
   .stopped-schedule-name {
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 700;
     color: var(--ink-2);
   }
-  .mini-loading {
-    display: grid;
-    place-items: center;
-    min-height: 200px;
-    border: 1px solid var(--rule);
-    border-radius: 8px;
-    background: var(--cell);
-  }
-  .stopped-actions {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px 12px;
-  }
-  .mini-card-link {
-    text-decoration: none;
-    cursor: pointer;
-  }
-  .mini-card-link:hover {
-    text-decoration: none;
-    filter: brightness(1.06);
-  }
   .stopped-text {
-    margin: 0 0 12px;
-    font-size: 16px;
-    line-height: 1.4;
+    margin: 0;
+    font-size: 14.5px;
+    line-height: 1.45;
     overflow-wrap: anywhere;
   }
   .stopped-text b {
     outline: none;
   }
-  /* Keeps its height while it works out who to show. */
-  .mini-wrap {
-    min-height: 236px;
-    margin-bottom: 12px;
-    overflow-x: auto;
-  }
-  .stopped-actions .btn {
-    min-height: 40px;
-    padding-inline: 18px;
-  }
-  .mini-board {
-    width: 100%;
-    min-width: 500px;
-    border: 1px solid var(--rule);
-    border-radius: 8px;
-    border-collapse: separate;
-    border-spacing: 0;
-    background: var(--cell);
-    table-layout: fixed;
-  }
-  .mini-board :is(th, td) {
-    height: 48px;
-    padding: 3px;
-    border: 0 solid var(--cell-line);
-    border-width: 1px 0 0 1px;
-    vertical-align: middle;
-  }
-  .mini-board tr > :first-child {
-    border-left-width: 0;
-  }
-  .mini-board thead :is(th, td) {
-    height: 41px;
-    border-width: 0;
-    background: var(--board-2);
+  .stopped-hint {
     color: var(--ink-2);
-    font-size: 12px;
-    font-weight: 500;
-    text-align: center;
   }
-  .mini-board thead b {
-    color: var(--ink);
-    font-family: var(--font-display);
-    font-size: 15px;
-    font-variant-numeric: tabular-nums;
-  }
-  .mini-board thead tr > :first-child {
-    border-top-left-radius: 7px;
-  }
-  .mini-board thead tr > :last-child {
-    border-top-right-radius: 7px;
-  }
-  .mini-board .mini-names {
-    width: 122px;
-  }
-  .mini-board tbody th {
-    padding: 3px 6px 3px 10px;
-    font-size: 13.5px;
-    font-weight: 600;
-    line-height: 1.25;
-    text-align: left;
-    overflow-wrap: anywhere;
-  }
-  .mini-open > :is(th, td) {
-    background: var(--open-row);
-  }
-  .mini-open + tr > :is(th, td) {
-    border-top-color: var(--rule-strong);
-  }
-  .mini-board .mini-open th {
-    color: var(--open-ink);
-  }
-  .mini-count {
-    display: inline-block;
-    min-width: 20px;
-    margin-left: 3px;
-    padding: 0 5px;
-    border-radius: 10px;
-    background: var(--open-ink);
-    color: var(--cell);
-    font-size: 12px;
-    font-weight: 700;
-    line-height: 18px;
-    text-align: center;
-    font-variant-numeric: tabular-nums;
-  }
-  .mini-board tr:not(.mini-open) > .is-weekend {
-    background: var(--cell-soft);
-  }
-  .mini-board .is-gap {
-    box-shadow:
-      inset 0 0 0 3px var(--highlight),
-      inset 0 0 0 4px var(--ink-2);
-  }
-  .mini-cell {
+  .stopped-actions {
     display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .mini-cell .tod-card,
-  .stopped-list .tod-card {
+    flex-wrap: wrap;
     align-items: center;
-    padding: 0 4px;
-    font-size: 12.5px;
+    gap: 8px;
+    flex: none;
   }
-  .mini-cell .tod-card b,
-  .stopped-list .tod-card b {
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  .stopped-earlier {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--rule);
   }
-  .mini-cell .tod-card {
-    min-height: 41px;
-  }
-  .mini-cell .tod-card:not(:only-child) {
-    min-height: 24px;
-  }
-  .mini-more-link {
-    display: block;
-    color: var(--marker);
-    font-size: 11.5px;
-    font-weight: 700;
-    line-height: 1.2;
-    text-align: center;
-    text-decoration: none;
-  }
-  .mini-more-link:hover {
-    text-decoration: underline;
-  }
-  .mini-month {
+  .stopped-earlier > summary {
+    color: var(--ink-2);
+    font-size: 13px;
     font-weight: 600;
-  }
-  .stopped-more {
-    margin: 22px 0 4px;
-    font-size: 14.5px;
-    font-weight: 700;
+    cursor: pointer;
   }
   .stopped-list {
-    margin: 0;
+    margin: 6px 0 0;
     padding: 0;
     list-style: none;
   }
   .stopped-list button {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
     width: 100%;
-    padding: 8px 4px;
+    padding: 7px 4px;
     border: 0;
     border-top: 1px solid var(--rule);
     background: none;
     color: var(--ink);
-    font-size: 15px;
+    font-size: 13.5px;
     text-align: left;
   }
   .stopped-list button:hover {
-    background: var(--board-2);
+    background: var(--board);
   }
   .stopped-list .tod-card {
     flex: none;
+    align-items: center;
     min-width: 40px;
-    max-width: 40%;
-    min-height: 28px;
+    max-width: 35%;
+    min-height: 26px;
+    padding: 0 5px;
+    font-size: 12px;
+  }
+  .stopped-list .tod-card b {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .stopped-list em {
     margin-left: auto;
     color: var(--marker);
     font-style: normal;
     font-weight: 600;
-  }
-
-  /* Contextual Live Decision Desk */
-  .inbox-desk-col {
-    display: grid;
-    gap: 10px;
-    align-content: start;
-  }
-  .inbox-desk-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    min-height: 32px;
-  }
-  .inbox-desk-switch {
-    justify-self: start;
-  }
-  .inbox-desk-card {
-    display: grid;
-    gap: 14px;
-    padding: 18px;
-    border: 1px solid var(--rule-strong);
-    border-radius: 10px;
-    background: var(--board);
-    box-shadow: var(--card-shadow, 0 2px 8px rgb(0 0 0 / 0.06));
-  }
-  .inbox-desk-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 10px;
-    padding-bottom: 12px;
-    border-bottom: 1px solid var(--rule);
-  }
-  .inbox-desk-head h2 {
-    margin: 2px 0 0;
-    font-size: 20px;
-  }
-  .inbox-desk-sub {
-    margin: 3px 0 0;
-    color: var(--ink-2);
-    font-size: 14px;
-  }
-  .inbox-desk-block {
-    display: grid;
-    gap: 6px;
-  }
-  .inbox-desk-block h3 {
-    margin: 0;
-    font-size: 12px;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    color: var(--ink-3);
-  }
-  .inbox-desk-copy {
-    margin: 0;
-    font-size: 14px;
-    line-height: 1.5;
-    color: var(--ink-2);
-  }
-  .inbox-desk-shifts {
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    display: grid;
-    gap: 6px;
-  }
-  .inbox-desk-shifts a {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
-    border: 1px solid var(--rule);
-    border-radius: 7px;
-    background: var(--board-2);
-    color: var(--ink);
-    text-decoration: none;
-    font-size: 13.5px;
-  }
-  .inbox-desk-shifts a:hover {
-    border-color: var(--highlight);
-    background: var(--highlight-soft);
-  }
-  .inbox-desk-shifts span {
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
-  .inbox-shift-plan {
-    display: block;
-    color: var(--ink-2);
-  }
-  .inbox-desk-shifts em {
-    margin-left: auto;
-    font-style: normal;
-    font-weight: 600;
-    color: var(--marker);
-  }
-  .inbox-desk-actions {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
-    padding-top: 6px;
-    border-top: 1px solid var(--rule);
-  }
-}
-
-@media (max-width: 1220px) {
-  .mini-board .mini-names {
-    width: 102px;
-  }
-}
-
-@media (max-width: 1040px) {
-  .inbox-columns {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-@media (max-width: 760px) {
-  .mini-board .mini-names {
-    width: 96px;
   }
 }

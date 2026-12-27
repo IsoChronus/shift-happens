@@ -79,13 +79,11 @@ export function DueSchedules({
   planLabels,
   today,
   refreshVersion,
-  selectedKey,
 }: {
   items: AttentionSummary["dueDrafts"];
   planLabels: AttentionSummary["planLabels"];
   today: string;
   refreshVersion: number;
-  selectedKey?: string | null | undefined;
 }) {
   const counts = useAsyncQuery(
     items.length
@@ -125,7 +123,7 @@ export function DueSchedules({
         return (
           <div
             key={schedule.id}
-            className={`inbox-row${selectedKey === `draft:${schedule.id}` ? " is-selected" : ""}`}
+            className="inbox-row"
             data-inbox-row={`draft:${schedule.id}`}
             role="group"
             aria-label={label}
@@ -247,12 +245,10 @@ export function AwaitingPublication({
   publications,
   planLabels,
   today,
-  selectedKey,
 }: {
   publications: Publications;
   planLabels: AttentionSummary["planLabels"];
   today: string;
-  selectedKey?: string | null | undefined;
 }) {
   const { schedules, remaining, error, dismissError } = publications;
   if (!schedules.length) return null;
@@ -285,7 +281,7 @@ export function AwaitingPublication({
         return (
           <div
             key={schedule.id}
-            className={`inbox-row${done ? " is-decided" : ""}${selectedKey === `publish:${schedule.id}` ? " is-selected" : ""}`}
+            className={`inbox-row${done ? " is-decided" : ""}`}
             data-inbox-row={`publish:${schedule.id}`}
             role="group"
             aria-label={label}

@@ -6,7 +6,6 @@ import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { onAppEvent } from "../lib/appEvents";
 import type { AttentionSummary } from "../lib/attentionSignals";
 import {
-  assignmentsInRange,
   employeeLabel,
   isOpen,
   positionLabel,
@@ -18,7 +17,6 @@ import {
 import { rankCandidates, type RankedCandidate } from "../lib/candidateRanking";
 import { listEmployees, type Employee } from "../lib/employees";
 import { getSettings, readCommandResult } from "../lib/ipc";
-import { moveDate } from "../lib/localDate";
 import { shiftBeforeDate } from "../lib/localDateTime";
 import { changesOnlyAvailability } from "../lib/operations";
 import {
@@ -49,27 +47,22 @@ import { LoadError } from "../RecordControls";
 import { shiftsBeside, windowsBeside } from "../schedule/besideShifts";
 import { planLabel } from "../year/yearPlan";
 import { changeLine, changeSentence } from "./changeText";
-import { MiniBoard, type MiniBoardPerson } from "./MiniBoard";
 import { countWord, daysBetween, orList } from "./words";
 
 const EARLIER_SHOWN = 4;
 
 interface Plan {
   readonly schedule: Schedule;
-  /** In the schedule's own order. */
   readonly rows: readonly Assignment[];
   readonly byId: ReadonlyMap<string, Assignment>;
   readonly complete: boolean;
 }
 
-/** Use the mini board's position labels for both sides of a change. A
- * removed shift has only the code saved with the edit. */
 function displayChange(change: RecentChange, { byId }: Plan) {
   const display = (shift: ChangedShift, row: Assignment | undefined) => ({
     ...shift,
     code: row ? positionLabel(row) : shift.code,
     title: row && positionTitle(row),
-    // Older edits only stored the schedule date.
     startsNextDay: row
       ? row.coverage_start_offset_snapshot === 1
       : !!shift.startsNextDay,
@@ -102,26 +95,21 @@ type DisplayChange = ReturnType<typeof displayChange>;
 
 interface Loaded {
   readonly changes: readonly DisplayChange[];
-  /** Schedules that still exist, by id. */
   readonly plans: ReadonlyMap<string, Plan>;
-  /** Everyone's name as the schedule shows it, by id. */
   readonly names: ReadonlyMap<string, string>;
-  /** The same people, as a sentence calls them. */
   readonly short: ReadonlyMap<string, string>;
   readonly staff: ReadonlyMap<string, Employee>;
   readonly policy: SchedulingPolicy;
 }
 
-/** Null when the schedule was deleted. */
 async function loadPlan(id: string, changes: readonly RecentChange[]) {
   const schedule = await loadRecentSchedule(id);
   if (!schedule) return null;
-  // Only the weeks shown on the mini boards and the other legs of swaps
-  // need to cross IPC. Read them together at one schedule revision.
   const dates = new Set<string>();
   for (const { scheduleId, shift, other } of changes) {
     if (scheduleId !== id) continue;
-    for (const date of weekAround(schedule, shift.date)) dates.add(date);
+    if (shift.date >= schedule.start_date && shift.date <= schedule.end_date)
+      dates.add(shift.date);
     if (
       other &&
       other.date >= schedule.start_date &&
@@ -182,50 +170,9 @@ async function load(changes: readonly RecentChange[]): Promise<Loaded> {
   };
 }
 
-/** The seven days of the schedule week that holds `date`. */
-function weekAround({ start_date, end_date }: Schedule, date: string) {
-  const week = Math.floor(daysBetween(start_date, date) / 7);
-  const first = moveDate(start_date, week * 7);
-  return Array.from({ length: 7 }, (_, i) => moveDate(first, i)).filter(
-    (day) => day >= start_date && day <= end_date,
-  );
-}
-
 const holder = (row: Assignment | undefined) =>
   row && !isOpen(row) ? row.assigned_employee_id : null;
 
-/** The people this change is about, then whoever works most like it that
- * week. */
-function peopleAround(
-  first: readonly (string | null)[],
-  size: number,
-  positionId: string | undefined,
-  week: readonly Assignment[],
-  names: Loaded["names"],
-): readonly MiniBoardPerson[] {
-  const wanted = new Set(first.filter((id) => id !== null));
-  const work = new Map<string, number>();
-  for (const row of week) {
-    const id = holder(row);
-    // Any count of the same position outweighs the rest of the week.
-    if (id)
-      work.set(
-        id,
-        (work.get(id) ?? 0) + (row.shift_position_id === positionId ? 100 : 1),
-      );
-  }
-  for (const [id] of [...work].sort(
-    ([a, x], [b, y]) =>
-      y - x || (names.get(a) ?? "").localeCompare(names.get(b) ?? ""),
-  ))
-    wanted.add(id);
-  return [...wanted]
-    .slice(0, size)
-    .map((id) => ({ id, name: names.get(id) ?? "Former employee" }));
-}
-
-/** Who could take an open shift, best first. The person it was just taken from
- * is no suggestion. */
 function openHint(
   others: readonly RankedCandidate[],
   ready: readonly RankedCandidate[],
@@ -244,13 +191,12 @@ function openHint(
     : `${nobody} can take it under the current rules.`;
 }
 
-function ChangePanel({
+function ChangeSummary({
   change,
   plan,
   detail,
   loaded,
   today,
-  visible,
   rechecking,
   refreshVersion,
   onRetry,
@@ -260,14 +206,13 @@ function ChangePanel({
   detail: string | undefined;
   loaded: Loaded;
   today: string;
-  visible: boolean;
   rechecking: boolean;
   refreshVersion: number;
   onRetry: () => void;
 }) {
   const { schedule, rows, byId } = plan;
   const { names, short, staff, policy } = loaded;
-  const { shift, other, kind, takenFrom } = change;
+  const { shift, kind, takenFrom } = change;
   const row = byId.get(shift.id);
   const current = holder(row);
   const editable = schedule.status === "draft" && !schedule.archived_at;
@@ -277,8 +222,6 @@ function ChangePanel({
     current === null &&
     editable &&
     !shiftBeforeDate(row, today);
-  // Ranking uses the whole workday run and the adjacent weeks. Include
-  // refreshVersion so Inbox Refresh and Try again actually re-run checks.
   const roster = useAsyncQuery(
     askable ? `${schedule.id}:${schedule.revision}:${refreshVersion}` : null,
     async () => {
@@ -331,27 +274,9 @@ function ChangePanel({
         : null,
     [matched, context, policy],
   );
-  if (!visible) return null;
   const failed = roster.error || query.error;
-  const ready = !askable || !!read || !!failed;
   const others = read ?? [];
   const free = others.filter((one) => one.tone === "ready");
-
-  const date = row?.schedule_date ?? shift.date;
-  const days = weekAround(schedule, date);
-  const week = assignmentsInRange(rows, days[0], days.at(-1));
-  const otherRow = other ? byId.get(other.id) : undefined;
-  const people = peopleAround(
-    [
-      row ? (current ?? takenFrom) : shift.personId,
-      holder(otherRow),
-      ...free.slice(0, 3).map((one) => one.employeeId),
-    ],
-    other ? 4 : 3,
-    row?.shift_position_id,
-    week,
-    names,
-  );
 
   let hint: string | null = null;
   if (!row) {
@@ -361,61 +286,44 @@ function ChangePanel({
       hint = `${short.get(current) ?? "Someone"} has it now.`;
   } else if (row.locked) hint = "This open shift is locked.";
   else if (read) hint = openHint(others, free, takenFrom, short);
+  else if (askable && !failed) hint = "Checking who can cover…";
   else if (!failed && shift.personId) hint = "It is open now.";
 
   return (
-    <>
-      <div className="stopped-schedule-bar">
-        <span className="stopped-schedule-name prewrap">
-          {planLabel(schedule)}
-          {detail && ` · ${detail}`}
-        </span>
-        <span
-          className={`tag ${schedule.archived_at ? "tag-archived" : schedule.status === "final" ? "tag-final" : "tag-draft"}`}
-        >
-          {schedule.archived_at
-            ? "Archived"
-            : schedule.status === "final"
-              ? "Final"
-              : "Draft"}
-        </span>
-      </div>
-      <p className="stopped-text">
-        <b id="stopped-text" tabIndex={-1} title={change.title}>
-          {changeSentence(change, (id) =>
-            id ? (names.get(id) ?? "someone") : "nobody",
-          )}
-        </b>{" "}
-        {hint}
-      </p>
-      {failed && (
-        <LoadError
-          message="Couldn’t check who can cover this shift."
-          onRetry={() => {
-            roster.reload();
-            query.reload();
-            onRetry();
-          }}
-        />
-      )}
-      <div className="mini-wrap" aria-busy={!ready}>
-        {!ready ? (
-          <div className="mini-loading">
-            <LoadingLine text="Checking who can cover this week…" />
-          </div>
-        ) : (
-          days.length > 0 && (
-            <MiniBoard
-              scheduleId={schedule.id}
-              days={days}
-              shifts={week}
-              people={people}
-              marked={
-                new Set([shift.id, other?.id].filter((id) => id !== undefined))
-              }
-              gap={row ? null : { personId: shift.personId, date: shift.date }}
-            />
-          )
+    <div className="stopped-resume-row">
+      <div className="stopped-resume-main">
+        <div className="stopped-schedule-bar">
+          <span className="stopped-schedule-name prewrap">
+            {planLabel(schedule)}
+            {detail && ` · ${detail}`}
+          </span>
+          <span
+            className={`tag ${schedule.archived_at ? "tag-archived" : schedule.status === "final" ? "tag-final" : "tag-draft"}`}
+          >
+            {schedule.archived_at
+              ? "Archived"
+              : schedule.status === "final"
+                ? "Final"
+                : "Draft"}
+          </span>
+        </div>
+        <p className="stopped-text">
+          <b id="stopped-text" tabIndex={-1} title={change.title}>
+            {changeSentence(change, (id) =>
+              id ? (names.get(id) ?? "someone") : "nobody",
+            )}
+          </b>{" "}
+          {hint && <span className="stopped-hint">{hint}</span>}
+        </p>
+        {failed && (
+          <LoadError
+            message="Couldn’t check who can cover this shift."
+            onRetry={() => {
+              roster.reload();
+              query.reload();
+              onRetry();
+            }}
+          />
         )}
       </div>
       <div className="stopped-actions">
@@ -426,41 +334,34 @@ function ChangePanel({
             (row ? `&assignment=${encodeURIComponent(row.id)}` : "")
           }
         >
-          {row && editable ? "Carry on from here →" : "Open the schedule →"}
+          {row && editable ? "Resume on board →" : "Open schedule →"}
         </Link>
-        <span className="fine-print">
-          Click any shift above to jump directly
-        </span>
       </div>
-    </>
+    </div>
   );
 }
 
+/** Compact "Resume last edit" strip replacing the heavy 7-day MiniBoard. */
 export const StoppedPanel = memo(function StoppedPanel({
   today,
   planLabels,
   visible,
   refreshVersion,
-  showHeading = true,
 }: {
   today: string;
   planLabels: AttentionSummary["planLabels"];
   visible: boolean;
   refreshVersion: number;
-  showHeading?: boolean | undefined;
 }) {
   const [changes, setChanges] = useState(readRecentChanges);
   const [shownId, setShownId] = useState<string | null>(null);
   const focusAfter = useFocusAfterRender();
-  // Keep the selected shift and both reads while the decision preview is
-  // open. A record change invalidates cover too, even if only PTO changed.
   const [pendingChange, setPendingChange] = useState<{
     roster: boolean;
   } | null>(null);
   useEffect(
     () =>
       onAppEvent("data-changed", ({ command }) => {
-        // A later PTO decision must not cancel an earlier schedule refresh.
         setPendingChange((pending) => ({
           roster: pending?.roster || !changesOnlyAvailability(command),
         }));
@@ -469,7 +370,6 @@ export const StoppedPanel = memo(function StoppedPanel({
   );
   useEffect(() => {
     if (!pendingChange || !visible) return;
-    // Wait for the saved edit to reach the recent list and coalesce a batch.
     const timer = window.setTimeout(() => {
       if (pendingChange.roster) setChanges(readRecentChanges());
       setPendingChange(null);
@@ -483,30 +383,7 @@ export const StoppedPanel = memo(function StoppedPanel({
     () => load(changes),
   );
 
-  const heading = (
-    <h2
-      id="stopped-title"
-      tabIndex={-1}
-      className={showHeading ? undefined : "visually-hidden"}
-    >
-      Where you stopped
-    </h2>
-  );
-  if (!changes.length)
-    return visible ? (
-      <section aria-labelledby="stopped-title">
-        {heading}
-        <div className="stopped-panel is-empty">
-          <p className="stopped-text">
-            <b>No recent shift edits yet</b>
-          </p>
-          <p className="inbox-line">
-            Once you assign, swap, or open shifts on a schedule, your last edit
-            appears here as a 7-day mini board so you can resume quickly.
-          </p>
-        </div>
-      </section>
-    ) : null;
+  if (!changes.length || !visible) return null;
 
   const usable = data?.changes ?? [];
   const shown =
@@ -514,8 +391,6 @@ export const StoppedPanel = memo(function StoppedPanel({
   const earlier = usable
     .filter((change) => change !== shown)
     .slice(0, EARLIER_SHOWN);
-  // Keep active copies numbered as in the Inbox. Archived plans are only
-  // available here, among the schedules loaded for these recent changes.
   const missing: Schedule[] = [];
   if (data) {
     for (const { schedule } of data.plans.values())
@@ -531,19 +406,20 @@ export const StoppedPanel = memo(function StoppedPanel({
   const nameOf = (id: string | null) =>
     id ? (data?.names.get(id) ?? "someone") : "nobody";
   const refreshing = loading || Boolean(pendingChange?.roster);
+
   return (
     <section
+      className="stopped-section"
       aria-labelledby="stopped-title"
       aria-busy={refreshing || undefined}
-      hidden={!visible}
     >
-      {heading}
-      {visible && error && (
+      <h2 id="stopped-title" tabIndex={-1}>
+        Resume last edit
+      </h2>
+      {error && (
         <LoadError message="Your last change couldn't load." onRetry={reload} />
       )}
-      {visible && !data && refreshing && (
-        <LoadingLine text="Loading your last change…" />
-      )}
+      {!data && refreshing && <LoadingLine text="Loading your last change…" />}
       {data && !shown && (
         <div className="stopped-panel is-empty">
           <p className="inbox-line">
@@ -561,9 +437,8 @@ export const StoppedPanel = memo(function StoppedPanel({
       )}
       {data && shown && (
         <div className={`stopped-panel${refreshing ? " is-refreshing" : ""}`}>
-          <ChangePanel
+          <ChangeSummary
             key={shown.shift.id}
-            visible={visible}
             rechecking={!!pendingChange}
             refreshVersion={refreshVersion}
             onRetry={reload}
@@ -576,55 +451,53 @@ export const StoppedPanel = memo(function StoppedPanel({
             loaded={data}
             today={today}
           />
+          {earlier.length > 0 && (
+            <details className="stopped-earlier">
+              <summary>Earlier edits ({earlier.length})</summary>
+              <ul className="stopped-list">
+                {earlier.map((change) => (
+                  <li key={change.shift.id}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShownId(change.shift.id);
+                        focusAfter(() =>
+                          document.getElementById("stopped-text"),
+                        );
+                      }}
+                    >
+                      <span
+                        className={`tod-card prewrap ${change.shift.personId ? timeOfDayClass[change.shift.time] : "is-open"}`}
+                        title={change.shift.title}
+                      >
+                        <b>{change.shift.code}</b>
+                      </span>
+                      <span
+                        className="prewrap"
+                        title={
+                          change.kind === "swapped" || change.kind === "paired"
+                            ? change.other?.title
+                            : undefined
+                        }
+                      >
+                        {changeLine(change, nameOf)}
+                        {showPlans && (
+                          <>
+                            <br />
+                            <span className="fine-print">
+                              {labelFor(change.scheduleId)}
+                            </span>
+                          </>
+                        )}
+                      </span>
+                      <em>Select</em>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
         </div>
-      )}
-      {earlier.length > 0 && (
-        <>
-          <h3 className="stopped-more">
-            {shown === usable[0]
-              ? "Changes before that"
-              : "Other recent changes"}
-          </h3>
-          <ul className="stopped-list">
-            {earlier.map((change) => (
-              <li key={change.shift.id}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShownId(change.shift.id);
-                    focusAfter(() => document.getElementById("stopped-text"));
-                  }}
-                >
-                  <span
-                    className={`tod-card prewrap ${change.shift.personId ? timeOfDayClass[change.shift.time] : "is-open"}`}
-                    title={change.shift.title}
-                  >
-                    <b>{change.shift.code}</b>
-                  </span>{" "}
-                  <span
-                    className="prewrap"
-                    title={
-                      change.kind === "swapped" || change.kind === "paired"
-                        ? change.other?.title
-                        : undefined
-                    }
-                  >
-                    {changeLine(change, nameOf)}
-                    {showPlans && (
-                      <>
-                        <br />
-                        <span className="fine-print">
-                          {labelFor(change.scheduleId)}
-                        </span>
-                      </>
-                    )}
-                  </span>
-                  <em>Show</em>
-                </button>
-              </li>
-            ))}
-          </ul>
-        </>
       )}
     </section>
   );

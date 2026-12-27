@@ -57,11 +57,9 @@ function reason({
 export function BackupCard({
   summary,
   today,
-  selectedKey,
 }: {
   summary: AttentionSummary;
   today: string;
-  selectedKey?: string | null | undefined;
 }) {
   const save = useFileSave<BackupFile>("Backup");
   const { busy, notice, failure, confirmation } = save;
@@ -125,7 +123,7 @@ export function BackupCard({
         Backup
       </h3>
       <div
-        className={`inbox-row${cleanSaved ? " is-decided" : ""}${selectedKey === "backup" ? " is-selected" : ""}`}
+        className={`inbox-row${cleanSaved ? " is-decided" : ""}`}
         data-inbox-row="backup"
         role="group"
         aria-labelledby="inbox-backup-row"

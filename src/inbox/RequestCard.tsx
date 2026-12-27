@@ -2,7 +2,12 @@ import { useMemo } from "react";
 import { Link } from "react-router";
 import { entryPeriod } from "../availability/intervalPreview";
 import { RecordFeedback } from "../RecordControls";
+import type { AttentionSummary } from "../lib/attentionSignals";
 import { calendarHref } from "../lib/availabilityPto";
+import { positionTitleWithSlot, positionWithSlot } from "../lib/board";
+import { displayShiftInterval } from "../lib/localDateTime";
+import { scheduleHref } from "../lib/schedules";
+import { plural } from "../lib/text";
 import { firstShiftHref, shiftsSentence } from "./requestText";
 import { needsInboxCheck, type useRequestChecks } from "./useRequestChecks";
 import type { RequestRow, useRequestDecisions } from "./useRequestDecisions";
@@ -10,17 +15,17 @@ import { countWord } from "./words";
 
 export function RequestCard({
   decisions,
+  planLabels,
   checkFor,
   onCheckNow,
-  selectedKey,
   onDecide,
   onUndo,
   onReload,
 }: {
   decisions: ReturnType<typeof useRequestDecisions>;
+  planLabels: AttentionSummary["planLabels"];
   checkFor: ReturnType<typeof useRequestChecks>["checkFor"];
   onCheckNow: ReturnType<typeof useRequestChecks>["checkNow"];
-  selectedKey?: string | null | undefined;
   onDecide: (row: RequestRow, status: "approved" | "denied") => void;
   onUndo: (row: RequestRow) => void;
   onReload: () => void;
@@ -87,18 +92,22 @@ export function RequestCard({
         const decided = status !== "requested";
         const dates = entryPeriod(entry);
         const check = checkFor(entry);
+        const shifts =
+          status !== "denied" && check && check !== "skipped"
+            ? (check.shifts ?? [])
+            : [];
         const shiftCount =
           check && check !== "skipped" ? (check.shifts?.length ?? null) : null;
         const toMove =
-          status === "approved" && check && check !== "skipped"
-            ? firstShiftHref(check.shifts ?? [])
+          status === "approved" && shifts.length > 0
+            ? firstShiftHref(shifts)
             : null;
         const noteText = entry.notes?.trim() ?? "";
         const about = `${employeeName}, ${dates}`;
         return (
           <div
             key={entry.id}
-            className={`inbox-row${decided ? " is-decided" : ""}${selectedKey === `request:${entry.id}` ? " is-selected" : ""}`}
+            className={`inbox-row${decided ? " is-decided" : ""}`}
             data-inbox-row={`request:${entry.id}`}
             role="group"
             aria-label={about}
@@ -123,7 +132,7 @@ export function RequestCard({
                       className={`tag ${shiftCount > 0 ? "tag-warn" : "tag-ok"}`}
                     >
                       {shiftCount > 0
-                        ? `${shiftCount} ${shiftCount === 1 ? "shift" : "shifts"} to move`
+                        ? `${plural(shiftCount, "shift")} to move`
                         : "No shift conflicts"}
                     </span>
                   ) : !check ? (
@@ -151,6 +160,37 @@ export function RequestCard({
                 {toMove && <Link to={toMove}>Open the schedule</Link>}
               </small>
               {noteText && <p className="inbox-note">Note: {noteText}</p>}
+              {shifts.length > 0 && (
+                <details className="inbox-inline-shifts">
+                  <summary>Affected shifts ({shifts.length})</summary>
+                  <ul>
+                    {shifts.map((hit) => {
+                      const plan = planLabels.get(hit.schedule_id);
+                      return (
+                        <li key={hit.id}>
+                          <Link
+                            to={`${scheduleHref(hit.schedule_id)}&assignment=${encodeURIComponent(hit.id)}`}
+                          >
+                            <span>
+                              <strong>{displayShiftInterval(hit)}</strong> ·{" "}
+                              <span title={positionTitleWithSlot(hit)}>
+                                {positionWithSlot(hit)}
+                              </span>
+                              {plan && (
+                                <span className="fine-print">
+                                  {" "}
+                                  · {plan.label}
+                                </span>
+                              )}
+                            </span>
+                            <em>Cover on board →</em>
+                          </Link>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </details>
+              )}
             </div>
             <div className="inbox-row-actions">
               {decided ? (
