@@ -3,16 +3,20 @@ import { ModalDialog } from "./ModalDialog";
 import { ThemeCard } from "./ThemeCard";
 import { themeGroups, type ThemePreference } from "../lib/themes";
 
-/** Compact theme switcher opened from the sidebar footer or Command palette. */
+export type ThemeSaveStatus = "idle" | "saving" | "saved" | "error";
+
+/** Compact theme switcher opened from the Command palette. */
 export function ThemeDialog({
   onClose,
   theme,
+  saveStatus = "idle",
   error,
   selectTheme,
   onOpenAppearance,
 }: {
   onClose: () => void;
   theme: ThemePreference;
+  saveStatus?: ThemeSaveStatus | undefined;
   error?: string | undefined;
   selectTheme: (theme: ThemePreference) => void;
   onOpenAppearance?: (() => void) | undefined;
@@ -25,8 +29,18 @@ export function ThemeDialog({
       aria-labelledby="theme-title"
     >
       <div className="theme-modal-head">
-        <div>
-          <h2 id="theme-title">Color theme</h2>
+        <div className="theme-modal-title-block">
+          <div className="cluster">
+            <h2 id="theme-title">Color theme</h2>
+            <span className="theme-modal-status" aria-live="polite">
+              {saveStatus === "saving" && !error && (
+                <span className="tag">Saving…</span>
+              )}
+              {saveStatus === "saved" && !error && (
+                <span className="tag tag-ok">Saved</span>
+              )}
+            </span>
+          </div>
           <p className="fine-print">
             Changes apply immediately and are saved to this workspace.
           </p>
@@ -38,7 +52,7 @@ export function ThemeDialog({
               className="btn btn-sm btn-quiet"
               onClick={onOpenAppearance}
             >
-              Appearance settings…
+              Preferences…
             </button>
           )}
           <button
@@ -59,7 +73,7 @@ export function ThemeDialog({
         {themeGroups().map(({ category, group }) => (
           <section key={category} className="theme-modal-section">
             <h3 className="theme-modal-cat">{category}</h3>
-            <div className="theme-modal-grid">
+            <div className="theme-grid">
               {group.map((def) => (
                 <ThemeCard
                   key={def.id}
