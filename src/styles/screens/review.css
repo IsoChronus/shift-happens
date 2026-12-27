@@ -1,5 +1,5 @@
 /* What the rule check found, by cause, and the review before finalizing. */
-@layer components {
+@layer screens {
   /* ---------- Causes beside the board ---------- */
   .cause-panel {
     display: flex;
@@ -61,7 +61,7 @@
   .cause-filter-pill {
     padding: 2px 9px;
     border: 1px solid var(--rule);
-    border-radius: 999px;
+    border-radius: var(--radius-pill);
     background: var(--board);
     color: var(--ink-2);
     font: inherit;
@@ -118,23 +118,27 @@
     font-weight: 700;
     line-height: 1.3;
   }
+  .cause.is-error {
+    box-shadow: inset 3px 0 0 var(--danger);
+  }
   .cause.is-open .cause-head {
     padding-bottom: 4px;
   }
   .cause.is-open .cause-title {
-    font-size: 16.5px;
+    font-size: 16px;
   }
   .cause-count {
     flex: none;
     min-width: 26px;
-    padding: 1px 7px;
-    border-radius: 9px;
+    padding: 1px 8px;
+    border-radius: var(--radius-pill);
     background: var(--warn);
     color: var(--ink-inverse);
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
     text-align: center;
+    white-space: nowrap;
   }
   .cause-count.is-error {
     background: var(--danger);
@@ -142,52 +146,14 @@
   .cause-chip {
     flex: none;
     padding: 1px 8px;
-    border-radius: 6px;
+    border-radius: var(--radius-sm);
     background: var(--board-2);
     color: var(--ink-2);
-    font-size: 13px;
+    font-size: 12.5px;
   }
   .cause-chip.is-ok {
     background: var(--ok-soft);
     color: var(--ok);
-  }
-
-  /* 4-Pillar Launch Readiness Cockpit (Surface 12 Bold) */
-  .review-cockpit {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px 16px;
-    padding: 10px 18px;
-    border-bottom: 1px solid var(--rule);
-    background: var(--board-2);
-  }
-  .review-pillars {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-  .review-pillar {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    padding: 4px 10px;
-    border: 1px solid var(--rule);
-    border-left: 3px solid var(--rule-strong);
-    border-radius: 7px;
-    background: var(--board);
-    color: var(--ink);
-    font: inherit;
-    font-size: 12.5px;
-    cursor: pointer;
-  }
-  .review-pillar:disabled {
-    cursor: default;
-  }
-  .review-pillar:hover:not(:disabled) {
-    border-color: var(--rule-strong);
-    background: var(--raised);
   }
   .review-result-pin {
     flex: none;
@@ -199,37 +165,6 @@
     width: auto;
     max-width: none;
     box-shadow: none;
-  }
-  .review-pillar span {
-    color: var(--ink-3);
-    font-weight: 600;
-  }
-  .review-pillar.is-ok {
-    border-left-color: var(--ok);
-  }
-  .review-pillar.is-warn {
-    border-left-color: var(--warn);
-  }
-  .review-pillar.is-error {
-    border-left-color: var(--danger);
-  }
-  .review-cockpit-right {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-  .review-progress {
-    width: 110px;
-    height: 7px;
-    border-radius: 999px;
-    background: var(--rule);
-    overflow: hidden;
-  }
-  .review-progress > span {
-    display: block;
-    height: 100%;
-    background: var(--ok);
-    transition: width 180ms ease;
   }
   .cause-body {
     padding: 0 16px 15px;
@@ -275,15 +210,10 @@
   }
   .cause-guide {
     padding: 12px 16px 18px;
-    font-size: 13.5px;
+    font-size: 13px;
   }
-  .cause-guide > summary {
-    color: var(--ink-2);
-    font-weight: 600;
-    cursor: pointer;
-  }
-  .cause-guide .how-it-works {
-    margin-top: 14px;
+  .cause-guide p {
+    margin: 0;
   }
 
   /* ---------- Parts the panel and the review share ---------- */
@@ -322,7 +252,7 @@
   .cause-short {
     display: block;
     padding: 2px 7px;
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     background: color-mix(
       in oklab,
       var(--open-line) calc(10% + var(--v) * 28%),
@@ -376,7 +306,7 @@
     margin-bottom: 10px;
     padding: 8px 10px;
     border: 1px solid var(--highlight);
-    border-radius: 8px;
+    border-radius: var(--radius-lg);
     background: var(--highlight-soft);
   }
   .cause-quickfix-head {
@@ -394,15 +324,6 @@
   }
   .cause-quickfix:focus {
     outline: none;
-  }
-  .cause-why {
-    font-size: 13px;
-  }
-  .cause-why > summary {
-    width: max-content;
-    min-height: 24px;
-    color: var(--ink-2);
-    cursor: pointer;
   }
   .cause-actions {
     display: flex;
@@ -448,12 +369,13 @@
   .accepted-notes .fine-print {
     padding-left: 13px;
   }
-  .finalization-panel .finalize-notice {
+  .finalize-notice {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    margin: 6px 0;
     padding-block: 6px;
   }
 
@@ -513,6 +435,17 @@
     border-right: 1px solid var(--rule);
     background: var(--board-2);
   }
+  .review-side-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 8px;
+    margin: 0 10px 8px;
+  }
+  .review-side-head h2 {
+    margin: 0;
+  }
   .review-side h2 {
     margin: 0 10px 8px;
     font: 700 14px/1.4 var(--font-sans);
@@ -533,7 +466,7 @@
     margin-bottom: 4px;
     padding: 11px 12px;
     border: 0;
-    border-radius: 8px;
+    border-radius: var(--radius-lg);
     background: none;
     color: var(--ink);
     font: inherit;
@@ -553,7 +486,7 @@
     min-width: 32px;
     height: 32px;
     padding: 0 6px;
-    border-radius: 16px;
+    border-radius: var(--radius-pill);
     background: var(--warn);
     color: var(--ink-inverse);
     font-size: 15px;
@@ -652,7 +585,7 @@
     width: 100%;
     margin: 3px 0 0;
     padding: 9px 14px;
-    border-radius: 5px;
+    border-radius: var(--radius-md);
     background: color-mix(in oklab, var(--ink) 13%, var(--board));
     color: var(--ink);
     font-size: 15px;
@@ -726,25 +659,26 @@
   .review-rows .tod-card {
     height: 44px;
   }
-  .review-rows p {
+  .review-rows .review-row-body {
     grid-column: 2;
+    min-width: 0;
+  }
+  .review-rows .review-row-title {
     margin: 0;
     overflow-wrap: anywhere;
   }
-  .review-rows p > b {
+  .review-rows .review-row-title > b {
     display: block;
     font-size: 15.5px;
   }
-  .review-rows p > small {
+  .review-rows .review-row-sub {
+    margin-top: 3px;
     color: var(--ink-2);
-    font-size: 14px;
+    font-size: 13.5px;
+    overflow-wrap: anywhere;
   }
-  .review-quick-assigns {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 5px;
-    margin-top: 4px;
+  .review-idle-action {
+    margin-top: 14px;
   }
   .review-shortfalls {
     margin-top: 22px;
@@ -820,21 +754,26 @@
     border-top: 1px solid var(--rule-strong);
     font-size: 14.5px;
   }
-  .review-foot p {
+  .review-foot-status {
+    display: flex;
     flex: 1 1 320px;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 12px;
+  }
+  .review-foot-status p {
+    flex: none;
     margin: 0;
+  }
+  .review-foot-jump {
+    font-size: 14px;
+    font-weight: 650;
   }
   .review-foot b {
     font-variant-numeric: tabular-nums;
   }
   .review-foot .btn {
-    min-height: 40px;
-  }
-  .review-finalize.is-waiting {
-    border-color: var(--warn);
-    background: var(--warn-soft);
-    color: var(--ink);
-    font-weight: 650;
+    min-height: 38px;
   }
   .review-finalize[aria-disabled="true"] {
     opacity: 0.65;

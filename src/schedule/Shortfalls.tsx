@@ -275,105 +275,162 @@ export function Shortfalls({
           </button>
         </div>
       )}
-      <ul className="ruled-list">
-        {people.map((id) => {
-          const { metric, total, threshold, shortfall } =
-            group.people.get(id)!.context;
-          const amount = (n: unknown) =>
-            metric === "paid_minutes"
-              ? formatHours(Number(n))
-              : `${Number(n)} shift${n === 1 ? "" : "s"}`;
-          const totalNum = Number(total) || 0;
-          const thresholdNum = Math.max(1, Number(threshold) || 1);
-          const pct = Math.min(
-            100,
-            Math.round((totalNum / thresholdNum) * 100),
-          );
-          const sortedList = [...(matches.get(id) ?? [])].sort(
-            (a, b) =>
-              a.status.localeCompare(b.status) || a.remaining - b.remaining,
-          );
-          const isExpanded = expandedStaff.has(id);
-          const visibleMatches = isExpanded
-            ? sortedList
-            : sortedList.slice(0, 3);
-          const hiddenCount = sortedList.length - visibleMatches.length;
-          return (
-            <li key={id} className="shortfall-card">
-              <div className="shortfall-head">
-                <strong>{employeeNames.get(id) ?? "Unknown staff"}</strong>
-                <span className="tag tag-warn display">
-                  Shortfall: {amount(shortfall)} ({amount(total)} /{" "}
-                  {amount(threshold)})
-                </span>
-              </div>
-              <div className="shortfall-track" aria-hidden="true">
-                <div className="shortfall-bar" style={{ width: `${pct}%` }} />
-              </div>
-              {page && !sortedList.length && page.matches.length > 0 && (
-                <p className="field-help">
-                  {partial ? "No match on this page." : "No suitable opening."}
-                </p>
-              )}
-              {visibleMatches.map((m) => {
-                const row = openings.get(m.assignment_id);
-                if (!row) return null;
-                const focus =
-                  "minimum:" + key + ":" + offset + ":" + id + ":" + row.id;
-                const clean = m.status === "eligible";
-                return (
-                  <button
-                    key={row.id}
-                    type="button"
-                    className="minimum-match"
-                    autoFocus={!selection.paged && returnFocus === focus}
-                    data-finding-id={focus}
-                    aria-disabled={disabled || undefined}
-                    onClick={() => {
-                      if (!disabled) onOpenAssignment(focus, row.id, id);
-                    }}
-                  >
-                    <strong title={positionTitleWithSlot(row)}>
-                      {positionWithSlot(row)} ·{" "}
-                      {displayLocalDate(row.schedule_date)} ·{" "}
-                      {boardShiftClock(row)}
-                    </strong>
-                    <span className="shortfall-match-meta">
-                      <span className={`tag ${clean ? "tag-ok" : "tag-warn"}`}>
-                        {clean ? "✓ Eligible" : "▲ Needs confirmation"}
-                      </span>
-                      <span>
-                        {m.remaining
-                          ? amount(m.remaining) + " still needed"
-                          : "Meets minimum"}{" "}
-                        →
-                      </span>
-                    </span>
-                  </button>
-                );
-              })}
-              {sortedList.length > 3 && (
-                <button
-                  type="button"
-                  className="btn-link shortfall-more-btn"
-                  onClick={() =>
-                    setExpandedStaff((prev) => {
-                      const next = new Set(prev);
-                      if (next.has(id)) next.delete(id);
-                      else next.add(id);
-                      return next;
-                    })
-                  }
-                >
-                  {isExpanded
-                    ? "Show fewer open shifts"
-                    : `Show ${hiddenCount} more ${hiddenCount === 1 ? "open shift" : "open shifts"}`}
-                </button>
-              )}
-            </li>
-          );
-        })}
-      </ul>
+      {(() => {
+        const matchedPeople = page
+          ? people.filter((id) => (matches.get(id)?.length ?? 0) > 0)
+          : people;
+        const unmatchedPeople = page
+          ? people.filter((id) => (matches.get(id)?.length ?? 0) === 0)
+          : [];
+        return (
+          <>
+            {matchedPeople.length > 0 && (
+              <ul className="ruled-list">
+                {matchedPeople.map((id) => {
+                  const { metric, total, threshold, shortfall } =
+                    group.people.get(id)!.context;
+                  const amount = (n: unknown) =>
+                    metric === "paid_minutes"
+                      ? formatHours(Number(n))
+                      : `${Number(n)} shift${n === 1 ? "" : "s"}`;
+                  const totalNum = Number(total) || 0;
+                  const thresholdNum = Math.max(1, Number(threshold) || 1);
+                  const pct = Math.min(
+                    100,
+                    Math.round((totalNum / thresholdNum) * 100),
+                  );
+                  const sortedList = [...(matches.get(id) ?? [])].sort(
+                    (a, b) =>
+                      a.status.localeCompare(b.status) ||
+                      a.remaining - b.remaining,
+                  );
+                  const isExpanded = expandedStaff.has(id);
+                  const visibleMatches = isExpanded
+                    ? sortedList
+                    : sortedList.slice(0, 3);
+                  const hiddenCount = sortedList.length - visibleMatches.length;
+                  return (
+                    <li key={id} className="shortfall-card">
+                      <div className="shortfall-head">
+                        <strong>
+                          {employeeNames.get(id) ?? "Unknown staff"}
+                        </strong>
+                        <span className="tag tag-warn display">
+                          Shortfall: {amount(shortfall)} ({amount(total)} /{" "}
+                          {amount(threshold)})
+                        </span>
+                      </div>
+                      <div className="shortfall-track" aria-hidden="true">
+                        <div
+                          className="shortfall-bar"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                      {visibleMatches.map((m) => {
+                        const row = openings.get(m.assignment_id);
+                        if (!row) return null;
+                        const focus =
+                          "minimum:" +
+                          key +
+                          ":" +
+                          offset +
+                          ":" +
+                          id +
+                          ":" +
+                          row.id;
+                        const clean = m.status === "eligible";
+                        return (
+                          <button
+                            key={row.id}
+                            type="button"
+                            className="minimum-match"
+                            autoFocus={
+                              !selection.paged && returnFocus === focus
+                            }
+                            data-finding-id={focus}
+                            aria-disabled={disabled || undefined}
+                            onClick={() => {
+                              if (!disabled)
+                                onOpenAssignment(focus, row.id, id);
+                            }}
+                          >
+                            <strong title={positionTitleWithSlot(row)}>
+                              {positionWithSlot(row)} ·{" "}
+                              {displayLocalDate(row.schedule_date)} ·{" "}
+                              {boardShiftClock(row)}
+                            </strong>
+                            <span className="shortfall-match-meta">
+                              <span
+                                className={`tag ${clean ? "tag-ok" : "tag-warn"}`}
+                              >
+                                {clean ? "✓ Eligible" : "▲ Needs confirmation"}
+                              </span>
+                              <span>
+                                {m.remaining
+                                  ? amount(m.remaining) + " still needed"
+                                  : "Meets minimum"}{" "}
+                                →
+                              </span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                      {sortedList.length > 3 && (
+                        <button
+                          type="button"
+                          className="btn-link shortfall-more-btn"
+                          onClick={() =>
+                            setExpandedStaff((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(id)) next.delete(id);
+                              else next.add(id);
+                              return next;
+                            })
+                          }
+                        >
+                          {isExpanded
+                            ? "Show fewer open shifts"
+                            : `Show ${hiddenCount} more ${hiddenCount === 1 ? "open shift" : "open shifts"}`}
+                        </button>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            {unmatchedPeople.length > 0 && (
+              <details className="as-fold">
+                <summary>
+                  {partial
+                    ? `No match on this page (${unmatchedPeople.length})`
+                    : `No suitable open shift (${unmatchedPeople.length})`}
+                </summary>
+                <ul className="shortfall-unmatched-list">
+                  {unmatchedPeople.map((id) => {
+                    const { metric, total, threshold, shortfall } =
+                      group.people.get(id)!.context;
+                    const amount = (n: unknown) =>
+                      metric === "paid_minutes"
+                        ? formatHours(Number(n))
+                        : `${Number(n)} shift${n === 1 ? "" : "s"}`;
+                    return (
+                      <li key={id}>
+                        <strong>
+                          {employeeNames.get(id) ?? "Unknown staff"}
+                        </strong>{" "}
+                        <span className="fine-print">
+                          short {amount(shortfall)} ({amount(total)} /{" "}
+                          {amount(threshold)})
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </details>
+            )}
+          </>
+        );
+      })()}
     </div>
   );
 }

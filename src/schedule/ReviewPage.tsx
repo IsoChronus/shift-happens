@@ -344,29 +344,6 @@ export function ReviewPage({
     !problems.length &&
     confirmAcceptAll?.length === openWarnings.length &&
     confirmAcceptAll.every((group, index) => group === openWarnings[index]);
-  const openCause = decisions.find((c) => c.kind === "open");
-  const settledCount = decisions.length - left.length;
-  const blockedByEdits =
-    Boolean(staged) || (unsavedNotes.size > 0 && !discardNotes);
-  const rawPct = !checkComplete
-    ? 0
-    : decisions.length === 0
-      ? 100
-      : Math.round((settledCount * 100) / decisions.length);
-  const readinessPct = !checkComplete
-    ? 0
-    : left.length === 0 && !blockedByEdits
-      ? 100
-      : Math.min(99, rawPct);
-  const decisionsTone = !checkComplete
-    ? " is-warn"
-    : problems.length > 0
-      ? " is-error"
-      : left.length === 0
-        ? " is-ok"
-        : " is-warn";
-  const boundaryIssues =
-    boundary.alerts.length + boundary.longRuns + boundary.overtime;
   const pendingBoundary = boundaryStatus(boundary);
 
   function decisionNote(cause: Cause) {
@@ -435,120 +412,6 @@ export function ReviewPage({
         <span className="tag tag-draft">Draft</span>
       </header>
 
-      {/* Surface 12 Bold: Interactive 4-Pillar Launch Readiness Cockpit */}
-      <div
-        className="review-cockpit"
-        role="region"
-        aria-label="Launch readiness pillars"
-      >
-        <div className="review-pillars">
-          <button
-            type="button"
-            className={`review-pillar${roster.openRows.length === 0 ? " is-ok" : " is-warn"}`}
-            disabled={!openCause}
-            onClick={() => {
-              if (openCause) select(openCause.id, true);
-            }}
-          >
-            <span>Coverage</span>
-            <strong>
-              {roster.openRows.length === 0
-                ? "All filled"
-                : `${roster.openRows.length} open`}
-            </strong>
-          </button>
-          <button
-            type="button"
-            className={`review-pillar${!checkComplete ? " is-warn" : problems.length === 0 ? " is-ok" : " is-error"}`}
-            disabled={!problems[0]}
-            onClick={() => {
-              if (problems[0]) select(problems[0].id, true);
-            }}
-          >
-            <span>Rules</span>
-            <strong>
-              {!checkComplete
-                ? status === "checking"
-                  ? "Checking…"
-                  : outdated
-                    ? "Reload needed"
-                    : "Recheck needed"
-                : problems.length === 0
-                  ? "0 blockers"
-                  : `${problems.length} to fix`}
-            </strong>
-          </button>
-          <button
-            type="button"
-            className={`review-pillar${!pendingBoundary && boundaryIssues === 0 ? " is-ok" : " is-warn"}`}
-            disabled={adjacent.length === 0}
-            onClick={() => {
-              if (adjacent.length > 0) select(ADJACENT, true);
-            }}
-          >
-            <span>Boundaries</span>
-            <strong>
-              {pendingBoundary ??
-                (adjacent.length === 0
-                  ? "No adjacent finals"
-                  : boundaryIssues === 0
-                    ? "Clean"
-                    : plural(boundaryIssues, "alert"))}
-            </strong>
-          </button>
-          <button
-            type="button"
-            className={`review-pillar${decisionsTone}`}
-            disabled={!left[0]}
-            onClick={() => {
-              const target = problems[0] ?? openWarnings[0] ?? left[0];
-              if (target) select(target.id, true);
-            }}
-          >
-            <span>Decisions</span>
-            <strong>
-              {!checkComplete
-                ? "Waiting…"
-                : decisions.length === 0
-                  ? "Ready"
-                  : `${settledCount}/${decisions.length} settled`}
-            </strong>
-          </button>
-        </div>
-        <div className="review-cockpit-right">
-          <div
-            className="review-progress"
-            role="progressbar"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={readinessPct}
-            aria-valuetext={
-              !checkComplete
-                ? "Rule check incomplete"
-                : blockedByEdits
-                  ? `${readinessPct}% — resolve unsaved notes or staged changes`
-                  : `${readinessPct}% ready`
-            }
-            aria-label="Launch readiness"
-          >
-            <span style={{ width: `${readinessPct}%` }} />
-          </div>
-          {checkComplete &&
-            openWarnings.length > 1 &&
-            problems.length === 0 && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                aria-disabled={isLocked || accepts.isAccepting || undefined}
-                onClick={requestAcceptAll}
-              >
-                {acceptingAll
-                  ? "Accepting…"
-                  : `Accept all ${warningCount(openWarnings)} warnings…`}
-              </button>
-            )}
-        </div>
-      </div>
       {resultBar && <div className="review-result-pin">{resultBar}</div>}
       {confirmAcceptAll && (
         <Confirmation
@@ -578,19 +441,38 @@ export function ReviewPage({
           <nav aria-label="Decisions" ref={nav}>
             {result && (
               <>
-                <h2>
-                  {left.length
-                    ? [
-                        problems.length && `${problems.length} to fix`,
-                        left.length > problems.length &&
-                          `${left.length - problems.length} to decide`,
-                      ]
-                        .filter(Boolean)
-                        .join(", ")
-                    : decisions.length
-                      ? "All decided"
-                      : "Nothing to decide"}
-                </h2>
+                <div className="review-side-head">
+                  <h2>
+                    {left.length
+                      ? [
+                          problems.length &&
+                            `${plural(problems.length, "blocker")}`,
+                          left.length > problems.length &&
+                            `${plural(left.length - problems.length, "warning")}`,
+                        ]
+                          .filter(Boolean)
+                          .join(", ")
+                      : decisions.length
+                        ? "All decided"
+                        : "Nothing to decide"}
+                  </h2>
+                  {checkComplete &&
+                    openWarnings.length > 1 &&
+                    problems.length === 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        aria-disabled={
+                          isLocked || accepts.isAccepting || undefined
+                        }
+                        onClick={requestAcceptAll}
+                      >
+                        {acceptingAll
+                          ? "Accepting…"
+                          : `Accept all ${warningCount(openWarnings)}…`}
+                      </button>
+                    )}
+                </div>
                 <ul>
                   {decisions.map((cause) => {
                     const { label, summary } = texts.get(cause)!;
@@ -806,6 +688,22 @@ export function ReviewPage({
                       ? "This takes a moment on a long schedule."
                       : "The rules must be checked before you can finalize."}
                 </p>
+                {!result && status !== "checking" && (
+                  <p className="review-idle-action">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={checkDisabled}
+                      onClick={() => {
+                        focusAfterRender(() => title.current, true);
+                        if (outdated) onReload();
+                        else void issues.run();
+                      }}
+                    >
+                      {outdated ? "Reload schedule" : "Check rules now"}
+                    </button>
+                  </p>
+                )}
               </>
             )}
           </div>
@@ -829,17 +727,49 @@ export function ReviewPage({
       </div>
 
       <footer className="review-foot">
-        <p>
-          <b>
-            {total - roster.openRows.length}/{total} shifts filled.
-          </b>{" "}
-          {staged
-            ? `Apply or clear ${plural(staged.count, "staged change")} in Type before finalizing.`
-            : "Finalizing makes the schedule read-only. You can reopen it as a draft."}
-        </p>
+        <div className="review-foot-status">
+          <p>
+            <b>
+              {total - roster.openRows.length}/{total} shifts filled.
+            </b>{" "}
+            {staged
+              ? `Apply or clear ${plural(staged.count, "staged change")} in Quick edit before finalizing.`
+              : problems.length > 0
+                ? `${plural(problems.length, "blocker")} must be fixed before finalizing.`
+                : left.length > 0
+                  ? `${plural(left.length, "warning")} still need a decision.`
+                  : unsavedNotes.size > 0 && !discardNotes
+                    ? `${plural(unsavedNotes.size, "unsaved shift note")} must be reviewed or discarded.`
+                    : "Finalizing makes the schedule read-only. You can reopen it as a draft."}
+          </p>
+          {!canFinalize && !busy && (
+            <FooterJumpLink
+              status={status}
+              outdated={outdated}
+              result={result}
+              problems={problems.length}
+              left={left.length}
+              hasUnsaved={unsavedNotes.size > 0 && !discardNotes}
+              staged={staged}
+              disabled={checkDisabled}
+              onCheck={() => {
+                focusAfterRender(() => title.current, true);
+                if (outdated) onReload();
+                else void issues.run();
+              }}
+              onNext={() => {
+                const next = problems[0] ?? left[0];
+                if (next) select(next.id, true);
+              }}
+              onNotes={() => {
+                if (firstUnsaved !== undefined) onOpenAssignment(firstUnsaved);
+              }}
+            />
+          )}
+        </div>
         <button
           type="button"
-          className="btn"
+          className="btn btn-quiet"
           aria-disabled={isLocked || undefined}
           onClick={() => {
             if (!isLocked) onOpenPrintPreview();
@@ -848,31 +778,17 @@ export function ReviewPage({
           <PrintIcon />
           Preview print
         </button>
-        <FinalizeButton
-          buttonRef={finalizeButton}
-          status={status}
-          outdated={outdated}
-          result={result}
-          problems={problems.length}
-          left={left.length}
-          hasUnsaved={unsavedNotes.size > 0 && !discardNotes}
-          staged={staged}
-          busy={busy}
-          disabled={checkDisabled}
-          onCheck={() => {
-            focusAfterRender(() => title.current, true);
-            if (outdated) onReload();
-            else void issues.run();
+        <button
+          ref={finalizeButton}
+          type="button"
+          className="btn btn-primary review-finalize"
+          disabled={!canFinalize || checkDisabled || busy}
+          onClick={() => {
+            if (canFinalize && !checkDisabled && !busy) onFinalize();
           }}
-          onNext={() => {
-            const next = problems[0] ?? left[0];
-            if (next) select(next.id, true);
-          }}
-          onNotes={() => {
-            if (firstUnsaved !== undefined) onOpenAssignment(firstUnsaved);
-          }}
-          onFinalize={onFinalize}
-        />
+        >
+          {busy ? "Finalizing…" : "Finalize schedule"}
+        </button>
       </footer>
     </div>
   );
@@ -942,7 +858,13 @@ function HoursBody({
             <dd
               style={
                 {
-                  "--share": shortage.shifts / shortage.minimum,
+                  "--share": Math.min(
+                    1,
+                    Math.max(
+                      0,
+                      shortage.shifts / Math.max(1, shortage.minimum),
+                    ),
+                  ),
                 } as CSSProperties
               }
             >
@@ -1096,7 +1018,7 @@ function DecisionBar({
             if (!isSaving) onUndo();
           }}
         >
-          Undo
+          Undo accept
         </button>
       </div>
     );
@@ -1113,9 +1035,8 @@ function DecisionBar({
   );
 }
 
-/** The last step. Until it can be taken, it says what is in the way. */
-function FinalizeButton({
-  buttonRef,
+/** Inline link in footer status leading straight to whatever blocks finalizing. */
+function FooterJumpLink({
   status,
   outdated,
   result,
@@ -1123,14 +1044,11 @@ function FinalizeButton({
   left,
   hasUnsaved,
   staged,
-  busy,
   disabled,
   onCheck,
   onNext,
   onNotes,
-  onFinalize,
 }: {
-  buttonRef: RefObject<HTMLButtonElement | null>;
   status: Issues["status"];
   outdated: boolean;
   result: ValidationResult | null;
@@ -1138,65 +1056,44 @@ function FinalizeButton({
   left: number;
   hasUnsaved: boolean;
   staged: StagedChanges | null;
-  busy: boolean;
   disabled: boolean;
   onCheck: () => void;
   onNext: () => void;
   onNotes: () => void;
-  onFinalize: () => void;
 }) {
-  let blockerLabel = "";
-  let blockerAction: (() => void) | null = null;
-  let isReady = false;
-  if (busy) {
-    blockerLabel = "";
-  } else if (outdated) {
-    blockerLabel = "Reload schedule";
-    blockerAction = onCheck;
+  let label = "";
+  let action: (() => void) | null = null;
+  if (outdated) {
+    label = "Reload schedule";
+    action = onCheck;
   } else if (!result) {
-    blockerLabel =
-      status === "checking" ? "Checking rules…" : "Check the rules first";
-    blockerAction = status === "checking" ? null : onCheck;
+    label = status === "checking" ? "" : "Check rules now";
+    action = status === "checking" ? null : onCheck;
   } else if (problems) {
-    blockerLabel = `Review ${plural(problems, "problem")} to fix`;
-    blockerAction = onNext;
+    label = "Jump to next blocker";
+    action = onNext;
   } else if (!result.complete || result.truncated) {
-    blockerLabel = "Recheck rules";
-    blockerAction = onCheck;
+    label = "Recheck rules";
+    action = onCheck;
   } else if (left) {
-    blockerLabel = `Review ${left} remaining`;
-    blockerAction = onNext;
+    label = "Jump to next warning";
+    action = onNext;
   } else if (hasUnsaved) {
-    blockerLabel = "Review unsaved notes";
-    blockerAction = onNotes;
+    label = "Review unsaved notes";
+    action = onNotes;
   } else if (staged) {
-    blockerLabel = "Review staged changes";
-    blockerAction = staged.open;
-  } else isReady = true;
-  if (disabled) blockerAction = null;
+    label = "Review staged changes";
+    action = staged.open;
+  }
+  if (!label || !action) return null;
   return (
-    <div className="cluster">
-      {!isReady && blockerLabel && (
-        <button
-          type="button"
-          className="btn review-finalize is-waiting"
-          aria-disabled={blockerAction === null || undefined}
-          onClick={() => blockerAction?.()}
-        >
-          {blockerLabel}
-        </button>
-      )}
-      <button
-        ref={buttonRef}
-        type="button"
-        className="btn btn-primary review-finalize"
-        disabled={!isReady || disabled || busy}
-        onClick={() => {
-          if (isReady && !disabled && !busy) onFinalize();
-        }}
-      >
-        {busy ? "Finalizing…" : "Finalize schedule"}
-      </button>
-    </div>
+    <button
+      type="button"
+      className="btn-link review-foot-jump"
+      disabled={disabled}
+      onClick={() => action?.()}
+    >
+      {label} →
+    </button>
   );
 }

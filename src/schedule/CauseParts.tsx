@@ -6,6 +6,7 @@ import {
   useState,
   type CSSProperties,
   type ReactNode,
+  type Ref,
 } from "react";
 import {
   useFocusAfterRender,
@@ -139,6 +140,52 @@ export function ReviewReadError({
   );
 }
 
+/** Shared 1-click quick-assign pills used across IssuesPanel, CauseParts, and ReviewRows. */
+export function QuickAssignPills({
+  options,
+  disabled,
+  buttonRef,
+  onPick,
+  moreCount = 0,
+}: {
+  options: readonly {
+    readonly employeeId: string;
+    readonly label: string;
+    readonly hours?: string;
+    readonly title?: string;
+    readonly ariaLabel?: string;
+  }[];
+  disabled: boolean;
+  buttonRef?: Ref<HTMLButtonElement> | undefined;
+  onPick: (employeeId: string) => void;
+  moreCount?: number;
+}) {
+  return (
+    <div className="cause-quickfix-actions">
+      {options.map((opt) => (
+        <button
+          key={opt.employeeId}
+          ref={buttonRef}
+          type="button"
+          className="pill"
+          title={opt.title}
+          aria-label={opt.ariaLabel}
+          aria-disabled={disabled || undefined}
+          onClick={() => {
+            if (!disabled) onPick(opt.employeeId);
+          }}
+        >
+          Assign {opt.label}
+          {opt.hours ? ` (${opt.hours})` : ""}
+        </button>
+      ))}
+      {moreCount > 0 && (
+        <span className="fine-print">+{moreCount} more ready</span>
+      )}
+    </div>
+  );
+}
+
 /** The best three people nothing speaks against, in the order used elsewhere. */
 function QuickFixOpenShift({
   review,
@@ -215,22 +262,19 @@ function QuickFixOpenShift({
           No one fits without a warning. Open the shift to see everyone.
         </span>
       )}
-      {options &&
-        options.map((c) => (
-          <button
-            key={c.employeeId}
-            ref={candidateButton}
-            type="button"
-            className="btn btn-sm"
-            title={c.summary}
-            aria-disabled={disabled || undefined}
-            onClick={() => {
-              if (!disabled) onQuickAssign(assignment, c.employeeId);
-            }}
-          >
-            Assign {c.name} ({hoursChange(c)})
-          </button>
-        ))}
+      {options && options.length > 0 && (
+        <QuickAssignPills
+          options={options.map((c) => ({
+            employeeId: c.employeeId,
+            label: c.name,
+            hours: hoursChange(c),
+            title: c.summary,
+          }))}
+          disabled={disabled}
+          buttonRef={candidateButton}
+          onPick={(employeeId) => onQuickAssign(assignment, employeeId)}
+        />
+      )}
     </div>
   );
 }
@@ -461,7 +505,7 @@ export function AcceptanceForm({
   const submit = (
     <button
       type="submit"
-      className="btn btn-primary"
+      className="btn"
       data-cause-action
       aria-disabled={isSaving || !!error || undefined}
     >
@@ -550,8 +594,8 @@ export function AcceptanceForm({
         ))}
       {!review ? (
         <div className="cause-actions">
-          {submit}
           {children}
+          {submit}
           {note === null && (
             <button
               type="button"

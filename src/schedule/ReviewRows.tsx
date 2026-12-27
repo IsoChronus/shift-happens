@@ -19,7 +19,12 @@ import {
   slotLabel,
   type AssignmentIndex,
 } from "../lib/board";
-import { noFreeCandidates, rankCandidates } from "../lib/candidateRanking";
+import {
+  hoursChange,
+  noFreeCandidates,
+  rankCandidates,
+} from "../lib/candidateRanking";
+import { QuickAssignPills } from "./CauseParts";
 import { dayTitle } from "../lib/handoffWeeks";
 import {
   candidatesMatch,
@@ -142,17 +147,19 @@ const ShiftRow = memo(function ShiftRow({
           <small>{boardShiftClock(row)}</small>
         </span>
       )}
-      <p>
-        <b>
-          {row
-            ? slotLabel(
-                title,
-                row.coverage_slot_index_snapshot,
-                row.coverage_required_count_snapshot,
-              )
-            : title}
-        </b>
-        <small>
+      <div className="review-row-body">
+        <p className="review-row-title">
+          <b>
+            {row
+              ? slotLabel(
+                  title,
+                  row.coverage_slot_index_snapshot,
+                  row.coverage_required_count_snapshot,
+                )
+              : title}
+          </b>
+        </p>
+        <div className="review-row-sub">
           {preference
             ? wants
               ? `Prefers ${wants}`
@@ -170,8 +177,8 @@ const ShiftRow = memo(function ShiftRow({
                     onRetry={onRetryCandidate}
                   />
                 )}
-        </small>
-      </p>
+        </div>
+      </div>
       {row && (
         <button
           ref={choose}
@@ -261,7 +268,11 @@ function coverSummary(
     const closest = ranked.find((c) => c.tone === "caution");
     return {
       count: ready.length,
-      ids: ready.slice(0, NAMED).map((c) => c.employeeId),
+      ready: ready.slice(0, NAMED).map((c) => ({
+        employeeId: c.employeeId,
+        hours: hoursChange(c),
+        summary: c.summary,
+      })),
       unavailable: !ready.length && !closest ? noFreeCandidates(ranked) : null,
       closest: closest && {
         employeeId: closest.employeeId,
@@ -406,7 +417,7 @@ function WhoCanWork({
   if (candidates === undefined) return "Checking who can work it…";
   if (candidates.kind === "error")
     return (
-      <span className="cluster" style={{ gap: 6 }}>
+      <span className="cluster">
         <span>{candidates.message}</span>
         {onRetry && (
           <button
@@ -422,36 +433,27 @@ function WhoCanWork({
     );
   const summary = candidates.summary;
   if (summary === null) return "Open the shift to see who can work it.";
-  const { ids, count, closest } = summary;
+  const { ready, count, closest } = summary;
   if (count) {
     const more = count - NAMED;
     if (onQuickAssign) {
       return (
-        <span className="review-quick-assigns">
-          {ids.map((id) => {
-            const action = `Assign ${names.full(id)} to ${shiftTitle(row)}`;
-            return (
-              <button
-                key={id}
-                ref={candidateButton}
-                type="button"
-                className="pill"
-                aria-disabled={disabled || undefined}
-                title={action}
-                aria-label={action}
-                onClick={() => {
-                  if (!disabled) onQuickAssign(row.id, id);
-                }}
-              >
-                Assign {names.short(id)}
-              </button>
-            );
-          })}
-          {more > 0 && <span className="fine-print">+{more} more ready</span>}
-        </span>
+        <QuickAssignPills
+          options={ready.map((c) => ({
+            employeeId: c.employeeId,
+            label: names.short(c.employeeId),
+            hours: c.hours,
+            title: c.summary,
+            ariaLabel: `Assign ${names.full(c.employeeId)} to ${shiftTitle(row)} (${c.hours})`,
+          }))}
+          disabled={disabled}
+          buttonRef={candidateButton}
+          moreCount={more}
+          onPick={(employeeId) => onQuickAssign(row.id, employeeId)}
+        />
       );
     }
-    const first = ids.map((id) => names.short(id)).join(", ");
+    const first = ready.map((c) => names.short(c.employeeId)).join(", ");
     return more > 0 ? `${first} and ${more} more ready` : `${first} ready`;
   }
   if (closest)

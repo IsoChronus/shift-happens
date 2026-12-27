@@ -6,25 +6,24 @@ import {
   useRef,
   useState,
   type ReactNode,
-  type RefObject,
 } from "react";
 import { Link } from "react-router";
 import { CloseIcon } from "../components/icons";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { useAnnouncement } from "../lib/announce";
 import { positionTitleWithSlot, type AssignmentIndex } from "../lib/board";
-import { trapDialogFocus } from "../lib/dialogFocus";
 import type { Feedback } from "../lib/recordFeedback";
 import { hoursChange } from "../lib/candidateRanking";
 import type { Assignment, Schedule } from "../lib/schedules";
 import type { SchedulingPolicy } from "../lib/schedulingPolicy";
 import { plural } from "../lib/text";
-import { validationCodeLabel, type ValidationResult } from "../lib/validation";
-import { HowItWorks, LoadError, RecordFeedback } from "../RecordControls";
+import type { ValidationResult } from "../lib/validation";
+import { LoadError, RecordFeedback } from "../RecordControls";
 import type { BoardFocus } from "./boardFocus";
 import {
   CauseActions,
   FindingList,
+  QuickAssignPills,
   ReviewReadError,
   ShortHours,
   type OpenFinding,
@@ -77,8 +76,7 @@ export function IssuesPanel({
   returnFocus,
   view,
   onViewChange,
-  dialogRef,
-  docked = false,
+  docked = true,
   canClose,
   issues,
   onBoardFocus,
@@ -97,7 +95,6 @@ export function IssuesPanel({
   returnFocus: string | null;
   view: IssueView;
   onViewChange: (view: IssueView) => void;
-  dialogRef?: RefObject<HTMLDialogElement | null> | undefined;
   docked?: boolean | undefined;
   /** False where the frame around a docked panel has its own close button. */
   canClose: boolean;
@@ -191,21 +188,26 @@ export function IssuesPanel({
   const [severityFilter, setSeverityFilter] = useState<
     "all" | "error" | "warning" | "accepted"
   >("all");
+  // Never keep a filter active after the filter controls disappear.
+  if (causes.length <= 2 && severityFilter !== "all") setSeverityFilter("all");
+  const effectiveFilter = causes.length <= 2 ? "all" : severityFilter;
   const isChecking = status === "checking";
   const active = causes.filter((cause) => cause.state !== "accepted");
   const done = causes.filter((cause) => cause.state === "accepted");
   const blockerCauses = active.filter((c) => c.severity === "error");
-  const warningCauses = active.filter((c) => c.severity !== "error");
+  const warningCauses = active.filter(
+    (c) => c.severity !== "error" && c.state === "open",
+  );
   const shownActive =
-    severityFilter === "accepted"
+    effectiveFilter === "accepted"
       ? []
-      : severityFilter === "error"
+      : effectiveFilter === "error"
         ? blockerCauses
-        : severityFilter === "warning"
+        : effectiveFilter === "warning"
           ? warningCauses
           : active;
   const shownDone =
-    severityFilter === "error" || severityFilter === "warning" ? [] : done;
+    effectiveFilter === "error" || effectiveFilter === "warning" ? [] : done;
 
   // Keep the expanded cause when filtering, but only light a visible one.
   const litCause =
@@ -224,7 +226,10 @@ export function IssuesPanel({
     const bodyId = `${panelId}-${cause.id}`;
     const { title, lead } = texts.get(cause)!;
     return (
-      <section key={cause.id} className={`cause${isOpen ? " is-open" : ""}`}>
+      <section
+        key={cause.id}
+        className={`cause${isOpen ? " is-open" : ""}${cause.severity === "error" && cause.state === "open" ? " is-error" : ""}`}
+      >
         <h3>
           <button
             type="button"
@@ -347,7 +352,7 @@ export function IssuesPanel({
         )}
         {(kind === "hours" || kind === "shift-count") &&
           isEditable &&
-          !!roster?.openRows.length && (
+          !!roster?.openRows.some((r) => !r.locked) && (
             <OpenShiftsThatFit
               isInitiallyOpen={returnFocus?.startsWith("minimum:") ?? false}
             >
@@ -381,7 +386,7 @@ export function IssuesPanel({
           {isEditable && firstOpen?.assignment_id && (
             <button
               type="button"
-              className="btn"
+              className="btn btn-primary"
               data-finding-id="fill"
               aria-disabled={disabled || undefined}
               onClick={() => {
@@ -452,13 +457,13 @@ export function IssuesPanel({
         >
           Recheck
         </button>
-        {(canClose || !docked) && (
+        {canClose && (
           <button
             type="button"
             className="btn btn-quiet btn-sm"
             aria-label="Close"
             title="Close (Esc)"
-            onClick={docked ? onClose : () => dialogRef?.current?.close()}
+            onClick={onClose}
           >
             <CloseIcon />
           </button>
@@ -530,13 +535,13 @@ export function IssuesPanel({
           )}
           {result?.complete && total === 0 && (
             <p className="notice notice-success">
-              No errors or warnings found.
+              No blockers or warnings found.
               {isEditable && " This schedule is ready to finalize."}
             </p>
           )}
         </div>
 
-        {causes.length > 0 && (
+        {(causes.length > 2 || severityFilter !== "all") && (
           <div
             className="cause-filter-bar"
             role="group"
@@ -544,29 +549,42 @@ export function IssuesPanel({
           >
             {(
               [
-                ["all", `All (${causes.length})`],
-                ["error", `Blockers (${blockerCauses.length})`],
-                ["warning", `Warnings (${warningCauses.length})`],
-                ["accepted", `Accepted (${done.length})`],
+                ["all", `All (${causes.length})`, causes.length],
+                [
+                  "error",
+                  `Blockers (${blockerCauses.length})`,
+                  blockerCauses.length,
+                ],
+                [
+                  "warning",
+                  `Warnings (${warningCauses.length})`,
+                  warningCauses.length,
+                ],
+                ["accepted", `Accepted (${done.length})`, done.length],
               ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                className="cause-filter-pill"
-                aria-pressed={severityFilter === key}
-                onClick={() => setSeverityFilter(key)}
-              >
-                {label}
-              </button>
-            ))}
+            )
+              .filter(
+                ([key, , count]) =>
+                  key === "all" || count > 0 || effectiveFilter === key,
+              )
+              .map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className="cause-filter-pill"
+                  aria-pressed={effectiveFilter === key}
+                  onClick={() => setSeverityFilter(key)}
+                >
+                  {label}
+                </button>
+              ))}
           </div>
         )}
 
         {shownActive.map(section)}
         {shownDone.length > 0 && (
           <>
-            {severityFilter !== "accepted" && (
+            {effectiveFilter !== "accepted" && (
               <h3 className="cause-group">Accepted</h3>
             )}
             {shownDone.map(section)}
@@ -575,66 +593,31 @@ export function IssuesPanel({
         {causes.length > 0 &&
           shownActive.length === 0 &&
           shownDone.length === 0 && (
-            <p className="cause-filter-empty fine-print">
-              No findings match this filter.
-            </p>
+            <div className="cause-filter-empty cluster">
+              <p className="fine-print" style={{ margin: 0 }}>
+                No findings match this filter.
+              </p>
+              <button
+                type="button"
+                className="btn btn-sm btn-quiet"
+                onClick={() => setSeverityFilter("all")}
+              >
+                Show all ({causes.length})
+              </button>
+            </div>
           )}
 
-        <details className="cause-guide">
-          <summary>Rule guide</summary>
-          <p className="field-help">
-            Problems must be fixed before you finalize. You can accept a warning
-            here or while you review.
+        <div className="cause-guide">
+          <p className="fine-print">
+            Blockers must be fixed before finalizing. Warnings can be accepted
+            with a note. <Link to="/rules">View scheduling rules</Link>
           </p>
-          {result ? (
-            <ul className="ruled-list">
-              {result.codes.map((c) => (
-                <li key={c.code}>
-                  <span
-                    className={`tag ${c.severity === "error" ? "tag-danger" : "tag-warn"}`}
-                  >
-                    {c.severity === "error" ? "Error" : "Warning"}
-                  </span>{" "}
-                  <strong>{validationCodeLabel(c.code)}</strong>
-                  <p>{c.message}</p>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="muted">Run a check to see every rule it uses.</p>
-          )}
-          <HowItWorks label="How schedule checks work">
-            <p>
-              A check never changes your schedule. It runs again after each
-              edit, and after a change to your settings or to a person’s rules.
-              Totals count only this schedule.
-            </p>
-            <p>
-              Overlap, rest and days in a row look at the dates inside this
-              schedule. Minimums count full periods only. Maximums and overtime
-              count every period. Paid hours use the scheduled clock times, also
-              when the clocks change.
-            </p>
-          </HowItWorks>
-        </details>
+        </div>
       </div>
     </div>
   );
 
-  if (docked) return inner;
-
-  return (
-    <dialog
-      closedby="any"
-      ref={dialogRef}
-      className="sheet issues-sheet"
-      aria-labelledby="issues-title"
-      onKeyDown={trapDialogFocus}
-      onClose={onClose}
-    >
-      {inner}
-    </dialog>
-  );
+  return inner;
 }
 
 function CauseBadge({ cause }: { cause: Cause }) {
@@ -643,19 +626,19 @@ function CauseBadge({ cause }: { cause: Cause }) {
   if (cause.state === "accepted")
     return <span className="cause-chip is-ok">Accepted</span>;
   return (
-    <>
+    <span
+      className={`cause-count${cause.severity === "error" ? " is-error" : ""}`}
+    >
+      {cause.findings.length}
       {cause.severity === "error" && (
-        <span className="tag tag-danger">Blocker</span>
+        <> {cause.findings.length === 1 ? "blocker" : "blockers"}</>
       )}
-      <span
-        className={`cause-count${cause.severity === "error" ? " is-error" : ""}`}
-      >
-        {cause.findings.length}
+      {cause.severity !== "error" && (
         <span className="visually-hidden">
-          {cause.findings.length === 1 ? " finding" : " findings"}
+          {cause.findings.length === 1 ? " warning" : " warnings"}
         </span>
-      </span>
-    </>
+      )}
+    </span>
   );
 }
 
@@ -790,24 +773,19 @@ function OpenShiftChips({
               />
             )}
             {quickCovers && quickCovers.length > 0 && (
-              <>
-                {quickCovers.map((c) => (
-                  <button
-                    key={c.employeeId}
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    aria-disabled={disabled || undefined}
-                    onClick={() => {
-                      if (!disabled) {
-                        onQuickAssign(pickedChip.row, c.employeeId);
-                        dismiss();
-                      }
-                    }}
-                  >
-                    Assign {c.name} ({hoursChange(c)})
-                  </button>
-                ))}
-              </>
+              <QuickAssignPills
+                options={quickCovers.map((c) => ({
+                  employeeId: c.employeeId,
+                  label: c.name,
+                  hours: hoursChange(c),
+                  title: c.summary,
+                }))}
+                disabled={disabled}
+                onPick={(employeeId) => {
+                  onQuickAssign(pickedChip.row, employeeId);
+                  dismiss();
+                }}
+              />
             )}
             {quickCovers?.length === 0 && (
               <span className="fine-print">No clean cover found.</span>

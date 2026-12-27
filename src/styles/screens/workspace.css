@@ -774,6 +774,13 @@
     justify-self: start;
     font-size: 12px;
   }
+  .shortfall-unmatched-list {
+    display: grid;
+    gap: 4px;
+    margin: 0;
+    padding: 4px 16px 12px 28px;
+    font-size: 13px;
+  }
   .minimum-match {
     display: grid;
     width: 100%;

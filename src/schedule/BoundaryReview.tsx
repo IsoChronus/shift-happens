@@ -95,7 +95,6 @@ export function BoundaryReview({
     weeks,
     runs,
     longRuns,
-    overtime,
     isOvertime,
     hasEdge,
     sides,
@@ -151,26 +150,6 @@ export function BoundaryReview({
       ) : (
         hasEdge && (
           <>
-            <div className="kpi-strip boundary-kpi-strip">
-              <div
-                className={`kpi-tile ${alerts.length > 0 ? "is-warn" : "is-ok"}`}
-              >
-                <span className="kpi-label">Short rests or overlaps</span>
-                <span className="kpi-value">{alerts.length}</span>
-              </div>
-              <div className={`kpi-tile ${longRuns > 0 ? "is-warn" : "is-ok"}`}>
-                <span className="kpi-label">
-                  Runs over {plural(policy.maxConsecutiveWorkdays, "day")}
-                </span>
-                <span className="kpi-value">{longRuns}</span>
-              </div>
-              <div className={`kpi-tile ${overtime > 0 ? "is-warn" : "is-ok"}`}>
-                <span className="kpi-label">
-                  People over {formatHours(threshold)} in a week
-                </span>
-                <span className="kpi-value">{overtime}</span>
-              </div>
-            </div>
             {alerts.length ? (
               <div className="notice notice-warn">
                 {pages.top}

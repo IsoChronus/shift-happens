@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { CloseIcon } from "./components/icons";
 import { useFocusAfterRender } from "./hooks/useFocusAfterRender";
 import { guardWrite } from "./hooks/useWindowDraft";
 import { useAnnouncement } from "./lib/announce";
@@ -93,7 +94,6 @@ export function Finalization({
   const sequence = useRef(0);
   const [message, setMessage] = useState("");
   const [failed, setFailed] = useState(false);
-  const [celebrate, setCelebrate] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
   const focusAfterRender = useFocusAfterRender();
   const isDraft = schedule.status === "draft" && !schedule.archived_at;
@@ -167,13 +167,6 @@ export function Finalization({
               ...(result.warnings ?? []).map((w) => w.message),
             ].join(" "),
           );
-          setCelebrate(
-            validation !== null &&
-              validation.error_count === 0 &&
-              validation.warning_count === 0 &&
-              openCount === 0 &&
-              validation.complete,
-          );
           onChanged(final, historyUnavailable(result.warnings));
           break;
         }
@@ -236,7 +229,6 @@ export function Finalization({
   function clearMessage() {
     setMessage("");
     setFailed(false);
-    setCelebrate(false);
   }
   function openReview() {
     clearMessage();
@@ -281,7 +273,7 @@ export function Finalization({
       />
     );
   return (
-    <div className="finalization-panel">
+    <>
       {children(
         isDraft && (
           <button
@@ -299,27 +291,21 @@ export function Finalization({
         <div
           className={`notice finalize-notice ${failed ? "notice-error" : "notice-success"}`}
         >
-          <p>
-            {celebrate && schedule.status === "final" && (
-              <span className="celebration-badge" aria-hidden="true">
-                ✦
-              </span>
-            )}
-            {message}
-          </p>
+          <p>{message}</p>
           <button
             type="button"
             className="btn btn-sm btn-quiet"
+            aria-label="Dismiss"
             onClick={(event) => {
               focusNearestHeading(event);
               clearMessage();
             }}
           >
-            Dismiss
+            <CloseIcon />
           </button>
         </div>
       )}
       {schedule.status === "final" && <AcceptedNotes accepted={accepted} />}
-    </div>
+    </>
   );
 }
