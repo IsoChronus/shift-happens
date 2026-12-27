@@ -1,6 +1,7 @@
 import { formatLocalTimestamp } from "../lib/fileDetails";
-import { useMemo, useRef, useState } from "react";
+import { Activity, Fragment, useMemo, useRef, useState } from "react";
 import { useCommandQuery } from "../hooks/useCommandQuery";
+import { useLocalToday } from "../hooks/useLocalToday";
 import { useRecordChanges } from "../hooks/useOtherScreenChanges";
 import { useReviewPages } from "../hooks/useReviewPages";
 import { useAnnouncement } from "../lib/announce";
@@ -24,29 +25,12 @@ import {
   parseLocalDate,
 } from "../lib/localDate";
 import { CoverageHistory, type CoverageReport } from "./CoverageHistory";
+import { Publication } from "./Publication";
 import { ReviewDialog } from "./ReviewDialog";
 import { buildSafeCsv } from "../lib/calendarExport";
 import { useHistoryCsv } from "./useHistoryCsv";
 import { toggleLighterLoad, useLighterLoadIds } from "../lib/lighterLoad";
 import { planLabel } from "../year/yearPlan";
-
-function hardShifts(row: {
-  shifts: number;
-  nights: number;
-  weekends: number;
-}): {
-  label: "Many" | "Some" | "Few" | "No shifts";
-  cls: string;
-} {
-  if (row.shifts === 0) return { label: "No shifts", cls: "tag-muted" };
-  const nightPct = (row.nights / row.shifts) * 100;
-  const wkndPct = (row.weekends / row.shifts) * 100;
-  if (nightPct >= 60 || wkndPct >= 50 || (nightPct >= 45 && wkndPct >= 35))
-    return { label: "Many", cls: "tag-warn" };
-  if (nightPct >= 35 || wkndPct >= 35)
-    return { label: "Some", cls: "tag-muted" };
-  return { label: "Few", cls: "tag-muted" };
-}
 
 interface DailyWork {
   employee_id: string;
@@ -68,62 +52,23 @@ type Sort =
   | "weekendShare";
 
 type WindowPreset = "4w" | "8w" | "12w" | "custom";
+type AnalyticsTab = "fairness" | "coverage" | "publications";
 
 const WINDOW_PRESETS: readonly {
   id: WindowPreset;
   label: string;
   days: number | null;
 }[] = [
-  { id: "4w", label: "4 weeks", days: 28 },
-  { id: "8w", label: "8 weeks", days: 56 },
-  { id: "12w", label: "12 weeks", days: 84 },
-  { id: "custom", label: "Custom range", days: null },
+  { id: "4w", label: "4w", days: 28 },
+  { id: "8w", label: "8w", days: 56 },
+  { id: "12w", label: "12w", days: 84 },
+  { id: "custom", label: "Custom", days: null },
 ];
 
 /** Matches HISTORY_DAY_LIMIT in roster_review.rs. */
 const MAX_HISTORY_DAYS = 366;
 /** The 8-week preset's start, used when switching to a custom range. */
 const DEFAULT_START_OFFSET = -55;
-
-function Share({
-  count,
-  total,
-  dates,
-  barTone,
-}: {
-  count: number;
-  total: number;
-  dates: readonly DateCount[];
-  barTone: "night" | "weekend";
-}) {
-  const [expanded, setExpanded] = useState(false);
-  if (!total) return <>—</>;
-  const pct = (count * 100) / total;
-  const metric = (
-    <span className="hist-share-cell">
-      <span className="hist-share-track" aria-hidden="true">
-        <span
-          className={`hist-share-bar is-${barTone}${pct >= 50 ? " is-high" : ""}`}
-          style={{ width: `${pct}%` }}
-        />
-      </span>
-      <span className="display">
-        {count}/{total} <strong>{shiftShare(count, total)}</strong>
-      </span>
-    </span>
-  );
-  return count ? (
-    <details
-      className="fairness-dates"
-      onToggle={(event) => setExpanded(event.currentTarget.open)}
-    >
-      <summary>{metric}</summary>
-      {expanded && <div>{dateLabels(dates).join(", ")}</div>}
-    </details>
-  ) : (
-    metric
-  );
-}
 
 interface DateCount {
   date: string;
@@ -138,6 +83,32 @@ function dateLabels(dates: readonly DateCount[]) {
       const formatted = displayLocalDate(date);
       return count > 1 ? `${formatted} × ${count}` : formatted;
     });
+}
+
+function ShareMetric({
+  count,
+  total,
+  barTone,
+}: {
+  count: number;
+  total: number;
+  barTone: "night" | "weekend";
+}) {
+  if (!total) return <span className="muted">—</span>;
+  const pct = (count * 100) / total;
+  return (
+    <span className="hist-share-cell">
+      <span className="hist-share-track" aria-hidden="true">
+        <span
+          className={`hist-share-bar is-${barTone}${pct >= 50 ? " is-high" : ""}`}
+          style={{ width: `${pct}%` }}
+        />
+      </span>
+      <span className="display">
+        {count}/{total} <strong>{shiftShare(count, total)}</strong>
+      </span>
+    </span>
+  );
 }
 
 function MissingDates({ gaps }: { gaps: readonly string[] }) {
@@ -163,8 +134,6 @@ export function FairnessHistory({
   initialEnd?: string | undefined;
   schedules?: readonly Schedule[] | undefined;
 }) {
-  // Capture the list once so a parent refresh cannot replace open date edits.
-  // Both desktop lists sort by descending end date and include archived finals.
   const [listedFinals] = useState(() =>
     schedules?.filter((plan) => plan.status === "final"),
   );
@@ -172,16 +141,14 @@ export function FairnessHistory({
     listSchedules("all_finals"),
   );
   const dates = useDraftSwitch();
-  // A date form unregisters its own edit while its history tab is hidden.
   useWindowDraft(dates.dirty, "publication dates", "dialog");
   const [saving, setSaving] = useState(0);
-  const [activeTab, setActiveTab] = useState<"history" | "coverage">(mode);
-  const coverage = activeTab === "coverage";
+  const [activeTab, setActiveTab] = useState<AnalyticsTab>(
+    mode === "coverage" ? "coverage" : "fairness",
+  );
   const finals = listedFinals ?? plans.data ?? [];
   const latest = finals.find((plan) => !plan.archived_at) ?? finals[0];
   const [publicationChanged, setPublicationChanged] = useState(false);
-  // Reloading the report replaces every publication form. Saving one
-  // roster must not clear the guard for other unfinished dates.
   const dirtyPlans = useRef(new Set<string>());
   function markDate(id: string, dirty: boolean) {
     if (dirty) dirtyPlans.current.add(id);
@@ -195,22 +162,20 @@ export function FairnessHistory({
       action();
     });
   }
-  function switchTab(tab: typeof activeTab) {
-    if (tab !== activeTab) changeReport(() => setActiveTab(tab));
-  }
   const handleClose = () => dates.change(() => onClose(publicationChanged));
   useAnnouncement(plans.loading ? "Finding final schedules…" : null);
   useAnnouncement(plans.loading ? null : plans.error, "assertive");
   return (
     <ReviewDialog
       title="History & analytics"
-      subtitle="Compare final schedules over 4, 8 or 12 weeks, or any dates you choose"
+      subtitle="Review finalized schedules across any window up to 1 year"
       busy={saving > 0}
       onClose={handleClose}
       footer={
-        <>
+        <div className="review-footer-bar">
           <span className="fine-print">
-            Read-only totals from finalized schedules in the selected window.
+            Totals use finalized schedules. Publication dates and reminders save
+            immediately.
           </span>
           <button
             type="button"
@@ -220,31 +185,28 @@ export function FairnessHistory({
           >
             Close
           </button>
-        </>
+        </div>
       }
     >
-      <div
-        className="segmented"
-        role="group"
-        aria-label="Analytics report"
-        style={{ marginBottom: 12 }}
-      >
-        <button
-          type="button"
-          disabled={saving > 0}
-          aria-pressed={activeTab === "history"}
-          onClick={() => switchTab("history")}
-        >
-          Fairness history
-        </button>
-        <button
-          type="button"
-          disabled={saving > 0}
-          aria-pressed={activeTab === "coverage"}
-          onClick={() => switchTab("coverage")}
-        >
-          Coverage history
-        </button>
+      <div className="segmented" role="tablist" aria-label="Analytics sections">
+        {(
+          [
+            ["fairness", "Fairness"],
+            ["coverage", "Coverage"],
+            ["publications", "Publications"],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === id}
+            disabled={saving > 0}
+            onClick={() => setActiveTab(id)}
+          >
+            {label}
+          </button>
+        ))}
       </div>
       {dates.pending && (
         <DirtySwitchDialog
@@ -261,12 +223,12 @@ export function FairnessHistory({
         <p>Finalize a schedule to review staffing across rosters.</p>
       ) : (
         <History
+          activeTab={activeTab}
           changeReport={changeReport}
           markDate={markDate}
           onPublicationSaved={() => setPublicationChanged(true)}
           saving={saving > 0}
           onBusy={(busy) => setSaving((n) => n + (busy ? 1 : -1))}
-          coverage={coverage}
           plans={finals}
           initialEnd={initialEnd || latest.end_date}
         />
@@ -278,14 +240,14 @@ export function FairnessHistory({
 function History({
   plans,
   initialEnd,
-  coverage,
+  activeTab,
   changeReport,
   markDate,
   onPublicationSaved,
   saving,
   onBusy,
 }: {
-  coverage: boolean;
+  activeTab: AnalyticsTab;
   plans: readonly Schedule[];
   initialEnd: string;
   changeReport: (action: () => void) => void;
@@ -294,17 +256,7 @@ function History({
   saving: boolean;
   onBusy: (busy: boolean) => void;
 }) {
-  /**
-   * Discards open publication edits and the source choice, then applies
-   * `change`, which must load a different report.
-   */
-  function changeWindow(change: () => void) {
-    changeReport(() => {
-      setChosen(null);
-      setPage(0);
-      change();
-    });
-  }
+  const today = useLocalToday();
   const [preset, setPreset] = useState<WindowPreset>("8w");
   const [end, setEnd] = useState(initialEnd);
   const [customStart, setCustomStart] = useState(
@@ -314,11 +266,22 @@ function History({
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [peer, setPeer] = useState("all");
   const [page, setPage] = useState(0);
+  const [expandedRowId, setExpandedRowId] = useState<string | null>(null);
   const table = useRef<HTMLDivElement>(null);
-  const [chosen, setChosen] = useState<Set<string> | null>(null);
+  // Track explicit user overrides per roster ID so minor window nudges preserve fixes.
+  const [overrides, setOverrides] = useState<Readonly<Record<string, boolean>>>(
+    {},
+  );
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const [datesTouched, setDatesTouched] = useState(false);
   const lighterIds = useLighterLoadIds();
+
+  function changeWindow(change: () => void) {
+    changeReport(() => {
+      setPage(0);
+      change();
+    });
+  }
 
   function buildCsv() {
     return buildSafeCsv(
@@ -353,7 +316,6 @@ function History({
     );
   }
   const details = useMemo(() => planChoiceDetails(plans), [plans]);
-
   const presetDays = WINDOW_PRESETS.find((w) => w.id === preset)?.days ?? null;
 
   const { start, available, dates, dayIndex, rangeError } = useMemo(() => {
@@ -398,11 +360,11 @@ function History({
     };
   }, [plans, end, preset, presetDays, customStart]);
 
-  const { selected, duplicate, gaps, request } = useMemo(() => {
-    const selected = available.filter((p) =>
-      chosen ? chosen.has(p.id) : !p.archived_at,
-    );
-    // Count starts and the day after each inclusive end, clipping to the window.
+  const { selected, conflictingIds, duplicate, gaps, request } = useMemo(() => {
+    const selected = available.filter((p) => {
+      const explicit = overrides[p.id];
+      return explicit !== undefined ? explicit : !p.archived_at;
+    });
     const changes = new Int32Array(dates.length + 1);
     const schedules = selected.map((p) => {
       const first = dayIndex.get(p.start_date) ?? 0;
@@ -419,19 +381,80 @@ function History({
       if (!count) gaps.push(day);
       if (count > 1) duplicate ??= day;
     }
-    return { selected, duplicate, gaps, request: { schedules, start, end } };
-  }, [available, chosen, dates, dayIndex, start, end]);
+    const conflictingIds = new Set<string>();
+    if (duplicate) {
+      for (let i = 0; i < selected.length; i++) {
+        const a = selected[i]!;
+        for (let j = i + 1; j < selected.length; j++) {
+          const b = selected[j]!;
+          const overlapStart =
+            a.start_date > b.start_date ? a.start_date : b.start_date;
+          const overlapEnd = a.end_date < b.end_date ? a.end_date : b.end_date;
+          if (
+            overlapStart <= overlapEnd &&
+            overlapStart <= end &&
+            overlapEnd >= start
+          ) {
+            conflictingIds.add(a.id);
+            conflictingIds.add(b.id);
+          }
+        }
+      }
+    }
+    return {
+      selected,
+      conflictingIds,
+      duplicate,
+      gaps,
+      request: { schedules, start, end },
+    };
+  }, [available, overrides, dates, dayIndex, start, end]);
+
+  function keepNewestNonOverlapping() {
+    // Only resolve overlaps among currently selected schedules; preserve
+    // unselected schedules and manually selected schedules on unrelated dates.
+    const conflictingSelected = selected
+      .filter((plan) => conflictingIds.has(plan.id))
+      .sort((a, b) => {
+        const archDiff =
+          Number(Boolean(a.archived_at)) - Number(Boolean(b.archived_at));
+        if (archDiff !== 0) return archDiff;
+        return (
+          b.updated_at.localeCompare(a.updated_at) ||
+          b.created_at.localeCompare(a.created_at) ||
+          b.id.localeCompare(a.id)
+        );
+      });
+    const kept: Schedule[] = [];
+    const nextOverrides: Record<string, boolean> = { ...overrides };
+    for (const plan of conflictingSelected) {
+      const clippedStart = plan.start_date < start ? start : plan.start_date;
+      const clippedEnd = plan.end_date > end ? end : plan.end_date;
+      const overlaps = kept.some((existing) => {
+        const es = existing.start_date < start ? start : existing.start_date;
+        const ee = existing.end_date > end ? end : existing.end_date;
+        return clippedStart <= ee && clippedEnd >= es;
+      });
+      if (!overlaps) {
+        kept.push(plan);
+        nextOverrides[plan.id] = true;
+      } else {
+        nextOverrides[plan.id] = false;
+      }
+    }
+    changeWindow(() => setOverrides(nextOverrides));
+  }
 
   const ready = !rangeError && selected.length > 0 && !duplicate;
-  // Keep completed reports between tabs, but never request a new window
-  // for the hidden tab.
   const reportKey = useMemo(
     () => (ready ? JSON.stringify(request) : null),
     [ready, request],
   );
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const needFairness = activeTab === "fairness";
+  const needCoverage = activeTab === "coverage" || activeTab === "publications";
   const keepFairness =
-    !coverage || (reportKey !== null && loadedKey === reportKey);
+    needFairness || (reportKey !== null && loadedKey === reportKey);
   const work = useCommandQuery(
     keepFairness ? reportKey : null,
     () => desktopInvoke<DailyWork[]>("get_fairness_history", { request }),
@@ -444,12 +467,10 @@ function History({
   if (loadedKey !== completed) setLoadedKey(completed);
   const [coverageKey, setCoverageKey] = useState<string | null>(null);
   const report = useCommandQuery(
-    coverage || coverageKey === reportKey ? reportKey : null,
+    needCoverage || coverageKey === reportKey ? reportKey : null,
     () => desktopInvoke<CoverageReport>("get_coverage_history", { request }),
     250,
   );
-  // A publication changes the dates without advancing the schedule revision.
-  // Only a new response can restore reuse. Keep any open date forms mounted.
   const [seenReport, setSeenReport] = useState(report.currentData);
   if (seenReport !== report.currentData) {
     setSeenReport(report.currentData);
@@ -459,9 +480,9 @@ function History({
     const publication = command === "update_roster_publication";
     if (!fromElsewhere && !publication) return;
     setCoverageKey(null);
-    if (coverage) report.reload();
+    if (needCoverage) report.reload();
     if (publication) return;
-    if (coverage) setLoadedKey(null);
+    if (!needFairness) setLoadedKey(null);
     else {
       work.reload();
       staff.reload();
@@ -470,8 +491,6 @@ function History({
   const staffTotals = useMemo(() => {
     if (!work.currentData || !staff.currentData) return [];
     const employees = new Map(staff.currentData.map((e) => [e.id, e]));
-    // Current names are already reserved. Keep each captured alias once,
-    // in first-seen order, including names of staff who have since left.
     const former = "Former employee";
     const historyNames: NameSnapshot[] = [];
     const aliases = new Map<string, Set<string>>();
@@ -562,7 +581,6 @@ function History({
         const dir = sortDir === "asc" ? 1 : -1;
         if (sort === "name") return dir * a.name.localeCompare(b.name);
         if (sort === "nightShare" || sort === "weekendShare") {
-          // Always sort 0-shift ("—") rows last in both directions.
           const aEmpty = a.shifts === 0;
           const bEmpty = b.shifts === 0;
           if (aEmpty !== bEmpty) return aEmpty ? 1 : -1;
@@ -576,7 +594,6 @@ function History({
   const csv = useHistoryCsv("Fairness", csvSource, onBusy);
   function showPage(next: number) {
     setPage(next);
-    // Keep the focused sort button mounted when sorting from a later page.
     if (table.current) table.current.scrollTop = 0;
   }
   const pages = useReviewPages(rows, page, showPage, "staff", csv.busy);
@@ -609,17 +626,15 @@ function History({
     };
   }, [peers]);
 
-  const error = coverage ? "" : staff.error || work.error;
+  const error = needFairness ? staff.error || work.error : "";
   const duplicateText = duplicate
-    ? `Multiple final schedules cover ${displayLocalDate(duplicate)}. Deselect overlapping rosters to avoid counting work twice.`
+    ? `Overlapping final schedules cover ${displayLocalDate(duplicate)}. Deselect one of the conflicting rosters to avoid counting work twice.`
     : null;
-  // A date error is announced once the date is left, as other field errors
-  // are, not on each typed digit.
   useAnnouncement(datesTouched ? rangeError : null);
   useAnnouncement(duplicateText);
   useAnnouncement(error, "assertive");
   useAnnouncement(
-    ready && !coverage && !error && (staff.loading || work.loading)
+    ready && needFairness && !error && (staff.loading || work.loading)
       ? "Loading daily totals…"
       : null,
   );
@@ -638,12 +653,10 @@ function History({
       if (next === "custom") setCustomStart(nextStart);
       setPreset(next);
     };
-    // The same dates keep the same report, so open publication edits stay too.
     if (nextStart === start) apply();
     else changeWindow(apply);
   }
 
-  // Never move just one endpoint or discard edits for an impossible move.
   function adjacentWindow(direction: -1 | 1) {
     if (!dates.length) return null;
     const offset = direction * dates.length;
@@ -701,20 +714,20 @@ function History({
     <>
       <div className="hist-toolbar">
         <div className="hist-toolbar-row">
-          <div className="segmented" role="group" aria-label="History window">
-            {WINDOW_PRESETS.map((w) => (
-              <button
-                key={w.id}
-                type="button"
-                disabled={saving}
-                aria-pressed={preset === w.id}
-                onClick={() => selectPreset(w.id, w.days)}
-              >
-                {w.label}
-              </button>
-            ))}
-          </div>
           <div className="cluster">
+            <div className="segmented" role="group" aria-label="History window">
+              {WINDOW_PRESETS.map((w) => (
+                <button
+                  key={w.id}
+                  type="button"
+                  disabled={saving}
+                  aria-pressed={preset === w.id}
+                  onClick={() => selectPreset(w.id, w.days)}
+                >
+                  {w.label}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
               className="btn btn-sm"
@@ -762,34 +775,24 @@ function History({
               ›
             </button>
           </div>
-        </div>
-
-        <div className="hist-toolbar-meta">
           <div className="cluster">
-            {start && end && !rangeError && (
-              <span className="display fine-print">
-                {displayLocalDate(start)} – {displayLocalDate(end)} (
-                {dates.length} {dates.length === 1 ? "day" : "days"})
-              </span>
-            )}
             {!rangeError && (
               <button
                 type="button"
-                className={`tag hist-sources-toggle${duplicate ? " tag-danger" : gaps.length > 0 ? " tag-warn" : " tag-ok"}`}
+                className="btn btn-sm"
                 aria-expanded={showSources}
                 onClick={() => setSourcesOpen((v) => !v)}
               >
-                {selected.length} final{" "}
-                {selected.length === 1 ? "roster" : "rosters"} · {coveredDays}/
-                {dates.length} days {showSources ? "▴" : "▾"}
+                {selected.length} {selected.length === 1 ? "roster" : "rosters"}{" "}
+                ({coveredDays}/{dates.length}d)
+                {duplicate ? " · Overlap" : ""} {showSources ? "▴" : "▾"}
               </button>
             )}
-          </div>
-          {!coverage && (
-            <div className="cluster" style={{ gap: 8 }}>
-              <label className="hist-inline-date">
-                <span>Compare staff</span>
+            {needFairness && (
+              <>
                 <select
+                  aria-label="Filter staff cohort"
+                  className="hist-cohort-select"
                   disabled={csv.busy}
                   value={peer}
                   onChange={(e) => {
@@ -806,46 +809,70 @@ function History({
                     </option>
                   ))}
                 </select>
-              </label>
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={!rows.length || csv.busy}
-                onClick={() => void csv.save(start, end, buildCsv)}
-              >
-                Export CSV
-              </button>
-            </div>
-          )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!rows.length || csv.busy}
+                  onClick={() => void csv.save(start, end, buildCsv)}
+                >
+                  Export CSV
+                </button>
+              </>
+            )}
+          </div>
         </div>
-        {!coverage && csv.feedback}
+        {needFairness && csv.feedback}
       </div>
       {rangeError && <p className="notice notice-error">{rangeError}</p>}
 
       {!rangeError && showSources && (
         <fieldset className="review-sources" disabled={saving}>
-          <legend>Final rosters · {selected.length} selected</legend>
-          {available.map((p) => (
-            <label key={p.id}>
-              <input
-                type="checkbox"
-                checked={chosen ? chosen.has(p.id) : !p.archived_at}
-                onChange={(e) => {
-                  const ids = new Set(selected.map((s) => s.id));
-                  if (e.target.checked) ids.add(p.id);
-                  else ids.delete(p.id);
-                  changeWindow(() => {
-                    setChosen(ids);
-                    // The list can be open only because of the old choice.
-                    // Keep it open while the manager is using it.
-                    setSourcesOpen(true);
-                  });
-                }}
-              />
-              {planLabel(p)} · {details.has(p.id) && details.get(p.id) + " · "}
-              Updated {formatLocalTimestamp(p.updated_at)}
-            </label>
-          ))}
+          <div className="review-sources-head">
+            <legend>
+              Final rosters in window ({displayLocalDate(start)} –{" "}
+              {displayLocalDate(end)}) · {selected.length} selected
+            </legend>
+            {duplicate && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={keepNewestNonOverlapping}
+              >
+                Keep newest finals
+              </button>
+            )}
+          </div>
+          {available.map((p) => {
+            const isChecked =
+              overrides[p.id] !== undefined ? overrides[p.id] : !p.archived_at;
+            const isConflicting = isChecked && conflictingIds.has(p.id);
+            return (
+              <label
+                key={p.id}
+                className={isConflicting ? "is-conflicting" : undefined}
+              >
+                <input
+                  type="checkbox"
+                  checked={isChecked}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    changeWindow(() => {
+                      setOverrides((cur) => ({ ...cur, [p.id]: checked }));
+                      setSourcesOpen(true);
+                    });
+                  }}
+                />
+                <span>
+                  {planLabel(p)}
+                  {details.has(p.id) ? ` · ${details.get(p.id)}` : ""} · Updated{" "}
+                  {formatLocalTimestamp(p.updated_at)}
+                </span>
+                {isConflicting && (
+                  <span className="tag tag-danger">Overlaps</span>
+                )}
+              </label>
+            );
+          })}
           {!available.length && (
             <p>
               No final schedule covers these dates. Choose another date window.
@@ -857,8 +884,20 @@ function History({
       {!rangeError && available.length > 0 && !selected.length && (
         <p className="summary-line">Select a final roster to view history.</p>
       )}
-      {duplicateText && <p className="notice notice-warn">{duplicateText}</p>}
-      {ready && gaps.length > 0 && (
+      {duplicateText && (
+        <div className="notice notice-warn cluster">
+          <span>{duplicateText}</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={saving}
+            onClick={keepNewestNonOverlapping}
+          >
+            Keep newest finals
+          </button>
+        </div>
+      )}
+      {ready && gaps.length > 0 && activeTab !== "publications" && (
         <div className="notice notice-warn">
           <p>
             <strong>Partial history:</strong> {gaps.length} of {dates.length}{" "}
@@ -867,22 +906,48 @@ function History({
           <MissingDates gaps={gaps} />
         </div>
       )}
-      {ready && coverage && (
+
+      {ready && activeTab === "coverage" && (
         <CoverageHistory
           report={report}
-          plans={selected}
-          details={details}
           start={start}
           end={end}
-          saving={saving}
-          onDirty={markDate}
-          onPublicationSaved={onPublicationSaved}
           onBusy={onBusy}
         />
       )}
+
+      <Activity mode={activeTab === "publications" ? "visible" : "hidden"}>
+        {ready && (
+          <section className="publication-history">
+            <p className="fine-print">
+              Record when staff received each final roster. Lead time uses the
+              roster&rsquo;s start date. Archived records are read-only.
+            </p>
+            {report.error ? (
+              <p className="notice notice-error">{report.error}</p>
+            ) : !report.data ? (
+              <p className="status-line">Loading publication dates…</p>
+            ) : (
+              selected.map((plan) => (
+                <Publication
+                  key={plan.id + ":" + plan.revision}
+                  plan={plan}
+                  detail={details.get(plan.id)}
+                  initial={report.data?.publications[plan.id] ?? null}
+                  today={today}
+                  onSaved={onPublicationSaved}
+                  onDirty={(dirty) => markDate(plan.id, dirty)}
+                  onBusy={onBusy}
+                />
+              ))
+            )}
+          </section>
+        )}
+      </Activity>
+
       {error && <p className="notice notice-error">{error}</p>}
       {ready &&
-        !coverage &&
+        activeTab === "fairness" &&
         !error &&
         (staff.loading || work.loading ? (
           <p className="status-line">Loading daily totals…</p>
@@ -926,69 +991,116 @@ function History({
                     <thead>
                       <tr>
                         {sortHeader("name", "Employee")}
-                        <th scope="col">Group</th>
                         {sortHeader("minutes", "Hours", true)}
                         {sortHeader("shifts", "Shifts", true)}
                         {sortHeader("nightShare", "Night share", true)}
                         {sortHeader("weekendShare", "Weekend share", true)}
-                        {sortHeader("holidays", "Holidays", true)}
-                        <th scope="col">Nights and weekends</th>
+                        {sortHeader("holidays", "Holidays & reminder", true)}
                       </tr>
                     </thead>
                     <tbody>
                       {pages.visible.map((r) => {
-                        const hard = hardShifts(r);
                         const protectedNext = lighterIds.has(r.id);
+                        const hasDates =
+                          r.nightDates.length > 0 || r.weekendDates.length > 0;
+                        const isExpanded = expandedRowId === r.id;
                         return (
-                          <tr key={r.id}>
-                            <td>
-                              <strong>{r.name}</strong>
-                            </td>
-                            <td className="hist-group">
-                              {r.employee
-                                ? employmentLabels[r.employee.employment_type]
-                                : "Inactive"}
-                            </td>
-                            <td className="num display">
-                              {formatHours(r.minutes)}
-                            </td>
-                            <td className="num display">{r.shifts}</td>
-                            <td className="num">
-                              <Share
-                                count={r.nights}
-                                total={r.shifts}
-                                dates={r.nightDates}
-                                barTone="night"
-                              />
-                            </td>
-                            <td className="num">
-                              <Share
-                                count={r.weekends}
-                                total={r.shifts}
-                                dates={r.weekendDates}
-                                barTone="weekend"
-                              />
-                            </td>
-                            <td className="num display">{r.holidays}</td>
-                            <td>
-                              <div className="hist-hard">
-                                <span className={`tag ${hard.cls}`}>
-                                  {hard.label}
-                                </span>
-                                <button
-                                  type="button"
-                                  className={`btn btn-sm${protectedNext ? " btn-primary" : " btn-quiet"}`}
-                                  aria-pressed={protectedNext}
-                                  aria-label={`Fewer nights and weekends next time for ${r.name}`}
-                                  disabled={csv.busy}
-                                  title="A reminder on this PC to give fewer nights and weekends next time"
-                                  onClick={() => toggleLighterLoad(r.id)}
-                                >
-                                  Fewer next time
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
+                          <Fragment key={r.id}>
+                            <tr>
+                              <td>
+                                <div className="hist-person-cell">
+                                  {hasDates ? (
+                                    <button
+                                      type="button"
+                                      className="btn-link hist-expand-btn"
+                                      aria-expanded={isExpanded}
+                                      onClick={() =>
+                                        setExpandedRowId((cur) =>
+                                          cur === r.id ? null : r.id,
+                                        )
+                                      }
+                                    >
+                                      <span aria-hidden="true">
+                                        {isExpanded ? "▾" : "▸"}
+                                      </span>{" "}
+                                      <strong>{r.name}</strong>
+                                    </button>
+                                  ) : (
+                                    <strong>{r.name}</strong>
+                                  )}
+                                  <small className="hist-group-sub">
+                                    {r.employee
+                                      ? employmentLabels[
+                                          r.employee.employment_type
+                                        ]
+                                      : "Inactive"}
+                                  </small>
+                                </div>
+                              </td>
+                              <td className="num display">
+                                {formatHours(r.minutes)}
+                              </td>
+                              <td className="num display">{r.shifts}</td>
+                              <td className="num">
+                                <ShareMetric
+                                  count={r.nights}
+                                  total={r.shifts}
+                                  barTone="night"
+                                />
+                              </td>
+                              <td className="num">
+                                <ShareMetric
+                                  count={r.weekends}
+                                  total={r.shifts}
+                                  barTone="weekend"
+                                />
+                              </td>
+                              <td className="num">
+                                <div className="hist-hard">
+                                  <span className="display">
+                                    {r.holidays > 0
+                                      ? `${r.holidays} hol`
+                                      : "0 hol"}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className={`btn btn-sm${protectedNext ? " btn-primary" : " btn-quiet"}`}
+                                    aria-pressed={protectedNext}
+                                    aria-label={`Fewer nights and weekends next time for ${r.name}`}
+                                    disabled={csv.busy}
+                                    title="Save a local reminder on this PC for the next schedule"
+                                    onClick={() => toggleLighterLoad(r.id)}
+                                  >
+                                    {protectedNext
+                                      ? "Lighter next"
+                                      : "Lighter next?"}
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                            {isExpanded && hasDates && (
+                              <tr className="hist-detail-row">
+                                <td colSpan={6}>
+                                  <div className="hist-detail-box">
+                                    {r.nightDates.length > 0 && (
+                                      <p>
+                                        <strong>Nights ({r.nights}):</strong>{" "}
+                                        {dateLabels(r.nightDates).join(", ")}
+                                      </p>
+                                    )}
+                                    {r.weekendDates.length > 0 && (
+                                      <p>
+                                        <strong>
+                                          Weekends ({r.weekends}):
+                                        </strong>{" "}
+                                        {dateLabels(r.weekendDates).join(", ")}
+                                      </p>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                          </Fragment>
                         );
                       })}
                     </tbody>
@@ -1001,15 +1113,11 @@ function History({
                 <p>
                   Scheduled paid hours only. Each assigned shift counts once on
                   its operational date. Weekend means Saturday or Sunday.
-                  Filters use current staff settings, and active staff with no
-                  assignments are included. Percentages use each person&rsquo;s
-                  scheduled shifts as the denominator. Expand any count to see
-                  dates; a weekend night counts in both columns.
-                  &ldquo;Many&rdquo; means at least 60% nights, 50% weekend
-                  shifts, or 45% and 35% together; &ldquo;Some&rdquo; starts at
-                  35% of either. Marking &ldquo;Fewer next time&rdquo; saves a
-                  local reminder on this computer when building or editing the
-                  next schedule; it does not change automated scheduling rules.
+                  Percentages use each person&rsquo;s scheduled shifts as the
+                  denominator; a weekend night counts in both columns. Click a
+                  person&rsquo;s name to inspect exact dates. Marking
+                  &ldquo;Lighter next&rdquo; saves a local reminder on this
+                  computer without changing automated scheduling rules.
                 </p>
               </HowItWorks>
             </>

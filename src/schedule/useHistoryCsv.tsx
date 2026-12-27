@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { CopyPath } from "../components/CopyPath";
+import { CloseIcon } from "../components/icons";
 import { useFileSave } from "../hooks/useFileSave";
 import { useAnnouncement } from "../lib/announce";
 import {
@@ -9,6 +10,7 @@ import {
   type TextExportFile,
 } from "../lib/calendarExport";
 import { describeError, describeWarnings } from "../lib/errors";
+import { focusNearestHeading } from "../lib/focusNearestHeading";
 import { errorText } from "../lib/recordFeedback";
 import { Confirmation } from "../RecordControls";
 
@@ -20,6 +22,8 @@ export function useHistoryCsv(
   const file = useFileSave<TextExportFile>("Export");
   const [download, setDownload] = useState("");
   const [error, setError] = useState("");
+  const [preparingBusy, setPreparingBusy] = useState(false);
+  const [attemptKey, setAttemptKey] = useState(0);
   const [settledSource, setSettledSource] = useState<object | null>(null);
   const preparing = useRef(false);
   const latestSource = useRef(source);
@@ -32,6 +36,14 @@ export function useHistoryCsv(
     build: () => string;
   } | null>(null);
 
+  function clearFeedback() {
+    setSettledSource(null);
+    file.clearResult();
+    setDownload("");
+    setError("");
+    setLastAttempt(null);
+  }
+
   // Clear results only when source changes AFTER an export has settled.
   if (
     settledSource &&
@@ -43,8 +55,13 @@ export function useHistoryCsv(
     file.clearResult();
     setDownload("");
     setError("");
+    setLastAttempt(null);
   }
-  const failure = error || (file.failure && describeError(file.failure));
+  const failure =
+    error ||
+    (file.failure && describeError(file.failure)) ||
+    (!file.file && !file.canceled && file.notice) ||
+    "";
   const message =
     failure ||
     download ||
@@ -56,7 +73,7 @@ export function useHistoryCsv(
           .filter(Boolean)
           .join(" ")
       : file.notice);
-  useAnnouncement(message, failure ? "assertive" : "polite");
+  useAnnouncement(message, failure ? "assertive" : "polite", attemptKey);
 
   async function writing(task: Promise<unknown> | undefined) {
     onBusy(true);
@@ -71,11 +88,10 @@ export function useHistoryCsv(
   async function save(start: string, end: string, build: () => string) {
     if (preparing.current || file.busy || file.confirmation) return;
     preparing.current = true;
+    setPreparingBusy(true);
+    clearFeedback();
+    setAttemptKey((n) => n + 1);
     setLastAttempt({ start, end, build });
-    setSettledSource(null);
-    file.clearResult();
-    setDownload("");
-    setError("");
     try {
       const filename = `${report} history ${start} to ${end}.csv`;
       if (
@@ -96,6 +112,7 @@ export function useHistoryCsv(
       setSettledSource(latestSource.current);
     } finally {
       preparing.current = false;
+      setPreparingBusy(false);
     }
   }
 
@@ -104,6 +121,17 @@ export function useHistoryCsv(
       void save(lastAttempt.start, lastAttempt.end, lastAttempt.build);
   }
 
+  const busy = preparingBusy || file.busy || Boolean(file.confirmation);
+  const failedDestination = file.failure?.context.destination_path;
+  const failedRecovery = file.failure?.context.recovery_path;
+  const nonRetryable = Boolean(
+    file.failure &&
+    (file.failure.code === "export_text_budget_exceeded" ||
+      file.failure.code === "export_too_large_for_format" ||
+      file.failure.code === "export_structure_invalid"),
+  );
+  const canRetry = Boolean(failure && lastAttempt && !nonRetryable);
+  const hasActions = Boolean(file.file || canRetry);
   const feedback = (
     <>
       {message && (
@@ -112,38 +140,74 @@ export function useHistoryCsv(
             failure
               ? "notice notice-error"
               : file.file || download
-                ? "notice notice-success"
-                : "notice"
+                ? "notice notice-success is-dismissible"
+                : "notice notice-info is-dismissible"
           }
         >
-          <p className="prewrap">
-            {message}
-            {file.file && (
-              <>
-                {" "}
-                <span className="literal">{file.file.destination_path}</span>
-              </>
+          <div className="stack">
+            <p className="prewrap">
+              {message}
+              {file.file && (
+                <>
+                  {" "}
+                  <span className="literal">{file.file.destination_path}</span>
+                </>
+              )}
+            </p>
+            {failedDestination && (
+              <div className="cluster">
+                <span className="literal">{failedDestination}</span>
+                <CopyPath
+                  path={failedDestination}
+                  label="Copy destination path"
+                />
+              </div>
             )}
-          </p>
-          <div className="cluster">
-            {file.file && <CopyPath path={file.file.destination_path} />}
-            {failure && lastAttempt && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={file.busy}
-                onClick={retry}
-              >
-                Try again
-              </button>
+            {failedRecovery && (
+              <div className="cluster">
+                <span className="literal">{failedRecovery}</span>
+                <CopyPath
+                  path={failedRecovery}
+                  label="Copy previous file path"
+                />
+              </div>
+            )}
+            {hasActions && (
+              <div className="cluster">
+                {file.file && <CopyPath path={file.file.destination_path} />}
+                {canRetry && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy}
+                    onClick={(event) => {
+                      focusNearestHeading(event);
+                      retry();
+                    }}
+                  >
+                    Try again
+                  </button>
+                )}
+              </div>
             )}
           </div>
+          {!failure && (
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              aria-label="Dismiss notice"
+              onClick={clearFeedback}
+            >
+              <CloseIcon />
+            </button>
+          )}
         </div>
       )}
       {file.confirmation && (
         <Confirmation
           title="Replace existing CSV?"
           confirmLabel="Replace file"
+          busyLabel="Replacing…"
           danger
           busy={file.busy}
           onCancel={() => {
@@ -163,5 +227,5 @@ export function useHistoryCsv(
       )}
     </>
   );
-  return { save, busy: file.busy, feedback };
+  return { save, busy, feedback };
 }

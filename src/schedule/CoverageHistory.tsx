@@ -1,22 +1,18 @@
 import { shortWeekdays, weekdayNames } from "../lib/calendar";
 import { positionDescription } from "../lib/board";
-import { Activity, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type { useCommandQuery } from "../hooks/useCommandQuery";
-import { useLocalToday } from "../hooks/useLocalToday";
 import { REVIEW_PAGE_SIZE, useReviewPages } from "../hooks/useReviewPages";
 import {
   displayLocalDate,
   localWeekday,
   parseLocalDate,
 } from "../lib/localDate";
-
-import type { Schedule } from "../lib/schedules";
 import { shiftShare } from "../lib/schedulingPolicy";
 import { buildSafeCsv } from "../lib/calendarExport";
 import { useHistoryCsv } from "./useHistoryCsv";
 import { HowItWorks, LoadError } from "../RecordControls";
 import { useAnnouncement } from "../lib/announce";
-import { Publication } from "./Publication";
 
 interface PositionDay {
   date: string;
@@ -47,7 +43,6 @@ function summarize({ days, positions }: CoverageReport) {
   let slots = 0,
     open = 0,
     edited = 0;
-  // A year has at most 366 dates but can have 100,000 position-days.
   const weekdays = new Map<string, number>();
   const labelsByDate = new Map<string, string>();
   for (const day of days) {
@@ -96,61 +91,27 @@ function summarize({ days, positions }: CoverageReport) {
   return { slots, open, edited, rows, repeated };
 }
 
-function GapDates({ gaps, dates }: { gaps: readonly string[]; dates: number }) {
-  const [expanded, setExpanded] = useState(false);
-  if (!gaps.length)
-    return <span className="tag tag-ok display">0 of {dates}</span>;
-  return (
-    <details
-      className="fairness-dates"
-      onToggle={(event) => setExpanded(event.currentTarget.open)}
-    >
-      <summary>
-        <span
-          className={`tag ${gaps.length >= 2 ? "tag-danger" : "tag-warn"} display`}
-        >
-          {gaps.length} of {dates}
-        </span>
-      </summary>
-      {expanded && <div>{gaps.join(", ")}</div>}
-    </details>
-  );
-}
-
 export function CoverageHistory({
   report,
-  plans,
-  details,
   start,
   end,
-  saving,
-  onDirty,
-  onPublicationSaved,
   onBusy,
 }: {
   report: ReturnType<typeof useCommandQuery<CoverageReport>>;
-  plans: Schedule[];
-  details: ReadonlyMap<string, string>;
   start: string;
   end: string;
-  saving: boolean;
-  onDirty: (id: string, dirty: boolean) => void;
-  onPublicationSaved: () => void;
   onBusy: (busy: boolean) => void;
 }) {
-  const today = useLocalToday();
   const [gapsOnly, setGapsOnly] = useState(false);
-  const [showFullTable, setShowFullTable] = useState(false);
+  const [showAllRows, setShowAllRows] = useState(false);
   const [selectedCell, setSelectedCell] = useState<{
     positionId: string;
     weekday: number | null;
   } | null>(null);
   const selectedToggle = useRef<HTMLButtonElement>(null);
-  const [subTab, setSubTab] = useState<"gaps" | "publications">("gaps");
-  const [openedPublications, setOpenedPublications] = useState(false);
   const csvSource = useMemo(
-    () => ({ data: report.currentData, gapsOnly, selectedCell, subTab }),
-    [report.currentData, gapsOnly, selectedCell, subTab],
+    () => ({ data: report.currentData, gapsOnly, selectedCell }),
+    [report.currentData, gapsOnly, selectedCell],
   );
   const csv = useHistoryCsv("Coverage", csvSource, onBusy);
   const summary = useMemo(
@@ -179,8 +140,6 @@ export function CoverageHistory({
       .map(([id, pos]) => ({ id, ...pos }))
       .sort((a, b) => a.name.localeCompare(b.name));
   }, [summary]);
-  // A new window can keep a position but omit its selected weekday.
-  // A cell with no repeated gaps is still a valid selection.
   const selectedIndex = useMemo(
     () =>
       selectedCell
@@ -217,8 +176,6 @@ export function CoverageHistory({
     "rows",
     csv.busy,
   );
-  // Keep the report mounted during routine refreshes so open Publication edits
-  // and expanded disclosures are never destroyed.
   const waiting = report.stale || !report.data;
   useAnnouncement(
     !report.error && (waiting || report.loading) ? "Loading coverage…" : null,
@@ -243,9 +200,7 @@ export function CoverageHistory({
     summary.slots > 0
       ? shiftShare(summary.slots - summary.open, summary.slots)
       : "100%";
-  const fillClass = summary.open > 0 ? "kpi-tile is-warn" : "kpi-tile is-ok";
   if (selectedCell && !selected) setSelectedCell(null);
-  // Weekdays were inserted in breakdown order. Selection needs at most seven.
   const rows = selected
     ? [...selected.weekdays.values()].filter(
         (r) =>
@@ -256,7 +211,6 @@ export function CoverageHistory({
     : baseRows;
 
   function clearSelection(preventScroll = false) {
-    // The selected position may be on another page of the heatmap.
     const target = selectedToggle.current ?? heatPages.firstPager.current;
     target?.focus({ preventScroll });
     setSelectedCell(null);
@@ -286,10 +240,13 @@ export function CoverageHistory({
       ]),
     );
   }
+  const detailRows = selected ? rows : tablePages.visible;
+  const showDetailTable = Boolean(selected) || showAllRows;
+
   return (
     <div aria-busy={report.loading || undefined}>
       <div className="kpi-strip">
-        <div className={fillClass}>
+        <div className="kpi-tile">
           <span className="kpi-label">Fill rate</span>
           <span className="kpi-value">{fillRate}</span>
         </div>
@@ -297,7 +254,7 @@ export function CoverageHistory({
           <span className="kpi-label">Shifts needed</span>
           <span className="kpi-value">{summary.slots}</span>
         </div>
-        <div className={fillClass}>
+        <div className={`kpi-tile${summary.open > 0 ? " is-warn" : ""}`}>
           <span className="kpi-label">Open shifts</span>
           <span className="kpi-value">{summary.open}</span>
         </div>
@@ -305,211 +262,183 @@ export function CoverageHistory({
           <span className="kpi-label">Changed by hand</span>
           <span className="kpi-value">{summary.edited}</span>
         </div>
-        <div
-          className={`kpi-tile${repeated.length > 0 ? " is-danger" : " is-ok"}`}
-        >
+        <div className={`kpi-tile${repeated.length > 0 ? " is-danger" : ""}`}>
           <span className="kpi-label">Repeated gaps</span>
           <span className="kpi-value">{repeated.length}</span>
         </div>
       </div>
 
       <div className="hist-subbar">
-        <div
-          className="segmented"
-          role="group"
-          aria-label="Coverage history sections"
-        >
-          <button
-            type="button"
-            aria-pressed={subTab === "gaps"}
-            disabled={saving}
-            onClick={() => setSubTab("gaps")}
-          >
-            Coverage by weekday ({summary.rows.length})
-          </button>
-          <button
-            type="button"
-            aria-pressed={subTab === "publications"}
+        <label className="choice-line">
+          <input
+            type="checkbox"
+            checked={gapsOnly}
             disabled={csv.busy}
-            onClick={() => {
-              setOpenedPublications(true);
-              setSubTab("publications");
+            onChange={(e) => {
+              setGapsOnly(e.target.checked);
+              setTablePage(0);
             }}
-          >
-            Publication lead times ({plans.length})
-          </button>
-        </div>
-        {subTab === "gaps" && (
-          <div className="cluster" style={{ gap: 10 }}>
-            <label className="choice-line">
-              <input
-                type="checkbox"
-                checked={gapsOnly}
-                disabled={csv.busy}
-                onChange={(e) => {
-                  setGapsOnly(e.target.checked);
-                  setTablePage(0);
-                }}
-              />
-              Repeated gaps only ({repeated.length})
-            </label>
+          />
+          Repeated gaps only ({repeated.length})
+        </label>
+        <div className="cluster">
+          {selected && (
             <button
               type="button"
-              className="btn btn-sm"
-              disabled={!rows.length || csv.busy}
-              onClick={() => void csv.save(start, end, buildCsv)}
+              className="btn btn-sm btn-quiet"
+              disabled={csv.busy}
+              onClick={(event) => clearSelection(event.detail > 0)}
             >
-              {selected ? "Export selected CSV" : "Export CSV"}
+              Filter: <span title={selected.title}>{selected.name}</span>
+              {selectedCell?.weekday !== null &&
+              selectedCell?.weekday !== undefined
+                ? ` · ${weekdayNames[selectedCell.weekday]}`
+                : ""}{" "}
+              ×
             </button>
-          </div>
-        )}
+          )}
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={!rows.length || csv.busy}
+            onClick={() => void csv.save(start, end, buildCsv)}
+          >
+            {selected ? "Export selected CSV" : "Export CSV"}
+          </button>
+        </div>
       </div>
       {csv.feedback}
 
-      {/* Hidden, not unmounted, so open publication edits survive a tab switch. */}
-      <Activity mode={subTab === "gaps" ? "visible" : "hidden"}>
-        {heatmap.length > 0 && (
-          <div
-            className="review-results"
-            role="region"
-            aria-label="Open shifts by position and weekday"
-            style={{ marginBottom: 14 }}
-          >
-            <div
-              className="cluster"
-              style={{ justifyContent: "space-between", marginBottom: 6 }}
-            >
-              <strong style={{ fontSize: 13 }}>
-                Open shifts by position and weekday
-              </strong>
-              {selected && (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-quiet"
-                  disabled={csv.busy}
-                  onClick={(event) => clearSelection(event.detail > 0)}
-                >
-                  Showing <span title={selected.title}>{selected.name}</span>
-                  {selectedCell?.weekday !== null &&
-                  selectedCell?.weekday !== undefined
-                    ? ` · ${weekdayNames[selectedCell.weekday]}`
-                    : ""}{" "}
-                  · Clear ×
-                </button>
-              )}
-            </div>
-            {heatPages.top}
-            <div className="table-wrap" key={heatPages.page}>
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th scope="col">Position</th>
-                    {shortWeekdays.map((d) => (
-                      <th key={d} scope="col" className="num">
-                        {d}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {heatPages.visible.map(
-                    ({ id, name: pos, title, weekdays: wk }) => (
-                      <tr key={id}>
-                        <td>
-                          <button
-                            ref={
-                              selected?.id === id ? selectedToggle : undefined
-                            }
-                            type="button"
-                            className="btn-link"
-                            title={title}
-                            aria-label={positionDescription(pos, title)}
-                            disabled={csv.busy}
-                            aria-pressed={
-                              selectedCell?.positionId === id &&
-                              selectedCell.weekday === null
-                            }
-                            onClick={() =>
-                              setSelectedCell((cur) =>
-                                cur?.positionId === id && cur.weekday === null
-                                  ? null
-                                  : { positionId: id, weekday: null },
-                              )
-                            }
-                          >
-                            <strong>{pos}</strong>
-                          </button>
-                        </td>
-                        {shortWeekdays.map((_, wd) => {
-                          const cell = wk.get(wd);
-                          const isCellSelected =
+      {heatmap.length > 0 && (
+        <div
+          className="review-results"
+          role="region"
+          aria-label="Open shifts by position and weekday"
+        >
+          {heatPages.top}
+          <div className="table-wrap" key={heatPages.page}>
+            <table className="data-table hist-heatmap-table">
+              <thead>
+                <tr>
+                  <th scope="col">Position</th>
+                  {shortWeekdays.map((d) => (
+                    <th key={d} scope="col" className="num">
+                      {d}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {heatPages.visible.map(
+                  ({ id, name: pos, title, weekdays: wk }) => (
+                    <tr key={id}>
+                      <td>
+                        <button
+                          ref={selected?.id === id ? selectedToggle : undefined}
+                          type="button"
+                          className="btn-link"
+                          title={title}
+                          aria-label={positionDescription(pos, title)}
+                          disabled={csv.busy}
+                          aria-pressed={
                             selectedCell?.positionId === id &&
-                            selectedCell.weekday === wd;
-                          const dimmed =
-                            Boolean(cell) && gapsOnly && cell!.gaps.length < 2;
-                          const tone = !cell
-                            ? ""
-                            : cell.gaps.length >= 2
-                              ? "tag-danger"
-                              : cell.open > 0
-                                ? "tag-warn"
-                                : "tag-ok";
-                          const detail =
-                            cell &&
-                            `${title} on ${weekdayNames[wd]}: ${cell.open} of ${cell.slots} shifts open, on ${cell.gaps.length} ${cell.gaps.length === 1 ? "date" : "dates"}.`;
-                          return (
-                            <td key={wd} className="num">
-                              {cell ? (
-                                <button
-                                  type="button"
-                                  className={`tag ${tone} display hist-heat-btn${isCellSelected ? " is-selected" : ""}`}
-                                  style={dimmed ? { opacity: 0.32 } : undefined}
-                                  aria-pressed={isCellSelected}
-                                  disabled={csv.busy || dimmed}
-                                  title={
-                                    dimmed
-                                      ? `${detail} Hidden by Repeated gaps only.`
-                                      : `${detail} Click to filter table.`
-                                  }
-                                  aria-label={
-                                    pos === title ? detail : `${pos}, ${detail}`
-                                  }
-                                  onClick={() =>
-                                    setSelectedCell((cur) =>
-                                      cur?.positionId === id &&
-                                      cur.weekday === wd
-                                        ? null
-                                        : { positionId: id, weekday: wd },
-                                    )
-                                  }
-                                >
-                                  {cell.open > 0 ? `${cell.open} open` : "✓"}
-                                </button>
-                              ) : (
-                                <span className="muted">—</span>
-                              )}
-                            </td>
-                          );
-                        })}
-                      </tr>
-                    ),
-                  )}
-                </tbody>
-              </table>
-            </div>
-            {heatPages.bottom}
+                            selectedCell.weekday === null
+                          }
+                          onClick={() =>
+                            setSelectedCell((cur) =>
+                              cur?.positionId === id && cur.weekday === null
+                                ? null
+                                : { positionId: id, weekday: null },
+                            )
+                          }
+                        >
+                          <strong>{pos}</strong>
+                        </button>
+                      </td>
+                      {shortWeekdays.map((_, wd) => {
+                        const cell = wk.get(wd);
+                        const isCellSelected =
+                          selectedCell?.positionId === id &&
+                          selectedCell.weekday === wd;
+                        const dimmed =
+                          Boolean(cell) && gapsOnly && cell!.gaps.length < 2;
+                        const tone = !cell
+                          ? ""
+                          : cell.gaps.length >= 2
+                            ? "is-danger"
+                            : cell.open > 0
+                              ? "is-warn"
+                              : "is-zero";
+                        const detail =
+                          cell &&
+                          `${title} on ${weekdayNames[wd]}: ${cell.open} of ${cell.slots} shifts open, on ${cell.gaps.length} ${cell.gaps.length === 1 ? "date" : "dates"}.`;
+                        return (
+                          <td key={wd} className="num hist-heat-td">
+                            {cell ? (
+                              <button
+                                type="button"
+                                className={`hist-heat-cell ${tone}${isCellSelected ? " is-selected" : ""}${dimmed ? " is-dimmed" : ""}`}
+                                aria-pressed={isCellSelected}
+                                disabled={csv.busy || dimmed}
+                                title={
+                                  dimmed
+                                    ? `${detail} Hidden by Repeated gaps only.`
+                                    : `${detail} Click to inspect dates.`
+                                }
+                                aria-label={
+                                  pos === title ? detail : `${pos}, ${detail}`
+                                }
+                                onClick={() =>
+                                  setSelectedCell((cur) =>
+                                    cur?.positionId === id && cur.weekday === wd
+                                      ? null
+                                      : { positionId: id, weekday: wd },
+                                  )
+                                }
+                              >
+                                {cell.open > 0 ? cell.open : "·"}
+                              </button>
+                            ) : (
+                              <span className="muted">—</span>
+                            )}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ),
+                )}
+              </tbody>
+            </table>
           </div>
-        )}
-        {selected ? (
-          <div
-            className="panel-quiet hist-drilldown"
-            role="region"
-            aria-label="Selected gap breakdown"
+          {heatPages.bottom}
+        </div>
+      )}
+
+      {!selected && rows.length > 0 && (
+        <div className="hist-table-toggle">
+          <button
+            type="button"
+            className="btn btn-sm btn-quiet"
+            aria-expanded={showAllRows}
+            onClick={() => setShowAllRows((v) => !v)}
           >
-            <div
-              className="cluster"
-              style={{ justifyContent: "space-between", marginBottom: 8 }}
-            >
+            {showAllRows
+              ? "Hide full breakdown table"
+              : `Show all breakdown rows (${rows.length})`}
+          </button>
+        </div>
+      )}
+
+      {showDetailTable && (
+        <div
+          className="hist-drilldown"
+          role="region"
+          aria-label={
+            selected ? "Selected coverage breakdown" : "Full coverage breakdown"
+          }
+        >
+          {selected && (
+            <div className="hist-drilldown-head">
               <strong title={selected.title}>
                 {selected.name}
                 {selectedCell?.weekday !== null &&
@@ -523,143 +452,89 @@ export function CoverageHistory({
                 disabled={csv.busy}
                 onClick={() => clearSelection()}
               >
-                Close breakdown
+                Clear filter
               </button>
             </div>
-            {rows.length > 0 ? (
-              <ul className="ruled-list">
-                {rows.map((r) => (
-                  <li key={`${r.weekday}:${r.positionId}`}>
-                    <div
-                      className="cluster"
-                      style={{ justifyContent: "space-between" }}
-                    >
-                      <span>
-                        <strong>{weekdayNames[r.weekday]}</strong> · {r.open}{" "}
-                        open of {r.slots} shifts ({r.edited} edited)
-                      </span>
-                      <span
-                        className={`tag ${r.gaps.length >= 2 ? "tag-danger" : r.gaps.length > 0 ? "tag-warn" : "tag-ok"} display`}
-                      >
-                        {r.gaps.length} of {r.dates} gap{" "}
-                        {r.gaps.length === 1 ? "date" : "dates"}
-                      </span>
-                    </div>
-                    {r.gaps.length > 0 && (
-                      <p className="fine-print" style={{ marginTop: 4 }}>
-                        Gap dates: {r.gaps.join(", ")}
-                      </p>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="fine-print">
-                No repeated gaps matched this selection.
-              </p>
-            )}
-          </div>
-        ) : (
-          rows.length > 0 && (
-            <div style={{ marginBottom: 12 }}>
-              <button
-                type="button"
-                className="btn btn-sm btn-quiet"
-                aria-expanded={showFullTable}
-                onClick={() => setShowFullTable((v) => !v)}
+          )}
+          {detailRows.length > 0 ? (
+            <div className="review-results">
+              {!selected && tablePages.top}
+              <div
+                className="table-wrap"
+                key={`${gapsOnly}:${selected?.id ?? "all"}:${tablePages.page}`}
               >
-                {showFullTable
-                  ? "Hide full breakdown table"
-                  : `Show full breakdown table (${rows.length} rows)`}
-              </button>
-            </div>
-          )
-        )}
-        {!selected && showFullTable && rows.length > 0 && (
-          <div
-            className="review-results"
-            role="region"
-            aria-label="Full coverage breakdown"
-          >
-            {tablePages.top}
-            <div className="table-wrap" key={`${gapsOnly}:${tablePages.page}`}>
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th scope="col">Position</th>
-                    <th scope="col">Weekday</th>
-                    <th scope="col">Dates with gaps</th>
-                    <th scope="col" className="num">
-                      Open shifts
-                    </th>
-                    <th scope="col" className="num">
-                      Shifts needed
-                    </th>
-                    <th scope="col" className="num">
-                      Edited
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {tablePages.visible.map((r) => (
-                    <tr key={`${r.weekday}:${r.positionId}`}>
-                      <td>
-                        <strong title={r.title}>{r.name}</strong>
-                      </td>
-                      <td>{weekdayNames[r.weekday]}</td>
-                      <td>
-                        <GapDates gaps={r.gaps} dates={r.dates} />
-                      </td>
-                      <td className="num display">{r.open}</td>
-                      <td className="num display">{r.slots}</td>
-                      <td className="num display">{r.edited}</td>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Position</th>
+                      <th scope="col">Weekday</th>
+                      <th scope="col" className="num">
+                        Open / Needed
+                      </th>
+                      <th scope="col" className="num">
+                        Edited
+                      </th>
+                      <th scope="col">Gap dates</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {detailRows.map((r) => (
+                      <tr key={`${r.weekday}:${r.positionId}`}>
+                        <td>
+                          <strong title={r.title}>{r.name}</strong>
+                        </td>
+                        <td>{weekdayNames[r.weekday]}</td>
+                        <td className="num display">
+                          {r.open > 0 ? (
+                            <strong>{r.open}</strong>
+                          ) : (
+                            <span className="muted">0</span>
+                          )}{" "}
+                          / {r.slots}
+                        </td>
+                        <td className="num display">{r.edited}</td>
+                        <td>
+                          {r.gaps.length > 0 ? (
+                            <span className="fine-print">
+                              <strong>
+                                {r.gaps.length} of {r.dates}:
+                              </strong>{" "}
+                              {r.gaps.join(", ")}
+                            </span>
+                          ) : (
+                            <span className="muted">None</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {!selected && tablePages.bottom}
             </div>
-            {tablePages.bottom}
-          </div>
-        )}
-        {!rows.length && !selected && (
-          <p className="summary-line">
-            {gapsOnly
-              ? "No position had open shifts on two or more occurrences of the same weekday."
-              : "No shifts were needed in this window."}
-          </p>
-        )}
-        <HowItWorks label="How coverage gaps are counted">
-          <p>
-            Scheduled figures only. Each shift counts once on its operational
-            date. Edits include saved changes to staffing, notes or locks. Open
-            and edited counts can overlap. Gaps show dates with open shifts out
-            of dates requiring that position.
-          </p>
-        </HowItWorks>
-      </Activity>
-      <Activity mode={subTab === "publications" ? "visible" : "hidden"}>
-        <section className="publication-history">
-          <p className="fine-print">
-            Record when staff received each final roster. Lead time uses the
-            full roster&rsquo;s start date. Recording publication replaces the
-            staff comparison. Reopening resets the date but keeps the
-            comparison. Archived dates are read-only.
-          </p>
-          {openedPublications &&
-            plans.map((plan) => (
-              <Publication
-                key={plan.id + ":" + plan.revision}
-                plan={plan}
-                detail={details.get(plan.id)}
-                initial={report.data?.publications[plan.id] ?? null}
-                today={today}
-                onSaved={onPublicationSaved}
-                onDirty={(dirty) => onDirty(plan.id, dirty)}
-                onBusy={onBusy}
-              />
-            ))}
-        </section>
-      </Activity>
+          ) : (
+            <p className="fine-print">
+              No repeated gaps matched this selection.
+            </p>
+          )}
+        </div>
+      )}
+
+      {!rows.length && !selected && (
+        <p className="summary-line">
+          {gapsOnly
+            ? "No position had open shifts on two or more occurrences of the same weekday."
+            : "No shifts were needed in this window."}
+        </p>
+      )}
+      <HowItWorks label="How coverage gaps are counted">
+        <p>
+          Scheduled figures only. Each shift counts once on its operational
+          date. Edits include saved changes to staffing, notes or locks. Open
+          and edited counts can overlap. Click any cell in the grid to inspect
+          exact gap dates.
+        </p>
+      </HowItWorks>
     </div>
   );
 }
