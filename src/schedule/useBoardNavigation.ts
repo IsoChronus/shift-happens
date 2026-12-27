@@ -86,11 +86,9 @@ export function useBoardNavigation({
           ? 28
           : 42;
 
-  const [clockMode, setClockMode] = useState(false);
-  /** Whether Handoff shows one day and not the calendar of all shifts. */
-  const [dayOpen, setDayOpen] = useState(false);
-  // A day left open closes when Handoff is left. On duty stays chosen.
-  if (view !== "handoff" && dayOpen) setDayOpen(false);
+  /** Whether Handoff shows the day hourly timeline (default) or the multi-week overview. */
+  const [dayOpen, setDayOpen] = useState(true);
+  if (view !== "handoff" && !dayOpen) setDayOpen(true);
   const focusDate = focusShift?.schedule_date;
   const [anchor, setAnchor] = useState(() =>
     focusDate && focusDate >= startDate && focusDate <= endDate
@@ -99,21 +97,7 @@ export function useBoardNavigation({
         ? today
         : startDate,
   );
-  const onClock = view === "handoff" && clockMode;
-  const visibleEnd = useMemo(() => {
-    if (!onClock) return endDate;
-    const tomorrow = moveDate(endDate, 1);
-    // A +1d cursor can be in an empty part of the timeline. Keep its
-    // calendar date even when no shift carries over from the final day.
-    if (anchor === tomorrow) return anchor;
-    // Final-day shifts can start or finish tomorrow. Midnight ends are exclusive.
-    return tomorrow &&
-      assignmentsInRange(assignments, endDate, endDate).some(
-        (a) => a.actual_end_datetime > tomorrow + "T00:00:00",
-      )
-      ? tomorrow
-      : endDate;
-  }, [assignments, endDate, onClock, anchor]);
+  const visibleEnd = endDate;
 
   const range = useMemo(() => {
     const start = parseLocalDate(startDate);
@@ -215,49 +199,17 @@ export function useBoardNavigation({
     if (anchor > visibleEnd) setAnchor(visibleEnd);
     else if (anchor < startDate) setAnchor(startDate);
   }
-  // Changing between the operational day and the clock can change the
-  // selected shift's date. Don't follow it again on manual date navigation.
   const focusKey = `${focusRequest}:${selectedId}:${focusDate}`;
-  const [wasOnClock, setWasOnClock] = useState(onClock);
   const [followed, setFollowed] = useState(focusKey);
-  function changeClockMode(next: boolean, cursorDate?: string) {
-    setClockMode(next);
-    if (cursorDate) {
-      // The handoff cursor already translated the date. Following the
-      // inspector again here could move it a second time.
-      setWasOnClock(next);
-      setAnchor(cursorDate);
-    }
-  }
-  if (focusKey !== followed || onClock !== wasOnClock) {
-    setWasOnClock(onClock);
+  if (focusKey !== followed) {
     setFollowed(focusKey);
-    // A mode switch should translate the selected shift's day only when
-    // the manager is still viewing that day. Preserve manual navigation.
-    const onSelectedDay = wasOnClock
-      ? focusShift &&
-        focusShift.actual_start_datetime.slice(0, 10) <= anchor &&
-        focusShift.actual_end_datetime > anchor + "T00:00:00"
-      : anchor === focusDate;
     if (
-      (focusKey !== followed || onSelectedDay) &&
       focusShift &&
       focusDate &&
       focusDate >= startDate &&
       focusDate <= endDate
     ) {
-      if (onClock) {
-        // Follow the actual interval, which can start on the next civil day.
-        // Stay on a carry-in's day when the shift is already on this clock.
-        const start = focusShift.actual_start_datetime.slice(0, 10);
-        if (
-          start <= visibleEnd &&
-          (start > anchor ||
-            focusShift.actual_end_datetime <= anchor + "T00:00:00")
-        ) {
-          setAnchor(start);
-        }
-      } else setAnchor(focusDate);
+      setAnchor(focusDate);
     }
   }
 
@@ -344,11 +296,9 @@ export function useBoardNavigation({
     // Coverage can spill into the next calendar day. Include both sides
     // of a week boundary when checking for operational-day double bookings.
     const first = moveDate(firstVisible, -1) || firstVisible;
-    const last = onClock
-      ? lastVisible
-      : moveDate(lastVisible, 1) || lastVisible;
+    const last = moveDate(lastVisible, 1) || lastVisible;
     return assignmentsInRange(assignments, first, last);
-  }, [view, assignments, firstVisible, lastVisible, onClock]);
+  }, [view, assignments, firstVisible, lastVisible]);
 
   return {
     today,
@@ -361,8 +311,6 @@ export function useBoardNavigation({
     setAnchor,
     strip,
     showWeek,
-    clockMode,
-    setClockMode: changeClockMode,
     dayOpen,
     setDayOpen,
     days,

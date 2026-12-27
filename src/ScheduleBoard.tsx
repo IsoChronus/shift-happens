@@ -431,8 +431,6 @@ export function ScheduleBoard({
     movePage,
     anchor,
     setAnchor,
-    clockMode,
-    setClockMode,
     dayOpen,
     setDayOpen,
     days,
@@ -461,10 +459,10 @@ export function ScheduleBoard({
   // neighboring week is displayed. On duty reads its own previous final.
   const handoffRange = useMemo(
     () =>
-      view === "handoff" && dayOpen && !clockMode
+      view === "handoff" && dayOpen
         ? { first: windowDate(anchor, -1), last: windowDate(anchor, 1) }
         : null,
-    [view, dayOpen, clockMode, anchor],
+    [view, dayOpen, anchor],
   );
   const nearby = useNeighborShifts(
     strip?.weeks,
@@ -1135,7 +1133,7 @@ export function ScheduleBoard({
   const onDropOnCell = useStableHandler(dropOnCell);
   const selectHandoffShift = useStableHandler((shift: Assignment) => {
     if (disabledRef.current) return;
-    if (!clockMode) setAnchor(shift.schedule_date);
+    setAnchor(shift.schedule_date);
     onSelect?.(shift);
   });
   const selectFairnessStaff = useStableHandler(
@@ -1366,8 +1364,6 @@ export function ScheduleBoard({
             onReloadNeighbors={onReloadNeighbors}
             neighborWindows={roster.neighborWindows}
             positionRank={positionRank}
-            clockMode={clockMode}
-            onClockMode={setClockMode}
             dayOpen={dayOpen}
             onDayOpen={setDayOpen}
             startDate={startDate}

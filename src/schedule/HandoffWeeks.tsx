@@ -299,8 +299,8 @@ export function HandoffWeeks({
         </div>
       )}
       <p id="handoff-weeks-keys" className="visually-hidden">
-        Use the arrow keys to move between shifts. Right goes to the name, left
-        to the day.
+        Use the arrow keys to move between shifts and days. Press Enter to open
+        a shift or day.
       </p>
       <div
         ref={box}
@@ -355,7 +355,6 @@ export function HandoffWeeks({
                     personId={shownPerson}
                     onOpenDay={onOpenDay}
                     onSelect={onSelect}
-                    onPerson={setPersonId}
                   />
                 ))}
               </div>
@@ -403,7 +402,6 @@ const Day = memo(function Day({
   personId,
   onOpenDay,
   onSelect,
-  onPerson,
 }: {
   day: ClockDay;
   start: number;
@@ -413,7 +411,6 @@ const Day = memo(function Day({
   personId: string | null;
   onOpenDay: (date: string) => void;
   onSelect: ((assignment: Assignment) => void) | undefined;
-  onPerson: (id: string | null) => void;
 }) {
   const needed = day.shifts.length;
   const open = needed - day.filled;
@@ -465,7 +462,6 @@ const Day = memo(function Day({
               selected={shift.assignment.id === selectedId}
               personId={personId}
               onSelect={day.inRange ? onSelect : undefined}
-              onPerson={onPerson}
             />
           ))}
         </ul>
@@ -486,7 +482,6 @@ function Bar({
   selected,
   personId,
   onSelect,
-  onPerson,
 }: {
   shift: ClockShift;
   start: number;
@@ -495,7 +490,6 @@ function Bar({
   selected: boolean;
   personId: string | null;
   onSelect: ((assignment: Assignment) => void) | undefined;
-  onPerson: (id: string | null) => void;
 }) {
   const { assignment: a, open } = shift;
   const name = open ? "Open" : employeeLabel(a);
@@ -510,10 +504,14 @@ function Bar({
     .join(", ");
   return (
     <li data-row="">
-      <div
+      <button
+        type="button"
+        tabIndex={-1}
+        data-shift={a.id}
         className={[
           "hw-bar",
           open ? "is-open" : timeOfDayClass[timeOfDayOf(a)],
+          issue ? `is-${issue.severity}` : "",
           selected ? "is-selected" : "",
           personId !== null && !theirs ? "is-dim" : "",
         ]
@@ -523,46 +521,20 @@ function Bar({
           left: `${((shift.start - start) / (end - start)) * 100}%`,
           width: `${((shift.end - shift.start) / (end - start)) * 100}%`,
         }}
+        title={label}
+        aria-label={label}
+        aria-pressed={selected}
+        disabled={!onSelect}
+        onClick={() => onSelect?.(a)}
       >
-        <button
-          type="button"
-          tabIndex={-1}
-          className="hw-shift"
-          data-shift={a.id}
-          title={label}
-          aria-label={label}
-          aria-pressed={selected}
-          disabled={!onSelect}
-          onClick={() => onSelect?.(a)}
-        >
-          <b>{positionLabel(a)}</b>
-          {open && " Open"}
-        </button>
-        {!open && (
-          <button
-            type="button"
-            tabIndex={-1}
-            className="hw-name"
-            title={
-              theirs ? "Show everyone again" : `Show only ${name}'s shifts`
-            }
-            aria-label={
-              theirs
-                ? `Show everyone instead of ${name}`
-                : `Highlight ${name}'s shifts`
-            }
-            aria-pressed={theirs}
-            onClick={() => onPerson(theirs ? null : a.assigned_employee_id)}
-          >
-            {name}
-          </button>
-        )}
+        <b className="hw-bar-pos">{positionLabel(a)}</b>
+        <span className="hw-bar-name">{open ? "Open" : name}</span>
         {issue && !open && (
           <span className="hw-issue" aria-hidden="true">
             {issue.severity === "error" ? "!" : "▲"}
           </span>
         )}
-      </div>
+      </button>
     </li>
   );
 }
