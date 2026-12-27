@@ -110,15 +110,22 @@ export function announceFeedback(feedback: Feedback) {
 }
 
 /** Drops `message` if it has not been read yet, such as a brief "Loading…". */
-export function withdraw(message: string, politeness: Politeness = "polite") {
+export function withdraw(
+  message: string,
+  politeness: Politeness = "polite",
+): boolean {
   const queue = queues.get(politeness);
   const text = message.trim();
-  if (!queue?.includes(text)) return;
+  if (!queue?.includes(text)) return false;
   const rest = queue.filter((queued) => queued !== text);
-  if (rest.length) return queues.set(politeness, rest);
+  if (rest.length) {
+    queues.set(politeness, rest);
+    return true;
+  }
   queues.delete(politeness);
   window.clearTimeout(timers.get(politeness));
   timers.delete(politeness);
+  return true;
 }
 
 /**
@@ -150,7 +157,15 @@ export function useAnnouncement(
   }, [message, politeness, key]);
   useEffect(() => {
     return () => {
-      if (last.current) withdraw(last.current.message, last.current.politeness);
+      if (
+        last.current &&
+        withdraw(last.current.message, last.current.politeness)
+      ) {
+        // Strict Mode replays mount effects right after cleanup while the
+        // queued message is still pending; clear the dedupe key only when an
+        // unread message was withdrawn so setup re-queues it once.
+        announced.current = undefined;
+      }
       last.current = null;
     };
   }, []);
