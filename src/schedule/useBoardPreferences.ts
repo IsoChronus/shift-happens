@@ -56,10 +56,6 @@ export function useBoardPreferences(opensShift: boolean) {
     (value) =>
       value === "1w" || value === "4w" || value === "6w" ? value : "2w",
   );
-  const [showOverlay, setShowOverlay] = usePreference(
-    "shifthappens.showAvailabilityOverlay",
-    (value) => value === "1",
-  );
   const [boardLens, setBoardLensRaw] = usePreference<BoardLens>(
     "shifthappens.boardLens",
     (value) =>
@@ -78,10 +74,6 @@ export function useBoardPreferences(opensShift: boolean) {
     "shifthappens.showBoardLegend",
     (value) => value === "1",
   );
-  const [fillByTime, setFillByTime] = usePreference(
-    "shifthappens.boardFilledByTime",
-    (value) => value === "1",
-  );
   const [quickFilter, setQuickFilter] = useState<BoardQuickFilter>("all");
   const [hideEmpty, setHideEmpty] = useState(false);
   const [density, showDensity] = useState(rememberedBoardDensity);
@@ -91,8 +83,6 @@ export function useBoardPreferences(opensShift: boolean) {
     (on: boolean) => setBoardLensRaw(on ? "fatigue" : "shifts"),
     [setBoardLensRaw],
   );
-  // Coverage lens expands Day/Eve/Night bands transiently via effectiveBands
-  // without mutating the user's persisted fillByTime preference.
   const setBoardLens = useCallback(
     (next: BoardLens) => {
       setBoardLensRaw(next);
@@ -123,10 +113,6 @@ export function useBoardPreferences(opensShift: boolean) {
       setQuickFilter,
       hideEmpty,
       setHideEmpty,
-      fillByTime,
-      setFillByTime,
-      showOverlay,
-      setShowOverlay,
       boardLens,
       setBoardLens,
       fatigueLens,
@@ -150,10 +136,6 @@ export function useBoardPreferences(opensShift: boolean) {
       setQuickFilter,
       hideEmpty,
       setHideEmpty,
-      fillByTime,
-      setFillByTime,
-      showOverlay,
-      setShowOverlay,
       boardLens,
       setBoardLens,
       fatigueLens,

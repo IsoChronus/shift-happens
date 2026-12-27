@@ -110,12 +110,10 @@ export function WeekStrip({
           onSelect={onWeek}
         />
         <span className="sb-weeks-zoom">
-          <span className="fine-print" aria-hidden="true">
-            View
-          </span>
           <PeriodSwitch
             label="View weeks shown on board"
             value={length}
+            compact
             onChange={onLength}
           />
         </span>

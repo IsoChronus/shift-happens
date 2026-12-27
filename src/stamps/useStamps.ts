@@ -11,7 +11,7 @@ import {
 import { REVIEW_PAGE_SIZE, useReviewPages } from "../hooks/useReviewPages";
 import { useLocalToday } from "../hooks/useLocalToday";
 import { announce, useAnnouncement } from "../lib/announce";
-import { isOpen, type AssignmentIndex } from "../lib/board";
+import { isOpen, positionLabel, type AssignmentIndex } from "../lib/board";
 import {
   hoursChange,
   rankCandidates,
@@ -63,6 +63,17 @@ function openAfter(list: readonly Assignment[], row: Assignment) {
   return null;
 }
 
+/** Step backward across pages and wrap once, skipping shifts already filled. */
+function openBefore(list: readonly Assignment[], row: Assignment) {
+  const at = list.indexOf(row);
+  if (at < 0) return null;
+  for (let step = 1; step < list.length; step++) {
+    const prev = list[(at - step + list.length) % list.length]!;
+    if (canPlace(prev)) return prev;
+  }
+  return null;
+}
+
 /** How many people could take the shift, and how many of them cleanly. */
 function countSentence(people: readonly RankedCandidate[]) {
   const all = `${plural(people.length, "person", "people")} could take it`;
@@ -84,6 +95,7 @@ function lockedSentence(locked: readonly Assignment[]) {
 
 function markOf(
   person: RankedCandidate,
+  code: string,
   place: string,
   ready: boolean,
   onPlace: (person: RankedCandidate) => void,
@@ -91,9 +103,9 @@ function markOf(
   const { name, tone, reasons, summary, hoursAfter } = person;
   const hours = hoursChange(person);
   return {
-    label: formatHours(hoursAfter),
+    label: `+ ${code} · ${formatHours(hoursAfter)}`,
     // To a tenth of an hour, so that it fits a day at six weeks.
-    short: hoursText(Math.round(hoursAfter / 6) * 6),
+    short: `+${hoursText(Math.round(hoursAfter / 6) * 6)}`,
     note: reasons[0]?.tag ?? "ready",
     title: `${name}: ${hours}, ${summary}`,
     tone,
@@ -246,6 +258,10 @@ export function useStamps({
     () => (shift ? openAfter(list, shift) : null),
     [list, shift],
   );
+  const prev = useMemo(
+    () => (shift ? openBefore(list, shift) : null),
+    [list, shift],
+  );
 
   function setBandFilter(nextBand: "all" | TimeOfDay) {
     setBandFilterRaw(nextBand);
@@ -289,6 +305,7 @@ export function useStamps({
   const view = useMemo<BoardFocus | null>(() => {
     if (!shift) return null;
     const date = shift.schedule_date;
+    const code = positionLabel(shift);
     const people = lit ?? [];
     return {
       source: "stamps",
@@ -298,7 +315,7 @@ export function useStamps({
       marks: new Map(
         people.map((person) => [
           boardCellKey(person.employeeId, date),
-          markOf(person, shiftPlace(shift), ready, place),
+          markOf(person, code, shiftPlace(shift), ready, place),
         ]),
       ),
     };
@@ -509,6 +526,7 @@ export function useStamps({
     /** What the bar offers beside its message. */
     problem: shift && error ? "error" : nobody ? "nobody" : null,
     isChecking: shift !== null && !read && !error,
+    prev: prev && (() => pick(prev.id)),
     skip: next && (() => pick(next.id)),
     toggle,
     finish,

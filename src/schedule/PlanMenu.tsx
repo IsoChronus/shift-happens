@@ -5,16 +5,12 @@ import { canCopyWeek, type Schedule } from "../lib/schedules";
 /** Schedule-level actions grouped under the "⋯" menu. */
 export interface PlanMenuExtras {
   onPrint: () => void;
-  onExport: () => void;
-  onPhone?: (() => void) | undefined;
-  onFreeStaff?: (() => void) | undefined;
   onHoursBalance: () => void;
   onCompare: () => void;
   onCopyWeek: () => void;
 }
 
-/** Focused actions for the open schedule (cross-schedule creation lives in
- * PlanPicker/All schedules; Free staff and Overtime live on the board chrome). */
+/** Focused schedule menu grouped into Share, Schedule, and Lifecycle. */
 export function PlanMenu({
   schedule,
   isCurrent,
@@ -39,12 +35,11 @@ export function PlanMenu({
   canDelete: boolean;
   disabled: boolean;
   extras?: PlanMenuExtras | undefined;
-  onGenerate?: (() => void) | undefined;
   onRebuild: () => void;
   onSetCurrent: () => void;
   onClearCurrent: () => void;
   onDetails: () => void;
-  onChanges: (source: "final" | "published") => void;
+  onChanges: (source: "final" | "published" | "record") => void;
   onAddShift: () => void;
   onArchive: () => void;
   onDelete: () => void;
@@ -79,6 +74,7 @@ export function PlanMenu({
       )}
     </button>
   );
+  const showShare = Boolean(extras || schedule.finalized_once);
   return (
     <Popover
       label={<MoreHorizontalIcon />}
@@ -88,31 +84,45 @@ export function PlanMenu({
       panelLabel="More schedule actions"
       panelClassName="menu ws-plan-menu"
     >
-      {extras && (
+      {showShare && (
         <>
-          <span className="menu-group-label">Print and share</span>
-          {item("Print…", extras.onPrint, {
-            dialog: true,
-            keys: "Ctrl+P",
-          })}
-          {item("Export to Excel or PDF…", extras.onExport, { dialog: true })}
-          {extras.onPhone &&
-            item("Phone calendar…", extras.onPhone, { dialog: true })}
-          <hr className="menu-sep" />
-        </>
-      )}
-      {(draft || (extras && canCopyWeek(schedule))) && (
-        <>
-          <span className="menu-group-label">Edit schedule</span>
-          {draft && item("Add extra shift…", onAddShift, { dialog: true })}
-          {draft && item("Lock and rebuild…", onRebuild)}
+          <span className="menu-group-label">Share</span>
           {extras &&
-            canCopyWeek(schedule) &&
-            item("Copy a week…", extras.onCopyWeek, { dialog: true })}
+            item("Print & export…", extras.onPrint, {
+              dialog: true,
+              keys: "Ctrl+P",
+            })}
+          {schedule.status === "final" &&
+            !archived &&
+            item("Record publication…", () => onChanges("record"), {
+              dialog: true,
+            })}
+          {schedule.finalized_once && (
+            <>
+              {item(
+                "Changes since publication…",
+                () => onChanges("published"),
+                {
+                  dialog: true,
+                },
+              )}
+              {item("Changes since last final…", () => onChanges("final"), {
+                dialog: true,
+              })}
+            </>
+          )}
           <hr className="menu-sep" />
         </>
       )}
       <span className="menu-group-label">Schedule</span>
+      {draft && item("Add extra shift…", onAddShift, { dialog: true })}
+      {draft && item("Lock and rebuild…", onRebuild)}
+      {extras &&
+        canCopyWeek(schedule) &&
+        item("Copy a week…", extras.onCopyWeek, { dialog: true })}
+      {extras &&
+        item("Hours balance…", extras.onHoursBalance, { dialog: true })}
+      {extras && item("Compare drafts…", extras.onCompare, { dialog: true })}
       {!archived &&
         (isCurrent
           ? item("Clear current", onClearCurrent, {
@@ -124,19 +134,6 @@ export function PlanMenu({
       {draft
         ? item("Rename and notes…", onDetails, { dialog: true })
         : item("Schedule details…", onDetails, { dialog: true })}
-      {extras && item("Compare drafts…", extras.onCompare, { dialog: true })}
-      {schedule.finalized_once && (
-        <>
-          <hr className="menu-sep" />
-          <span className="menu-group-label">Revision history</span>
-          {item("Changes since publication…", () => onChanges("published"), {
-            dialog: true,
-          })}
-          {item("Changes since last final…", () => onChanges("final"), {
-            dialog: true,
-          })}
-        </>
-      )}
       {(!archived || canDelete) && (
         <>
           <hr className="menu-sep" />

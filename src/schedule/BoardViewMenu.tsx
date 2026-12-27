@@ -33,15 +33,11 @@ const shownShifts = [
   ["issues", "Flagged"],
 ] as const;
 
-/** Passive board display & filtering options shown in BoardTopBar's View menu.
- * Analytical lenses (`Prefs`, `Coverage`) are owned solely by the Lens bar,
- * and active modes (`Stamp`) live on the Open Shifts bar. */
+/** Passive board display & filtering options shown in Row 2's View options menu. */
 export function BoardViewMenu({
   preferences,
 }: {
   preferences: ReturnType<typeof useBoardPreferences>;
-  stamping?: boolean | undefined;
-  onToggleStamps?: (() => void) | undefined;
 }) {
   const { view } = preferences;
   const staff = view === "employees";
@@ -75,6 +71,15 @@ export function BoardViewMenu({
       >
         Compact rows
       </Check>
+      {preferences.weeks > 1 && (
+        <Check
+          checked={preferences.focusContext}
+          onChange={preferences.setFocusContext}
+          sub="Show the active week at full width while keeping other weeks compact"
+        >
+          Expand selected week
+        </Check>
+      )}
       <Check
         checked={preferences.showLegend}
         onChange={preferences.setShowLegend}

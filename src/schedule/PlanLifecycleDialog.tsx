@@ -174,22 +174,15 @@ export function PlanLifecycleDialog({
   const discardWarning = drafts
     ? ` Unsaved changes will be discarded (${drafts}).`
     : "";
-  const identityCard = (extra?: string) => (
-    <div className="panel-quiet lifecycle-summary">
-      <div className="lifecycle-summary-top">
-        <strong>{schedule.name}</strong>
-        <span className="cluster">
-          <PlanTags schedule={schedule} current={isCurrent} />
-        </span>
-      </div>
-      <p className="fine-print">
-        <span className="display">
-          {displayLocalDate(schedule.start_date)} –{" "}
-          {displayLocalDate(schedule.end_date)}
-        </span>
-        {extra ? ` · ${extra}` : ""}
-        {planDetail ? ` · ${planDetail}` : ""}
-      </p>
+  const identityLine = (extra?: string) => (
+    <div className="lifecycle-subtitle">
+      <span className="display">
+        {displayLocalDate(schedule.start_date)} –{" "}
+        {displayLocalDate(schedule.end_date)}
+      </span>
+      {extra && <span>· {extra}</span>}
+      {planDetail && <span>· {planDetail}</span>}
+      <PlanTags schedule={schedule} current={isCurrent} />
     </div>
   );
 
@@ -205,7 +198,7 @@ export function PlanLifecycleDialog({
           confirmLabel="Reopen as draft"
           busyLabel="Reopening…"
         >
-          {identityCard()}
+          {identityLine()}
           <ul className="compact-list">
             <li>
               Turns this final schedule back into an editable draft (Undo/Redo
@@ -237,12 +230,12 @@ export function PlanLifecycleDialog({
           confirmLabel="Archive schedule"
           busyLabel="Archiving…"
         >
-          {identityCard()}
+          {identityLine()}
           <p>
             The schedule and its shifts stay available, read-only, under{" "}
             <strong>Archived</strong> in All schedules.
           </p>
-          <div className="notice notice-error">
+          <div className="notice notice-warn">
             <p>
               Archiving cannot be undone.
               {isCurrent && " It also stops being the current schedule."}
@@ -261,8 +254,8 @@ export function PlanLifecycleDialog({
           confirmLabel="Delete draft"
           busyLabel="Deleting…"
         >
-          {identityCard(plural(lifecycle.preview.assignment_count, "shift"))}
-          <div className="notice notice-error">
+          {identityLine(plural(lifecycle.preview.assignment_count, "shift"))}
+          <div className="notice notice-warn">
             <p>
               <strong>Permanent deletion:</strong>{" "}
               {deletionSubject(lifecycle.preview.assignment_count)} will be

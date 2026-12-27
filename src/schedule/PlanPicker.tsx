@@ -63,6 +63,7 @@ export function PlanPicker({
         <li key={schedule.id}>
           <Link
             className="plan-picker-item"
+            data-menu-item=""
             to={scheduleHref(schedule.id)}
             aria-current={schedule.id === openId ? "true" : undefined}
             onClick={(event) => {
@@ -82,16 +83,20 @@ export function PlanPicker({
                 {displayLocalDate(schedule.start_date)} –{" "}
                 {displayLocalDate(schedule.end_date)}
               </span>
-              <PlanTags
-                schedule={schedule}
-                current={schedule.id === currentId}
-              />
+              {showGroupHeadings ? (
+                schedule.id === currentId && (
+                  <span className="tag tag-current">Current</span>
+                )
+              ) : (
+                <PlanTags
+                  schedule={schedule}
+                  current={schedule.id === currentId}
+                />
+              )}
+              {details.has(schedule.id) && (
+                <span>· {details.get(schedule.id)}</span>
+              )}
             </span>
-            {details.has(schedule.id) && (
-              <span className="plan-picker-meta">
-                {details.get(schedule.id)}
-              </span>
-            )}
           </Link>
         </li>
       ))}

@@ -23,12 +23,8 @@ export function ScheduleOutputActions({
   roster: AssignmentIndex;
   onReload: () => void;
   weekStart: Weekday;
-  disabled?: boolean;
   open: OutputDialogKind | null;
   onOpenChange: (open: OutputDialogKind | null) => void;
-  primary?: "print" | undefined;
-  compact?: boolean | undefined;
-  dialogsOnly?: boolean | undefined;
   unsavedNotes: number;
 }) {
   if (open === null) return null;

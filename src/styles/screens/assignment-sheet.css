@@ -867,32 +867,6 @@
   .add-shift-undo-note {
     margin-top: 14px;
   }
-  .lifecycle-summary {
-    display: grid;
-    gap: 4px;
-    margin: 10px 0 12px;
-  }
-  .lifecycle-summary-top {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .plan-details-head {
-    display: grid;
-    gap: 6px;
-    margin-bottom: 14px;
-  }
-  .plan-details-head h2 {
-    margin: 0;
-  }
-  .plan-details-meta {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px 10px;
-  }
 
   @keyframes sheet-in {
     from {

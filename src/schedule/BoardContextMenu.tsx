@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import {
+  batchEditApplies,
   boardShiftClock,
   employeeLabel,
   isOpen,
@@ -16,6 +17,7 @@ import type { Assignment, Schedule } from "../lib/schedules";
 import type { SchedulingPolicy } from "../lib/schedulingPolicy";
 import { timeOfDayOf } from "../lib/timeOfDay";
 import type { DayCoverage } from "./boardCoverage";
+import type { CellGhost } from "./useAvailabilityOverlay";
 
 export type BoardMenuState =
   | {
@@ -38,6 +40,7 @@ export type BoardMenuState =
       employeeId: string;
       employeeName: string;
       date: string;
+      ghostKind?: CellGhost["kind"] | undefined;
       openOnDay: readonly Assignment[];
     };
 
@@ -56,6 +59,10 @@ export function BoardContextMenu({
   policy,
   readOnly,
   disabled,
+  selectedShifts = [],
+  onBatchEdit,
+  onClearSelection,
+  onToggleMultiSelect,
   onClose,
   onInspect,
   onStartSwap,
@@ -78,8 +85,17 @@ export function BoardContextMenu({
   policy?: SchedulingPolicy | undefined;
   readOnly: boolean;
   disabled: boolean;
+  selectedShifts?: readonly Assignment[] | undefined;
+  onBatchEdit?:
+    | ((
+        targets: readonly Assignment[],
+        kind: "lock" | "unlock" | "open",
+      ) => void)
+    | undefined;
+  onClearSelection?: (() => void) | undefined;
+  onToggleMultiSelect?: ((a: Assignment) => void) | undefined;
   onClose: () => void;
-  onInspect: (a: Assignment) => void;
+  onInspect: (a: Assignment, employeeId?: string) => void;
   onStartSwap?: ((a: Assignment) => void) | undefined;
   onQuickOpen?: ((a: Assignment) => void) | undefined;
   onQuickLockToggle?: ((a: Assignment) => void) | undefined;
@@ -140,27 +156,33 @@ export function BoardContextMenu({
     };
   }, []);
 
-  // Anchor once when the menu opens so async quick-covers appended at the
-  // bottom scroll cleanly instead of jumping top actions under the pointer.
+  // Anchor and re-clamp when async quick-covers grow the menu height.
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const w = el.offsetWidth;
-    const h = el.offsetHeight;
     const margin = 8;
-    const left = Math.max(
-      margin,
-      Math.min(menu.x, window.innerWidth - w - margin),
-    );
-    const spaceBelow = window.innerHeight - menu.y - margin;
-    const placeAbove = spaceBelow < Math.min(h, 240) && menu.y > spaceBelow;
-    const top = placeAbove
-      ? Math.max(margin, menu.y - h)
-      : Math.max(margin, Math.min(menu.y, window.innerHeight - h - margin));
-    const maxHeight = Math.max(160, window.innerHeight - top - margin);
-    el.style.left = `${left}px`;
-    el.style.top = `${top}px`;
-    el.style.maxHeight = `${Math.min(420, maxHeight)}px`;
+    const clamp = () => {
+      const w = el.offsetWidth;
+      const h = el.offsetHeight;
+      const left = Math.max(
+        margin,
+        Math.min(menu.x, window.innerWidth - w - margin),
+      );
+      const spaceBelow = window.innerHeight - menu.y - margin;
+      const placeAbove = spaceBelow < Math.min(h, 240) && menu.y > spaceBelow;
+      const top = placeAbove
+        ? Math.max(margin, menu.y - h)
+        : Math.max(margin, Math.min(menu.y, window.innerHeight - h - margin));
+      const maxHeight = Math.max(160, window.innerHeight - top - margin);
+      el.style.left = `${left}px`;
+      el.style.top = `${top}px`;
+      el.style.maxHeight = `${Math.min(440, maxHeight)}px`;
+    };
+    clamp();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(clamp);
+    ro.observe(el);
+    return () => ro.disconnect();
   }, [menu]);
 
   useLayoutEffect(() => {
@@ -240,6 +262,27 @@ export function BoardContextMenu({
     onClose();
     fn();
   };
+  const inBatch =
+    menu.kind === "shift" &&
+    selectedShifts.some((s) => s.id === menu.assignment.id);
+  const showBatchMenu =
+    menu.kind === "shift" &&
+    !readOnly &&
+    Boolean(onBatchEdit) &&
+    inBatch &&
+    selectedShifts.length >= 2;
+  const batchLockCount = showBatchMenu
+    ? selectedShifts.filter((s) => batchEditApplies("lock", s)).length
+    : 0;
+  const batchUnlockCount = showBatchMenu
+    ? selectedShifts.filter((s) => batchEditApplies("unlock", s)).length
+    : 0;
+  const batchOpenCount = showBatchMenu
+    ? selectedShifts.filter((s) => batchEditApplies("open", s)).length
+    : 0;
+  const isEmptyUnavailable =
+    menu.kind === "empty" &&
+    (menu.ghostKind === "pto-approved" || menu.ghostKind === "unavailable");
 
   return createPortal(
     <>
@@ -260,6 +303,63 @@ export function BoardContextMenu({
       >
         {menu.kind === "shift" && (
           <>
+            {showBatchMenu && onBatchEdit && (
+              <>
+                <div className="board-ctx-head">
+                  {selectedShifts.length} selected shifts
+                </div>
+                {batchLockCount > 0 && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="board-ctx-item"
+                    disabled={disabled}
+                    onClick={() =>
+                      act(() => onBatchEdit(selectedShifts, "lock"))
+                    }
+                  >
+                    <span>Lock {batchLockCount} selected</span>
+                  </button>
+                )}
+                {batchUnlockCount > 0 && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="board-ctx-item"
+                    disabled={disabled}
+                    onClick={() =>
+                      act(() => onBatchEdit(selectedShifts, "unlock"))
+                    }
+                  >
+                    <span>Unlock {batchUnlockCount} selected</span>
+                  </button>
+                )}
+                {batchOpenCount > 0 && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="board-ctx-item is-danger"
+                    disabled={disabled}
+                    onClick={() =>
+                      act(() => onBatchEdit(selectedShifts, "open"))
+                    }
+                  >
+                    <span>Mark {batchOpenCount} open</span>
+                  </button>
+                )}
+                {onClearSelection && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="board-ctx-item"
+                    onClick={() => act(onClearSelection)}
+                  >
+                    <span>Clear selection</span>
+                  </button>
+                )}
+                <hr className="menu-sep" />
+              </>
+            )}
             <div
               className="board-ctx-head"
               title={positionTitleWithSlot(menu.assignment)}
@@ -310,6 +410,20 @@ export function BoardContextMenu({
                   {menu.assignment.locked ? "Unlock shift" : "Lock shift"}
                 </span>
                 <kbd>L</kbd>
+              </button>
+            )}
+            {!readOnly && onToggleMultiSelect && (
+              <button
+                type="button"
+                role="menuitem"
+                className="board-ctx-item"
+                disabled={disabled}
+                onClick={() => act(() => onToggleMultiSelect(menu.assignment))}
+              >
+                <span>
+                  {inBatch ? "Remove from selection" : "Add to selection"}
+                </span>
+                <kbd>Ctrl+Click</kbd>
               </button>
             )}
             {!readOnly &&
@@ -434,7 +548,7 @@ export function BoardContextMenu({
                 act(() => onFocusStaff(menu.employeeId, menu.employeeName))
               }
             >
-              <span>Focus only {menu.employeeName}</span>
+              <span>Filter to {menu.employeeName} only</span>
             </button>
             {onOpenPerson && (
               <button
@@ -461,9 +575,14 @@ export function BoardContextMenu({
           <>
             <div className="board-ctx-head">
               {menu.employeeName} · {dayTitle(menu.date)}
+              {isEmptyUnavailable
+                ? menu.ghostKind === "pto-approved"
+                  ? " · Approved PTO"
+                  : " · Unavailable"
+                : ""}
             </div>
             {!readOnly &&
-              onQuickAssign &&
+              !isEmptyUnavailable &&
               menu.openOnDay.map((slot) => (
                 <button
                   key={slot.id}
@@ -471,13 +590,11 @@ export function BoardContextMenu({
                   role="menuitem"
                   className="board-ctx-item is-accent"
                   disabled={disabled}
-                  onClick={() =>
-                    act(() => onQuickAssign(slot, menu.employeeId))
-                  }
+                  onClick={() => act(() => onInspect(slot, menu.employeeId))}
                 >
                   <span title={positionTitleWithSlot(slot)}>
-                    Fill open: {positionWithSlot(slot)} ({boardShiftClock(slot)}
-                    )
+                    Review &amp; fill: {positionWithSlot(slot)} (
+                    {boardShiftClock(slot)})…
                   </span>
                   {result(slot, 1)}
                 </button>
@@ -496,7 +613,8 @@ export function BoardContextMenu({
               </button>
             )}
             {!readOnly &&
-              (onAddShift || (onQuickAssign && menu.openOnDay.length > 0)) && (
+              (onAddShift ||
+                (!isEmptyUnavailable && menu.openOnDay.length > 0)) && (
                 <hr className="menu-sep" />
               )}
             <button
@@ -505,7 +623,11 @@ export function BoardContextMenu({
               className="board-ctx-item"
               onClick={() => act(() => onOpenPto(menu.employeeId, menu.date))}
             >
-              <span>Mark PTO or unavailable…</span>
+              <span>
+                {isEmptyUnavailable
+                  ? "View time off…"
+                  : "Mark PTO or unavailable…"}
+              </span>
             </button>
           </>
         )}

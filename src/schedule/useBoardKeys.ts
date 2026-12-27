@@ -7,7 +7,7 @@ import {
 } from "react";
 import { isTypingTarget } from "../lib/dialogFocus";
 
-const enabled = "button[data-board-key]:enabled";
+const enabled = "button[data-board-key]:not(.sb-person-more):enabled";
 
 // Move the tab stop on the actual button. Arrowing across a large window
 // should not rerender every cell or move focus away from the filter input.
@@ -162,13 +162,23 @@ export function useBoardKeys(
     event.preventDefault();
     const step = key === "ArrowLeft" || key === "ArrowUp" ? -1 : 1;
     if (key === "ArrowLeft" || key === "ArrowRight") {
-      // Reading order also reaches isolated shifts in sparse weeks and the footer.
-      const buttons = (order.current ??= [
-        ...table.querySelectorAll<HTMLButtonElement>(enabled),
-      ]);
-      // An empty cell is its own tab stop and has no place in this order.
-      const at = buttons.indexOf(button);
-      if (at >= 0) buttons[at + step]?.focus();
+      // Spatial 2D column navigation within the same row, skipping hidden "…"
+      // buttons and never stepping vertically through stacked cards in one cell.
+      for (
+        let c = td.cellIndex + step;
+        c >= 0 && c < tr.cells.length;
+        c += step
+      ) {
+        const target =
+          tr.cells[c]?.querySelector<HTMLButtonElement>(enabled) ??
+          tr.cells[c]?.querySelector<HTMLButtonElement>(
+            "button.sb-empty-add:enabled, button.sb-cell-btn:enabled",
+          );
+        if (target) {
+          target.focus();
+          return;
+        }
+      }
       return;
     }
     const stack = [...td.querySelectorAll<HTMLButtonElement>(enabled)];

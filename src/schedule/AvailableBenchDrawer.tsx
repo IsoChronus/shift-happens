@@ -42,6 +42,7 @@ export const AvailableBenchDrawer = memo(function AvailableBenchDrawer({
   schedule,
   refresh,
   initialDate,
+  activeShiftId,
   readOnly,
   disabled,
   hasGrid,
@@ -60,6 +61,8 @@ export const AvailableBenchDrawer = memo(function AvailableBenchDrawer({
   /** Null while the workspace rereads what decides who can work. */
   refresh: number | null;
   initialDate: string;
+  /** Active open shift from the Shift tab, preserved when switching tabs. */
+  activeShiftId?: string | undefined;
   readOnly: boolean;
   disabled: boolean;
   hasGrid: boolean;
@@ -83,15 +86,20 @@ export const AvailableBenchDrawer = memo(function AvailableBenchDrawer({
   const [date, setDate] = useState(initialDate);
   const [seenInitialDate, setSeenInitialDate] = useState(initialDate);
   const [filter, setFilter] = useState<"all" | "prn_pt" | "night">("all");
-  const [targetSlotId, setTargetSlotId] = useState("");
+  const [targetSlotId, setTargetSlotId] = useState(activeShiftId ?? "");
+  const [seenActiveShiftId, setSeenActiveShiftId] = useState(activeShiftId);
   const title = useRef<HTMLHeadingElement>(null);
   const candidateButton = useFocusOnRemoval(title);
   if (initialDate !== seenInitialDate) {
     setSeenInitialDate(initialDate);
     if (initialDate !== date) {
       setDate(initialDate);
-      setTargetSlotId("");
+      setTargetSlotId(activeShiftId ?? "");
     }
+  }
+  if (activeShiftId !== seenActiveShiftId) {
+    setSeenActiveShiftId(activeShiftId);
+    if (activeShiftId) setTargetSlotId(activeShiftId);
   }
 
   const openCountByDate = useMemo(() => {
@@ -234,7 +242,7 @@ export const AvailableBenchDrawer = memo(function AvailableBenchDrawer({
         }
       >
         <div className="bench-card-main">
-          <div className="cluster" style={{ gap: 5 }}>
+          <div className="bench-card-head">
             {canDragBench && (
               <span
                 className="bench-grip"
@@ -268,7 +276,7 @@ export const AvailableBenchDrawer = memo(function AvailableBenchDrawer({
           </div>
         </div>
         {selectedSlot && !readOnly && choice?.tone !== "off" && (
-          <div className="cluster" style={{ gap: 4, flexShrink: 0 }}>
+          <div className="bench-card-actions">
             {choice?.assignable && (
               <button
                 ref={candidateButton}
@@ -319,110 +327,101 @@ export const AvailableBenchDrawer = memo(function AvailableBenchDrawer({
         </div>
       )}
       <div className="bench-dock-head">
-        <div className="cluster" style={{ justifyContent: "space-between" }}>
-          <h2
-            ref={title}
-            id="bench-title"
-            tabIndex={-1}
-            className="visually-hidden"
-          >
-            Free staff
-          </h2>
+        <h2
+          ref={title}
+          id="bench-title"
+          tabIndex={-1}
+          className="visually-hidden"
+        >
+          Free staff
+        </h2>
+        <div className="bench-head-row">
+          <div className="bench-day-stepper">
+            <button
+              type="button"
+              className="btn btn-sm"
+              aria-disabled={!canPrevDay || undefined}
+              aria-label="Previous day"
+              title="Previous day"
+              onClick={() => {
+                if (canPrevDay) {
+                  setDate(dates[dateIdx - 1]!);
+                  setTargetSlotId("");
+                }
+              }}
+            >
+              ‹
+            </button>
+            <select
+              aria-label="Choose day"
+              value={date}
+              onChange={(e) => {
+                setDate(e.target.value);
+                setTargetSlotId("");
+              }}
+            >
+              {dates.map((d) => {
+                const n = openCountByDate.get(d) ?? 0;
+                return (
+                  <option key={d} value={d}>
+                    {dayTitle(d)}
+                    {n > 0 ? ` · ${n} open` : ""}
+                  </option>
+                );
+              })}
+            </select>
+            <button
+              type="button"
+              className="btn btn-sm"
+              aria-disabled={!canNextDay || undefined}
+              aria-label="Next day"
+              title="Next day"
+              onClick={() => {
+                if (canNextDay) {
+                  setDate(dates[dateIdx + 1]!);
+                  setTargetSlotId("");
+                }
+              }}
+            >
+              ›
+            </button>
+          </div>
           <span
             className={`tag ${!ranked || availableCount > 0 ? "tag-ok" : "tag-warn"}`}
           >
             {ranked
               ? `${readyList.length} ready${cautionList.length > 0 ? ` · ${cautionList.length} caution` : ""}`
-              : `${bench.length} unscheduled`}
+              : `${bench.length} free`}
           </span>
-          {openOnDay.length === 0 && nextOpenDate && !readOnly && (
-            <button
-              type="button"
-              className="btn-link"
-              onClick={() => {
-                setDate(nextOpenDate);
-                setTargetSlotId("");
-              }}
-            >
-              Next open day ({dayTitle(nextOpenDate)})
-            </button>
-          )}
         </div>
 
-        <div className="bench-day-stepper">
-          <button
-            type="button"
-            className="btn btn-sm"
-            aria-disabled={!canPrevDay || undefined}
-            aria-label="Previous day"
-            title="Previous day"
-            onClick={() => {
-              if (canPrevDay) {
-                setDate(dates[dateIdx - 1]!);
-                setTargetSlotId("");
-              }
-            }}
+        <div className="bench-head-controls">
+          <div
+            className="segmented"
+            role="group"
+            aria-label="Free staff filter"
           >
-            ‹
-          </button>
-          <select
-            aria-label="Choose day"
-            value={date}
-            onChange={(e) => {
-              setDate(e.target.value);
-              setTargetSlotId("");
-            }}
-          >
-            {dates.map((d) => {
-              const n = openCountByDate.get(d) ?? 0;
-              return (
-                <option key={d} value={d}>
-                  {dayTitle(d)}
-                  {n > 0 ? ` · ${n} open` : ""}
-                </option>
-              );
-            })}
-          </select>
-          <button
-            type="button"
-            className="btn btn-sm"
-            aria-disabled={!canNextDay || undefined}
-            aria-label="Next day"
-            title="Next day"
-            onClick={() => {
-              if (canNextDay) {
-                setDate(dates[dateIdx + 1]!);
-                setTargetSlotId("");
-              }
-            }}
-          >
-            ›
-          </button>
-        </div>
-
-        <div className="segmented" role="group" aria-label="Free staff filter">
-          {(
-            [
-              ["all", "All free"],
-              ["prn_pt", "PRN / PT"],
-              ["night", "Night-eligible"],
-            ] as const
-          ).map(([k, lbl]) => (
-            <button
-              key={k}
-              type="button"
-              aria-pressed={filter === k}
-              onClick={() => setFilter(k)}
-            >
-              {lbl}
-            </button>
-          ))}
-        </div>
-
-        {openOnDay.length > 0 && !readOnly ? (
-          <label>
-            Open shift
+            {(
+              [
+                ["all", "All"],
+                ["prn_pt", "PRN / PT"],
+                ["night", "Night"],
+              ] as const
+            ).map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                aria-pressed={filter === k}
+                onClick={() => setFilter(k)}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          {openOnDay.length > 0 && !readOnly ? (
             <select
+              className="bench-slot-select"
+              aria-label="Target open shift"
               value={selectedSlot?.id ?? ""}
               title={
                 selectedSlot ? positionTitleWithSlot(selectedSlot) : undefined
@@ -439,16 +438,26 @@ export const AvailableBenchDrawer = memo(function AvailableBenchDrawer({
                 </option>
               ))}
             </select>
-          </label>
-        ) : (
-          lockedCount > 0 &&
-          !readOnly && (
-            <p className="fine-print">
-              {lockedCount === 1
-                ? "1 open shift on this day is locked. Unlock it on the board to assign."
-                : `${lockedCount} open shifts on this day are locked. Unlock one on the board to assign.`}
-            </p>
-          )
+          ) : openOnDay.length === 0 && nextOpenDate && !readOnly ? (
+            <button
+              type="button"
+              className="btn-link"
+              onClick={() => {
+                setDate(nextOpenDate);
+                setTargetSlotId("");
+              }}
+            >
+              Next open ({dayTitle(nextOpenDate)})
+            </button>
+          ) : null}
+        </div>
+
+        {openOnDay.length === 0 && lockedCount > 0 && !readOnly && (
+          <p className="fine-print">
+            {lockedCount === 1
+              ? "1 open shift on this day is locked. Unlock it on the board to assign."
+              : `${lockedCount} open shifts on this day are locked. Unlock one on the board to assign.`}
+          </p>
         )}
         {readError && (
           <LoadError

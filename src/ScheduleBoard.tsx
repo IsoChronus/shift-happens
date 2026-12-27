@@ -10,7 +10,7 @@ import {
   type BoardLens,
   type useBoardPreferences,
 } from "./schedule/useBoardPreferences";
-import { type BoardFocus } from "./schedule/boardFocus";
+import { boardCellKey, type BoardFocus } from "./schedule/boardFocus";
 import { neighboringSchedules } from "./schedule/boardWeeks";
 import { neighborRetry, useNeighborShifts } from "./schedule/useNeighborShifts";
 import { useStableHandler } from "./schedule/useStableHandler";
@@ -153,7 +153,6 @@ export function ScheduleBoard({
   focusShift,
   focus = null,
   onOpenGap,
-  onGapHidden,
   reassignmentPreview,
   onJumpToNextIssue,
   issueDetails,
@@ -167,15 +166,10 @@ export function ScheduleBoard({
   onCallOff,
   onAddShiftAt,
   onRemoveShift,
-  benchOpen = false,
-  onToggleBench,
   onOpenHours,
   onOpenAnalytics,
   onOpenTypeIt,
   stagedCount = 0,
-  historyOpen = false,
-  historyCount = 0,
-  onToggleHistory,
   stamping = false,
   onToggleStamps,
   readOnly = true,
@@ -202,13 +196,11 @@ export function ScheduleBoard({
   focus?: BoardFocus | null | undefined;
   /** A short day or time of day in the bottom row was chosen. */
   onOpenGap?: ((date: string, period: TimeOfDay) => void) | undefined;
-  /** The day of the open shift asked about went out of view. */
-  onGapHidden?: (() => void) | undefined;
   onJumpToNextIssue?: (kind: "error" | "warning" | "open" | "any") => void;
   /** Detailed validation messages by assignment ID for hover previews. */
   issueDetails?: ReadonlyMap<string, AssignmentIssue> | undefined;
   coverageNotice?: string | undefined;
-  onSelect?: (assignment: Assignment) => void;
+  onSelect?: (assignment: Assignment, employeeId?: string) => void;
   onQuickAssign?:
     ((assignment: Assignment, employeeId: string) => void) | undefined;
   onQuickOpen?: ((assignment: Assignment) => void) | undefined;
@@ -223,15 +215,10 @@ export function ScheduleBoard({
   onCallOff?: ((employeeId: string, shiftId?: string) => void) | undefined;
   onAddShiftAt?: ((date: string, employeeId: string) => void) | undefined;
   onRemoveShift?: ((assignment: Assignment) => void) | undefined;
-  benchOpen?: boolean | undefined;
-  onToggleBench?: (() => void) | undefined;
   onOpenHours?: (() => void) | undefined;
   onOpenAnalytics: () => void;
   onOpenTypeIt?: (() => void) | undefined;
   stagedCount?: number;
-  historyOpen?: boolean | undefined;
-  historyCount?: number | undefined;
-  onToggleHistory?: (() => void) | undefined;
   stamping?: boolean | undefined;
   /** Starts and ends the stamps mode. Undefined where it cannot be used. */
   onToggleStamps?: (() => void) | undefined;
@@ -255,20 +242,6 @@ export function ScheduleBoard({
   const [pickedId, setPickedId] = useState<string | null>(null);
   const [openCollapsedPref, setOpenCollapsedPref] = useState<boolean | null>(
     null,
-  );
-  const manyOpenOnADay = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const a of roster.openRows) {
-      const next = (counts.get(a.schedule_date) ?? 0) + 1;
-      if (next > 2) return true;
-      counts.set(a.schedule_date, next);
-    }
-    return false;
-  }, [roster.openRows]);
-  const collapseOpen = openCollapsedPref ?? manyOpenOnADay;
-  const toggleOpenCollapsed = useCallback(
-    () => setOpenCollapsedPref((v) => !(v ?? manyOpenOnADay)),
-    [manyOpenOnADay],
   );
 
   const {
@@ -472,15 +445,26 @@ export function ScheduleBoard({
     recovery ?? handoffRange,
     view === "fairness" ? policy.workweekStart : undefined,
   );
-  const gapHidden =
-    focus?.source === "gap" && !days.some((d) => d.date === focus.date);
-  useEffect(() => {
-    if (gapHidden) onGapHidden?.();
-  }, [gapHidden, onGapHidden]);
 
   const visibleDateStrings = useMemo(
     () => days.filter((d) => d.inRange).map((d) => d.date),
     [days],
+  );
+  const manyOpenOnADay = useMemo(() => {
+    const visibleSet = new Set(visibleDateStrings);
+    const counts = new Map<string, number>();
+    for (const a of roster.openRows) {
+      if (!visibleSet.has(a.schedule_date)) continue;
+      const next = (counts.get(a.schedule_date) ?? 0) + 1;
+      if (next > 2) return true;
+      counts.set(a.schedule_date, next);
+    }
+    return false;
+  }, [roster.openRows, visibleDateStrings]);
+  const collapseOpen = openCollapsedPref ?? manyOpenOnADay;
+  const toggleOpenCollapsed = useCallback(
+    () => setOpenCollapsedPref((v) => !(v ?? manyOpenOnADay)),
+    [manyOpenOnADay],
   );
   const overlayDates = useMemo(
     () => days.filter((d) => d.inRange || d.side !== null).map((d) => d.date),
@@ -1022,21 +1006,24 @@ export function ScheduleBoard({
   }, [focusContext, weeks, days, anchor]);
 
   function chooseEmptyDay(
-    e: React.MouseEvent<HTMLButtonElement>,
+    e: React.MouseEvent<HTMLElement>,
     row: { readonly key: string; readonly label: string },
     date: string,
   ) {
     if (disabledRef.current) return;
-    const rect = e.currentTarget.getBoundingClientRect();
+    const isContext = e.type === "contextmenu";
+    const rect = isContext ? null : e.currentTarget.getBoundingClientRect();
+    const ghost = ghostMap.get(boardCellKey(row.key, date));
     setContextMenu({
       kind: "empty",
-      x: rect.left,
-      y: rect.bottom + 4,
+      x: rect ? rect.left : e.clientX,
+      y: rect ? rect.bottom + 4 : e.clientY,
       employeeId: row.key,
       employeeName: row.label,
       date,
+      ghostKind: ghost?.kind,
       openOnDay: assignmentsInRange(roster.openRows, date, date).filter(
-        (row) => !row.locked,
+        (r) => !r.locked,
       ),
     });
   }
@@ -1081,10 +1068,10 @@ export function ScheduleBoard({
     if (rowKey === "open") onQuickOpen?.(draggingShift);
     else onQuickAssign?.(draggingShift, rowKey);
   }
-  function openFromSummary(shift: Assignment) {
+  function openFromSummary(shift: Assignment, employeeId?: string) {
     if (disabledRef.current) return;
     cancelSwap();
-    onSelect?.(shift);
+    onSelect?.(shift, employeeId);
   }
   function holdFoundRow(e: React.FocusEvent<HTMLElement>) {
     const key = e.target.dataset.boardKey;
@@ -1174,6 +1161,25 @@ export function ScheduleBoard({
       onLeaveCell,
       onDropOnCell,
     ],
+  );
+
+  const clearSelection = useCallback(() => {
+    setMultiSelectedIds(new Set());
+    lastMultiAnchorRef.current = null;
+  }, []);
+  const runBatchAction = useCallback(
+    (targets: readonly Assignment[], kind: "lock" | "unlock" | "open") => {
+      if (!onBatchEdit) return;
+      const eligible = targets.filter((s) => batchEditApplies(kind, s));
+      if (!eligible.length) return;
+      if (kind === "open" && eligible.length > 1) {
+        setPendingBatchOpen(eligible);
+        return;
+      }
+      onBatchEdit(eligible, kind);
+      clearSelection();
+    },
+    [onBatchEdit, clearSelection],
   );
 
   if (!range)
@@ -1281,23 +1287,26 @@ export function ScheduleBoard({
     </BoardDock>
   );
 
+  const pickedName =
+    pickedId && rows.some((row) => row.key === pickedId)
+      ? (roster.employeeNames.get(pickedId) ?? null)
+      : null;
+
   const lensControls = gridView && !modalToolActive && (
     <BoardLensTelemetry
       totalOtMinutes={totalOtMinutes}
       disabled={disabled}
       preferences={preferences}
       effectiveLens={effectiveLens}
-      weeks={weeks}
       todayInRange={todayInRange}
-      benchOpen={benchOpen}
-      historyOpen={historyOpen}
-      historyCount={historyCount}
+      pickedName={pickedName}
+      onClearPicked={() => setPickedId(null)}
+      stamping={stamping}
+      onToggleStamps={onToggleStamps}
       onToday={() => {
         if (todayInRange) setAnchor(today);
       }}
       onOpenHours={() => onOpenHours?.()}
-      onToggleBench={onToggleBench}
-      onToggleHistory={onToggleHistory}
       onOpenTypeIt={onOpenTypeIt}
       stagedCount={stagedCount}
     />
@@ -1306,7 +1315,7 @@ export function ScheduleBoard({
   return (
     <div
       ref={boardRef}
-      className={`board${gridView ? " has-grid" : ""}${effectiveBands ? " has-three-bands" : ""}`}
+      className={`board${gridView ? " has-grid" : ""}`}
       onFocus={holdFoundRow}
     >
       {strip && !(view === "handoff" && dayOpen) ? (
@@ -1519,7 +1528,10 @@ export function ScheduleBoard({
           />
           {dock}
           {showLegend && assignments.length > 0 && (
-            <TimeLegend staff={view === "employees"} />
+            <TimeLegend
+              staff={view === "employees"}
+              showAvailable={effectiveLens === "preferences"}
+            />
           )}
           {emptyNotice}
         </>
@@ -1536,6 +1548,14 @@ export function ScheduleBoard({
           policy={policy}
           readOnly={readOnly}
           disabled={disabled}
+          selectedShifts={effectiveMultiSelected}
+          onBatchEdit={!readOnly && onBatchEdit ? runBatchAction : undefined}
+          onClearSelection={clearSelection}
+          onToggleMultiSelect={
+            !readOnly && onBatchEdit
+              ? (shift) => toggleMultiSelected(shift, false)
+              : undefined
+          }
           onClose={() => setContextMenu(null)}
           onInspect={openFromSummary}
           onStartSwap={swap ? startSwap : undefined}

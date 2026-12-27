@@ -64,15 +64,9 @@ export function PlanDetailsDialog({
           <h2 id="plan-details-title">
             {editable ? "Rename and notes" : "Schedule details"}
           </h2>
-          <div className="plan-details-meta">
-            <span className="cluster">
-              <PlanTags schedule={schedule} current={isCurrent} />
-            </span>
-            <span className="display fine-print">
-              {displayLocalDate(schedule.start_date)} –{" "}
-              {displayLocalDate(schedule.end_date)}
-            </span>
-          </div>
+          <span className="cluster">
+            <PlanTags schedule={schedule} current={isCurrent} />
+          </span>
         </div>
         {editable ? (
           <form id="plan-details-form" onSubmit={submit}>
@@ -108,6 +102,11 @@ export function PlanDetailsDialog({
               <dd className="prewrap">{schedule.notes || "No notes."}</dd>
             </>
           )}
+          <dt>Dates</dt>
+          <dd className="display">
+            {displayLocalDate(schedule.start_date)} –{" "}
+            {displayLocalDate(schedule.end_date)}
+          </dd>
           <dt>Created</dt>
           <dd>{formatLocalTimestamp(schedule.created_at)}</dd>
           <dt>Last updated</dt>

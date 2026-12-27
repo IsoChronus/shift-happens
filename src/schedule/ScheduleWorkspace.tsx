@@ -1,5 +1,13 @@
 import { useAsyncQuery } from "../hooks/useCommandQuery";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Link,
   Navigate,
@@ -11,7 +19,12 @@ import {
 import { LoadError, NavigationGuard, RecordFeedback } from "../RecordControls";
 import { LoadingLine } from "../components/LoadingLine";
 import { UnkeptDrafts } from "../draft/UnkeptDrafts";
-import { forgetUnkept, KEEP_DRAFT } from "../draft/unkeptDrafts";
+import {
+  forgetUnkept,
+  keepDraftState,
+  readKeepDraftState,
+  type ArchivedDraftOutcome,
+} from "../draft/unkeptDrafts";
 import { useRecordChanges } from "../hooks/useOtherScreenChanges";
 import {
   hasDialogDraft,
@@ -25,6 +38,7 @@ import { announce, useAnnouncement } from "../lib/announce";
 import type { Feedback } from "../lib/recordFeedback";
 import {
   getScheduleDashboard,
+  scheduleHref,
   wasScheduleDeleted,
   type Schedule,
 } from "../lib/schedules";
@@ -63,9 +77,12 @@ function ScheduleScreen() {
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
   const location = useLocation();
-  const keepDraft = location.state === KEEP_DRAFT;
+  const { keep: keepDraft, archived: routeArchived } = readKeepDraftState(
+    location.state,
+  );
   const drafting = params.get("open") === "generate";
   const [setupRefresh, setSetupRefresh] = useState(0);
+  const [setupBlocked, setSetupBlocked] = useState(false);
   // After deletion even a temporary fallback to the last result could
   // reopen the removed plan. Ordinary refreshes keep the current editor.
   const [lastDeleted, setLastDeleted] = useState("");
@@ -108,6 +125,38 @@ function ScheduleScreen() {
   const dashboard = loaded?.dashboard;
   const current = dashboard?.current ?? null;
   const resolvedId = requestedId ?? dashboard?.shown?.schedule.id ?? null;
+  const [openedScheduleId, setOpenedScheduleId] = useState<string | null>(null);
+  const [loadedScheduleId, setLoadedScheduleId] = useState<string | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
+  if (openedScheduleId && openedScheduleId !== resolvedId)
+    setOpenedScheduleId(null);
+  if (loadedScheduleId && loadedScheduleId !== resolvedId)
+    setLoadedScheduleId(null);
+  const [pendingArchiveOutcome, setPendingArchiveOutcome] =
+    useState<ArchivedDraftOutcome | null>(routeArchived);
+  if (
+    routeArchived &&
+    !drafting &&
+    routeArchived.winnerId === resolvedId &&
+    loadedScheduleId !== routeArchived.winnerId &&
+    (pendingArchiveOutcome?.winnerId !== routeArchived.winnerId ||
+      pendingArchiveOutcome.archivedName !== routeArchived.archivedName)
+  ) {
+    setPendingArchiveOutcome(routeArchived);
+  } else if (
+    pendingArchiveOutcome &&
+    (drafting ||
+      resolvedId !== pendingArchiveOutcome.winnerId ||
+      loadedScheduleId === pendingArchiveOutcome.winnerId)
+  ) {
+    setPendingArchiveOutcome(null);
+  }
+  const handlePlanOpened = useCallback((schedule: Schedule) => {
+    setOpenedScheduleId(schedule.id);
+  }, []);
+  const handlePlanLoaded = useCallback((schedule: Schedule) => {
+    setLoadedScheduleId(schedule.id);
+  }, []);
   // Deletion and the draft page ask by themselves before they leave.
   const confirmedExit = useRef(false);
   const leavingDraft = useRef(false);
@@ -140,6 +189,30 @@ function ScheduleScreen() {
       confirmedExit.current = false;
     }
   }
+  async function openKeptDraft(winner: Schedule, archivedOther?: Schedule) {
+    const outcome = archivedOther
+      ? {
+          archivedName: archivedOther.name,
+          winnerId: winner.id,
+          winnerName: winner.name,
+        }
+      : undefined;
+    const state = keepDraftState(outcome);
+    if (archivedOther) {
+      confirmedExit.current = true;
+      try {
+        await navigate(scheduleHref(winner.id), {
+          state,
+          replace: winner.id === resolvedId,
+        });
+      } finally {
+        confirmedExit.current = false;
+      }
+      if (winner.id === resolvedId) setReloadToken((token) => token + 1);
+      return;
+    }
+    await navigate(scheduleHref(winner.id), { state });
+  }
   async function showDraftResult(path: string, replace = false) {
     // Carry the unsaved name and any removal error in the same render that
     // releases the write guard. A native close can precede the route change.
@@ -152,22 +225,59 @@ function ScheduleScreen() {
     // Keep the link the manager chose during the write.
     if (!leavingDraft.current) return leaveAfterConfirmation(path, replace);
   }
-  // One-time address requests are removed once the plan they apply to (or
-  // the empty state) is on screen, which has read them by then.
+  // One-time address requests clear once settled. Keep-draft handoffs wait
+  // until the target schedule actually loads without error and unarchived.
   const settled = requestedId !== null || loaded !== null || error !== "";
   useEffect(() => {
     if (drafting || !settled) return;
-    if (!params.has("open") && !params.has("assignment")) return;
-    if (keepDraft && requestedId) forgetUnkept(requestedId);
+    const hasOneTimeParams = params.has("open") || params.has("assignment");
+    const targetId = requestedId ?? resolvedId;
+    const keepConfirmed = Boolean(
+      keepDraft && targetId && openedScheduleId === targetId,
+    );
+    const loadedOtherStatus = Boolean(
+      keepDraft && targetId && loadedScheduleId === targetId && !keepConfirmed,
+    );
+    const keepWithoutPlan = Boolean(
+      keepDraft && !targetId && loaded !== null && !error,
+    );
+    if (
+      !hasOneTimeParams &&
+      !keepConfirmed &&
+      !loadedOtherStatus &&
+      !keepWithoutPlan
+    )
+      return;
+    if (keepConfirmed && targetId) forgetUnkept(targetId);
     const next = new URLSearchParams(params);
-    next.delete("open");
-    next.delete("assignment");
-    next.delete("employee");
-    next.delete("absent");
-    next.delete("start");
-    next.delete("end");
-    setParams(next, { replace: true });
-  }, [drafting, settled, params, setParams, keepDraft, requestedId]);
+    if (hasOneTimeParams) {
+      next.delete("open");
+      next.delete("assignment");
+      next.delete("employee");
+      next.delete("absent");
+      next.delete("start");
+      next.delete("end");
+    }
+    const preserveKeep =
+      keepDraft && !keepConfirmed && !loadedOtherStatus && !keepWithoutPlan;
+    setParams(next, {
+      replace: true,
+      state: preserveKeep ? keepDraftState(routeArchived ?? undefined) : null,
+    });
+  }, [
+    drafting,
+    settled,
+    params,
+    setParams,
+    keepDraft,
+    routeArchived,
+    requestedId,
+    resolvedId,
+    openedScheduleId,
+    loadedScheduleId,
+    loaded,
+    error,
+  ]);
   // Drafts are built, rebuilt and discarded on their own page.
   useEffect(() => {
     if (!drafting) return;
@@ -324,7 +434,15 @@ function ScheduleScreen() {
       aria-busy={loading && !loaded}
     >
       {current?.kind === "stale_setting" && (
-        <StaleCurrentNotice busy={selection.busy} onClear={selection.clear} />
+        <StaleCurrentNotice
+          busy={selection.busy}
+          onSetCurrent={
+            resolvedId && initial && !initial.archived_at
+              ? () => selection.set(resolvedId)
+              : undefined
+          }
+          onClear={selection.clear}
+        />
       )}
       <RecordFeedback
         feedback={notice}
@@ -336,7 +454,7 @@ function ScheduleScreen() {
         reloadLabel="Reload"
       />
       {error && <LoadError message={error} onRetry={reload} />}
-      <UnkeptDrafts schedules={schedules} />
+      <UnkeptDrafts schedules={schedules} onDiscarded={reload} />
       {resolvedId ? (
         <PlanWorkspace
           key={resolvedId}
@@ -360,6 +478,11 @@ function ScheduleScreen() {
             !loaded || error ? "unavailable" : loading ? "refreshing" : "ready"
           }
           generationWarnings={generationWarnings}
+          archivedOutcome={pendingArchiveOutcome}
+          reloadToken={reloadToken}
+          onOpened={handlePlanOpened}
+          onLoaded={handlePlanLoaded}
+          onOpenKeptDraft={openKeptDraft}
           onEdited={({ id, revision }) =>
             setEditedRevisions((prior) => new Map(prior).set(id, revision))
           }
@@ -372,13 +495,13 @@ function ScheduleScreen() {
         />
       ) : (
         <>
-          <header className="page-header">
-            <div className="page-heading">
+          <header className="view-head is-bordered">
+            <div>
               <h1 id="page-title" tabIndex={-1} className="ws-title">
                 Schedule
               </h1>
               {loaded && (
-                <p className="page-lede">
+                <p>
                   {loaded.archivedCount > 0
                     ? "No schedule is active. Go through the setup list below, then build the next one."
                     : "No schedules yet. Go through the setup list below, then build your first one."}
@@ -386,8 +509,14 @@ function ScheduleScreen() {
               )}
             </div>
             {loaded && (
-              <div className="page-actions">
-                <Link className="btn btn-primary" to="/?open=generate">
+              <div className="cluster push">
+                <Link className="btn" to="/schedules">
+                  All schedules
+                </Link>
+                <Link
+                  className={setupBlocked ? "btn" : "btn btn-primary"}
+                  to="/?open=generate"
+                >
                   New schedule
                 </Link>
               </div>
@@ -398,7 +527,10 @@ function ScheduleScreen() {
           )}
           {loaded && (
             <>
-              <SetupChecklist variant="full" refresh={setupRefresh} />
+              <SetupChecklist
+                refresh={setupRefresh}
+                onBlockedChange={setSetupBlocked}
+              />
               {loaded.archivedCount > 0 && (
                 <p className="ws-archived-note">
                   <Link to="/schedules?show=archived">

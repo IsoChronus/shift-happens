@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { CheckIcon } from "../components/icons";
 import { useRovingButtons } from "../hooks/useRovingButtons";
 import {
@@ -12,28 +12,7 @@ import type { TimeOfDay } from "../lib/employees";
 import { dayTitle } from "../lib/handoffWeeks";
 import type { Assignment } from "../lib/schedules";
 import { timeOfDayClass, timeOfDayOf } from "../lib/timeOfDay";
-import type { BoardFocus } from "../schedule/boardFocus";
 import type { useStamps } from "./useStamps";
-
-function markKey(target: unknown) {
-  return target instanceof Element
-    ? target.closest<HTMLElement>(".sb-mark")?.dataset.boardKey
-    : undefined;
-}
-function useAimedAt(marks: BoardFocus["marks"]) {
-  const [key, setKey] = useState<string>();
-  useEffect(() => {
-    const aim = ({ target }: Event) =>
-      setKey(markKey(target) ?? markKey(document.activeElement));
-    document.addEventListener("pointerover", aim);
-    document.addEventListener("focusin", aim);
-    return () => {
-      document.removeEventListener("pointerover", aim);
-      document.removeEventListener("focusin", aim);
-    };
-  }, []);
-  return key && marks?.get(key.replace("mark-", ""))?.title;
-}
 
 const BAND_FILTERS: readonly (readonly ["all" | TimeOfDay, string])[] = [
   ["all", "All"],
@@ -69,10 +48,10 @@ export function StampBar({
     placeBestClean,
     message,
     problem,
+    prev,
     skip,
   } = stamps;
   const list = useRovingButtons<HTMLDivElement>("horizontal", { wrap: true });
-  const aimedAt = useAimedAt(stamps.marks);
   useEffect(() => {
     pickedButton.current?.scrollIntoView({
       block: "nearest",
@@ -82,30 +61,72 @@ export function StampBar({
 
   return (
     <section ref={bar} className="ask-bar stamp-bar" aria-label="Stamp shifts">
-      {(roster.openRows.length > 0 ||
-        visibleList.length > 0 ||
-        bandFilter !== "all") && (
-        <div className="stamp-tray-head">
-          <b aria-hidden="true">Stamp ({openCount} to fill)</b>
-          <div
-            className="segmented stamp-band-filter"
-            role="group"
-            aria-label="Filter stamp brushes by time of day"
-          >
-            {BAND_FILTERS.map(([val, label]) => (
-              <button
-                key={val}
-                type="button"
-                aria-pressed={bandFilter === val}
-                onClick={() => setBandFilter(val)}
-              >
-                {label}
-              </button>
-            ))}
+      <div className="stamp-tray-head">
+        {shift ? (
+          <div className="stamp-active-badge">
+            <span
+              className={`tod-swatch ${timeOfDayClass[timeOfDayOf(shift)]}`}
+              aria-hidden="true"
+            />
+            <span className="stamp-active-label">
+              Stamping: <strong>{positionLabel(shift)}</strong> ·{" "}
+              {dayTitle(shift.schedule_date)}, {boardShiftClock(shift)}
+            </span>
+            <span className="fine-print">({openCount} left)</span>
           </div>
-          {pager}
-        </div>
-      )}
+        ) : (
+          <b aria-hidden="true">Stamp ({openCount} to fill)</b>
+        )}
+        {(prev || skip) && (
+          <div
+            className="stamp-steppers"
+            role="group"
+            aria-label="Step open shifts"
+          >
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!prev}
+              title="Previous open shift"
+              onClick={() => prev?.()}
+            >
+              ‹ Prev
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!skip}
+              title="Next open shift"
+              onClick={() => skip?.()}
+            >
+              Next ›
+            </button>
+          </div>
+        )}
+        {(roster.openRows.length > 0 ||
+          visibleList.length > 0 ||
+          bandFilter !== "all") && (
+          <>
+            <div
+              className="segmented stamp-band-filter"
+              role="group"
+              aria-label="Filter stamp brushes by time of day"
+            >
+              {BAND_FILTERS.map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  aria-pressed={bandFilter === val}
+                  onClick={() => setBandFilter(val)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {pager}
+          </>
+        )}
+      </div>
       {visibleList.length > 0 && (
         <div
           {...list}
@@ -167,9 +188,10 @@ export function StampBar({
         </div>
       )}
       <p className={`stamp-text${problem === "error" ? " is-error" : ""}`}>
-        <span className={stamps.isChecking ? "stamp-wait" : undefined}>
-          {aimedAt ||
-            (message ?? (stamps.isChecking && "Checking who can take it…"))}
+        <span
+          className={`stamp-text-inner${stamps.isChecking ? " stamp-wait" : ""}`}
+        >
+          {message ?? (stamps.isChecking && "Checking who can take it…")}
         </span>
       </p>
       <div className="stamp-actions">
@@ -181,11 +203,6 @@ export function StampBar({
             onClick={placeBestClean}
           >
             Fill with {bestClean.name}
-          </button>
-        )}
-        {problem === "nobody" && skip && (
-          <button type="button" className="btn btn-sm" onClick={skip}>
-            Skip to next
           </button>
         )}
         {problem === "nobody" && shift && (

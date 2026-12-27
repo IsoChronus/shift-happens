@@ -29,7 +29,7 @@ import {
   parseLocalDate,
 } from "../lib/localDate";
 import { parseFlexibleTime } from "../lib/localTime";
-import { swatchStyle } from "../lib/magnetColor";
+import { timeOfDayClass } from "../lib/timeOfDay";
 import { MAX_SCHEDULE_DAYS } from "../lib/periods";
 import {
   isOvernightShift,
@@ -470,6 +470,7 @@ export function AddShift({
   roster,
   initialDate,
   initialEmployeeId = "",
+  hasUndo = false,
   busy,
   loading,
   error: scheduleError,
@@ -482,6 +483,7 @@ export function AddShift({
   roster: AssignmentIndex;
   initialDate: string;
   initialEmployeeId?: string;
+  hasUndo?: boolean | undefined;
   busy: boolean;
   loading: boolean;
   error: string;
@@ -1156,10 +1158,9 @@ export function AddShift({
         )}
       </div>
 
-      {/* Live magnet preview */}
+      {/* Live magnet preview using semantic time-of-day accent */}
       <div
-        className="add-shift-preview"
-        style={selectedShift ? swatchStyle(selectedShift.color_hex) : undefined}
+        className={`add-shift-preview${selectedShift ? ` ${timeOfDayClass[selectedShift.time_of_day]}` : ""}`}
       >
         <div className="add-shift-preview-main">
           <strong>
@@ -1326,9 +1327,9 @@ export function AddShift({
         </form>
       )}
 
-      {!unavailable && (
+      {!unavailable && hasUndo && (
         <p className="field-help add-shift-undo-note">
-          Adding an extra shift clears the current board undo history.
+          Adding an extra shift clears earlier undo history.
         </p>
       )}
 

@@ -554,7 +554,6 @@ export function HelpContent({
           </>
         )}
         <SetupChecklist
-          variant="full"
           visible={gettingStarted}
           setup={setup}
           refresh={0}

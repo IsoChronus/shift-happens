@@ -50,11 +50,9 @@ export function WorkspaceViewSwitcher({
 export function HistoryList({
   history,
   recentLog,
-  onOpenTimeline,
 }: {
   history: BoardHistory;
   recentLog: readonly { action: string; time: string }[];
-  onOpenTimeline?: (() => void) | undefined;
 }) {
   return (
     <>
@@ -93,21 +91,6 @@ export function HistoryList({
             </li>
           )}
       </ul>
-      {onOpenTimeline && (
-        <button
-          type="button"
-          className="btn btn-sm"
-          disabled={history.undo_count + history.redo_count === 0}
-          title={
-            history.undo_count + history.redo_count === 0
-              ? "Make an edit first to open the edit timeline"
-              : "Open visual edit timeline and checkpoints"
-          }
-          onClick={onOpenTimeline}
-        >
-          Open edit timeline &amp; checkpoints
-        </button>
-      )}
     </>
   );
 }
@@ -124,7 +107,6 @@ export function BoardTopBar({
   onGenerate,
   onImport,
   view,
-  viewMenu,
   history,
   callOff,
   status,
@@ -141,8 +123,6 @@ export function BoardTopBar({
   onGenerate: () => void;
   onImport: (() => void) | undefined;
   view: { value: BoardView; onChange: (next: BoardView) => void } | undefined;
-  /** Dedicated View popover button (keeps view toggles separate from lifecycle menu). */
-  viewMenu?: ReactNode | undefined;
   history: Parameters<typeof HistoryButtons>[0] | undefined;
   callOff: { open: boolean; onClick: () => void } | undefined;
   status: Parameters<typeof StatusButton>[0];
@@ -170,21 +150,14 @@ export function BoardTopBar({
           triggerTitle={[plan.name, detail, dates].filter(Boolean).join(" · ")}
           triggerLabel={
             <>
-              {kind === "current" && (
-                <span
-                  className="ws-status-dot is-current"
-                  title="Current schedule"
-                  aria-hidden="true"
-                />
-              )}
               <span className="ws-top-picker-name">{plan.name}</span>
+              <span className="ws-top-dates">{dates}</span>
               <MenuChevron />
             </>
           }
         />
         <span className="ws-top-tags">
-          {kind === "most_recent" && <span className="tag">Most recent</span>}
-          <PlanTags schedule={plan} current={false} />
+          <PlanTags schedule={plan} current={kind === "current"} />
         </span>
         {view && (
           <WorkspaceViewSwitcher view={view.value} onChange={view.onChange} />
@@ -212,22 +185,6 @@ export function BoardTopBar({
           </button>
         )}
         <StatusButton {...status} />
-        {viewMenu && (
-          <Popover
-            label={
-              <>
-                View <MenuChevron />
-              </>
-            }
-            className="btn btn-sm"
-            title="Board display, overlays, and filters"
-            panelLabel="Board view options"
-            panelRole="dialog"
-            panelClassName="menu ws-view-popover"
-          >
-            <div data-popover-keep-open="true">{viewMenu}</div>
-          </Popover>
-        )}
         {children}
       </div>
     </header>
@@ -240,14 +197,12 @@ function HistoryButtons({
   disabled,
   undo,
   redo,
-  onOpenTimeline,
 }: {
   state: BoardHistory;
   recentLog: readonly { action: string; time: string }[];
   disabled: boolean;
   undo: () => void;
   redo: () => void;
-  onOpenTimeline?: (() => void) | undefined;
 }) {
   const undoTitle = state.undo?.summary
     ? `Undo: ${state.undo.summary} (Ctrl+Z)`
@@ -288,17 +243,13 @@ function HistoryButtons({
       <Popover
         label={<MenuChevron />}
         className="btn btn-sm btn-quiet ws-top-history-list"
-        ariaLabel="Recent edits and timeline"
-        title="Recent edits and edit timeline"
+        ariaLabel="Recent edits"
+        title="Recent session edits"
         panelLabel="Recent edits"
         panelRole="dialog"
         panelClassName="ws-history-popover"
       >
-        <HistoryList
-          history={state}
-          recentLog={recentLog}
-          onOpenTimeline={onOpenTimeline}
-        />
+        <HistoryList history={state} recentLog={recentLog} />
       </Popover>
     </div>
   );

@@ -1,6 +1,5 @@
-/* Stamping open shifts onto people: the bar above the board, the button that
-   starts it, and how its marks differ from other tools' marks. */
-@layer components {
+/* Stamping open shifts onto people: the bar above the board and its board marks. */
+@layer screens {
   .stamp-bar {
     align-items: center;
     gap: 6px 10px;
@@ -9,8 +8,29 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 6px 8px;
     max-width: 100%;
+  }
+  .stamp-active-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 28px;
+    padding: 2px 9px;
+    border: 1px solid var(--highlight-border);
+    border-radius: var(--radius-md);
+    background: var(--board);
+    color: var(--ink);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+  .stamp-active-label {
+    white-space: nowrap;
+  }
+  .stamp-steppers {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
   .stamp-band-filter button {
     min-height: 24px;
@@ -24,39 +44,42 @@
     margin-right: 4px;
     vertical-align: middle;
   }
-  /* Its size never depends on the words, so that the board stays put while the
-     pointer goes over it. */
   .stamp-text {
     display: flex;
-    flex: 1 1 280px;
+    flex: 1 1 220px;
     align-items: center;
-    height: 32px;
+    min-width: 0;
+    min-height: 28px;
     margin: 0;
+    font-size: 13px;
+    line-height: 18px;
+  }
+  .stamp-text-inner {
+    display: block;
+    min-width: 0;
     overflow: hidden;
-    font-size: 13.5px;
-    line-height: 16px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
-  .stamp-text.is-error {
-    height: auto;
-    min-height: 32px;
+  .stamp-text.is-error .stamp-text-inner {
+    white-space: normal;
   }
-  /* On one line, also when they do not fit beside the rest. */
   .stamp-actions {
     display: flex;
-    gap: 6px 10px;
+    gap: 6px 8px;
     margin-left: auto;
   }
   .stamp-actions > .btn {
-    min-height: 32px;
+    min-height: 30px;
   }
   .stamp-list {
     display: flex;
-    flex: 1 1 260px;
+    flex: 1 1 240px;
     flex-wrap: nowrap;
     gap: 6px;
     min-width: 0;
     max-width: 100%;
-    max-height: 42px;
+    max-height: 40px;
     margin: -3px;
     padding: 3px;
     overflow-x: auto;
@@ -67,14 +90,14 @@
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    min-height: 32px;
+    min-height: 30px;
     padding: 3px 10px 3px 5px;
     border: 1.5px dashed var(--open-line);
-    border-radius: 6px;
+    border-radius: var(--radius-md);
     background: var(--cell);
     color: var(--open-ink);
     font: inherit;
-    font-size: 13.5px;
+    font-size: 13px;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
     cursor: pointer;
@@ -90,7 +113,6 @@
     background: var(--highlight);
     color: var(--on-highlight);
   }
-  /* With focus on it, the usual ring shows instead. */
   .stamp[aria-pressed="true"]:not(:focus-visible) {
     outline: 1px solid var(--on-highlight);
   }
@@ -110,13 +132,12 @@
     min-width: 20px;
     height: 20px;
     border: 1px solid var(--rule-strong);
-    border-radius: 4px;
+    border-radius: var(--radius-sm);
     background: var(--cell);
     color: var(--ink-2);
     font-size: 12px;
     font-weight: 600;
   }
-  /* Most checks are done before this would be read. */
   .stamp-wait {
     animation: stamp-wait 0s 0.5s both;
   }
@@ -131,13 +152,13 @@
       padding-block: 5px;
     }
     .stamp-list {
-      max-height: 40px;
+      max-height: 38px;
     }
   }
 
   /* The marks */
   .is-stamping .sb-mark {
-    padding: 0 1px;
+    padding: 0 2px;
     letter-spacing: -0.01em;
   }
   .is-stamping .sb-mark.is-caution small {
@@ -147,14 +168,8 @@
     color: var(--ok);
     font-weight: 700;
   }
-  /* Keep existing same-day shift visible alongside the double-shift stamp mark
-     so managers always see they are assigning a second shift that day. */
   .is-stamping .has-both .sb-card-wrap {
     opacity: 0.78;
-  }
-  /* Rows keep their height from pick to pick. */
-  .is-stamping.is-w1 tbody td {
-    height: 42px;
   }
   .is-stamping:is(.is-w4, .is-w6) .sb-cell .sb-mark {
     flex: 1 1 0;
@@ -167,29 +182,7 @@
     font-size: 12px;
     letter-spacing: -0.04em;
   }
-  /* The bar says who is lit, and there can be many. */
   .sb-table.is-stamping tbody tr.is-lit > .sb-name {
     background-color: var(--cell);
-  }
-
-  /* On the "Open shifts" row's name */
-  .sb-stamp {
-    min-height: 24px;
-    padding: 0 8px;
-    border: 1.5px dashed var(--open-line);
-    border-radius: 5px;
-    background: var(--cell);
-    color: var(--open-ink);
-    font: inherit;
-    font-size: 12.5px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-  .sb-stamp:hover {
-    background: var(--highlight);
-    color: var(--on-highlight);
-  }
-  .sb-stamp[aria-pressed="true"] {
-    border-style: solid;
   }
 }

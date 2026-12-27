@@ -1,15 +1,15 @@
 import { emitAppEvent } from "../lib/appEvents";
 import { useEffect, useRef, useState } from "react";
 
-/** Tracks whether viewport is wide enough (>= 1200px) for the Docked Right Inspector. */
+/** Tracks whether viewport is wide enough (>= 1360px) for the Docked Right Inspector. */
 function useDockedViewport(): boolean {
   const [docked, setDocked] = useState(() =>
     typeof window !== "undefined"
-      ? window.matchMedia("(min-width: 1200px)").matches
+      ? window.matchMedia("(min-width: 1360px)").matches
       : true,
   );
   useEffect(() => {
-    const mq = window.matchMedia("(min-width: 1200px)");
+    const mq = window.matchMedia("(min-width: 1360px)");
     const listener = (e: MediaQueryListEvent) => setDocked(e.matches);
     mq.addEventListener("change", listener);
     return () => mq.removeEventListener("change", listener);
@@ -18,8 +18,8 @@ function useDockedViewport(): boolean {
 }
 
 /**
- * Coordinates the right docked inspector (>= 1200px) vs the unified slide-over
- * ModalDialog sheet (< 1200px). Docked panels stay open when browsing WeekStrip
+ * Coordinates the right docked inspector (>= 1360px) vs the unified slide-over
+ * ModalDialog sheet (< 1360px). Docked panels stay open when browsing WeekStrip
  * or toolbar controls and dismiss cleanly via Escape or the rail's Close button.
  */
 export function useInspectorLayout({

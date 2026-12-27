@@ -1,5 +1,6 @@
 import {
   memo,
+  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -87,7 +88,7 @@ function ShiftDetails({
       if (
         firstEscape(event) &&
         !document.querySelector(
-          "dialog[open], :popover-open, .ws-tool-bar, .board-floating-dock, .tm-scrubber",
+          "dialog[open], :popover-open, .ws-tool-bar, .board-floating-dock",
         )
       ) {
         event.preventDefault();
@@ -185,8 +186,20 @@ export const Magnet = memo(function Magnet({
   clickLocks?: boolean | undefined;
 }) {
   const [showDetails, setShowDetails] = useState(false);
+  const hoverTimerRef = useRef<number | null>(null);
   const tooltipId = useId();
   const wrap = useRef<HTMLDivElement>(null);
+  const clearHoverTimer = () => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  };
+  useEffect(() => clearHoverTimer, []);
+  const closeDetails = () => {
+    clearHoverTimer();
+    setShowDetails(false);
+  };
   const isPreview = previewHolder !== undefined;
   const open = !isPreview && isOpen(assignment);
   const inspectsOpen = clickLocks && open;
@@ -238,53 +251,56 @@ export const Magnet = memo(function Magnet({
   const clippedNote =
     noteText.length > 110 ? `${noteText.slice(0, 107)}…` : noteText;
 
-  // Locks of another schedule say nothing here, where it cannot be changed.
-  // Cap visible badges on the card face to at most 2 inline marks inside bounds.
+  // Single trailing status slot inside button bounds:
+  // priority ! > ▲ > ✓ > Lock > Note (never paints over shift clocks).
   const locked = assignment.locked && !outside;
-  const mark =
-    issueSeverity === "error"
-      ? "!"
-      : issueSeverity === "warning"
-        ? "▲"
-        : multiSelected
-          ? "✓"
-          : null;
-  const showLockMark = locked && !clickLocks;
-  const showNoteMark = hasNote && !(mark && showLockMark);
-  const cardMarks =
-    mark || showNoteMark || showLockMark ? (
-      <span className="sb-card-marks" aria-hidden="true">
-        {mark && (
-          <span
-            className={`sb-card-mark${issueSeverity ? ` is-${issueSeverity}` : ""}`}
-          >
-            {mark}
-          </span>
-        )}
-        {showNoteMark && <NoteIcon />}
-        {showLockMark && <LockIcon />}
+  const statusMark =
+    issueSeverity === "error" ? (
+      <span className="sb-card-status is-error" aria-hidden="true">
+        !
+      </span>
+    ) : issueSeverity === "warning" ? (
+      <span className="sb-card-status is-warning" aria-hidden="true">
+        ▲
+      </span>
+    ) : multiSelected ? (
+      <span className="sb-card-status is-selected" aria-hidden="true">
+        ✓
+      </span>
+    ) : locked ? (
+      <span className="sb-card-status is-icon" aria-hidden="true">
+        <LockIcon />
+      </span>
+    ) : hasNote ? (
+      <span className="sb-card-status is-icon" aria-hidden="true">
+        <NoteIcon />
       </span>
     ) : null;
   const content = (
     <>
-      <b className={compactLabel && label.length > 2 ? "sb-code" : undefined}>
-        {isMoving && horizon !== "4w" && horizon !== "6w" && (
-          <span className="sb-was">was </span>
+      <span className="sb-card-main">
+        <b className={compactLabel && label.length > 2 ? "sb-code" : undefined}>
+          {isMoving && horizon !== "4w" && horizon !== "6w" && (
+            <span className="sb-was">was </span>
+          )}
+          {differentCode && (
+            <span className="sb-captured-code">{position}</span>
+          )}
+          {label}
+          {startsNextDay && <sup className="starts-next-day">+1d</sup>}
+        </b>
+        {(horizon === "1w" || horizon === "2w") && <small>{clock}</small>}
+        {circadianBridge && (horizon === "1w" || horizon === "2w") && (
+          <span
+            className={`sb-bridge-pill is-${circadianBridge.severity}`}
+            title={circadianBridge.detail}
+          >
+            {circadianBridge.label}
+            {circadianBridge.suffix && <span>{circadianBridge.suffix}</span>}
+          </span>
         )}
-        {differentCode && <span className="sb-captured-code">{position}</span>}
-        {label}
-        {startsNextDay && <sup className="starts-next-day">+1d</sup>}
-      </b>
-      {(horizon === "1w" || horizon === "2w") && <small>{clock}</small>}
-      {circadianBridge && (horizon === "1w" || horizon === "2w") && (
-        <span
-          className={`sb-bridge-pill is-${circadianBridge.severity}`}
-          title={circadianBridge.detail}
-        >
-          {circadianBridge.label}
-          {circadianBridge.suffix && <span>{circadianBridge.suffix}</span>}
-        </span>
-      )}
+      </span>
+      {statusMark}
     </>
   );
   const className = [
@@ -315,7 +331,6 @@ export const Magnet = memo(function Magnet({
         >
           {content}
         </span>
-        {cardMarks}
       </div>
     );
   const buttonEl = (
@@ -339,16 +354,19 @@ export const Magnet = memo(function Magnet({
       aria-label={description}
       aria-describedby={showDetails ? tooltipId : undefined}
       onFocus={(event) => {
-        if (event.currentTarget.matches(":focus-visible")) setShowDetails(true);
+        if (event.currentTarget.matches(":focus-visible")) {
+          clearHoverTimer();
+          setShowDetails(true);
+        }
       }}
-      onBlur={() => setShowDetails(false)}
+      onBlur={closeDetails}
       draggable={canDragCard}
       onDragStart={(e) => {
         if (!canDragCard) {
           e.preventDefault();
           return;
         }
-        setShowDetails(false);
+        closeDetails();
         e.dataTransfer.effectAllowed = "move";
         e.dataTransfer.setData(
           "application/x-shifthappens-shift",
@@ -412,13 +430,13 @@ export const Magnet = memo(function Magnet({
       onContextMenu={
         onContextMenu
           ? (e) => {
-              setShowDetails(false);
+              closeDetails();
               onContextMenu(e, assignment);
             }
           : undefined
       }
       onClick={(e) => {
-        setShowDetails(false);
+        closeDetails();
         if ((e.ctrlKey || e.metaKey || e.shiftKey) && onMultiToggle) {
           e.preventDefault();
           onMultiToggle(assignment, e.shiftKey);
@@ -436,19 +454,18 @@ export const Magnet = memo(function Magnet({
       ref={wrap}
       className="sb-card-wrap"
       onMouseEnter={(event) => {
-        if (!event.buttons && !(stamping && ring === "changed"))
+        if (event.buttons || (stamping && ring === "changed")) return;
+        clearHoverTimer();
+        hoverTimerRef.current = window.setTimeout(() => {
+          hoverTimerRef.current = null;
           setShowDetails(true);
+        }, 250);
       }}
-      onMouseLeave={() => setShowDetails(false)}
+      onMouseLeave={closeDetails}
     >
       {buttonEl}
-      {cardMarks}
       {showDetails && !isDragging && (
-        <ShiftDetails
-          id={tooltipId}
-          anchor={wrap}
-          dismiss={() => setShowDetails(false)}
-        >
+        <ShiftDetails id={tooltipId} anchor={wrap} dismiss={closeDetails}>
           <div className="magnet-hover-head">
             <strong>
               {positionWithSlot(assignment)} · {open ? "Open shift" : staffName}
@@ -457,16 +474,16 @@ export const Magnet = memo(function Magnet({
               {formatHours(assignment.shift_paid_minutes_snapshot)}
             </span>
           </div>
-          {shiftName && shiftName !== position && <p>{shiftName}</p>}
-          {fullPosition !== position && fullPosition !== shiftName && (
-            <p>{fullPosition}</p>
-          )}
           <p className="magnet-hover-date">
             {displayFriendlyDate(assignment.schedule_date)} ·{" "}
             {boardShiftClock(assignment)}
+            {shiftName && shiftName !== position ? ` · ${shiftName}` : ""}
+            {fullPosition !== position && fullPosition !== shiftName
+              ? ` · ${fullPosition}`
+              : ""}
+            {assignment.locked ? " · Locked" : ""}
+            {isMoving ? " · Would move" : ""}
           </p>
-          {isMoving && <p>Would move</p>}
-          {assignment.locked && <p>Locked</p>}
           {issueSeverity && issueMessages && issueMessages.length > 0 && (
             <div
               className={`magnet-hover-issue ${issueSeverity === "error" ? "is-error" : "is-warn"}`}
@@ -491,25 +508,11 @@ export const Magnet = memo(function Magnet({
             </div>
           )}
           {hasNote && <p className="magnet-hover-note">“{clippedNote}”</p>}
-          <p className="magnet-hover-hint">
-            {outside
-              ? `${outside}. Open that schedule to change it.`
-              : inspectsOpen
-                ? selected
-                  ? "Click to close open shift details"
-                  : "Click to inspect this open shift"
-                : clickLocks
-                  ? assignment.locked
-                    ? "Click to unlock"
-                    : "Click to lock"
-                  : !draggable
-                    ? "Click to view shift"
-                    : assignment.locked
-                      ? "Locked · press L to unlock"
-                      : open
-                        ? "Click to assign · drag onto staff row"
-                        : "Click to edit · drag to reassign or swap"}
-          </p>
+          {outside && (
+            <p className="magnet-hover-hint">
+              {outside}. Open that schedule to edit.
+            </p>
+          )}
         </ShiftDetails>
       )}
     </div>
