@@ -834,17 +834,66 @@ pub async fn clear_current(
 ) -> CommandResult<CurrentSchedule> {
     change_current(pool, clock, None, request.expected_setting_revision).await
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveScheduleRequest {
+    pub id: String,
+    pub expected_revision: i64,
+    #[serde(default)]
+    pub keep_schedule_id: Option<String>,
+    #[serde(default)]
+    pub keep_expected_revision: Option<i64>,
+}
+
+fn with_record_id(mut error: AppError, id: &str) -> AppError {
+    if error.context.id.is_none() {
+        error.context.id = Some(id.to_owned());
+    }
+    error
+}
+
 pub async fn archive_schedule(
     pool: &SqlitePool,
     clock: &dyn MetadataClock,
-    request: RevisionRequest,
+    request: ArchiveScheduleRequest,
 ) -> CommandResult<Schedule> {
     lifecycle_result(
         async {
+            let keep = match (request.keep_schedule_id, request.keep_expected_revision) {
+                (Some(id), Some(revision)) => Some((id, revision)),
+                (None, None) => None,
+                _ => {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidSchedule,
+                        "Both the kept draft and its revision are required.",
+                    ));
+                }
+            };
             let (_guard, mut tx) = SCHEDULE_WRITES.begin(pool).await?;
-            let mut row = read_schedule(&mut tx, &request.id).await?;
+            let mut row = read_schedule(&mut tx, &request.id)
+                .await
+                .map_err(|error| with_record_id(error, &request.id))?;
             check_revision(&row.id, row.revision, request.expected_revision)?;
-            if row.archived_at.is_some() {
+            if let Some((keep_id, keep_revision)) = keep {
+                if keep_id == row.id {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidSchedule,
+                        "Choose two different drafts to compare.",
+                    ));
+                }
+                require_draft(&row).map_err(|error| with_record_id(error, &row.id))?;
+                let kept = read_schedule(&mut tx, &keep_id)
+                    .await
+                    .map_err(|error| with_record_id(error, &keep_id))?;
+                check_revision(&kept.id, kept.revision, keep_revision)?;
+                require_draft(&kept).map_err(|error| with_record_id(error, &kept.id))?;
+                if kept.start_date != row.start_date || kept.end_date != row.end_date {
+                    return Err(AppError::new(
+                        ErrorCode::InvalidSchedule,
+                        "Both compared drafts must cover the same dates.",
+                    ));
+                }
+            } else if row.archived_at.is_some() {
                 tx.rollback().await?;
                 return Ok((row, false, Vec::new()));
             }

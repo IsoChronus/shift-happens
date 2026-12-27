@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { ModalDialog } from "../components/ModalDialog";
 import { useReviewPages } from "../hooks/useReviewPages";
 
@@ -19,17 +19,18 @@ export function ReviewDialog({
   footer?: ReactNode;
   children: ReactNode;
 }) {
+  const titleId = useId();
   return (
     <ModalDialog
       portal
       className={`dialog plan-review ${className}`.trim()}
-      aria-labelledby="plan-review-title"
+      aria-labelledby={titleId}
       busy={busy}
       onClose={onClose}
     >
       <header className="plan-review-head">
         <div className="plan-review-title-wrap">
-          <h2 id="plan-review-title">{title}</h2>
+          <h2 id={titleId}>{title}</h2>
           {subtitle && <div className="plan-review-sub">{subtitle}</div>}
         </div>
         <button

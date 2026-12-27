@@ -2,7 +2,11 @@ import type { Schedule } from "../lib/schedules";
 
 export function ScheduleStatusTag({ schedule }: { schedule: Schedule }) {
   if (schedule.archived_at)
-    return <span className="tag tag-archived">Archived</span>;
+    return (
+      <span className="tag tag-archived">
+        Archived {schedule.status === "final" ? "final" : "draft"}
+      </span>
+    );
   return schedule.status === "final" ? (
     <span className="tag tag-final">Final</span>
   ) : (
@@ -10,7 +14,7 @@ export function ScheduleStatusTag({ schedule }: { schedule: Schedule }) {
   );
 }
 
-/** Status tags for a plan; an archived plan also keeps its draft/final state. */
+/** Status tags for a plan; an archived plan keeps its draft/final state in one badge. */
 export function PlanTags({
   schedule,
   current,
@@ -20,11 +24,6 @@ export function PlanTags({
 }) {
   return (
     <>
-      {schedule.archived_at && (
-        <span className="tag tag-muted">
-          {schedule.status === "final" ? "Final" : "Draft"}
-        </span>
-      )}
       <ScheduleStatusTag schedule={schedule} />
       {current && <span className="tag tag-current">Current</span>}
     </>

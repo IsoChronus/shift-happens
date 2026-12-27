@@ -86,7 +86,7 @@ desktop_commands! {
         => schedules::update_schedule [clock],
     reopen_schedule(schedules::ReopenScheduleRequest) -> schedules::Schedule
         => schedules::reopen_schedule [clock],
-    archive_schedule(RevisionRequest) -> schedules::Schedule
+    archive_schedule(schedules::ArchiveScheduleRequest) -> schedules::Schedule
         => schedules::archive_schedule [clock],
     delete_schedule(schedules::DeleteScheduleRequest) -> schedules::ScheduleDeletion
         => schedules::delete_schedule [clock],

@@ -14,6 +14,57 @@ const KEY = "shifthappens.unkeptDrafts";
 // A board link may be blocked while the draft name is being edited. Only
 // mark the draft as kept when the board receives this navigation state.
 export const KEEP_DRAFT = "keep-draft";
+
+/** Outcome carried across navigation when Compare archives the replaced draft
+ * before the destination asynchronously reads the winning draft. */
+export interface ArchivedDraftOutcome {
+  readonly archivedName: string;
+  readonly winnerId: string;
+  readonly winnerName: string;
+}
+
+export interface KeepDraftState {
+  readonly keepDraft: typeof KEEP_DRAFT;
+  readonly archived?: ArchivedDraftOutcome | undefined;
+}
+
+export function keepDraftState(
+  archived?: ArchivedDraftOutcome,
+): typeof KEEP_DRAFT | KeepDraftState {
+  return archived ? { keepDraft: KEEP_DRAFT, archived } : KEEP_DRAFT;
+}
+
+export function readKeepDraftState(state: unknown): {
+  readonly keep: boolean;
+  readonly archived: ArchivedDraftOutcome | null;
+} {
+  if (state === KEEP_DRAFT) return { keep: true, archived: null };
+  if (
+    typeof state === "object" &&
+    state !== null &&
+    (state as { keepDraft?: unknown }).keepDraft === KEEP_DRAFT
+  ) {
+    const raw = (state as { archived?: unknown }).archived;
+    if (
+      typeof raw === "object" &&
+      raw !== null &&
+      typeof (raw as { archivedName?: unknown }).archivedName === "string" &&
+      typeof (raw as { winnerId?: unknown }).winnerId === "string" &&
+      typeof (raw as { winnerName?: unknown }).winnerName === "string"
+    ) {
+      return {
+        keep: true,
+        archived: {
+          archivedName: (raw as { archivedName: string }).archivedName,
+          winnerId: (raw as { winnerId: string }).winnerId,
+          winnerName: (raw as { winnerName: string }).winnerName,
+        },
+      };
+    }
+    return { keep: true, archived: null };
+  }
+  return { keep: false, archived: null };
+}
 let saved = readPreference(KEY) ?? "";
 const { subscribe, notify } = createSubscribers();
 

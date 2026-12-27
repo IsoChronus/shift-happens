@@ -312,9 +312,20 @@ export const reopenSchedule = (id: string, expectedRevision: number) =>
   desktopInvoke<Schedule>("reopen_schedule", {
     request: { id, expected_revision: expectedRevision, confirmed: true },
   });
-export const archiveSchedule = (id: string, expectedRevision: number) =>
+export const archiveSchedule = (
+  id: string,
+  expectedRevision: number,
+  keep?: { readonly id: string; readonly expectedRevision: number },
+) =>
   desktopInvoke<Schedule>("archive_schedule", {
-    request: { id, expected_revision: expectedRevision },
+    request: keep
+      ? {
+          id,
+          expected_revision: expectedRevision,
+          keep_schedule_id: keep.id,
+          keep_expected_revision: keep.expectedRevision,
+        }
+      : { id, expected_revision: expectedRevision },
   });
 
 /** Only a draft that was never finalized can be deleted. Final schedules, and

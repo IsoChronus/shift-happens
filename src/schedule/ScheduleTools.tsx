@@ -21,16 +21,25 @@ const ImportSchedule = lazy(() =>
 
 export type ScheduleTool = "import" | "copy" | "compare";
 
+const TOOL_TITLES: Record<ScheduleTool, string> = {
+  import: "Import schedule",
+  copy: "Copy a week",
+  compare: "Compare drafts",
+};
+
 /** The tools that work on more than the open schedule, each in a dialog. */
 export function ScheduleTools({
   tool,
   available,
   openId,
+  openReady,
+  currentScheduleId,
   comparisonSource,
   onCreated,
   onChanged,
   onReloadPlans,
   onReviewSaved,
+  onOpenKeptDraft,
   onClose,
 }: {
   tool: ScheduleTool;
@@ -39,9 +48,14 @@ export function ScheduleTools({
   comparisonSource?: ComparisonSource | undefined;
   /** The schedule open behind the dialog. */
   openId?: string | undefined;
+  openReady?: boolean | undefined;
+  currentScheduleId?: string | null | undefined;
   onChanged: (edit: SavedEdit) => void;
   onReloadPlans: (outdatedId?: string) => void;
   onReviewSaved?: ((draft: Schedule) => void) | undefined;
+  onOpenKeptDraft?:
+    | ((winner: Schedule, archivedOther?: Schedule) => Promise<void> | void)
+    | undefined;
   /** A draft was added, and its page opens next. */
   onCreated?: (() => void) | undefined;
   onClose: () => void;
@@ -83,6 +97,8 @@ export function ScheduleTools({
           {(plans, reload) => (
             <CompareDrafts
               source={comparisonSource}
+              currentScheduleId={currentScheduleId}
+              openReady={openReady}
               onChanged={onChanged}
               onReloadPlans={(outdatedId) => {
                 // An unavailable dashboard leaves Compare on its own list.
@@ -92,6 +108,7 @@ export function ScheduleTools({
                   onReloadPlans(outdatedId);
               }}
               onReviewSaved={onReviewSaved}
+              onOpenKeptDraft={onOpenKeptDraft}
               plans={plans}
               openId={openId}
               onClose={onClose}
@@ -102,7 +119,13 @@ export function ScheduleTools({
       break;
   }
   return (
-    <Suspense fallback={<LoadingLine text="Loading schedule tools…" />}>
+    <Suspense
+      fallback={
+        <ReviewDialog title={TOOL_TITLES[tool]} onClose={onClose}>
+          <LoadingLine text="Loading schedule tools…" />
+        </ReviewDialog>
+      }
+    >
       {content}
     </Suspense>
   );
@@ -143,7 +166,7 @@ function WithSchedules({
       {error ? (
         <LoadError message={error} onRetry={plans.reload} />
       ) : (
-        <p>Loading schedules…</p>
+        <LoadingLine text="Loading schedules…" />
       )}
     </ReviewDialog>
   );
