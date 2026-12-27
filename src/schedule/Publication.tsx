@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { Confirmation } from "../RecordControls";
 import { guardWrite } from "../hooks/useWindowDraft";
 import { useAnnouncement } from "../lib/announce";
@@ -47,11 +47,13 @@ export function Publication({
   onBusy: (busy: boolean) => void;
   onDirty: (dirty: boolean) => void;
 }) {
+  const errorId = useId();
   const defaultDraft = (value: string | null) =>
     value ?? (plan.archived_at ? "" : today);
   const [syncedInitial, setSyncedInitial] = useState(initial);
   const [saved, setSaved] = useState(initial);
   const [draft, setDraft] = useState(() => defaultDraft(initial));
+  const [editing, setEditing] = useState(false);
   const [userEdited, setUserEdited] = useState(false);
   const [incomplete, setIncomplete] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -66,6 +68,7 @@ export function Publication({
     if (!userEdited) {
       setDraft(defaultDraft(initial));
       setIncomplete(false);
+      setEditing(false);
     }
   }
   const clearDirtyOnUnmount = useEffectEvent(() => onDirty(false));
@@ -77,18 +80,23 @@ export function Publication({
     .filter(Boolean)
     .join(" · ");
   const label = planLabel(plan) + (detail ? " · " + detail : "");
-  const dirty = incomplete || draft !== (saved ?? "");
+  const hasSavedDate = Boolean(saved);
   const invalid = incomplete || (draft !== "" && !parseLocalDate(draft).ok);
-  const clearing = !invalid && !draft && !!saved;
-  const disabled = busy || !dirty || invalid || draft > today;
+  const empty = !incomplete && draft === "";
+  const disabled =
+    busy ||
+    invalid ||
+    empty ||
+    draft > today ||
+    (hasSavedDate && draft === saved);
   const dateError = invalid
-    ? "Enter a complete date or clear all the date fields."
+    ? "Enter a complete date."
     : draft > today && !plan.archived_at
       ? "Choose today or an earlier publication date."
       : "";
-  // Shown while typing, read once the field has been left or submitted.
   useAnnouncement(dateTouched ? dateError : "");
   useAnnouncement(error || null, "assertive");
+
   function editDate(value: string, partial = false) {
     setUserEdited(true);
     setIncomplete(partial);
@@ -96,12 +104,22 @@ export function Publication({
     onDirty(partial || value !== (saved ?? ""));
     setError("");
   }
-  // A partially filled native date has the same value as an empty one.
   function editInput(input: HTMLInputElement) {
     editDate(input.value, input.validity.badInput);
   }
-  async function save() {
-    if (disabled || inFlight.current) return;
+  function cancelEdit() {
+    setEditing(false);
+    setUserEdited(false);
+    setIncomplete(false);
+    setDraft(defaultDraft(saved));
+    setDateTouched(false);
+    setError("");
+    onDirty(false);
+  }
+  async function save(explicitValue?: string | null) {
+    const nextValue =
+      explicitValue !== undefined ? explicitValue : draft || null;
+    if ((explicitValue === undefined && disabled) || inFlight.current) return;
     inFlight.current = true;
     setBusy(true);
     onBusy(true);
@@ -109,11 +127,15 @@ export function Publication({
     try {
       const value = readCommandResult(
         await guardWrite("publication date", () =>
-          updateRosterPublication(plan, saved, draft || null),
+          updateRosterPublication(plan, saved, nextValue),
         ),
       );
       setSaved(value);
+      setDraft(defaultDraft(value));
+      setIncomplete(false);
       setUserEdited(false);
+      setEditing(false);
+      setDateTouched(false);
       onDirty(false);
       onSaved(value, saved);
     } catch (e) {
@@ -124,6 +146,11 @@ export function Publication({
       onBusy(false);
     }
   }
+
+  const readOnlyPublished = hasSavedDate && !editing && !plan.archived_at;
+  const prospectiveLead =
+    !dateError && draft && !invalid ? leadTime(plan.start_date, draft) : null;
+
   return (
     <form
       className="publication-row"
@@ -134,16 +161,45 @@ export function Publication({
           if (dateError) setDateTouched(true);
           return;
         }
-        if (clearing) setConfirmClear(true);
-        else void save();
+        void save();
       }}
     >
       <div>
         <strong>{name ?? period}</strong>
         {subtitle && <div className="fine-print">{subtitle}</div>}
       </div>
+
       {plan.archived_at ? (
-        <span>{saved ? displayFriendlyDate(saved) : "—"}</span>
+        saved ? (
+          <span>{displayFriendlyDate(saved)}</span>
+        ) : (
+          <span className="muted">Not recorded</span>
+        )
+      ) : readOnlyPublished ? (
+        <div className="cluster">
+          <span className="publication-recorded">
+            Published <strong>{displayFriendlyDate(saved!)}</strong>
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm btn-quiet"
+            disabled={busy}
+            onClick={() => {
+              setDraft(saved ?? today);
+              setEditing(true);
+            }}
+          >
+            Edit
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-quiet"
+            disabled={busy}
+            onClick={() => setConfirmClear(true)}
+          >
+            Clear…
+          </button>
+        </div>
       ) : (
         <div className="cluster">
           <input
@@ -153,60 +209,58 @@ export function Publication({
             min="0001-01-01"
             value={draft}
             aria-invalid={dateError ? true : undefined}
+            aria-describedby={dateError || error ? errorId : undefined}
+            disabled={busy}
             onChange={(e) => editInput(e.currentTarget)}
             onBlur={() => setDateTouched(true)}
             onKeyUp={(e) => {
-              // Erasing the final segment can change validity without
-              // changing the empty string exposed by the date control.
               if (e.currentTarget.validity.badInput !== incomplete)
                 editInput(e.currentTarget);
             }}
-            readOnly={busy}
           />
-          {/* Not disabled: each of these stops applying once it is used, and
-              a disabled button would drop keyboard focus. */}
           <button
-            type="button"
-            className="btn btn-sm btn-quiet"
-            aria-disabled={busy || draft === today}
-            onClick={() => {
-              if (!busy && draft !== today) editDate(today);
-            }}
+            type="submit"
+            className={`btn btn-sm${hasSavedDate ? " btn-primary" : ""}`}
+            aria-disabled={disabled}
           >
-            Today
+            {busy ? "Saving…" : hasSavedDate ? "Save" : "Record"}
           </button>
-          <button className="btn btn-sm btn-primary" aria-disabled={disabled}>
-            {busy
-              ? "Saving…"
-              : clearing
-                ? "Clear publication…"
-                : saved
-                  ? "Update date"
-                  : "Record publication"}
-          </button>
+          {editing && (
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              disabled={busy}
+              onClick={cancelEdit}
+            >
+              Cancel
+            </button>
+          )}
         </div>
       )}
-      <span
-        className={
-          dateError
-            ? "tag tag-danger"
-            : clearing
-              ? "tag tag-warn"
-              : draft && !invalid
+
+      {!(plan.archived_at && !saved) && (
+        <span
+          className={
+            dateError
+              ? "tag tag-danger"
+              : readOnlyPublished || (plan.archived_at && saved)
                 ? "tag tag-ok"
                 : "tag"
-        }
-      >
-        {dateError
-          ? "Invalid date"
-          : clearing
-            ? "Will clear"
-            : leadTime(plan.start_date, !invalid && draft ? draft : saved)}
-      </span>
-      {dateError && <p className="notice notice-error">{dateError}</p>}
-      {clearing && (
-        <p className="notice notice-warn">
-          Clearing this publication also removes its saved staff comparison.
+          }
+        >
+          {dateError
+            ? "Invalid date"
+            : readOnlyPublished || (plan.archived_at && saved)
+              ? leadTime(plan.start_date, saved)
+              : prospectiveLead
+                ? prospectiveLead
+                : "Not recorded"}
+        </span>
+      )}
+
+      {dateError && (
+        <p id={errorId} className="notice notice-error">
+          {dateError}
         </p>
       )}
       {confirmClear && (
@@ -218,7 +272,7 @@ export function Publication({
           onCancel={() => setConfirmClear(false)}
           onConfirm={() => {
             setConfirmClear(false);
-            void save();
+            void save(null);
           }}
         >
           <p>
@@ -228,7 +282,11 @@ export function Publication({
           </p>
         </Confirmation>
       )}
-      {error && <p className="notice notice-error">{error}</p>}
+      {error && (
+        <p id={dateError ? undefined : errorId} className="notice notice-error">
+          {error}
+        </p>
+      )}
     </form>
   );
 }

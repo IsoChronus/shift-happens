@@ -14,6 +14,7 @@ import { useWindowDraft } from "../hooks/useWindowDraft";
 import { DirtySwitchDialog, LoadError } from "../RecordControls";
 import { ModalDialog } from "../components/ModalDialog";
 import { useAnnouncement } from "../lib/announce";
+import { Popover } from "../Popover";
 import { CopyButton } from "../components/CopyPath";
 import {
   readPreference,
@@ -359,9 +360,6 @@ export function RosterChanges({
   const [publicationChanged, setPublicationChanged] = useState(false);
   const [qrOpenId, setQrOpenId] = useState<string | null>(null);
   const [qrShiftIndex, setQrShiftIndex] = useState(0);
-  const { saveCalendar, saving, feedback, confirmation, target, selectTarget } =
-    useCalendarSave();
-  const busy = publishing || saving;
   const notifiedKey = `${source}.${schedule.id}`;
   const [notified, setNotified] = useState(() => readNotified(notifiedKey));
   const dateEdit = useDraftSwitch();
@@ -379,19 +377,6 @@ export function RosterChanges({
   const data = result.currentData;
   // Keep the date form, and its focus, mounted while it reloads after a save.
   const recorded = result.stale ? null : result.data;
-  function publicationSaved(date: string | null, previous: string | null) {
-    if (onRecorded) return onRecorded();
-    setPublicationChanged(true);
-    // Correcting an existing date leaves the captured roster alone. Recording
-    // or clearing it replaces the comparison, so read those changes back.
-    if (data && date && previous && data.current_date === previous) {
-      result.accept({
-        ...data,
-        current_date: date,
-        published_on: data.published_on ? date : null,
-      });
-    } else result.reload();
-  }
   const revision = data?.final_revision;
   const changes = data?.changes;
   const labels = data?.label_changes;
@@ -404,6 +389,38 @@ export function RosterChanges({
     [changes, labels, positions, revision, schedule.name],
   );
   const ready = !!report;
+  const comparisonStale = result.stale || result.loading || !ready;
+  const {
+    saveCalendar,
+    saving,
+    hasConfirmation,
+    feedback,
+    confirmation,
+    clearResult,
+    target,
+    selectTarget,
+  } = useCalendarSave({
+    stale: comparisonStale,
+    source: report,
+    busy: publishing,
+  });
+  const busy = publishing || saving || hasConfirmation;
+  function publicationSaved(date: string | null, previous: string | null) {
+    if (onRecorded) return onRecorded();
+    setPublicationChanged(true);
+    // Correcting an existing date leaves the captured roster alone. Recording
+    // or clearing it replaces the comparison, so read those changes back.
+    if (data && date && previous && data.current_date === previous) {
+      result.accept({
+        ...data,
+        current_date: date,
+        published_on: data.published_on ? date : null,
+      });
+    } else {
+      if (!saving && !hasConfirmation) clearResult();
+      result.reload();
+    }
+  }
   const staffGroups = useMemo(
     () => report?.groups.filter((g) => g.id !== null) ?? [],
     [report],
@@ -448,19 +465,23 @@ export function RosterChanges({
     added: ShiftChange[],
     removed: ShiftChange[],
   ) {
+    if (comparisonStale) return;
     const suffix = " (Updated shifts)";
     const filename = suggestedIcsFileName(schedule.name, label, suffix);
-    return saveCalendar(filename, () =>
-      buildRawScheduleIcs({
-        scheduleName: schedule.name,
-        calendarName: schedule.name,
-        personName: label,
-        target,
-        sequence: Math.max(1, schedule.revision),
-        events: added,
-        removedEvents: removed,
-        toShift: calendarChange,
-      }),
+    return saveCalendar(
+      filename,
+      () =>
+        buildRawScheduleIcs({
+          scheduleName: schedule.name,
+          calendarName: schedule.name,
+          personName: label,
+          target,
+          sequence: Math.max(1, schedule.revision),
+          events: added,
+          removedEvents: removed,
+          toShift: calendarChange,
+        }),
+      label,
     );
   }
 
@@ -518,9 +539,11 @@ export function RosterChanges({
           )}
         </div>
       </div>
-      {feedback && <div className="wp-notices export-controls">{feedback}</div>}
+      {feedback && (
+        <div className="change-feedback export-controls">{feedback}</div>
+      )}
       <div className="print-dialog-body">
-        {canRecord && recorded && (
+        {canRecord && recorded && (onRecorded || !recorded.current_date) && (
           <fieldset
             className="publication-controls"
             aria-label="Publication date"
@@ -545,6 +568,29 @@ export function RosterChanges({
             />
           </fieldset>
         )}
+        {canRecord && recorded && !onRecorded && recorded.current_date && (
+          <details className="change-pub-fold export-controls">
+            <summary>
+              Published {displayLocalDate(recorded.current_date)} · Edit
+              publication date
+            </summary>
+            <fieldset
+              className="publication-controls"
+              aria-label="Publication date"
+              disabled={saving || !!confirmation}
+            >
+              <Publication
+                plan={schedule}
+                detail={detail}
+                today={today}
+                initial={recorded.current_date}
+                onSaved={publicationSaved}
+                onBusy={setBusy}
+                onDirty={dateEdit.setDirty}
+              />
+            </fieldset>
+          </details>
+        )}
         {result.loading ? (
           <p className="status-line">Comparing assignments…</p>
         ) : result.error ? (
@@ -561,85 +607,52 @@ export function RosterChanges({
         ) : (
           <>
             {report.changed > 0 && (
-              <div className="kpi-strip change-kpi-strip export-controls">
-                <div className="kpi-tile">
-                  <span className="kpi-label">Staff affected</span>
-                  <span className="kpi-value">{staffGroups.length}</span>
-                </div>
-                <div className="kpi-tile">
-                  <span className="kpi-label">Changed slots</span>
-                  <span className="kpi-value">{report.changed}</span>
-                </div>
-                <div
-                  className={`kpi-tile${report.newlyOpen > 0 ? " is-warn" : ""}`}
-                >
-                  <span className="kpi-label">Newly open</span>
-                  <span className="kpi-value">{report.newlyOpen}</span>
-                </div>
-                <div className={`kpi-tile${report.filled > 0 ? " is-ok" : ""}`}>
-                  <span className="kpi-label">Open slots filled</span>
-                  <span className="kpi-value">{report.filled}</span>
-                </div>
+              <div className="change-summary-line export-controls">
+                <span>
+                  <strong>{staffGroups.length}</strong> staff affected ·{" "}
+                  <strong>{report.changed}</strong> changed slots
+                  {report.newlyOpen > 0 && (
+                    <>
+                      {" · "}
+                      <span className="is-warn-text">
+                        {report.newlyOpen} newly open
+                      </span>
+                    </>
+                  )}
+                  {report.filled > 0 && <> · {report.filled} filled</>}
+                  {staffGroups.length > 0 && (
+                    <>
+                      {" · "}
+                      <strong>
+                        {notifiedCount}/{staffGroups.length}
+                      </strong>{" "}
+                      notified
+                    </>
+                  )}
+                </span>
                 {staffGroups.length > 0 && (
-                  <div
-                    className={`kpi-tile${notifiedCount === staffGroups.length ? " is-ok" : ""}`}
-                  >
-                    <span className="kpi-label">Staff notified</span>
-                    <span className="kpi-value">
-                      {notifiedCount}/{staffGroups.length}
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
-            {report.changed > 0 && staffGroups.length > 0 && (
-              <div className="change-bulk-bar export-controls">
-                <CopyButton
-                  text={allMessagesText}
-                  label={`Copy all messages (${staffGroups.length})`}
-                  copied="All messages copied"
-                />
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() =>
-                    markAllNotified(notifiedCount < staffGroups.length)
-                  }
-                >
-                  {notifiedCount < staffGroups.length
-                    ? "Mark all notified"
-                    : "Clear notified marks"}
-                </button>
-                {staffGroups.some(
-                  (group) => group.added.length > 0 || group.removed.length > 0,
-                ) && (
-                  <div
-                    className="segmented"
-                    role="group"
-                    aria-label="Calendar app format"
-                    title={timeHint}
-                  >
+                  <div className="cluster">
+                    <CopyButton
+                      text={allMessagesText}
+                      label={`Copy all (${staffGroups.length})`}
+                      copied="All messages copied"
+                    />
                     <button
                       type="button"
-                      disabled={busy}
-                      aria-pressed={target === "apple"}
-                      onClick={() => selectTarget("apple")}
+                      className="btn btn-sm"
+                      onClick={() =>
+                        markAllNotified(notifiedCount < staffGroups.length)
+                      }
                     >
-                      Apple Calendar
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      aria-pressed={target === "standard"}
-                      onClick={() => selectTarget("standard")}
-                    >
-                      Google &amp; Outlook
+                      {notifiedCount < staffGroups.length
+                        ? "Mark all notified"
+                        : "Clear notified"}
                     </button>
                   </div>
                 )}
               </div>
             )}
-            <article className="schedule-print-preview">
+            <article className="roster-change-sheet">
               <header className="schedule-print-header">
                 <h2>
                   {schedule.name} · Changes since {baseline}
@@ -739,39 +752,52 @@ export function RosterChanges({
                                 {/* Messages and notices go to staff, not to the open shifts row. */}
                                 {g.id !== null && (
                                   <div className="change-dispatch-cell">
-                                    <div
-                                      className="cluster"
-                                      style={{ gap: 6, flexWrap: "wrap" }}
-                                    >
-                                      <CopyButton
-                                        text={g.message}
-                                        label="Copy message"
-                                        copied="Message copied"
+                                    <CopyButton
+                                      text={g.message}
+                                      label="Copy message"
+                                      copied="Copied"
+                                    />
+                                    <label className="change-notified-check">
+                                      <input
+                                        type="checkbox"
+                                        checked={isNotified}
+                                        onChange={() =>
+                                          toggleNotified(g.id!, g.told)
+                                        }
                                       />
-                                      {g.added.length > 0 && (
+                                      Notified
+                                    </label>
+                                    {(g.added.length > 0 ||
+                                      g.removed.length > 0) && (
+                                      <Popover
+                                        className="btn btn-sm btn-quiet"
+                                        align="right"
+                                        label="Calendar…"
+                                        panelLabel={`Calendar options for ${g.label}`}
+                                        panelClassName="menu"
+                                        disabled={busy}
+                                      >
+                                        {g.added.length > 0 && (
+                                          <button
+                                            type="button"
+                                            role="menuitem"
+                                            className="menu-item"
+                                            onClick={() => {
+                                              setQrShiftIndex(0);
+                                              setQrOpenId((cur) =>
+                                                cur === g.id ? null : g.id!,
+                                              );
+                                            }}
+                                          >
+                                            {qrOpen
+                                              ? "Hide phone QR"
+                                              : `Show phone QR${g.added.length > 1 ? ` (${g.added.length})` : ""}`}
+                                          </button>
+                                        )}
                                         <button
                                           type="button"
-                                          className="btn btn-sm"
-                                          aria-expanded={qrOpen}
-                                          onClick={() => {
-                                            setQrShiftIndex(0);
-                                            setQrOpenId((cur) =>
-                                              cur === g.id ? null : g.id!,
-                                            );
-                                          }}
-                                        >
-                                          {qrOpen
-                                            ? "Hide QR"
-                                            : `Phone QR${g.added.length > 1 ? ` (${g.added.length})` : ""}`}
-                                        </button>
-                                      )}
-                                      {(g.added.length > 0 ||
-                                        g.removed.length > 0) && (
-                                        <button
-                                          type="button"
-                                          className="btn btn-sm"
-                                          disabled={busy}
-                                          title={`Save ${g.label}'s updated shifts as a personal .ics calendar file`}
+                                          role="menuitem"
+                                          className="menu-item"
                                           onClick={() =>
                                             void exportStaffAddedIcs(
                                               g.label,
@@ -780,20 +806,33 @@ export function RosterChanges({
                                             )
                                           }
                                         >
-                                          .ics
+                                          Save .ics (
+                                          {target === "apple"
+                                            ? "Apple"
+                                            : "Google / Outlook"}
+                                          )
                                         </button>
-                                      )}
-                                      <label className="change-notified-check">
-                                        <input
-                                          type="checkbox"
-                                          checked={isNotified}
-                                          onChange={() =>
-                                            toggleNotified(g.id!, g.told)
+                                        <hr className="menu-sep" />
+                                        <button
+                                          type="button"
+                                          role="menuitem"
+                                          className="menu-item"
+                                          title={timeHint}
+                                          onClick={() =>
+                                            selectTarget(
+                                              target === "apple"
+                                                ? "standard"
+                                                : "apple",
+                                            )
                                           }
-                                        />
-                                        Notified
-                                      </label>
-                                    </div>
+                                        >
+                                          Switch format to{" "}
+                                          {target === "apple"
+                                            ? "Google & Outlook"
+                                            : "Apple Calendar"}
+                                        </button>
+                                      </Popover>
+                                    )}
                                   </div>
                                 )}
                               </td>
