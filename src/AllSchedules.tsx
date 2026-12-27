@@ -7,20 +7,23 @@ import {
   useRef,
   useState,
 } from "react";
-import { Link, Navigate, useLocation, useSearchParams } from "react-router";
-import { MenuChevron, Popover } from "./Popover";
 import {
-  DraftNavigationGuard,
-  LoadError,
-  RecordFeedback,
-} from "./RecordControls";
+  Link,
+  Navigate,
+  useLocation,
+  useNavigate,
+  useSearchParams,
+} from "react-router";
+import { MenuChevron, Popover } from "./Popover";
+import { LoadError, NavigationGuard, RecordFeedback } from "./RecordControls";
 import { LoadingLine } from "./components/LoadingLine";
-import { PeriodSwitch } from "./components/PeriodSwitch";
 import { UnkeptDrafts } from "./draft/UnkeptDrafts";
+import { keepDraftState } from "./draft/unkeptDrafts";
 import { useAsyncQuery, useCommandQuery } from "./hooks/useCommandQuery";
 import { useFocusAfterRender } from "./hooks/useFocusAfterRender";
 import { useLocalToday } from "./hooks/useLocalToday";
 import { useOtherScreenChanges } from "./hooks/useOtherScreenChanges";
+import { pendingDrafts } from "./hooks/useWindowDraft";
 import { holidayLabels } from "./holidays/labels";
 import { dayTitle } from "./lib/handoffWeeks";
 import { listHolidays } from "./lib/holidays";
@@ -83,7 +86,7 @@ const FairnessHistory = lazy(() =>
 const NO_SCHEDULES: readonly Schedule[] = [];
 const WEEKS_KEY = "shifthappens.new-schedule-weeks";
 
-type Tool = ScheduleTool | "history" | "coverage";
+type Tool = ScheduleTool | "history";
 
 /** The year ahead, and every saved schedule. Opening one shows it in the
  * Schedule workspace. */
@@ -91,13 +94,41 @@ export function AllSchedules() {
   const [params] = useSearchParams();
   const legacyId = params.get("id");
   if (legacyId) return <Navigate replace to={scheduleHref(legacyId)} />;
+  if (params.get("tool") === "import")
+    return <Navigate replace to="/schedules/import" />;
   return <SchedulesPage />;
 }
 
 function SchedulesPage() {
+  const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const locationState: unknown = useLocation().state;
-  function update(name: "show" | "from" | "publish", value: string | null) {
+  const confirmedExit = useRef(false);
+  async function openKeptDraft(winner: Schedule, archivedOther?: Schedule) {
+    const state = keepDraftState(
+      archivedOther
+        ? {
+            archivedName: archivedOther.name,
+            winnerId: winner.id,
+            winnerName: winner.name,
+          }
+        : undefined,
+    );
+    if (archivedOther) {
+      confirmedExit.current = true;
+      try {
+        await navigate(scheduleHref(winner.id), { state });
+      } finally {
+        confirmedExit.current = false;
+      }
+      return;
+    }
+    await navigate(scheduleHref(winner.id), { state });
+  }
+  function update(
+    name: "show" | "from" | "publish" | "tool",
+    value: string | null,
+  ) {
     const next = new URLSearchParams(params);
     if (value === null) next.delete(name);
     else next.set(name, value);
@@ -223,6 +254,20 @@ function SchedulesPage() {
 
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [tool, setTool] = useState<Tool | null>(null);
+  const toolParam = params.get("tool");
+  const requestedTool: Tool | null =
+    toolParam === "compare" || toolParam === "copy" || toolParam === "history"
+      ? toolParam
+      : null;
+  const [openedToolParam, setOpenedToolParam] = useState<string | null>(null);
+  if (requestedTool !== openedToolParam) {
+    setOpenedToolParam(requestedTool);
+    if (requestedTool) setTool(requestedTool);
+  }
+  const clearToolParam = useEffectEvent(() => update("tool", null));
+  useEffect(() => {
+    if (requestedTool) clearToolParam();
+  }, [requestedTool]);
   const [lifecycle, setLifecycle] = useState<Lifecycle | null>(null);
   const [changes, setChanges] = useState<{
     schedule: Schedule;
@@ -306,8 +351,7 @@ function SchedulesPage() {
   }, [loaded]);
 
   const hasAnySchedules = (loaded?.schedules.length ?? 0) > 0;
-  const activeDraftCount = active.filter((s) => s.status === "draft").length;
-  const canCompareDrafts = activeDraftCount >= 2;
+  const canCompareDrafts = (loaded?.drafts.size ?? 0) > 0;
   const archivedCount = loaded ? loaded.schedules.length - active.length : 0;
 
   async function previewDelete(schedule: Schedule) {
@@ -366,6 +410,22 @@ function SchedulesPage() {
     !changes.schedule.archived_at &&
     !changes.schedule.published_on;
 
+  const partialErrors = [
+    settings.error && {
+      label: "publish reminders",
+      retry: settings.reload,
+    },
+    shiftCounts.error && {
+      label: "open shift counts",
+      retry: shiftCounts.reload,
+    },
+    timeline &&
+      holidays.error && {
+        label: "holidays",
+        retry: holidays.reload,
+      },
+  ].filter(Boolean) as { label: string; retry: () => void }[];
+
   return (
     <section
       className="page yr-page"
@@ -374,11 +434,17 @@ function SchedulesPage() {
         lastFocused.current = event.target;
       }}
     >
-      <DraftNavigationGuard
-        guardSearch={(next) =>
-          !!next.get("id") ||
-          (!!next.get("publish") && next.get("publish") !== publishId)
-        }
+      <NavigationGuard
+        losesEdits={({ currentLocation, nextLocation }) => {
+          if (confirmedExit.current || !pendingDrafts()) return false;
+          if (currentLocation.pathname !== nextLocation.pathname) return true;
+          if (currentLocation.search === nextLocation.search) return false;
+          const next = new URLSearchParams(nextLocation.search);
+          return (
+            !!next.get("id") ||
+            (!!next.get("publish") && next.get("publish") !== publishId)
+          );
+        }}
       />
       <header className="view-head">
         <div>
@@ -412,9 +478,22 @@ function SchedulesPage() {
               Table
             </button>
           </div>
-          <Link className="btn btn-primary" to="/?open=generate">
-            New schedule
+          <Link className="btn" to="/schedules/import">
+            Import…
           </Link>
+          <button
+            type="button"
+            className="btn"
+            disabled={!hasAnySchedules}
+            title={
+              hasAnySchedules
+                ? undefined
+                : "No schedules available for analytics yet."
+            }
+            onClick={() => setTool("history")}
+          >
+            Analytics…
+          </button>
           <Popover
             label={
               <>
@@ -422,27 +501,20 @@ function SchedulesPage() {
                 <MenuChevron />
               </>
             }
-            ariaLabel="Schedule tools"
+            ariaLabel="More schedule tools"
             className="btn"
-            panelLabel="Schedule tools"
+            panelLabel="More schedule tools"
             panelClassName="menu"
           >
             <button
               type="button"
-              className="menu-item"
-              onClick={() => setTool("import")}
-            >
-              Import schedule…
-            </button>
-            <hr className="menu-sep" />
-            <button
-              type="button"
+              role="menuitem"
               className="menu-item"
               disabled={!canCompareDrafts}
               title={
                 canCompareDrafts
                   ? undefined
-                  : "Create at least two active drafts to compare."
+                  : "Create at least two active drafts covering the same dates to compare."
               }
               onClick={() => setTool("compare")}
             >
@@ -450,6 +522,7 @@ function SchedulesPage() {
             </button>
             <button
               type="button"
+              role="menuitem"
               className="menu-item"
               disabled={!hasAnySchedules}
               title={
@@ -461,33 +534,22 @@ function SchedulesPage() {
             >
               Copy a week…
             </button>
-            <hr className="menu-sep" />
-            <button
-              type="button"
-              className="menu-item"
-              disabled={!hasAnySchedules}
-              title={
-                hasAnySchedules
-                  ? undefined
-                  : "No schedules available for history yet."
-              }
-              onClick={() => setTool("history")}
-            >
-              History &amp; analytics…
-            </button>
           </Popover>
+          <Link className="btn btn-primary" to="/?open=generate">
+            New schedule
+          </Link>
         </div>
       </header>
 
       {loaded?.current.kind === "stale_setting" && (
-        <p className="notice notice-warn">
+        <p className="notice notice-warn notice-inline">
           <span>
             The saved current schedule is missing or archived.{" "}
             <Link to="/">Review it in Schedule</Link>
           </span>
         </p>
       )}
-      <UnkeptDrafts schedules={active} />
+      <UnkeptDrafts schedules={active} onDiscarded={reload} />
       <RecordFeedback
         feedback={feedback}
         busy={actions.busy}
@@ -497,28 +559,33 @@ function SchedulesPage() {
         }}
         reloadLabel="Reload schedules"
       />
-      {settings.error && (
-        <LoadError
-          message={`The publish reminder isn’t shown. ${settings.error}`}
-          onRetry={settings.reload}
-        />
-      )}
       {saved.error && (
         <LoadError
           message={`The schedules couldn’t be loaded. ${saved.error}`}
           onRetry={reload}
         />
       )}
-      {shiftCounts.error && (
-        <LoadError
-          message={`Open shift counts couldn’t be loaded. ${shiftCounts.error}`}
-          onRetry={shiftCounts.reload}
-        />
+      {partialErrors.length > 0 && (
+        <div className="notice notice-warn notice-inline" role="status">
+          <span>
+            Some extra details couldn’t load (
+            {partialErrors.map((e) => e.label).join(", ")}).
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => {
+              for (const item of partialErrors) item.retry();
+            }}
+          >
+            Retry
+          </button>
+        </div>
       )}
       {!loaded && !saved.error && <LoadingLine text="Loading schedules…" />}
       {stalePublishNotice && (
-        <p className="notice notice-warn">
-          The selected schedule is no longer an active final.{" "}
+        <p className="notice notice-warn notice-inline">
+          <span>The selected schedule is no longer an active final.</span>
           <button
             type="button"
             className="btn btn-sm"
@@ -570,30 +637,40 @@ function SchedulesPage() {
                 <button
                   type="button"
                   className="btn btn-sm btn-quiet"
-                  onClick={() => {
-                    update("from", null);
-                    focusAfterRender(() => heading.current, true);
-                  }}
+                  onClick={() => update("from", null)}
                 >
                   Back to today
                 </button>
               )}
             </div>
             <div className="yr-length">
-              <span aria-hidden="true">New schedules last</span>
-              <PeriodSwitch
-                value={weeks}
-                onChange={chooseWeeks}
-                label="New schedules last"
-              />
+              <label className="yr-length-field">
+                <span>Plan length</span>
+                <select
+                  aria-label="Default length for unstarted periods"
+                  value={weeks}
+                  onChange={(e) =>
+                    chooseWeeks(Number(e.target.value) as PeriodWeeks)
+                  }
+                >
+                  {PERIOD_WEEKS.map((w) => (
+                    <option key={w} value={w}>
+                      {w} {w === 1 ? "week" : "weeks"}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {archivedCount > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-quiet"
+                  onClick={() => update("show", "archived")}
+                >
+                  Archived ({archivedCount})
+                </button>
+              )}
             </div>
           </div>
-          {holidays.error && (
-            <LoadError
-              message={`Holidays aren’t shown. ${holidays.error}`}
-              onRetry={holidays.reload}
-            />
-          )}
           <YearAxis
             axis={axis}
             today={today}
@@ -662,8 +739,10 @@ function SchedulesPage() {
       {comparison && (
         <Suspense fallback={<LoadingLine text="Loading schedule tools…" />}>
           <CompareDrafts
+            currentScheduleId={currentId}
             onChanged={reload}
             onReloadPlans={reload}
+            onOpenKeptDraft={openKeptDraft}
             plans={comparison}
             onClose={() => setComparing(null)}
           />
@@ -671,9 +750,9 @@ function SchedulesPage() {
       )}
       {tool && (
         <Suspense fallback={<LoadingLine text="Loading schedule tools…" />}>
-          {tool === "history" || tool === "coverage" ? (
+          {tool === "history" ? (
             <FairnessHistory
-              mode={tool}
+              mode="history"
               schedules={saved.currentData?.schedules}
               onClose={(publicationChanged) => {
                 if (publicationChanged) reload();
@@ -687,8 +766,10 @@ function SchedulesPage() {
                   ? saved.currentData?.schedules
                   : loaded?.schedules
               }
+              currentScheduleId={currentId}
               onChanged={reload}
               onReloadPlans={reload}
+              onOpenKeptDraft={openKeptDraft}
               key={tool}
               tool={tool}
               onClose={() => {
