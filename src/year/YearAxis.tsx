@@ -82,32 +82,25 @@ function Words({ words }: { words: PublishWords }) {
   );
 }
 
-/** The publish-by date, and the days staff have to read the schedule. */
+/** The publish-by date marker on the timeline track. */
 function PublishMark({
   axis,
   day,
-  start,
   kind,
   title,
 }: {
   axis: Axis;
   day: number;
-  start: number;
   kind: "target" | "late" | "done";
   title: string;
 }) {
-  const lead = span(axis, day, start);
+  if (day < axis.start || day >= axis.end) return null;
   return (
-    <>
-      {lead && <i className="yr-lead" style={lead} />}
-      {day >= axis.start && day < axis.end && (
-        <i
-          className={`yr-mark is-${kind}`}
-          style={{ left: `${place(axis, day)}%` }}
-          title={title}
-        />
-      )}
-    </>
+    <i
+      className={`yr-mark is-${kind}`}
+      style={{ left: `${place(axis, day)}%` }}
+      title={title}
+    />
   );
 }
 
@@ -173,17 +166,15 @@ export function YearAxis({
   const visible = holidays.filter(
     (mark) => mark.day >= axis.start && mark.day < axis.end,
   );
-  // A holiday can appear on several overlapping schedules. Only dates on
-  // none of the displayed rows belong above the timeline.
-  const outside = new Set(visible);
+  // Keep every holiday marker on one clean strip in the top header so rows stay legible.
+  const axisHolidays = holidayMarks(visible);
   const rowMarks = rows.map((row) => {
     const first = dayNumber(row.start);
     const last = dayNumber(row.end);
-    const within = visible.filter(({ day }) => day >= first && day <= last);
-    for (const mark of within) outside.delete(mark);
-    return holidayMarks(within);
+    return holidayMarks(
+      visible.filter(({ day }) => day >= first && day <= last),
+    );
   });
-  const loose = holidayMarks(outside);
   const next = periods[0];
 
   function bar(row: Row) {
@@ -229,14 +220,12 @@ export function YearAxis({
   }
 
   function mark(row: Row) {
-    const start = dayNumber(row.start);
     const published = row.schedule?.published_on;
     if (published)
       return (
         <PublishMark
           axis={axis}
           day={dayNumber(published)}
-          start={start}
           kind="done"
           title={`Published ${shortDate(published)}`}
         />
@@ -247,7 +236,6 @@ export function YearAxis({
       <PublishMark
         axis={axis}
         day={dayNumber(target)}
-        start={start}
         kind={target < today ? "late" : "target"}
         title={`Publish target ${shortDate(target)}`}
       />
@@ -256,7 +244,9 @@ export function YearAxis({
 
   return (
     <div className="yr">
-      <div className={loose.length > 0 ? "yr-head has-stars" : "yr-head"}>
+      <div
+        className={axisHolidays.length > 0 ? "yr-head has-stars" : "yr-head"}
+      >
         <div className="yr-track">
           <AxisLines axis={axis} today={todayNumber} />
           {axis.months.map((month) => {
@@ -275,13 +265,12 @@ export function YearAxis({
               </span>
             );
           })}
-          <Stars axis={axis} marks={loose} />
+          <Stars axis={axis} marks={axisHolidays} />
         </div>
       </div>
-      {loose.length > 0 && (
+      {axisHolidays.length > 0 && (
         <p className="visually-hidden">
-          Holidays outside these schedules:{" "}
-          {loose.map((item) => item.label).join(", ")}
+          Holidays in view: {axisHolidays.map((item) => item.label).join(", ")}
         </p>
       )}
       <ul className="yr-rows">
@@ -297,6 +286,15 @@ export function YearAxis({
             ? planChoiceLabel(schedule, detail)
             : label;
           const record = schedule?.status === "final" && !schedule.published_on;
+          const stateText = schedule
+            ? stateWords(schedule, counts.get(schedule.id))
+            : row.open.gap
+              ? "Not started, fills a gap"
+              : "Not started";
+          const secondaryParts = [stateText, name, detail, overlap].filter(
+            Boolean,
+          );
+          const secondaryLine = secondaryParts.join(" · ");
           return (
             <li key={row.key} className={isNext ? "yr-row is-next" : "yr-row"}>
               <div className="yr-name">
@@ -308,7 +306,9 @@ export function YearAxis({
                         ? `${fullLabel} · Current`
                         : fullLabel
                     }
-                    title={fullLabel}
+                    title={[fullLabel, secondaryLine]
+                      .filter(Boolean)
+                      .join(" · ")}
                   >
                     <b>{label}</b>
                     {schedule.id === currentId && (
@@ -318,20 +318,9 @@ export function YearAxis({
                 ) : (
                   <b>{label}</b>
                 )}
-                {name && (
-                  <small className="yr-own" title={name}>
-                    {name}
-                  </small>
-                )}
-                <small>
-                  {schedule
-                    ? stateWords(schedule, counts.get(schedule.id))
-                    : row.open.gap
-                      ? "Not started, fills a gap"
-                      : "Not started"}
+                <small className="yr-subline" title={secondaryLine}>
+                  {secondaryLine}
                 </small>
-                {detail && <small>{detail}</small>}
-                {overlap && <small>{overlap}</small>}
                 {marks.length > 0 && (
                   <span className="visually-hidden">
                     Holidays: {marks.map((item) => item.label).join(", ")}
@@ -342,7 +331,6 @@ export function YearAxis({
                 <AxisLines axis={axis} today={todayNumber} />
                 {mark(row)}
                 {bar(row)}
-                <Stars axis={axis} marks={marks} />
               </div>
               <div className="yr-do">
                 <Words
@@ -355,7 +343,7 @@ export function YearAxis({
                 <div className="yr-do-actions">
                   {!schedule ? (
                     <Link
-                      className={isNext ? "btn btn-primary" : "btn btn-quiet"}
+                      className={isNext ? "btn" : "btn btn-quiet"}
                       aria-label={`${isNext ? "Start" : "Plan"} ${label}`}
                       to={startHref(row)}
                     >
@@ -371,15 +359,7 @@ export function YearAxis({
                     >
                       Record…
                     </button>
-                  ) : (
-                    <Link
-                      className="btn"
-                      aria-label={`Open ${fullLabel}`}
-                      to={scheduleHref(schedule.id)}
-                    >
-                      Open
-                    </Link>
-                  )}
+                  ) : null}
                   {schedule && (
                     <ScheduleRowMenu
                       schedule={schedule}
@@ -452,9 +432,25 @@ export function YearAxis({
           Published final
         </span>
         <span>
+          <i className="yr-swatch is-open-share" aria-hidden="true" />
+          Open shifts
+        </span>
+        <span>
           <i className="yr-swatch is-unstarted" aria-hidden="true" />
           Not started
         </span>
+        <span>
+          <i className="yr-mark is-target" aria-hidden="true" />
+          Publish target
+        </span>
+        {axisHolidays.length > 0 && (
+          <span>
+            <i className="yr-star" aria-hidden="true">
+              ★
+            </i>
+            Holiday
+          </span>
+        )}
         {reminder.kind === "off" && (
           <span>
             Publish reminders are off.{" "}

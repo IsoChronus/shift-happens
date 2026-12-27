@@ -1,26 +1,13 @@
 /* The year ahead (AllSchedules.tsx, year/): schedules on one time axis, and
  * the list of every saved schedule. */
-@layer components {
+@layer screens {
   .page.yr-page {
     display: flex;
     flex-direction: column;
     padding: 18px 28px 20px;
   }
-  .yr-back {
-    display: inline-block;
-    min-height: 24px;
-    color: var(--ink-2);
-    font-size: 14px;
-    font-weight: 600;
-    line-height: 24px;
-    text-decoration: none;
-  }
-  .yr-back:hover {
-    color: var(--ink);
-    text-decoration: underline;
-  }
-  /* The message and its one button share a line. */
-  .yr-page > .notice {
+  /* Inline single-action notices share one line; multi-line notices stack cleanly. */
+  .yr-page > .notice.notice-inline {
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
   }
@@ -30,7 +17,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px 24px;
-    margin-top: 16px;
+    margin-top: 14px;
   }
   .yr-range {
     min-width: 150px;
@@ -41,9 +28,21 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 6px 10px;
+    gap: 8px 12px;
     color: var(--ink-2);
-    font-size: 14px;
+    font-size: 13px;
+  }
+  .yr-length-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    color: var(--ink-2);
+  }
+  .yr-length-field select {
+    min-height: 30px;
+    padding: 3px 26px 3px 8px;
+    font-size: 13px;
   }
 
   /* ---------- The axis ---------- */
@@ -58,10 +57,10 @@
   .yr-row,
   .yr-foot {
     display: grid;
-    grid-template-columns: clamp(170px, 18%, 210px) minmax(0, 1fr) clamp(
-        220px,
+    grid-template-columns: clamp(180px, 19%, 220px) minmax(0, 1fr) clamp(
+        210px,
         24%,
-        280px
+        270px
       );
   }
   .yr-head > .yr-track,
@@ -78,11 +77,11 @@
     z-index: 5;
     height: 30px;
     background: var(--board);
-    font-size: 15px;
+    font-size: 14px;
     font-weight: 700;
   }
   .yr-head.has-stars {
-    height: 42px;
+    height: 44px;
   }
   .yr-head span {
     position: absolute;
@@ -106,7 +105,7 @@
   .yr-row {
     flex: 0 0 auto;
     align-items: center;
-    min-height: 62px;
+    min-height: 58px;
     border-top: 1px solid var(--rule);
     transition: background-color var(--dur-fast) ease;
   }
@@ -125,11 +124,11 @@
   }
   .yr-name {
     min-width: 0;
-    padding: 8px 6px 8px 0;
+    padding: 8px 8px 8px 0;
   }
   .yr-name b {
     font-family: var(--font-display);
-    font-size: 18px;
+    font-size: 16px;
     font-weight: 700;
     line-height: 1.3;
     text-wrap: balance;
@@ -138,7 +137,7 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 2px 8px;
+    gap: 2px 6px;
     color: var(--ink);
     text-decoration: none;
   }
@@ -147,16 +146,15 @@
     text-decoration-thickness: 2px;
     text-underline-offset: 3px;
   }
-  .yr-name small,
+  .yr-subline,
   .yr-words small {
     display: block;
     color: var(--ink-2);
-    font-size: 14px;
+    font-size: 12.5px;
     line-height: 1.35;
   }
-  .yr-name .yr-own {
+  .yr-subline {
     overflow: hidden;
-    color: var(--ink);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -184,9 +182,9 @@
     position: absolute;
     top: 50%;
     z-index: 1;
-    height: 38px;
+    height: 34px;
     overflow: hidden;
-    border-radius: 7px;
+    border-radius: var(--radius-md);
     transform: translateY(-50%);
     transition:
       filter var(--dur-fast) ease,
@@ -226,32 +224,20 @@
     border-color: var(--accent);
     background: var(--info-soft);
   }
-  .yr-lead {
-    position: absolute;
-    top: 50%;
-    height: 12px;
-    background: repeating-linear-gradient(
-      90deg,
-      color-mix(in oklab, var(--ink-2) 45%, var(--board)) 0 3px,
-      transparent 3px 7px
-    );
-    transform: translateY(-50%);
-    pointer-events: none;
-  }
   .yr-mark {
     position: absolute;
     top: 50%;
     z-index: 2;
-    width: 15px;
-    height: 15px;
-    border-radius: 3px;
+    width: 12px;
+    height: 12px;
+    border-radius: var(--radius-sm);
     background: var(--accent);
     transform: translate(-50%, -50%) rotate(45deg);
     pointer-events: none;
   }
   .yr-mark.is-late {
     background: var(--well);
-    box-shadow: inset 0 0 0 3px var(--danger);
+    box-shadow: inset 0 0 0 2.5px var(--danger);
   }
   .yr-mark.is-done {
     border-radius: 50%;
@@ -259,15 +245,16 @@
   }
   .yr-star {
     position: absolute;
-    top: 2px;
+    top: auto;
+    bottom: 2px;
     z-index: 4;
     display: inline-flex;
     align-items: center;
     gap: 1px;
     padding: 0 2px;
-    border-radius: 4px;
-    color: var(--ink);
-    font-size: 13px;
+    border-radius: var(--radius-sm);
+    color: var(--ink-2);
+    font-size: 12px;
     font-style: normal;
     line-height: 1.1;
     transform: translateX(-50%);
@@ -276,7 +263,7 @@
     padding: 1px 4px;
     background: var(--board-2);
     border: 1px solid var(--rule-strong);
-    font-size: 11px;
+    font-size: var(--text-xs);
     font-weight: 700;
   }
   .yr-star.is-right {
@@ -286,20 +273,12 @@
     outline: 2px solid var(--focus);
     outline-offset: 1px;
   }
-  .yr-row .yr-star {
-    top: 2px;
-  }
-  .yr-head .yr-star {
-    top: auto;
-    bottom: 2px;
-    font-size: 11px;
-  }
   .yr-do {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
     gap: 6px 10px;
-    padding-left: 20px;
+    padding-left: 18px;
   }
   .yr-do-actions {
     display: inline-flex;
@@ -308,12 +287,12 @@
     flex-wrap: nowrap;
   }
   .yr-do-actions > .btn {
-    min-width: 64px;
-    min-height: 36px;
+    min-width: 60px;
+    min-height: 32px;
   }
   .yr-do-actions > .yr-more,
   .yl-actions > .yr-more {
-    min-width: 34px;
+    min-width: 32px;
     padding: 0;
     font-size: 17px;
   }
@@ -322,7 +301,7 @@
   }
   .yr-words b {
     display: block;
-    font-size: 16px;
+    font-size: 14px;
     line-height: 1.35;
   }
   .yr-words.is-late b,
@@ -348,7 +327,7 @@
     border-radius: 0 0 4px 4px;
     background: var(--bar);
     color: var(--bar-ink);
-    font-size: 13px;
+    font-size: 12px;
     white-space: nowrap;
   }
   .yr-today.is-right {
@@ -362,22 +341,22 @@
   .yr-legend {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px 20px;
-    margin: 10px 0 0 clamp(170px, 18%, 210px);
+    gap: 8px 18px;
+    margin: 10px 0 0 clamp(180px, 19%, 220px);
     color: var(--ink-2);
-    font-size: 13px;
+    font-size: 12.5px;
   }
   .yr-legend > span {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
   }
   .yr-swatch {
     display: inline-block;
     flex: none;
-    width: 18px;
-    height: 11px;
-    border-radius: 3px;
+    width: 16px;
+    height: 10px;
+    border-radius: var(--radius-sm);
   }
   .yr-swatch.is-final {
     background: color-mix(in oklab, var(--ok) 72%, var(--board));
@@ -395,23 +374,15 @@
   .yr-legend .yr-mark {
     position: static;
     flex: none;
-    width: 13px;
-    height: 13px;
+    width: 10px;
+    height: 10px;
     transform: rotate(45deg);
-  }
-  .yr-legend .yr-lead {
-    position: static;
-    flex: none;
-    width: 34px;
-    transform: none;
   }
   .yr-legend .yr-star {
     position: static;
     transform: none;
   }
 
-  /* Without room for three columns the axis goes under the words. */
-  /* No room for "Jan 2027" beside "Feb". The range above has the years. */
   @container year ((min-width: 860px) and (max-width: 1060px)) or (max-width: 440px) {
     .yr-year {
       display: none;
@@ -435,16 +406,13 @@
       font-size: 13px;
     }
     .yr-row {
-      grid-template-columns: minmax(0, 1fr) minmax(290px, auto);
+      grid-template-columns: minmax(0, 1fr) minmax(280px, auto);
       max-height: none;
     }
     .yr-row > .yr-track {
       grid-row: 2;
       grid-column: 1 / -1;
-      height: 52px;
-    }
-    .yr-row .yr-star {
-      top: 0;
+      height: 48px;
     }
     .yr-bar {
       height: 28px;
@@ -475,7 +443,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px 20px;
-    margin-top: 16px;
+    margin-top: 14px;
+    margin-bottom: 10px;
   }
   .yl-count {
     font-variant-numeric: tabular-nums;
@@ -489,9 +458,9 @@
     font-size: 13.5px;
   }
   .yl-help {
-    margin: 10px 0;
+    margin: 0 0 8px;
     color: var(--ink-2);
-    font-size: 14px;
+    font-size: 13px;
   }
   .yl-table tbody th[scope="row"],
   .yl-table tbody td {
@@ -500,7 +469,7 @@
   .yl-table small {
     display: block;
     color: var(--ink-2);
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 400;
   }
   .yl-table th[scope="row"] a {
@@ -508,6 +477,10 @@
   }
   .yl-tags {
     gap: 4px 6px;
+  }
+  .yl-open-count {
+    color: var(--warn);
+    font-weight: 700;
   }
   .yl-actions {
     display: inline-flex;
@@ -550,14 +523,6 @@
     .yr-mark.is-late {
       border: 3px solid CanvasText;
       background: Canvas;
-    }
-    .yr-lead {
-      forced-color-adjust: none;
-      background: repeating-linear-gradient(
-        90deg,
-        CanvasText 0 3px,
-        transparent 3px 7px
-      );
     }
   }
 }

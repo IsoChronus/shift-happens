@@ -7,7 +7,7 @@ import {
 } from "../lib/schedules";
 import type { ScheduleActions } from "./scheduleActions";
 
-/** Everything that can be done to one schedule without opening it. */
+/** Compact row actions aligned with PlanMenu labels and sections. */
 export function ScheduleRowMenu({
   schedule,
   label,
@@ -38,6 +38,7 @@ export function ScheduleRowMenu({
   ) => (
     <button
       type="button"
+      role="menuitem"
       className={options.danger ? "menu-item is-danger" : "menu-item"}
       disabled={actions.busy}
       aria-haspopup={options.dialog ? "dialog" : undefined}
@@ -54,29 +55,52 @@ export function ScheduleRowMenu({
       panelLabel={`Actions for ${label}`}
       panelClassName="menu"
     >
-      <p className="menu-group-label">Schedule</p>
-      {inlineRecord && (
-        <Link className="menu-item" to={scheduleHref(schedule.id)}>
-          Open schedule
-        </Link>
-      )}
-      {!archived &&
-        (isCurrent
-          ? item("Clear current", () => actions.clearCurrent())
-          : item("Set as current", () => actions.setCurrent(schedule)))}
-      {item(
-        draft ? "Rename and notes…" : "Schedule details…",
-        () => actions.open("details", schedule),
-        { dialog: true },
-      )}
+      <p className="menu-group-label">Share</p>
       <Link
+        role="menuitem"
         className="menu-item"
         to={`${scheduleHref(schedule.id)}&open=print`}
       >
         Print &amp; export…
       </Link>
+      {unpublished &&
+        !inlineRecord &&
+        item(
+          "Record publication…",
+          () => actions.changes(schedule, "published"),
+          { dialog: true },
+        )}
+      {schedule.finalized_once &&
+        item(
+          "View changes…",
+          () =>
+            actions.changes(
+              schedule,
+              schedule.published_on ? "published" : "final",
+            ),
+          { dialog: true },
+        )}
+      <hr className="menu-sep" />
+      <p className="menu-group-label">Schedule</p>
+      <Link
+        role="menuitem"
+        className="menu-item"
+        to={scheduleHref(schedule.id)}
+      >
+        {archived ? "View schedule" : "Open schedule"}
+      </Link>
+      {!archived &&
+        (isCurrent
+          ? item("Clear current", () => actions.clearCurrent())
+          : item("Set as current", () => actions.setCurrent(schedule)))}
+      {item(
+        draft ? "Rename & notes…" : "Schedule details…",
+        () => actions.open("details", schedule),
+        { dialog: true },
+      )}
       {draft && (
         <Link
+          role="menuitem"
           className="menu-item"
           to={`/?open=generate&id=${encodeURIComponent(schedule.id)}`}
         >
@@ -85,41 +109,17 @@ export function ScheduleRowMenu({
       )}
       {draft &&
         hasTwin &&
-        item("Compare with the same dates…", () => actions.compare(schedule), {
+        item("Compare drafts…", () => actions.compare(schedule), {
           dialog: true,
         })}
-      {unpublished &&
-        !inlineRecord &&
-        item(
-          "Record publication…",
-          () => actions.changes(schedule, "published"),
-          { dialog: true },
-        )}
       {final &&
         item("Reopen as draft…", () => actions.open("reopen", schedule), {
           dialog: true,
         })}
-      {schedule.finalized_once && (
-        <>
-          <hr className="menu-sep" />
-          <p className="menu-group-label">Changes</p>
-          {!unpublished &&
-            item(
-              "Changes since publication…",
-              () => actions.changes(schedule, "published"),
-              { dialog: true },
-            )}
-          {item(
-            "Changes since last final…",
-            () => actions.changes(schedule, "final"),
-            { dialog: true },
-          )}
-        </>
-      )}
       {(!archived || canDelete) && (
         <>
           <hr className="menu-sep" />
-          <p className="menu-group-label">Manage</p>
+          <p className="menu-group-label">Lifecycle</p>
           {!archived &&
             item("Archive…", () => actions.open("archive", schedule), {
               danger: true,

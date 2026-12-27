@@ -144,65 +144,6 @@ export function ScheduleList({
     return extra ? [...listFilters, extra] : listFilters;
   }, [filter]);
 
-  function help() {
-    const orderLabel =
-      sortCol === "dates"
-        ? sortAsc
-          ? "oldest dates first"
-          : "newest dates first"
-        : sortCol === "state"
-          ? sortAsc
-            ? "drafts first"
-            : "archived first"
-          : sortCol === "publishing"
-            ? sortAsc
-              ? "earliest publish target first"
-              : "latest publish status first"
-            : sortAsc
-              ? "oldest edits first"
-              : "most recently changed first";
-    let base: string;
-    switch (filter) {
-      case "all":
-        base = "Every saved schedule";
-        break;
-      case "non_archived":
-        base = "Active drafts and finals";
-        break;
-      case "draft":
-        base = "Drafts that can still be edited";
-        break;
-      case "needs_action":
-        base =
-          "Drafts due soon or late, plus active finals waiting for a publish date";
-        break;
-      case "awaiting":
-        base =
-          "Active finals with no publish date. Review changes, then record when staff received the schedule";
-        break;
-      case "final": {
-        const published = lists.final.length - lists.awaiting.length;
-        base = `${published} of ${lists.final.length} published`;
-        break;
-      }
-      case "archived":
-        base =
-          "Read-only records. An archived schedule can’t be made active again";
-        break;
-      case "due":
-        base =
-          reminder.kind === "loading"
-            ? "Loading the reminder setting…"
-            : reminder.kind === "failed"
-              ? "The reminder setting isn’t available, so due drafts can’t be shown"
-              : reminder.kind === "off"
-                ? "Publish reminders are off"
-                : "Drafts to publish within 7 days, and late ones that haven’t ended";
-        break;
-    }
-    return `${base} · Sorted by ${orderLabel}.`;
-  }
-
   function emptyText() {
     if (query) return "No schedules match that search.";
     switch (filter) {
@@ -278,16 +219,19 @@ export function ScheduleList({
           }}
         />
       </div>
-      <p className="yl-help">
-        {help()}
-        {(filter === "due" || filter === "needs_action") && !dueUnknown && (
-          <>
-            {" "}
+      {(query ||
+        ((filter === "due" || filter === "needs_action") && !dueUnknown)) && (
+        <p className="yl-help">
+          {query && (
+            <span>
+              Showing {rows.length} of {unfilteredLists[filter].length}.{" "}
+            </span>
+          )}
+          {(filter === "due" || filter === "needs_action") && !dueUnknown && (
             <Link to="/settings?tab=rules">Publication settings</Link>
-          </>
-        )}
-        {query && ` ${rows.length} of ${unfilteredLists[filter].length} shown.`}
-      </p>
+          )}
+        </p>
+      )}
       {rows.length === 0 ? (
         <div className="empty">
           <p>{emptyText()}</p>
@@ -309,7 +253,7 @@ export function ScheduleList({
           ) : (
             schedules.length === 0 && (
               <Link className="btn btn-primary" to="/?open=generate">
-                New schedule…
+                New schedule
               </Link>
             )
           )}
@@ -358,6 +302,9 @@ export function ScheduleList({
                   >
                     State {sortGlyph("state")}
                   </button>
+                </th>
+                <th scope="col" className="num">
+                  Open
                 </th>
                 <th
                   scope="col"
@@ -423,8 +370,11 @@ export function ScheduleList({
                       >
                         {dates}
                       </Link>
-                      {name && <small>{name}</small>}
-                      {detail && <small>{detail}</small>}
+                      {(name || detail) && (
+                        <small>
+                          {[name, detail].filter(Boolean).join(" · ")}
+                        </small>
+                      )}
                     </th>
                     <td>
                       <span className="cluster yl-tags">
@@ -435,16 +385,18 @@ export function ScheduleList({
                         {unkeptIds.has(schedule.id) && (
                           <span className="tag tag-warn">Unkept</span>
                         )}
-                        {count && !archived && (
-                          <span className="fine-print">
-                            {count.total === 0
-                              ? "No shifts"
-                              : count.open > 0
-                                ? `${count.open} open`
-                                : "All filled"}
-                          </span>
-                        )}
                       </span>
+                    </td>
+                    <td className="num display">
+                      {archived || !count ? (
+                        <span className="muted">—</span>
+                      ) : count.total === 0 ? (
+                        <span className="muted">No shifts</span>
+                      ) : count.open > 0 ? (
+                        <span className="yl-open-count">{count.open}</span>
+                      ) : (
+                        <span className="muted">0</span>
+                      )}
                     </td>
                     <td>
                       {archived ? (
@@ -471,7 +423,7 @@ export function ScheduleList({
                     </td>
                     <td className="actions">
                       <span className="yl-actions">
-                        {record ? (
+                        {record && (
                           <button
                             type="button"
                             className="btn btn-sm"
@@ -483,14 +435,6 @@ export function ScheduleList({
                           >
                             Record…
                           </button>
-                        ) : (
-                          <Link
-                            className="btn btn-sm"
-                            aria-label={`${archived ? "View" : "Open"} ${label}`}
-                            to={scheduleHref(schedule.id)}
-                          >
-                            {archived ? "View" : "Open"}
-                          </Link>
                         )}
                         <ScheduleRowMenu
                           schedule={schedule}
