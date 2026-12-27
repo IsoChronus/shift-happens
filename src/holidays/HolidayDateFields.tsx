@@ -28,7 +28,7 @@ const dateRules: readonly {
   },
   {
     value: "nth_weekday",
-    label: "Nth weekday",
+    label: "Weekday of month",
     title: "Specific weekday of the month (e.g. 4th Thursday)",
   },
   {
@@ -108,6 +108,7 @@ export function HolidayDateFields({
   onChange: (data: HolidayData) => void;
 }) {
   const helpId = useId();
+  const errorId = `${helpId}-error`;
   const workingGroup = requiredGroup(data, rotation);
   // Annual dates must also exist in a non-leap year, as in validate_rule.
   const maxDay = daysInMonth(2025, data.month ?? 1);
@@ -120,6 +121,21 @@ export function HolidayDateFields({
     (!data.exact_date || !parseLocalDate(data.exact_date).ok);
   const resolvedDate =
     invalidDay || invalidExact ? null : resolveHolidayDate(data, year);
+  const exactOtherYear =
+    data.date_kind === "exact_date" &&
+    !invalidExact &&
+    !resolvedDate &&
+    data.exact_date
+      ? data.exact_date
+      : null;
+  const friendlyResolved = resolvedDate
+    ? displayFriendlyDate(resolvedDate)
+    : null;
+  const displayInYear =
+    friendlyResolved && friendlyResolved.endsWith(`, ${year}`)
+      ? friendlyResolved.slice(0, -`, ${year}`.length)
+      : friendlyResolved;
+  const showFeb29Hint = data.date_kind === "fixed" && data.month === 2;
   const error = invalidDay
     ? `Enter a whole day from 1 to ${maxDay} for ${months[(data.month ?? 1) - 1]}.`
     : invalidExact
@@ -186,30 +202,26 @@ export function HolidayDateFields({
   }
   return (
     <>
-      <div className="hol-seg-field hol-date-rule-field">
-        <span className="hol-seg-label" id={`${helpId}-rule`}>
-          Date rule
-        </span>
-        <div
-          className="segmented"
-          role="group"
-          aria-labelledby={`${helpId}-rule`}
-          aria-describedby={helpId}
-        >
-          {dateRules.map((r) => (
-            <button
-              key={r.value}
-              type="button"
-              title={r.title}
-              aria-pressed={data.date_kind === r.value}
-              onClick={() => changeKind(r.value)}
-            >
-              {r.label}
-            </button>
-          ))}
-        </div>
-      </div>
       <div className="fields">
+        <label>
+          Date rule
+          <select
+            aria-describedby={helpId}
+            value={data.date_kind}
+            onChange={(e) => {
+              const kind = dateRules.find(
+                (r) => r.value === e.target.value,
+              )?.value;
+              if (kind) changeKind(kind);
+            }}
+          >
+            {dateRules.map((r) => (
+              <option key={r.value} value={r.value} title={r.title}>
+                {r.label}
+              </option>
+            ))}
+          </select>
+        </label>
         {data.date_kind !== "exact_date" && (
           <label>
             Month
@@ -245,6 +257,8 @@ export function HolidayDateFields({
               min="1"
               max={maxDay}
               step="1"
+              aria-invalid={invalidDay || undefined}
+              aria-describedby={invalidDay ? errorId : helpId}
               value={data.day_of_month ?? ""}
               onChange={(e) =>
                 onChange({
@@ -254,6 +268,28 @@ export function HolidayDateFields({
                 })
               }
             />
+            {invalidDay && (
+              <span className="field-error" id={errorId}>
+                {error}
+              </span>
+            )}
+          </label>
+        )}
+        {data.date_kind === "nth_weekday" && (
+          <label>
+            Occurrence
+            <select
+              value={data.nth ?? ""}
+              onChange={(e) =>
+                onChange({ ...data, nth: Number(e.target.value) })
+              }
+            >
+              {occurrences.map((label, i) => (
+                <option key={label} value={i + 1}>
+                  {label}
+                </option>
+              ))}
+            </select>
           </label>
         )}
         {(data.date_kind === "nth_weekday" ||
@@ -275,23 +311,6 @@ export function HolidayDateFields({
             </select>
           </label>
         )}
-        {data.date_kind === "nth_weekday" && (
-          <label>
-            Occurrence
-            <select
-              value={data.nth ?? ""}
-              onChange={(e) =>
-                onChange({ ...data, nth: Number(e.target.value) })
-              }
-            >
-              {occurrences.map((label, i) => (
-                <option key={label} value={i + 1}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
         {data.date_kind === "exact_date" && (
           <label>
             Date
@@ -300,51 +319,55 @@ export function HolidayDateFields({
               type="date"
               min="0001-01-01"
               max="9999-12-31"
+              aria-invalid={invalidExact || undefined}
+              aria-describedby={invalidExact ? errorId : helpId}
               value={data.exact_date ?? ""}
               onChange={(e) =>
                 onChange({ ...data, exact_date: e.target.value || null })
               }
             />
+            {invalidExact && (
+              <span className="field-error" id={errorId}>
+                {error}
+              </span>
+            )}
           </label>
         )}
       </div>
       <p className="field-help" id={helpId}>
-        For February 29, use a one-time date. Observed or substitute days
-        aren&rsquo;t added.
+        {showFeb29Hint ? "For February 29, use a one-time date. " : ""}Observed
+        or substitute days aren&rsquo;t added.
       </p>
-      {error ? (
-        <div className="notice notice-error">
-          <p>{error}</p>
-        </div>
-      ) : (
-        <div className="panel-quiet hol-date-preview">
-          <p>
-            {resolvedDate ? (
-              <>
-                In {year}:{" "}
-                <strong className="display">
-                  {displayFriendlyDate(resolvedDate)}
-                </strong>
-                {workingGroup && workingGroup !== "none" && (
-                  <>
-                    {" "}
-                    ·{" "}
-                    <span
-                      className={
-                        workingGroup === "a" ? "tag tag-set-a" : "tag tag-set-b"
-                      }
-                    >
-                      Worked by Group {groupLabel(workingGroup)}
-                    </span>
-                  </>
-                )}
-              </>
-            ) : (
-              <>No date in {year}.</>
-            )}
-          </p>
-        </div>
-      )}
+      <div className="panel-quiet hol-date-preview">
+        <p>
+          {error ? (
+            <span className="muted">Enter a valid date above to preview.</span>
+          ) : displayInYear ? (
+            <>
+              In {year}: <strong className="display">{displayInYear}</strong>
+              {workingGroup && workingGroup !== "none" && (
+                <span
+                  className={
+                    workingGroup === "a" ? "tag tag-set-a" : "tag tag-set-b"
+                  }
+                >
+                  Worked by Group {groupLabel(workingGroup)}
+                </span>
+              )}
+            </>
+          ) : exactOtherYear ? (
+            <>
+              Falls on{" "}
+              <strong className="display">
+                {displayFriendlyDate(exactOtherYear)}
+              </strong>{" "}
+              <span className="muted">(not in {year}).</span>
+            </>
+          ) : (
+            <>No date in {year}.</>
+          )}
+        </p>
+      </div>
     </>
   );
 }

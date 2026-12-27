@@ -108,7 +108,7 @@ export function HolidayList({
                     {labelHoliday(row)}
                     {selected && dirty && <UnsavedIndicator />}
                     {hasCollision && (
-                      <span className="tag tag-warn">Collision</span>
+                      <span className="tag tag-danger">Collision</span>
                     )}
                     <RecordStatusTag record={row} />
                   </span>
@@ -123,9 +123,11 @@ export function HolidayList({
                   </span>
                   <span className="record-meta hol-item-meta">
                     <HolidaySetTag set={row.holiday_set} />
-                    {row.coverage_behavior === "custom"
-                      ? "Custom coverage"
-                      : "Normal coverage"}
+                    {row.coverage_behavior === "custom" ? (
+                      <span className="tag tag-info">Custom</span>
+                    ) : (
+                      <span>Normal coverage</span>
+                    )}
                   </span>
                 </button>
               </li>

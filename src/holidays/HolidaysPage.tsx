@@ -43,7 +43,6 @@ import {
 import { readCommandResult } from "../lib/ipc";
 import { shortMonths, shortWeekdays } from "../lib/calendar";
 import {
-  displayFriendlyDate,
   displayLocalDate,
   localWeekday,
   parseLocalDate,
@@ -352,25 +351,18 @@ export function Holidays() {
               aria-pressed={viewMode === "year"}
               onClick={() => switchView("year")}
             >
-              This year
+              List
             </button>
             <button
               type="button"
               aria-pressed={viewMode === "matrix"}
               onClick={() => switchView("matrix")}
             >
-              3-Year Matrix
+              3-year matrix
             </button>
           </div>
           <div className="hol-header-year">
-            <span className="hol-year-label" id="hol-year-label">
-              Year
-            </span>
-            <div
-              className="hol-year-stepper"
-              role="group"
-              aria-labelledby="hol-year-label"
-            >
+            <div className="hol-year-stepper" role="group" aria-label="Year">
               <button
                 type="button"
                 className="btn btn-sm"
@@ -406,7 +398,7 @@ export function Holidays() {
                   disabled={busy}
                   onClick={() => setYearText(String(currentYear))}
                 >
-                  This year
+                  Back to {currentYear}
                 </button>
               )}
             </div>
@@ -549,6 +541,7 @@ export function Holidays() {
             <HolidayEquityMatrix
               holidays={visible}
               totalCount={totalHolidays}
+              collisionDates={current.collisionDates}
               labelHoliday={labelHoliday}
               rotations={current.rotations}
               disabled={busy || refreshing}
@@ -606,8 +599,8 @@ export function Holidays() {
                   <div className="split-empty">
                     <h2>{year} holiday summary</h2>
                     <p>
-                      Choose a holiday from the list or year strip to edit its
-                      date rule, rotation set, and staffing coverage.
+                      Choose a holiday from the list to edit its date rule,
+                      rotation set, and staffing coverage.
                     </p>
                     {yearSummary.total > 0 && (
                       <dl className="facts hol-empty-summary">
@@ -734,6 +727,7 @@ export function Holidays() {
 function HolidayEquityMatrix({
   holidays,
   totalCount,
+  collisionDates,
   labelHoliday,
   rotations,
   disabled,
@@ -744,6 +738,7 @@ function HolidayEquityMatrix({
 }: {
   holidays: readonly HolidayListEntry[];
   totalCount: number;
+  collisionDates: ReadonlySet<string>;
   labelHoliday: HolidayLabel;
   rotations: readonly Rotation[];
   disabled: boolean;
@@ -803,93 +798,98 @@ function HolidayEquityMatrix({
                 </td>
               </tr>
             ) : (
-              holidays.map((h) => (
-                <tr key={h.id}>
-                  <th scope="row">
-                    <strong>{labelHoliday(h)}</strong>{" "}
-                    <RecordStatusTag record={h} />
-                    {h.resolved_date && (
-                      <div className="fine-print">
-                        {displayFriendlyDate(h.resolved_date)}
-                      </div>
-                    )}
-                  </th>
-                  <td>
-                    <span
-                      className={`tag ${
-                        h.holiday_set === "a"
-                          ? "tag-set-a"
-                          : h.holiday_set === "b"
-                            ? "tag-set-b"
-                            : "tag-muted"
-                      }`}
-                    >
-                      {h.holiday_set === "none"
-                        ? "No set"
-                        : `Set ${h.holiday_set.toUpperCase()}`}
-                    </span>
-                  </td>
-                  <td>
-                    {h.coverage_behavior === "custom" ? (
-                      <span className="tag tag-warn">Custom</span>
-                    ) : (
-                      <span className="muted">Normal</span>
-                    )}
-                  </td>
-                  {rotations.map((rotation, offset) => {
-                    const { year } = rotation;
-                    const iso =
-                      offset === 0
-                        ? h.resolved_date
-                        : h.following_dates[offset - 1];
-                    const parsed = iso ? parseLocalDate(iso) : null;
-                    if (!parsed?.ok)
+              holidays.map((h) => {
+                const hasCollision =
+                  h.resolved_date !== null &&
+                  collisionDates.has(h.resolved_date);
+                return (
+                  <tr key={h.id}>
+                    <th scope="row">
+                      <span className="hol-equity-name">
+                        <strong>{labelHoliday(h)}</strong>
+                        <RecordStatusTag record={h} />
+                        {hasCollision && (
+                          <span className="tag tag-danger">Collision</span>
+                        )}
+                      </span>
+                    </th>
+                    <td>
+                      <span
+                        className={`tag ${
+                          h.holiday_set === "a"
+                            ? "tag-set-a"
+                            : h.holiday_set === "b"
+                              ? "tag-set-b"
+                              : "tag-muted"
+                        }`}
+                      >
+                        {h.holiday_set === "none"
+                          ? "No set"
+                          : `Set ${h.holiday_set.toUpperCase()}`}
+                      </span>
+                    </td>
+                    <td>
+                      {h.coverage_behavior === "custom" ? (
+                        <span className="tag tag-info">Custom</span>
+                      ) : (
+                        <span className="muted">Normal</span>
+                      )}
+                    </td>
+                    {rotations.map((rotation, offset) => {
+                      const { year } = rotation;
+                      const iso =
+                        offset === 0
+                          ? h.resolved_date
+                          : h.following_dates[offset - 1];
+                      const parsed = iso ? parseLocalDate(iso) : null;
+                      if (!parsed?.ok)
+                        return (
+                          <td key={year} className="muted">
+                            No date
+                          </td>
+                        );
+                      const g = requiredGroup(h, rotation);
+                      const bench =
+                        g && g !== "none" ? groupCounts?.[g] : undefined;
+                      const dow = localWeekday(parsed.value);
+                      const isWeekend = dow === 0 || dow === 6;
+                      const dateLabel = `${shortMonths[parsed.value.month - 1]} ${parsed.value.day} (${shortWeekdays[dow]})`;
                       return (
-                        <td key={year} className="muted">
-                          No date
+                        <td key={year}>
+                          <div className="hol-equity-cell">
+                            <span
+                              className={`hol-equity-date display${isWeekend ? " is-weekend" : ""}`}
+                            >
+                              {dateLabel}
+                            </span>
+                            {g === null ? null : g === "none" ? (
+                              <span className="muted">No group required</span>
+                            ) : (
+                              <span
+                                className={`tag ${g === "a" ? "tag-set-a" : "tag-set-b"}`}
+                              >
+                                Group {groupLabel(g)}
+                                {bench !== undefined ? ` (${bench})` : ""}
+                              </span>
+                            )}
+                          </div>
                         </td>
                       );
-                    const g = requiredGroup(h, rotation);
-                    const bench =
-                      g && g !== "none" ? groupCounts?.[g] : undefined;
-                    const dow = localWeekday(parsed.value);
-                    const isWeekend = dow === 0 || dow === 6;
-                    const dateLabel = `${shortMonths[parsed.value.month - 1]} ${parsed.value.day} (${shortWeekdays[dow]})`;
-                    return (
-                      <td key={year}>
-                        <div className="hol-equity-cell">
-                          <span
-                            className={`hol-equity-date display${isWeekend ? " is-weekend" : ""}`}
-                          >
-                            {dateLabel}
-                          </span>
-                          {g === null ? null : g === "none" ? (
-                            <span className="muted">No group required</span>
-                          ) : (
-                            <span
-                              className={`tag ${g === "a" ? "tag-set-a" : "tag-set-b"}`}
-                            >
-                              Group {groupLabel(g)}
-                              {bench !== undefined ? ` (${bench})` : ""}
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                    );
-                  })}
-                  <td className="actions">
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-quiet"
-                      aria-label={`Edit ${labelHoliday(h)}`}
-                      disabled={disabled}
-                      onClick={() => onEdit(h)}
-                    >
-                      Edit
-                    </button>
-                  </td>
-                </tr>
-              ))
+                    })}
+                    <td className="actions">
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-quiet"
+                        aria-label={`Edit ${labelHoliday(h)}`}
+                        disabled={disabled}
+                        onClick={() => onEdit(h)}
+                      >
+                        Edit
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>

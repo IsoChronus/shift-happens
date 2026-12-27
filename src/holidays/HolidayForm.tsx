@@ -94,20 +94,13 @@ export function HolidayForm({
           </button>
         </div>
       </div>
-      <DirtyBar
-        dirty={dirty}
-        busy={busy}
-        saveLabel="Save holiday"
-        saveDisabled={saveDisabled}
-        onDiscard={() => onChange(initial)}
-      />
       {archived && (
         <div className="notice notice-info">
           <p>This holiday is archived and can&rsquo;t be edited.</p>
         </div>
       )}
       <fieldset className="form-section" disabled={busy || archived}>
-        <legend>Holiday</legend>
+        <legend>Holiday &amp; date</legend>
         <div className="fields">
           <RecordNameField
             value={data.name}
@@ -134,19 +127,18 @@ export function HolidayForm({
             onChange={(status) => onChange({ ...data, active_status: status })}
           />
         </div>
+        <div className="hol-form-sub">
+          <HolidayDateFields
+            data={data}
+            initial={initial}
+            year={year}
+            rotation={rotation}
+            onChange={onChange}
+          />
+        </div>
       </fieldset>
       <fieldset className="form-section" disabled={busy || archived}>
-        <legend>Date</legend>
-        <HolidayDateFields
-          data={data}
-          initial={initial}
-          year={year}
-          rotation={rotation}
-          onChange={onChange}
-        />
-      </fieldset>
-      <fieldset className="form-section" disabled={busy || archived}>
-        <legend>Coverage</legend>
+        <legend>Coverage &amp; notes</legend>
         <div className="fields">
           <div className="hol-seg-field">
             <span className="hol-seg-label">Coverage</span>
@@ -257,38 +249,47 @@ export function HolidayForm({
               Choose a current plan before making this holiday active.
             </p>
           )}
+        <div className="hol-form-sub">
+          <NotesInput
+            value={data.notes}
+            onChange={(text) => onChange({ ...data, notes: text || null })}
+          />
+        </div>
       </fieldset>
-      <fieldset className="form-section" disabled={busy || archived}>
-        <legend>Notes</legend>
-        <NotesInput
-          value={data.notes}
-          onChange={(text) => onChange({ ...data, notes: text || null })}
-        />
-      </fieldset>
-      <div className="form-actions">
-        {!archived && (
-          <button
-            className="btn btn-primary"
-            type="submit"
-            disabled={busy || saveDisabled || (row !== null && !dirty)}
-          >
-            {busy ? "Saving…" : "Save holiday"}
-          </button>
-        )}
-        {row && !archived && (
-          <>
-            <span className="spacer" />
+      {!archived && (
+        <div className="form-actions">
+          {row === null ? (
             <button
-              className="btn btn-danger"
-              type="button"
-              disabled={busy}
-              onClick={onArchive}
+              className="btn btn-primary"
+              type="submit"
+              disabled={busy || saveDisabled}
             >
-              Archive holiday
+              {busy ? "Saving…" : "Save holiday"}
             </button>
-          </>
-        )}
-      </div>
+          ) : (
+            <>
+              <span className="spacer" />
+              <button
+                className="btn btn-danger"
+                type="button"
+                disabled={busy}
+                onClick={onArchive}
+              >
+                Archive holiday
+              </button>
+            </>
+          )}
+        </div>
+      )}
+      {row !== null && (
+        <DirtyBar
+          dirty={dirty}
+          busy={busy}
+          saveLabel="Save holiday"
+          saveDisabled={saveDisabled}
+          onDiscard={() => onChange(initial)}
+        />
+      )}
     </form>
   );
 }
