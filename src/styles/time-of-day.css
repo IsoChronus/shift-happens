@@ -8,7 +8,8 @@
  * theme. `-line` marks the card's leading edge or outline with >= 3:1 contrast
  * against its card background; `-sub` is the smaller time text.
  */
-:root {
+:root,
+.theme-preview[data-theme="dark"] {
   /* Dark schemes */
   --tod-day: #a9c6ee;
   --tod-day-ink: #0f2036;
@@ -31,7 +32,8 @@
   --hatch-asked: color-mix(in oklab, var(--open-line) 62%, transparent);
 }
 
-:root[data-color-scheme="light"] {
+:root[data-color-scheme="light"],
+.theme-preview[data-color-scheme="light"] {
   --tod-day: #d6e4f8;
   --tod-day-ink: #16202a;
   --tod-day-sub: #304459;
@@ -54,12 +56,14 @@
 }
 
 /* Crisp Light has the whitest board, so its day fill can stay quieter. */
-:root[data-theme="light"] {
+:root[data-theme="light"],
+.theme-preview[data-theme="light"] {
   --tod-day: #dfe9f8;
   --tod-eve: #cdbfeb;
 }
 
-:root[data-theme="high-contrast-dark"] {
+:root[data-theme="high-contrast-dark"],
+.theme-preview[data-theme="high-contrast-dark"] {
   --tod-day: #cfe2ff;
   --tod-day-ink: #000000;
   --tod-day-sub: #000000;
@@ -68,7 +72,7 @@
   --tod-eve-ink: #ffffff;
   --tod-eve-sub: #ffffff;
   --tod-eve-line: #ffffff;
-  --tod-nig: #000000;
+  --tod-nig: #0b1420;
   --tod-nig-ink: #ffffff;
   --tod-nig-sub: #ffffff;
   --tod-nig-line: #ffffff;
@@ -79,7 +83,8 @@
   --tick: #a8a8a8;
 }
 
-:root[data-theme="high-contrast-light"] {
+:root[data-theme="high-contrast-light"],
+.theme-preview[data-theme="high-contrast-light"] {
   --tod-day: #dbe8ff;
   --tod-day-ink: #000000;
   --tod-day-sub: #000000;
@@ -102,7 +107,8 @@
 /* Okabe-Ito colorblind-safe shift fills: sky blue Day, warm amber Evening,
    deep navy Night, and vermilion dashed Open — distinct across protanopia,
    deuteranopia, tritanopia, and greyscale print. */
-:root[data-theme="colorblind-safe"] {
+:root[data-theme="colorblind-safe"],
+.theme-preview[data-theme="colorblind-safe"] {
   --tod-day: #d6eef8;
   --tod-day-ink: #0d1b2a;
   --tod-day-sub: #1c3a54;
@@ -119,4 +125,5 @@
   --open-ink: #6b2900;
   --open-fill: #fff8f2;
   --open-row: color-mix(in oklab, #d55e00 8%, var(--well));
+  --hatch-asked: color-mix(in oklab, #0072b2 55%, transparent);
 }

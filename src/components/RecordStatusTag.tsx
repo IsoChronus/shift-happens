@@ -15,11 +15,9 @@ export function RecordStatusTag({
 
 export function UnsavedIndicator() {
   return (
-    <span
-      className="dirty-dot"
-      role="img"
-      title="Unsaved changes"
-      aria-label="Unsaved changes"
-    />
+    <>
+      <span className="dirty-dot" aria-hidden="true" title="Unsaved changes" />
+      <span className="visually-hidden"> (unsaved changes)</span>
+    </>
   );
 }

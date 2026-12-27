@@ -298,10 +298,10 @@ export function TimeInput({
   }
 
   return (
-    <span className="time-input-wrap">
+    <div className="time-input-wrap">
       {input}
       {presets}
       {errorNode}
-    </span>
+    </div>
   );
 }

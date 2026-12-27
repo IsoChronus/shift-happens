@@ -11,7 +11,7 @@ import { MenuChevron } from "./components/icons";
 export { MenuChevron };
 
 const VIEWPORT_MARGIN = 8;
-const PANEL_GAP = 4;
+const PANEL_GAP = 6;
 
 /**
  * A button that shows a small panel of choices in the top layer. It uses the
@@ -72,7 +72,7 @@ export function Popover({
       side === "right" && viewportW <= 560 ? "bottom" : side;
 
     if (effectiveSide === "right") {
-      const preferredLeft = Math.round(anchor.right + 8);
+      const preferredLeft = Math.round(anchor.right + PANEL_GAP);
       const maxLeft = Math.max(
         VIEWPORT_MARGIN,
         Math.round(viewportW - box.width - VIEWPORT_MARGIN),
@@ -156,7 +156,7 @@ export function Popover({
     if (isTextInput && (event.key === "Home" || event.key === "End")) return;
     const items = Array.from(
       panel.current?.querySelectorAll<HTMLElement>(
-        '.menu-item:not(:disabled):not([aria-disabled="true"]), [data-menu-item]:not(:disabled):not([aria-disabled="true"]), .plan-picker-item:not(:disabled):not([aria-disabled="true"]), [role="menuitem"]:not(:disabled):not([aria-disabled="true"])',
+        '.menu-item:not(:disabled):not([aria-disabled="true"]), [data-menu-item]:not(:disabled):not([aria-disabled="true"]), [role="menuitem"]:not(:disabled):not([aria-disabled="true"])',
       ) ?? [],
     );
     if (items.length === 0) return;

@@ -6,10 +6,10 @@ import { focusNearestHeading } from "../lib/focusNearestHeading";
 import { CHANGES_DISCARDED } from "../lib/recordFeedback";
 
 /**
- * Floating zero-layout-shift unsaved-changes bar for master-detail forms.
- * Renders docked cleanly above the bottom status rail so fields never jump
- * downward on the first keystroke, wires Ctrl+S / Cmd+S to save, and registers
- * the save handler so WindowCloseGuard can offer "Save and close".
+ * Container-scoped sticky unsaved-changes bar for forms.
+ * Keeps fields from jumping on the first keystroke, wires Ctrl+S / Cmd+S to
+ * save, and registers the save handler so WindowCloseGuard can offer
+ * "Save & close".
  */
 export function DirtyBar({
   dirty,
@@ -76,13 +76,13 @@ export function DirtyBar({
           className="btn btn-sm btn-primary"
           disabled={saveDisabled}
           aria-disabled={busy || undefined}
+          title={busy ? undefined : `${saveLabel} (Ctrl+S)`}
           onClick={(event) => {
             if (busy) event.preventDefault();
             else onSave?.();
           }}
         >
-          <span>{busy ? "Saving…" : saveLabel}</span>
-          {!busy && <kbd className="dirty-bar-kbd">Ctrl+S</kbd>}
+          {busy ? "Saving…" : saveLabel}
         </button>
       </div>
     </div>

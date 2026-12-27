@@ -17,9 +17,11 @@
     scrollbar-gutter: stable;
     border: 1px solid var(--rule-strong);
     border-radius: var(--radius-lg);
-    background: var(--board);
+    background: var(--board-2);
     color: var(--ink);
-    box-shadow: var(--shadow-pop);
+    box-shadow:
+      var(--shadow-pop),
+      inset 0 1px 0 color-mix(in oklab, var(--ink) 6%, transparent);
     z-index: var(--z-menu);
   }
 
@@ -58,7 +60,7 @@
     display: block;
     padding: 6px 10px 3px;
     color: var(--ink-3);
-    font-size: 11px;
+    font-size: var(--text-xs);
     font-weight: 700;
     letter-spacing: 0.06em;
     text-transform: uppercase;
@@ -66,8 +68,15 @@
   }
 
   .menu-item:hover:not(:disabled, [aria-disabled="true"]) {
-    background: var(--board-2);
+    background: color-mix(in oklab, var(--rule) 45%, var(--board-2));
     text-decoration: none;
+  }
+
+  .menu-item[aria-current="page"] {
+    background: var(--highlight-soft);
+    color: var(--ink);
+    font-weight: 600;
+    box-shadow: inset 3px 0 0 var(--highlight-border);
   }
 
   .menu-item:is(:disabled, [aria-disabled="true"]) {
@@ -97,30 +106,30 @@
     padding: 4px;
   }
 
-  /* Single bottom-right shell toast host (replaces StatusRail toasts). */
+  /* Single top-right shell toast host so it never collides with bottom docks. */
   .shell-toast {
     position: fixed;
+    top: 16px;
     right: 16px;
-    bottom: 16px;
     z-index: var(--z-toast);
     display: inline-flex;
     align-items: center;
     gap: 8px;
     max-width: min(400px, calc(100vw - 32px));
-    padding: 7px 8px 7px 14px;
+    padding: 6px 6px 6px 14px;
     border: 1px solid var(--rule-strong);
     border-radius: var(--radius-lg);
     background: var(--bar);
     color: var(--bar-ink);
-    font-size: 13px;
+    font-size: var(--text-sm);
     font-weight: 600;
     box-shadow: var(--shadow-pop);
   }
 
   .shell-toast-close {
-    min-width: 24px;
-    min-height: 24px;
-    padding: 2px;
+    min-width: var(--ctrl-sm);
+    min-height: var(--ctrl-sm);
+    padding: 4px;
     color: inherit;
   }
 
@@ -129,17 +138,19 @@
     color: inherit;
   }
 
-  /* Styled fallback block when clipboard access fails inside CopyButton. */
+  /* Warning-styled fallback block when clipboard access fails inside CopyButton. */
   .copy-fallback {
     flex-basis: 100%;
     display: grid;
     gap: 6px;
     margin-top: 6px;
     padding: 8px 10px;
-    border: 1px solid var(--rule-strong);
+    border: 1px solid color-mix(in oklab, var(--warn) 45%, transparent);
+    border-left: 3px solid var(--warn);
     border-radius: var(--radius-md);
-    background: var(--board-2);
-    font-size: 12.5px;
+    background: var(--warn-soft);
+    color: var(--ink);
+    font-size: var(--text-sm);
   }
 
   .copy-fallback-head {
@@ -147,12 +158,13 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    color: var(--ink-2);
+    color: var(--warn);
+    font-weight: 600;
   }
 
   .copy-fallback textarea {
     font-family: var(--font-mono);
-    font-size: 12px;
+    font-size: var(--text-xs);
     min-height: 48px;
   }
 }

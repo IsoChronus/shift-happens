@@ -9,7 +9,7 @@ import {
 import { useBlocker, type BlockerFunction } from "react-router";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { ModalDialog } from "./components/ModalDialog";
-import { AlertTriangleIcon, CloseIcon } from "./components/icons";
+import { AlertTriangleIcon, CheckIcon, CloseIcon } from "./components/icons";
 import type { Feedback } from "./lib/recordFeedback";
 import { scrollIntoViewGently } from "./lib/reveal";
 import { announceFeedback, useAnnouncement } from "./lib/announce";
@@ -65,8 +65,9 @@ export function SaveStatusPill({
   }
   if (saved) {
     return (
-      <span className="tag tag-ok" title={feedback.message}>
-        ✓ {feedback.message}
+      <span className="tag tag-ok save-status-pill" title={feedback.message}>
+        <CheckIcon />
+        <span className="save-status-text">{feedback.message}</span>
       </span>
     );
   }
@@ -203,9 +204,14 @@ export function DirtySwitchDialog({
       busy={busy}
       onClose={onCancel}
     >
-      <h2 id={titleId}>
-        {closingWindow ? "Close Shift Happens?" : "Unsaved changes"}
-      </h2>
+      <div className="dialog-head">
+        <span className="dialog-tone-icon is-warning" aria-hidden="true">
+          <AlertTriangleIcon />
+        </span>
+        <h2 id={titleId}>
+          {closingWindow ? "Close Shift Happens?" : "Unsaved changes"}
+        </h2>
+      </div>
       {closingWindow ? (
         <>
           <p>Closing now will discard unsaved changes.</p>
@@ -369,7 +375,7 @@ export function RecordNameField({
 }
 
 const FILTER_OPTIONS: readonly (readonly [RecordFilter, string, string])[] = [
-  ["current", "Current", "Active and inactive records"],
+  ["current", "Active & inactive", "Active and inactive records"],
   ["active", "Active", "Active records only"],
   ["inactive", "Inactive", "Inactive records only"],
   ["archived", "Archived", "Archived records only"],

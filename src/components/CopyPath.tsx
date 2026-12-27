@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { CloseIcon } from "./icons";
 import { useAnnouncement } from "../lib/announce";
 
 const COPY_FAILED = "Couldn’t copy. Select the text and press Ctrl+C.";
@@ -84,10 +85,12 @@ export function CopyButton({
             <span>{COPY_FAILED}</span>
             <button
               type="button"
-              className="btn btn-sm btn-quiet"
+              className="btn btn-sm btn-quiet modal-close-btn"
+              aria-label="Dismiss copy box"
+              title="Dismiss"
               onClick={() => setStatus("idle")}
             >
-              Dismiss
+              <CloseIcon />
             </button>
           </div>
           <textarea

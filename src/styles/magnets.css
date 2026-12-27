@@ -5,7 +5,7 @@
     width: min(264px, 60vw);
     padding: 10px 12px;
     border: 1px solid var(--rule-strong);
-    border-radius: 8px;
+    border-radius: var(--radius-lg);
     background: var(--board);
     color: var(--ink);
     box-shadow: var(--overlay-shadow);
@@ -14,7 +14,7 @@
     line-height: 1.45;
     overflow-wrap: anywhere;
     pointer-events: none;
-    animation: shift-details-in 100ms ease 180ms backwards;
+    animation: shift-details-in 80ms ease both;
   }
   @keyframes shift-details-in {
     from {
@@ -48,8 +48,8 @@
   .magnet-hover-issue {
     padding: 4px 6px;
     margin-bottom: 4px;
-    border-radius: 5px;
-    font-size: 12px;
+    border-radius: var(--radius-md);
+    font-size: var(--text-xs);
   }
   .magnet-hover-issue.is-error {
     background: var(--danger-soft);
@@ -71,6 +71,6 @@
   .magnet-hover-hint {
     margin: 0;
     color: var(--ink-3);
-    font-size: 11.5px;
+    font-size: var(--text-xs);
   }
 }

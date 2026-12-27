@@ -7,7 +7,7 @@ function Icon({
   className = "icon",
   children,
 }: {
-  className?: string;
+  className?: string | undefined;
   children: ReactNode;
 }) {
   return (
@@ -29,6 +29,7 @@ function Icon({
 
 export function NavIcon({
   routeKey,
+  className,
 }: {
   routeKey: Extract<
     ManagerRouteKey,
@@ -41,59 +42,60 @@ export function NavIcon({
     | "settings"
     | "about"
   >;
+  className?: string | undefined;
 }) {
   switch (routeKey) {
     case "schedule":
       return (
-        <Icon>
+        <Icon className={className}>
           <rect x="2" y="3" width="12" height="11" rx="1.8" />
           <path d="M5 1.8v2.4M11 1.8v2.4M2 6.5h12" />
         </Icon>
       );
     case "employees":
       return (
-        <Icon>
-          <circle cx="6" cy="5.4" r="2.3" />
+        <Icon className={className}>
+          <circle cx="6" cy="5.2" r="2.3" />
           <path d="M2.2 13.2c.4-2.1 1.9-3.4 3.8-3.4s3.4 1.3 3.8 3.4M10.8 4.4a2 2 0 0 1 0 3.7M11.6 10c1.3.3 2.2 1.3 2.5 3.1" />
         </Icon>
       );
     case "shift_templates":
       return (
-        <Icon>
-          <rect x="2" y="2.5" width="5.2" height="4.8" rx="1" />
-          <rect x="8.8" y="2.5" width="5.2" height="4.8" rx="1" />
-          <rect x="2" y="9" width="12" height="4.5" rx="1" />
+        <Icon className={className}>
+          <circle cx="8" cy="8" r="6" />
+          <path d="M8 4.6V8l2.4 1.6" />
         </Icon>
       );
     case "positions_coverage":
       return (
-        <Icon>
-          <path d="M3 3h10v10H3zM3 7h10M7.5 7v6" />
+        <Icon className={className}>
+          <rect x="2.2" y="2.5" width="11.6" height="11" rx="1.4" />
+          <path d="M2.2 6.5h11.6M6.5 6.5v7M10.2 6.5v7" />
         </Icon>
       );
     case "holidays":
       return (
-        <Icon>
+        <Icon className={className}>
           <path d="M8 1.8l1.7 3.7 4 .5-3 2.8.8 4L8 10.9 4.5 12.8l.8-4-3-2.8 4-.5z" />
         </Icon>
       );
     case "backup":
       return (
-        <Icon>
-          <path d="M3 3h8l2 2v8H3z" />
+        <Icon className={className}>
+          <path d="M3 4.2A1.2 1.2 0 0 1 4.2 3h6.8L13 5v6.8a1.2 1.2 0 0 1-1.2 1.2H4.2A1.2 1.2 0 0 1 3 11.8Z" />
           <path d="M5.5 3v3.5h5V3M5.5 13V9.5h5V13" />
         </Icon>
       );
     case "settings":
       return (
-        <Icon>
-          <circle cx="8" cy="8" r="2.3" />
-          <path d="M8 1.8v1.7M8 12.5v1.7M1.8 8h1.7M12.5 8h1.7M3.6 3.6l1.2 1.2M11.2 11.2l1.2 1.2M12.4 3.6l-1.2 1.2M4.8 11.2l-1.2 1.2" />
+        <Icon className={className}>
+          <path d="M8 1.8 13.4 4v3.8c0 3.3-2.3 5.5-5.4 6.4-3.1-.9-5.4-3.1-5.4-6.4V4L8 1.8Z" />
+          <path d="m5.7 8 1.6 1.6L10.5 6.4" />
         </Icon>
       );
     case "about":
       return (
-        <Icon>
+        <Icon className={className}>
           <circle cx="8" cy="8" r="6.2" />
           <path d="M8 7.2v3.6" />
           <circle cx="8" cy="5.1" r="0.7" fill="currentColor" stroke="none" />
@@ -130,10 +132,13 @@ export function HelpIcon() {
   );
 }
 
-export function WelcomeIcon() {
+export function WelcomeIcon({
+  className,
+}: { className?: string | undefined } = {}) {
   return (
-    <Icon>
-      <path d="M8 2l1.3 3.2L12.5 6.5l-3.2 1.3L8 11l-1.3-3.2L3.5 6.5l3.2-1.3zM12.5 10.5l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6z" />
+    <Icon className={className}>
+      <circle cx="8" cy="8" r="6" />
+      <path d="m10.6 5.4-1.5 3.7-3.7 1.5 1.5-3.7 3.7-1.5Z" />
     </Icon>
   );
 }
@@ -146,6 +151,24 @@ export function PaletteIcon() {
       <circle cx="8" cy="4.8" r="0.75" fill="currentColor" stroke="none" />
       <circle cx="10.7" cy="6.4" r="0.75" fill="currentColor" stroke="none" />
       <circle cx="5.6" cy="9.7" r="0.75" fill="currentColor" stroke="none" />
+    </Icon>
+  );
+}
+
+export function SlidersIcon() {
+  return (
+    <Icon>
+      <path d="M2.5 4.5h3.5M10 4.5h3.5M2.5 11.5h7.5M12.5 11.5h1" />
+      <circle cx="8" cy="4.5" r="1.8" />
+      <circle cx="11.2" cy="11.5" r="1.8" />
+    </Icon>
+  );
+}
+
+export function BoltIcon() {
+  return (
+    <Icon>
+      <path d="M9 2 3.8 8.8h4L7 14l5.2-6.8h-4L9 2Z" />
     </Icon>
   );
 }
@@ -237,10 +260,42 @@ export function CloseIcon() {
   );
 }
 
-export function ChevronDownIcon() {
+export function ChevronDownIcon({
+  className,
+}: { className?: string | undefined } = {}) {
   return (
-    <Icon>
+    <Icon className={className}>
       <path d="m4 6 4 4 4-4" />
+    </Icon>
+  );
+}
+
+export function ChevronUpIcon({
+  className,
+}: { className?: string | undefined } = {}) {
+  return (
+    <Icon className={className}>
+      <path d="m4 10 4-4 4 4" />
+    </Icon>
+  );
+}
+
+export function ChevronLeftIcon({
+  className,
+}: { className?: string | undefined } = {}) {
+  return (
+    <Icon className={className}>
+      <path d="m10 4-4 4 4 4" />
+    </Icon>
+  );
+}
+
+export function ChevronRightIcon({
+  className,
+}: { className?: string | undefined } = {}) {
+  return (
+    <Icon className={className}>
+      <path d="m6 4 4 4-4 4" />
     </Icon>
   );
 }

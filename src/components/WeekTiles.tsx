@@ -80,37 +80,34 @@ export function WeekTiles({
             key={tile.key}
             type="button"
             className={`week-tile${tile.outside ? " is-outside" : ""}${
+              tile.alert ? " is-alert" : ""
+            }${
               index > 0 && tiles[index - 1]?.outside !== tile.outside
                 ? " is-edge"
                 : ""
             }`}
             aria-pressed={shown(tile.key)}
             aria-label={tile.label}
-            title={tile.title}
+            title={`${tile.title}${typeof tile.sub === "string" && tile.sub ? ` · ${tile.sub}` : ""}`}
             disabled={tile.disabled}
             onClick={() => onSelect(tile.key)}
           >
             <span className="week-tile-text">
-              <b>
-                {from}
-                {/* Left out on a narrow tile, rather than cut. */}
-                {to && <span className="week-tile-to"> – {to}</span>}
-              </b>
+              <span className="week-tile-head">
+                <span
+                  className={`week-tile-dot${tile.alert ? " is-alert" : ""}`}
+                  aria-hidden="true"
+                />
+                <b>
+                  {from}
+                  {/* Left out on a narrow tile, rather than cut. */}
+                  {to && <span className="week-tile-to"> – {to}</span>}
+                </b>
+              </span>
               <small className={tile.alert ? "is-alert" : undefined}>
                 {tile.sub}
               </small>
             </span>
-            {tile.ticks && (
-              <span className="week-ticks" aria-hidden="true">
-                {tile.ticks.map((row, rowIndex) => (
-                  <span key={rowIndex}>
-                    {row.map((tick, day) => (
-                      <i key={day} data-tick={tick} />
-                    ))}
-                  </span>
-                ))}
-              </span>
-            )}
           </button>
         );
       })}

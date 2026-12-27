@@ -2,6 +2,7 @@ import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useState } from "react";
 import { flushSync } from "react-dom";
+import { CloseIcon } from "./components/icons";
 import { DirtySwitchDialog } from "./RecordControls";
 import {
   useDraftSave,
@@ -116,18 +117,20 @@ export function WindowCloseGuard() {
       }}
     />
   ) : error ? (
-    <div className="notice notice-error window-close-error">
-      <span>{error}</span>
+    <div className="notice notice-error window-close-error is-dismissible">
+      <p>{error}</p>
       <button
         type="button"
-        className="btn btn-sm btn-quiet"
+        className="btn btn-sm btn-quiet modal-close-btn"
+        aria-label="Dismiss notice"
+        title="Dismiss"
         onClick={() => {
           // This notice is outside the page, so no heading is near it.
           document.querySelector("main")?.focus({ preventScroll: true });
           setError("");
         }}
       >
-        Dismiss
+        <CloseIcon />
       </button>
     </div>
   ) : null;

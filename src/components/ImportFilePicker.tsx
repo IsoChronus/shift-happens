@@ -59,9 +59,9 @@ export function ImportFilePicker({
   }
 
   return (
-    <div className="roster-dropzone-wrap">
+    <div className="file-dropzone-wrap">
       <div
-        className={`roster-dropzone${dragOver ? " is-dragover" : ""}${busy ? " is-disabled" : ""}`}
+        className={`file-dropzone${dragOver ? " is-dragover" : ""}${busy ? " is-disabled" : ""}`}
         onDragEnter={() => {
           if (!busy) setDragOver(true);
         }}
@@ -78,7 +78,7 @@ export function ImportFilePicker({
         <input
           ref={ref}
           type="file"
-          className="roster-dropzone-input"
+          className="file-dropzone-input"
           aria-labelledby={labelId}
           aria-describedby={rejectError ? `${helpId} ${errorId}` : helpId}
           aria-invalid={rejectError ? true : undefined}
@@ -92,7 +92,7 @@ export function ImportFilePicker({
             pick(file);
           }}
         />
-        <div className="roster-dropzone-copy" aria-hidden="true">
+        <div className="file-dropzone-copy" aria-hidden="true">
           <strong id={labelId}>{label}</strong>
           <span id={helpId}>{help}</span>
         </div>

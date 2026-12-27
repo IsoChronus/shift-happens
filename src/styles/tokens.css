@@ -8,7 +8,8 @@
  *   - High Contrast Light (WCAG AAA)
  *   - Colorblind Safe (Okabe-Ito CVD palette)
  */
-:root {
+:root,
+.theme-preview[data-theme="dark"] {
   color-scheme: dark;
 
   /* Typography */
@@ -20,8 +21,8 @@
     sans-serif;
   --font-mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
 
-  --text-xs: 11.5px;
-  --text-sm: 12.5px;
+  --text-xs: 12px;
+  --text-sm: 13px;
   --text-base: 14px;
   --text-md: 15px;
   --text-lg: 18px;
@@ -41,8 +42,8 @@
   --ctrl-md: 34px;
   --ctrl-lg: 40px;
 
-  --rail-w-compact: 68px;
-  --rail-w-expanded: 204px;
+  --rail-w-compact: 80px;
+  --rail-w-expanded: 212px;
 
   /* Radii & motion */
   --radius-sm: 4px;
@@ -119,7 +120,8 @@
 }
 
 /* Light-scheme shared elevation & hairline tokens */
-:root[data-color-scheme="light"] {
+:root[data-color-scheme="light"],
+.theme-preview[data-color-scheme="light"] {
   --rule-alpha: rgb(15 23 42 / 0.1);
   --weekend-calm: rgb(15 23 42 / 0.03);
   --shadow-sm: 0 1px 2px rgb(15 23 42 / 0.1);
@@ -134,13 +136,15 @@
   --bar-ink: #ffffff;
 }
 
-:root[data-theme^="high-contrast"] {
+:root[data-theme^="high-contrast"],
+.theme-preview[data-theme^="high-contrast"] {
   --rule-alpha: var(--rule-strong);
   --weekend-calm: var(--weekend);
 }
 
 /* ---------- Crisp Light ---------- */
-:root[data-theme="light"] {
+:root[data-theme="light"],
+.theme-preview[data-theme="light"] {
   color-scheme: light;
 
   --wall: #e3e8eb;
@@ -183,7 +187,8 @@
 }
 
 /* ---------- Warm Paper (low-glare light) ---------- */
-:root[data-theme="paper-sepia"] {
+:root[data-theme="paper-sepia"],
+.theme-preview[data-theme="paper-sepia"] {
   color-scheme: light;
 
   --wall: #ebe0ca;
@@ -226,7 +231,8 @@
 }
 
 /* ---------- High Contrast Dark (WCAG AAA) ---------- */
-:root[data-theme="high-contrast-dark"] {
+:root[data-theme="high-contrast-dark"],
+.theme-preview[data-theme="high-contrast-dark"] {
   color-scheme: dark;
 
   --wall: #000000;
@@ -272,7 +278,8 @@
 }
 
 /* ---------- High Contrast Light (WCAG AAA) ---------- */
-:root[data-theme="high-contrast-light"] {
+:root[data-theme="high-contrast-light"],
+.theme-preview[data-theme="high-contrast-light"] {
   color-scheme: light;
 
   --wall: #e6e6e6;
@@ -318,7 +325,8 @@
 }
 
 /* ---------- Colorblind Safe (Okabe-Ito CVD palette) ---------- */
-:root[data-theme="colorblind-safe"] {
+:root[data-theme="colorblind-safe"],
+.theme-preview[data-theme="colorblind-safe"] {
   color-scheme: light;
 
   --wall: #e6ecf2;
