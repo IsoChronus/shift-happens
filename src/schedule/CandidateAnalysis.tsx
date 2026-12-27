@@ -139,15 +139,18 @@ export function Findings({
   findings,
   tone,
   employeeNames,
+  compact = false,
 }: {
   findings: readonly Finding[];
   tone: "blocker" | "warning";
   employeeNames?: ReadonlyMap<string, string> | undefined;
+  /** Omits counterfactual sidebar hints inside confirmation modals. */
+  compact?: boolean | undefined;
 }) {
   return (
     <ul className={`finding-list is-${tone}`}>
       {findings.map((f) => {
-        const hint = counterfactualHint(f.code);
+        const hint = compact ? null : counterfactualHint(f.code);
         return (
           <li key={f.warning_id}>
             <div className="finding-item-head">

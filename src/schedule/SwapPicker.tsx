@@ -83,8 +83,12 @@ function tradeRest(
   gives: Assignment,
   lookup: ReturnType<typeof createRestLookup>,
   gets: ReturnType<typeof prepareRestCalculation>,
+  getsRow: Assignment,
+  roster: AssignmentIndex,
+  policy: SchedulingPolicy,
 ) {
-  const ctx = lookup(gives.assigned_employee_id!, gets, gives);
+  const empId = gives.assigned_employee_id!;
+  const ctx = lookup(empId, gets, gives);
   const {
     restBeforeMinutes: before,
     restAfterMinutes: after,
@@ -92,17 +96,41 @@ function tradeRest(
     run,
   } = ctx;
   const days = run > gets.policy.maxConsecutiveWorkdays ? run : null;
+  let otAdded = 0;
+  const week = workweekRange(getsRow.schedule_date, policy.workweekStart);
+  if (week) {
+    const weekShifts = assignmentsInRange(
+      roster.byPerson.get(empId) ?? [],
+      week.start,
+      week.endInclusive,
+    );
+    const beforeMin = totalPaidMinutes(weekShifts);
+    const incoming = {
+      ...getsRow,
+      assigned_employee_id: empId,
+      open_shift: false,
+    };
+    const afterMin = totalPaidMinutes([
+      ...weekShifts.filter((s) => s.id !== gives.id),
+      incoming,
+    ]);
+    const threshold = policy.weeklyOvertimeThresholdMinutes;
+    const otBefore = Math.max(0, beforeMin - threshold);
+    const otAfter = Math.max(0, afterMin - threshold);
+    otAdded = Math.max(0, otAfter - otBefore);
+  }
   return {
-    employee_id: gives.assigned_employee_id!,
+    employee_id: empId,
     days,
     sameDay: !!sameDay,
+    otAdded,
     minutes:
       before === null
         ? after
         : after === null
           ? before
           : Math.min(before, after),
-    tier: ctx.overlap ? 3 : ctx.short || days ? 2 : 1,
+    tier: ctx.overlap ? 3 : ctx.short || days || otAdded > 0 ? 2 : 1,
   };
 }
 
@@ -114,11 +142,11 @@ function createSwapPreview(
   const rowRest = prepareRestCalculation(row, policy);
   const trades = createRestLookup(roster, policy);
   // Several positions and coverage slots can have the same hours. For the
-  // person giving up this row, each such trade has identical rest and days.
+  // person giving up this row, each such trade has identical rest, days, and OT.
   const byTime = new Map<string, ReturnType<typeof tradeRest>>();
   return (other: Assignment) => {
     const theirs = other.assigned_employee_id
-      ? tradeRest(other, trades, rowRest)
+      ? tradeRest(other, trades, rowRest, row, roster, policy)
       : null;
     let own = null;
     if (row.assigned_employee_id) {
@@ -126,11 +154,19 @@ function createSwapPreview(
         other.schedule_date,
         other.actual_start_datetime,
         other.actual_end_datetime,
+        other.shift_paid_minutes_snapshot,
         other.shift_recovery_snapshot,
       ].join("|");
       own =
         byTime.get(key) ??
-        tradeRest(row, trades, prepareRestCalculation(other, policy));
+        tradeRest(
+          row,
+          trades,
+          prepareRestCalculation(other, policy),
+          other,
+          roster,
+          policy,
+        );
       byTime.set(key, own);
     }
     return {
@@ -175,24 +211,32 @@ function tradeMinutes(
   );
 }
 
-/** "Jo: 2 h more, 15.5 h rest, 6 days in a row" */
-function tradeText(
+/** Compact tabular delta chip: "Jo +2h · 15.5h rest · +2h OT" */
+function tradeChip(
   name: string,
   delta: number,
-  { minutes: rest, days, sameDay }: ReturnType<typeof tradeRest>,
+  leg: ReturnType<typeof tradeRest>,
 ) {
-  const hours = delta
-    ? `${formatHours(Math.abs(delta))} ${delta > 0 ? "more" : "less"}`
-    : "same hours";
-  const gap =
-    rest === null
-      ? ""
-      : rest < 0
-        ? ", overlaps another shift"
-        : rest === 0
-          ? ", no rest"
-          : `, ${formatHours(rest)} rest`;
-  return `${name}: ${hours}${gap}${sameDay ? ", another shift that day" : ""}${days ? `, ${days} days in a row` : ""}`;
+  const parts: string[] = [
+    delta ? `${delta > 0 ? "+" : "−"}${formatHours(Math.abs(delta))}` : "±0h",
+  ];
+  if (leg.minutes !== null) {
+    parts.push(
+      leg.minutes < 0
+        ? "overlap"
+        : leg.minutes === 0
+          ? "0h rest"
+          : `${formatHours(leg.minutes)} rest`,
+    );
+  }
+  if (leg.otAdded > 0) parts.push(`+${formatHours(leg.otAdded)} OT`);
+  if (leg.sameDay) parts.push("2nd shift");
+  if (leg.days) parts.push(`${leg.days}d run`);
+  return {
+    name,
+    summary: parts.join(" · "),
+    tone: leg.tier === 3 ? "danger" : leg.tier === 2 ? "warn" : "neutral",
+  } as const;
 }
 
 type SwapEntry = {
@@ -252,6 +296,7 @@ export function SwapPicker({
   const [samePositionOnly, setSamePositionOnly] = useState(false);
   const [sameWeekOnly, setSameWeekOnly] = useState(false);
   const [showBlocked, setShowBlocked] = useState(false);
+  const [showExcluded, setShowExcluded] = useState<boolean | null>(null);
   const [swapLimit, setSwapLimit] = useState(SWAP_PAGE_SIZE);
   const [blockedLimit, setBlockedLimit] = useState(BLOCKED_PAGE_SIZE);
   const [now] = useState(() => localNow());
@@ -436,43 +481,69 @@ export function SwapPicker({
 
   const shortName = (shift: Assignment) =>
     short.get(shift.assigned_employee_id ?? "") ?? employeeLabel(shift);
-  const renderRow = ({ other, preview }: SwapEntry) => {
+  const renderRow = ({ other, preview, isOver }: SwapEntry) => {
     const who = other.open_shift ? "Open shift" : employeeLabel(other);
     const position = positionTitleWithSlot(other);
     const when = `${dayTitle(other.schedule_date)}, ${boardShiftClock(other)}`;
-    const trade = [
+    const chips = [
       preview.theirs &&
-        tradeText(
+        tradeChip(
           shortName(other),
           tradeMinutes(roster, other, row),
           preview.theirs,
         ),
       preview.own &&
-        tradeText(
+        tradeChip(
           shortName(row),
           tradeMinutes(roster, row, other),
           preview.own,
         ),
-    ].filter(Boolean);
+    ].filter((chip): chip is ReturnType<typeof tradeChip> => Boolean(chip));
+    const tierClass =
+      preview.tier === 3
+        ? " is-overlap"
+        : preview.tier === 2
+          ? " is-caution"
+          : "";
     return (
       <li
         key={other.id}
-        className="as-row as-swap-row"
+        className={`as-row as-swap-row${tierClass}`}
         data-shift={other.id}
         tabIndex={-1}
         onMouseEnter={() => onPreviewSwap?.(other)}
-        onMouseLeave={() => onPreviewSwap?.(null)}
+        onMouseLeave={(event) => {
+          if (!event.currentTarget.matches(":focus-within"))
+            onPreviewSwap?.(null);
+        }}
         onFocus={() => onPreviewSwap?.(other)}
-        onBlur={() => onPreviewSwap?.(null)}
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget))
+            onPreviewSwap?.(null);
+        }}
       >
-        <div>
-          <b>{who}</b>
-          <span title={position}>
-            {positionWithSlot(other)}, {when}
-          </span>
-          {trade.map((line, i) => (
-            <small key={i}>{line}</small>
-          ))}
+        <div className="as-swap-main">
+          <div className="as-swap-top">
+            <b>
+              {who}
+              {isOver && <span className="tag tag-muted">Past</span>}
+            </b>
+            <span className="as-swap-meta" title={position}>
+              {positionWithSlot(other)} · {when}
+            </span>
+          </div>
+          {chips.length > 0 && (
+            <div className="as-swap-deltas">
+              {chips.map((chip, i) => (
+                <span
+                  key={i}
+                  className={`as-swap-delta${chip.tone !== "neutral" ? ` is-${chip.tone}` : ""}`}
+                >
+                  <strong>{chip.name}</strong> {chip.summary}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
         <button
           type="button"
@@ -492,6 +563,10 @@ export function SwapPicker({
       </li>
     );
   };
+  const hasFilters = Boolean(
+    swapSearch.trim() || samePositionOnly || sameWeekOnly,
+  );
+  const excludedOpen = showExcluded ?? (!totalVisible && !blocked.length);
 
   return (
     <div ref={picker} className="swap-picker">
@@ -547,22 +622,23 @@ export function SwapPicker({
         )}
       </div>
 
+      {totalVisible + blocked.length > 0 && (
+        <p className="field-help">
+          Hour caps and weekend limits are also checked on save.
+        </p>
+      )}
       {recommended.length > 0 && (
         <>
           <h4>
-            Rest and consecutive days OK (
-            {groupCount(recommended.length, matches.rec.length)})
+            Ready to swap ({groupCount(recommended.length, matches.rec.length)})
           </h4>
-          <p className="field-help">
-            Overtime, hour caps, and weekend limits are checked on save.
-          </p>
           <ol className="as-list">{recommended.map(renderRow)}</ol>
         </>
       )}
       {caution.length > 0 && (
         <>
           <h4>
-            Short rest or too many days in a row (
+            Caution: rest, run, or overtime (
             {groupCount(caution.length, matches.caut.length)})
           </h4>
           <ol className="as-list">{caution.map(renderRow)}</ol>
@@ -615,7 +691,11 @@ export function SwapPicker({
         </details>
       )}
       {matches.excluded > 0 && (
-        <details className="as-fold" open={!totalVisible && !blocked.length}>
+        <details
+          className="as-fold"
+          open={excludedOpen}
+          onToggle={(event) => setShowExcluded(event.currentTarget.open)}
+        >
           <summary>
             {plural(
               matches.excluded,
@@ -633,7 +713,27 @@ export function SwapPicker({
         </details>
       )}
       {!matches.excluded && !totalVisible && !blocked.length && (
-        <p className="as-no">No unlocked shift matches.</p>
+        <div className="as-no">
+          <span>No unlocked shift matches.</span>
+          {hasFilters && (
+            <>
+              {" "}
+              <button
+                type="button"
+                className="btn-link"
+                onClick={() => {
+                  setSwapSearch("");
+                  setSamePositionOnly(false);
+                  setSameWeekOnly(false);
+                  setSwapLimit(SWAP_PAGE_SIZE);
+                  setBlockedLimit(BLOCKED_PAGE_SIZE);
+                }}
+              >
+                Clear filters
+              </button>
+            </>
+          )}
+        </div>
       )}
     </div>
   );

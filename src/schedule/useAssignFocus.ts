@@ -59,10 +59,14 @@ export function useAssignFocus({
     : undefined;
   const pick = chain ? null : (chosen ?? first ?? null);
 
-  const hoverChain = moves.list.find((c) => c.id === hoverId);
-  const hoverPerson = ranked?.find(
-    (p) => p.employeeId === hoverId && p.assignable,
-  );
+  const isChosen = chosen !== null || chain !== null;
+  // Do not let passive hover clobber a pinned/explicitly chosen candidate.
+  const hoverChain = !isChosen
+    ? moves.list.find((c) => c.id === hoverId)
+    : undefined;
+  const hoverPerson = !isChosen
+    ? ranked?.find((p) => p.employeeId === hoverId && p.assignable)
+    : undefined;
   const chainOnBoard = hoverChain ?? (hoverPerson ? null : chain);
   const personOnBoard = chainOnBoard
     ? null

@@ -3,7 +3,7 @@ import { DominoArcCanvas } from "../callOff/DominoArcCanvas";
 import { LoadError } from "../RecordControls";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { useAnnouncement } from "../lib/announce";
-import { type AssignmentIndex } from "../lib/board";
+import { shiftsForRest, type AssignmentIndex } from "../lib/board";
 import {
   hoursChange,
   noFreeCandidates,
@@ -11,6 +11,12 @@ import {
   whyNot,
 } from "../lib/candidateRanking";
 import { firstEscape } from "../lib/dialogFocus";
+import { formatHours } from "../lib/duration";
+import {
+  computeCandidateRestContext,
+  prepareRestCalculation,
+  type SchedulingPolicy,
+} from "../lib/schedulingPolicy";
 import type { Assignment } from "../lib/schedules";
 import { shortNames } from "../lib/shortNames";
 import { plural } from "../lib/text";
@@ -65,6 +71,8 @@ function Row({
   name,
   hours,
   reason,
+  impactLine,
+  impactShort,
   isOn,
   action,
   label,
@@ -76,6 +84,8 @@ function Row({
   name: string;
   hours?: string;
   reason: string;
+  impactLine?: string | null;
+  impactShort?: boolean;
   isOn: boolean;
   /** Left out when the shift cannot be given to them. */
   action?: string;
@@ -95,29 +105,36 @@ function Row({
       onFocus={() => onPreview(true)}
       onBlur={() => onPreview(false)}
     >
-      <button
-        type="button"
-        className="as-pick"
-        aria-pressed={isOn}
-        onClick={onPick}
-      >
-        <b>{name}</b>
-        {hours && <span className="as-hours">{hours}</span>}
-        <small>{reason}</small>
-      </button>
-      {action && (
+      <div className="as-row-head">
         <button
           type="button"
-          className={`btn btn-sm as-go${isOn ? " btn-primary" : ""}`}
-          aria-label={label}
-          aria-disabled={waiting || undefined}
-          onClick={(event) => {
-            // The second click of a double click would answer the next question.
-            if (!waiting && event.detail <= 1) onAction?.();
-          }}
+          className="as-pick"
+          aria-pressed={isOn}
+          onClick={onPick}
         >
-          {action}
+          <b>{name}</b>
+          {hours && <span className="as-hours">{hours}</span>}
+          <small>{reason}</small>
         </button>
+        {action && (
+          <button
+            type="button"
+            className={`btn btn-sm as-go${isOn ? " btn-primary" : ""}`}
+            aria-label={label}
+            aria-disabled={waiting || undefined}
+            onClick={(event) => {
+              // The second click of a double click would answer the next question.
+              if (!waiting && event.detail <= 1) onAction?.();
+            }}
+          >
+            {action}
+          </button>
+        )}
+      </div>
+      {isOn && impactLine && (
+        <p className={`as-row-impact${impactShort ? " is-short" : ""}`}>
+          {impactLine}
+        </p>
       )}
     </li>
   );
@@ -133,6 +150,7 @@ export function AssignNames({
   chain,
   isChosen,
   roster,
+  policy,
   waiting,
   onReload,
   onPick,
@@ -147,6 +165,7 @@ export function AssignNames({
   chain: TwoPersonMove | null;
   isChosen: boolean;
   roster: AssignmentIndex;
+  policy: SchedulingPolicy;
   waiting: boolean;
   onReload: () => void;
   onPick: (id: string) => void;
@@ -181,6 +200,31 @@ export function AssignNames({
     isSearching || able.length <= FIRST_NAMES + 1 ? able.length : FIRST_NAMES;
   const more = able.slice(split);
   const pickId = pick?.employeeId ?? "";
+  const pickedImpact = useMemo(() => {
+    if (!pick) return null;
+    const ctx = computeCandidateRestContext(
+      pick.employeeId,
+      shiftsForRest(roster, pick.employeeId),
+      prepareRestCalculation(row, policy),
+    );
+    const before =
+      ctx.restBeforeMinutes === null
+        ? "free before"
+        : ctx.restBeforeMinutes < 0
+          ? "earlier overlap"
+          : `${formatHours(ctx.restBeforeMinutes)} before`;
+    const after =
+      ctx.restAfterMinutes === null
+        ? "free after"
+        : ctx.restAfterMinutes < 0
+          ? "later overlap"
+          : `${formatHours(ctx.restAfterMinutes)} after`;
+    const nights = `${ctx.workweekNightCount} ${ctx.workweekNightCount === 1 ? "night" : "nights"} that week`;
+    return {
+      text: `Rest: ${before} · ${after} · ${nights}`,
+      short: ctx.short || ctx.overlap,
+    };
+  }, [pick, roster, row, policy]);
 
   // Someone chosen in Issues or Free staff can be further down.
   const foldedId = more.some((p) => p.employeeId === pickId) ? pickId : "";
@@ -227,6 +271,8 @@ export function AssignNames({
             ? `${person.summary} · Noted for lighter load`
             : person.summary
         }
+        impactLine={isOn ? (pickedImpact?.text ?? null) : null}
+        impactShort={isOn && Boolean(pickedImpact?.short)}
         isOn={isOn}
         waiting={waiting}
         // An open shift always has a choice ready, so a click never takes it.

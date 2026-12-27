@@ -1,6 +1,12 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router";
-import { CheckIcon, CloseIcon } from "../components/icons";
+import {
+  CheckIcon,
+  CloseIcon,
+  LockIcon,
+  MoreHorizontalIcon,
+} from "../components/icons";
+import { Popover } from "../Popover";
 import { NotesInput } from "../components/RecordFields";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { LoadError } from "../RecordControls";
@@ -358,8 +364,24 @@ export function AssignmentSheet({
     candidateRead?.open.source_minimum ?? null,
   );
 
+  const hasOverflowActions = Boolean(
+    (onCallOff && !row.open_shift) || (canChange && isAdded),
+  );
   const actions = !isDone && (
     <div className="as-actions" role="group" aria-label="Change this shift">
+      {canChange && !isSwapping && (
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => {
+            onSwapping(true);
+            onPick("");
+            focusAfterRender(() => document.getElementById("swap-title"));
+          }}
+        >
+          Swap…
+        </button>
+      )}
       {canChange && !row.open_shift && (
         <button
           type="button"
@@ -374,56 +396,58 @@ export function AssignmentSheet({
           Mark open
         </button>
       )}
-      {canChange && !isSwapping && (
+      {!readOnly && (
         <button
           type="button"
-          className="btn btn-sm"
+          className="btn btn-sm as-lock-toggle"
+          aria-pressed={row.locked}
+          aria-disabled={disabled || (!row.locked && notesDirty) || undefined}
+          title={
+            row.locked ? "Unlock shift (L)" : (noteHint ?? "Lock shift (L)")
+          }
           onClick={() => {
-            onSwapping(true);
-            onPick("");
-            focusAfterRender(() => document.getElementById("swap-title"));
+            if (disabled) return;
+            if (row.locked) onEdit({ kind: "unlock" });
+            else if (!notesDirty) onEdit({ kind: "lock" });
           }}
         >
-          Swap…
+          <LockIcon />
+          {row.locked ? "Unlock" : "Lock"}
         </button>
       )}
-      {onCallOff && !row.open_shift && (
-        <button
-          type="button"
+      {hasOverflowActions && (
+        <Popover
+          label={<MoreHorizontalIcon />}
+          ariaLabel="More shift actions"
+          title="More shift actions"
           className="btn btn-sm"
-          aria-disabled={busy || undefined}
-          onClick={() => {
-            if (!busy) onCallOff();
-          }}
+          panelLabel="More shift actions"
+          panelClassName="menu"
         >
-          Call-off…
-        </button>
-      )}
-      {canChange && (
-        <button
-          type="button"
-          className="btn btn-sm"
-          aria-disabled={disabled || notesDirty || undefined}
-          title={noteHint ?? "Lock shift (L)"}
-          onClick={() => {
-            if (!disabled && !notesDirty) onEdit({ kind: "lock" });
-          }}
-        >
-          Lock
-        </button>
-      )}
-      {canChange && isAdded && (
-        <button
-          type="button"
-          className="btn btn-sm btn-danger"
-          aria-disabled={disabled || notesDirty || undefined}
-          title={noteHint}
-          onClick={() => {
-            if (!disabled && !notesDirty) onRemove();
-          }}
-        >
-          Remove…
-        </button>
+          {onCallOff && !row.open_shift && (
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              disabled={busy}
+              onClick={onCallOff}
+            >
+              Cover call-off…
+            </button>
+          )}
+          {canChange && isAdded && (
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item is-danger"
+              disabled={disabled || notesDirty}
+              title={noteHint}
+              onClick={onRemove}
+            >
+              Remove added shift…
+            </button>
+          )}
+        </Popover>
       )}
     </div>
   );
@@ -609,6 +633,7 @@ export function AssignmentSheet({
                   chain={chain}
                   isChosen={isChosen}
                   roster={roster}
+                  policy={policy}
                   waiting={waiting}
                   onReload={onReload}
                   onPick={onPick}

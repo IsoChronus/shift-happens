@@ -1,10 +1,12 @@
 import { Confirmation, LoadError } from "../RecordControls";
+import { positionWithSlot } from "../lib/board";
 import {
   candidatesMatch,
   type Candidates,
   type Finding,
 } from "../lib/scheduleEditor";
-import type { Schedule } from "../lib/schedules";
+import type { Assignment, Schedule } from "../lib/schedules";
+import { timeOfDayClass, timeOfDayOf } from "../lib/timeOfDay";
 import { Findings } from "./CandidateAnalysis";
 import { useAssignmentCandidates } from "./useAssignmentCandidates";
 import { confirmedShift, describeShift, type PlanBefore } from "./editSentence";
@@ -60,13 +62,15 @@ export function ConfirmAdd({
             findings={warnings}
             tone="warning"
             employeeNames={plan.roster.employeeNames}
+            compact
           />
         ) : (
           <p className="muted">The warnings no longer apply.</p>
         )}
         <p className="notice notice-warn">
-          Undo can’t take an added shift back
-          {hasUndo ? ", and earlier changes can’t be undone any more." : "."}
+          {hasUndo
+            ? "Added shifts cannot be undone with Ctrl+Z, and adding clears earlier undo history."
+            : "Added shifts cannot be undone with Ctrl+Z (use Remove instead)."}
         </p>
       </div>
     </Confirmation>
@@ -91,30 +95,55 @@ const anyway = {
   },
 } as const;
 
-/** Who gets which shift, one line for each. */
+interface MoveRow {
+  readonly who: string;
+  readonly shift: Assignment;
+  readonly detail: string;
+}
+
+/** Who gets which shift, structured with time-of-day chips. */
 function movesOf({ outcome, ...command }: PendingAssign, plan: PlanBefore) {
-  const line = (employeeId: string | null | undefined, shiftId: string) => {
+  const rowFor = (
+    employeeId: string | null | undefined,
+    shiftId: string,
+    suffix = "",
+  ): MoveRow | null => {
     const shift = plan.roster.get(shiftId);
-    return shift
-      ? `${plan.roster.employeeNames.get(employeeId ?? "") ?? "Open"}: ${confirmedShift(shift)}`
-      : "";
+    if (!shift) return null;
+    return {
+      who: plan.roster.employeeNames.get(employeeId ?? "") ?? "Open shift",
+      shift,
+      detail: `${confirmedShift(shift)}${suffix}`,
+    };
   };
   if (command.kind === "swap") {
     const { first_assignment_id: first, second_assignment_id: second } =
       command.request;
     return [
-      line(plan.roster.get(second)?.assigned_employee_id, first),
-      line(plan.roster.get(first)?.assigned_employee_id, second),
-    ];
+      rowFor(plan.roster.get(second)?.assigned_employee_id, first),
+      rowFor(plan.roster.get(first)?.assigned_employee_id, second),
+    ].filter((m): m is MoveRow => m !== null);
   }
   if (command.kind === "pair")
-    return [command.request.first, command.request.second].map((leg) =>
-      line(leg.employee_id, leg.assignment_id),
-    );
+    return [command.request.first, command.request.second]
+      .map((leg) => rowFor(leg.employee_id, leg.assignment_id))
+      .filter((m): m is MoveRow => m !== null);
   const { action, assignment_id } = command.request;
-  return action.kind === "assign"
-    ? [line(action.employee_id, assignment_id)]
-    : [confirmedShift(plan.roster.get(assignment_id) ?? outcome.assignment)];
+  if (action.kind === "assign") {
+    const row = rowFor(action.employee_id, assignment_id);
+    return row ? [row] : [];
+  }
+  const shift = plan.roster.get(assignment_id) ?? outcome.assignment;
+  const holder = shift.assigned_employee_id
+    ? plan.roster.employeeNames.get(shift.assigned_employee_id)
+    : null;
+  return [
+    {
+      who: "Open shift",
+      shift,
+      detail: `${confirmedShift(shift)}${holder ? ` (was ${holder})` : ""}`,
+    },
+  ];
 }
 
 function confirmCopy(pending: PendingAssign) {
@@ -144,18 +173,25 @@ export function ConfirmAssign({
       onCancel={onCancel}
     >
       <div className="stack">
-        <div>
-          {movesOf(pending, plan).map((move) => (
-            <p key={move}>
-              <strong>{move}</strong>
-            </p>
+        <ul className="confirm-move-list">
+          {movesOf(pending, plan).map((move, index) => (
+            <li key={`${index}:${move.shift.id}`} className="confirm-move-row">
+              <span
+                className={`tod-chip ${timeOfDayClass[timeOfDayOf(move.shift)]}${move.who === "Open shift" ? " is-open" : ""}`}
+              >
+                {positionWithSlot(move.shift)}
+              </span>
+              <span className="confirm-move-text">
+                <strong>{move.who}</strong> · {move.detail}
+              </span>
+            </li>
           ))}
-        </div>
-        <p>Review these warnings before saving.</p>
+        </ul>
         <Findings
           findings={pending.unseen}
           tone="warning"
           employeeNames={plan.roster.employeeNames}
+          compact
         />
       </div>
     </Confirmation>
@@ -220,20 +256,26 @@ export function ConfirmRemove({
             onRetry={check.outdated ? onReload : check.reload}
           />
         ) : !warnings ? (
-          <p role="status">Checking hours…</p>
+          <p className="status-line" role="status">
+            Checking hours…
+          </p>
         ) : warnings.length ? (
           <Findings
             findings={warnings}
             tone="warning"
             employeeNames={plan.roster.employeeNames}
+            compact
           />
         ) : pending.warnings ? (
-          <p>The warnings no longer apply.</p>
+          <p className="muted">The warnings no longer apply.</p>
         ) : null}
-        <p className="notice notice-warn">
-          Undo can’t bring it back
-          {hasUndo ? ", and earlier changes can’t be undone any more." : "."}
-        </p>
+        {!check.error && (
+          <p className="notice notice-warn">
+            {hasUndo
+              ? "Removed shifts cannot be undone with Ctrl+Z, and removing clears earlier undo history."
+              : "Removed shifts cannot be undone with Ctrl+Z."}
+          </p>
+        )}
       </div>
     </Confirmation>
   );
