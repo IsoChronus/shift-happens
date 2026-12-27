@@ -12,15 +12,15 @@ import { formatHours } from "../lib/duration";
 import type { Employee } from "../lib/employees";
 import type { Weekday } from "../lib/ipc";
 import { focusNearestHeading } from "../lib/focusNearestHeading";
+import { isSaveShortcut } from "../lib/dialogFocus";
 import { isActive } from "../lib/records";
 import { updateSetSchedule, type SetSchedule } from "../lib/setSchedules";
 import {
   restrictionTargetLabels,
   type ShiftTemplate,
 } from "../lib/shiftTemplates";
-import { canWorkShiftType, shiftGroup, timeOfDayClass } from "../lib/timeOfDay";
+import { canWorkShiftType } from "../lib/timeOfDay";
 import { loadWeeklyShiftCounts } from "../shift-templates/shiftUsage";
-import { hoursSentence } from "./sentences";
 
 interface Draft {
   repeat_weeks: 1 | 2;
@@ -302,15 +302,19 @@ function SetScheduleForm({
     return best;
   }, [activeTemplates, employee, usage]);
 
+  const [presetTemplateId, setPresetTemplateId] = useState<string>("");
+  const chosenPresetTemplate =
+    (presetTemplateId ? byId.get(presetTemplateId) : null) ?? preferredTemplate;
+
   function applyPreset(
     repeat_weeks: 1 | 2,
     dayIndexes: readonly number[],
     presetLabel: string,
   ) {
-    if (!preferredTemplate) return;
+    if (!chosenPresetTemplate) return;
     const len = repeat_weeks * 7;
     const days: (string | null)[] = Array.from({ length: len }, (_, idx) =>
-      dayIndexes.includes(idx) ? preferredTemplate.id : null,
+      dayIndexes.includes(idx) ? chosenPresetTemplate.id : null,
     );
     replaceDraft({ repeat_weeks, days }, `Applied ${presetLabel}.`);
   }
@@ -354,6 +358,12 @@ function SetScheduleForm({
       </header>
       <form
         className="set-schedule"
+        onKeyDown={(e) => {
+          if (isSaveShortcut(e.nativeEvent)) {
+            e.preventDefault();
+            if (!e.repeat && !readOnly) e.currentTarget.requestSubmit();
+          }
+        }}
         onSubmit={(e) => {
           e.preventDefault();
           if (!dirty || busy || readOnly || invalid) return;
@@ -367,13 +377,10 @@ function SetScheduleForm({
           }
         }}
       >
-        <div className="set-schedule-intro">
-          <p className="muted">
-            A new draft gives {employee.display_name} these shifts first. Time
-            off, restrictions and work rules still apply.
-          </p>
-          <span className="tag tag-muted">{hoursSentence(employee)}</span>
-        </div>
+        <p className="muted">
+          A new draft gives {employee.display_name} these shifts first. Time
+          off, restrictions and work rules still apply.
+        </p>
         <div className="set-schedule-bar">
           <div
             className="segmented"
@@ -448,58 +455,70 @@ function SetScheduleForm({
             Replace or clear them before moving them to other days.
           </p>
         )}
-        {!readOnly && preferredTemplate && (
+        {!readOnly && chosenPresetTemplate && (
           <div
-            className="pill-row"
+            className="set-schedule-presets"
             role="group"
             aria-label="Common patterns"
-            style={{ marginBottom: 8 }}
           >
-            <span className="fine-print" style={{ alignSelf: "center" }}>
-              Quick pattern ({labels.get(preferredTemplate.id)}):
-            </span>
-            <button
-              type="button"
-              className="pill"
-              disabled={busy}
-              onClick={() => applyPreset(1, [1, 2, 3], "Mon–Wed")}
-            >
-              Mon–Wed
-            </button>
-            <button
-              type="button"
-              className="pill"
-              disabled={busy}
-              onClick={() => applyPreset(1, [4, 5, 6], "Thu–Sat")}
-            >
-              Thu–Sat
-            </button>
-            <button
-              type="button"
-              className="pill"
-              disabled={busy || missingAnchor}
-              onClick={() =>
-                applyPreset(2, [1, 2, 5, 6, 7, 10, 11], "2-2-3 over two weeks")
-              }
-            >
-              2-2-3 over two weeks
-            </button>
-            <button
-              type="button"
-              className="pill"
-              disabled={busy}
-              onClick={() => applyPreset(1, [1, 2, 3, 4], "Mon–Thu")}
-            >
-              Mon–Thu
-            </button>
-            <button
-              type="button"
-              className="pill"
-              disabled={busy}
-              onClick={() => applyPreset(1, [1, 2, 3, 4, 5], "Mon–Fri")}
-            >
-              Mon–Fri
-            </button>
+            <label className="set-schedule-preset-shift">
+              <span>Pattern shift</span>
+              <select
+                value={chosenPresetTemplate.id}
+                disabled={busy}
+                onChange={(e) => setPresetTemplateId(e.target.value)}
+              >
+                {activeOptions}
+              </select>
+            </label>
+            <div className="pill-row">
+              <button
+                type="button"
+                className="pill"
+                disabled={busy}
+                onClick={() => applyPreset(1, [1, 2, 3], "Mon–Wed")}
+              >
+                Mon–Wed
+              </button>
+              <button
+                type="button"
+                className="pill"
+                disabled={busy}
+                onClick={() => applyPreset(1, [4, 5, 6], "Thu–Sat")}
+              >
+                Thu–Sat
+              </button>
+              <button
+                type="button"
+                className="pill"
+                disabled={busy || missingAnchor}
+                onClick={() =>
+                  applyPreset(
+                    2,
+                    [1, 2, 5, 6, 7, 10, 11],
+                    "2-2-3 over two weeks",
+                  )
+                }
+              >
+                2-2-3 (2w)
+              </button>
+              <button
+                type="button"
+                className="pill"
+                disabled={busy}
+                onClick={() => applyPreset(1, [1, 2, 3, 4], "Mon–Thu")}
+              >
+                Mon–Thu
+              </button>
+              <button
+                type="button"
+                className="pill"
+                disabled={busy}
+                onClick={() => applyPreset(1, [1, 2, 3, 4, 5], "Mon–Fri")}
+              >
+                Mon–Fri
+              </button>
+            </div>
           </div>
         )}
         {undoSnapshot && !readOnly && (
@@ -550,58 +569,67 @@ function SetScheduleForm({
                     : `${stats.count} ${stats.count === 1 ? "shift" : "shifts"} · ${formatHours(stats.minutes)}`}
                 </span>
               </legend>
-              <div className="set-schedule-strip">
-                {Array.from({ length: 7 }, (_, i) => (firstDay + i) % 7).map(
-                  (weekday) => {
-                    const name = weekdayNames[weekday]!;
-                    const day = week * 7 + weekday;
-                    const current = draft.days[day] ?? null;
-                    const chosen = current ? (byId.get(current) ?? null) : null;
-                    const isWeekend = weekday === 0 || weekday === 6;
-                    return (
-                      <div
-                        key={name}
-                        className={`set-day-card${chosen ? ` has-shift ${timeOfDayClass[shiftGroup(chosen)]}` : ""}${isWeekend ? " is-weekend" : ""}`}
-                      >
-                        <label className="set-day-label">
-                          <span className="set-day-head">
-                            <span className="set-day-name">
-                              {shortWeekdays[weekday]}
-                            </span>
-                            {chosen && (
-                              <span className="display set-day-hours">
-                                {formatHours(chosen.paid_minutes)}
-                              </span>
-                            )}
-                          </span>
-                          <span className="set-day-clock">
+              <div className="set-schedule-table-wrap">
+                <table className="data-table set-schedule-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Day</th>
+                      <th scope="col">Shift</th>
+                      <th scope="col" className="num">
+                        Hours
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Array.from(
+                      { length: 7 },
+                      (_, i) => (firstDay + i) % 7,
+                    ).map((weekday) => {
+                      const name = weekdayNames[weekday]!;
+                      const day = week * 7 + weekday;
+                      const current = draft.days[day] ?? null;
+                      const chosen = current
+                        ? (byId.get(current) ?? null)
+                        : null;
+                      const isWeekend = weekday === 0 || weekday === 6;
+                      return (
+                        <tr
+                          key={name}
+                          className={isWeekend ? "is-weekend" : undefined}
+                        >
+                          <th scope="row" title={name}>
+                            {shortWeekdays[weekday]}
+                          </th>
+                          <td>
+                            <select
+                              aria-label={`${weeks.length > 1 ? `Week ${week + 1} ` : ""}${name}`}
+                              value={current ?? ""}
+                              disabled={readOnly || busy || twoWeekBlocked}
+                              onChange={(e) => setDay(day, e.target.value)}
+                            >
+                              <option value="">Off</option>
+                              {current && (!chosen || !isActive(chosen)) && (
+                                <option value={current}>
+                                  {chosen
+                                    ? labels.get(current)
+                                    : "Shift not found"}
+                                </option>
+                              )}
+                              {activeOptions}
+                            </select>
+                          </td>
+                          <td className="num display">
                             {chosen
-                              ? `${chosen.start_time}–${chosen.end_time}`
+                              ? `${chosen.start_time}–${chosen.end_time} (${formatHours(chosen.paid_minutes)})`
                               : current
                                 ? "Missing shift"
-                                : "Off"}
-                          </span>
-                          <select
-                            aria-label={`${weeks.length > 1 ? `Week ${week + 1} ` : ""}${name}`}
-                            value={current ?? ""}
-                            disabled={readOnly || busy || twoWeekBlocked}
-                            onChange={(e) => setDay(day, e.target.value)}
-                          >
-                            <option value="">Off</option>
-                            {current && (!chosen || !isActive(chosen)) && (
-                              <option value={current}>
-                                {chosen
-                                  ? labels.get(current)
-                                  : "Shift not found"}
-                              </option>
-                            )}
-                            {activeOptions}
-                          </select>
-                        </label>
-                      </div>
-                    );
-                  },
-                )}
+                                : "—"}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
             </fieldset>
           );

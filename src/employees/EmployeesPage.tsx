@@ -632,7 +632,7 @@ function People({
           (narrowed || counts.total > 0) &&
           countWords(visible.length, counts, applied.status)}
       </span>
-      {narrowed && (
+      {narrowed && activeFilterChips.length === 0 && (
         <button
           type="button"
           className="btn-link"
@@ -641,7 +641,7 @@ function People({
             focusAfterRender(() => searchBox.current);
           }}
         >
-          Clear filters
+          Clear search
         </button>
       )}
     </p>
@@ -664,15 +664,15 @@ function People({
   return (
     <section
       aria-labelledby="page-title"
-      className={view === "matrix" ? "page people-matrix" : "people"}
+      className={view === "matrix" ? "people people-matrix" : "people"}
     >
       {view === "matrix" ? (
-        <>
-          <header className="view-head">
-            <PeopleTabs />
+        <div className="people-shell">
+          <header className="people-header">
+            <PeopleTabs employeeId={selectedId ?? null} />
             <button
               type="button"
-              className="btn btn-quiet"
+              className="btn btn-sm btn-quiet"
               onClick={() =>
                 leave(() => {
                   setView("people");
@@ -682,49 +682,56 @@ function People({
             >
               ← Staff list
             </button>
-            <h1 id="page-title" ref={pageHeading} tabIndex={-1}>
+            <h1
+              id="page-title"
+              ref={pageHeading}
+              tabIndex={-1}
+              className="people-header-title"
+            >
               Who can work what
             </h1>
             <span className="push" />
             {finder}
             {filterMenu}
           </header>
-          {status}
-          {listError}
-          {employees !== null ? (
-            <RoleMatrix
-              employees={visible}
-              allEmployees={employees}
-              label={label}
-              narrowed={narrowed}
-              onClearFilters={() => {
-                clearFilters();
-                focusAfterRender(() => searchBox.current);
-              }}
-              onAddPerson={() => leave(() => setAdding(true))}
-              onSelectEmployee={(employee) =>
-                leave(() => {
-                  setView("people");
-                  // The table shows active people whatever the status filter
-                  // says, and the list beside the sheet has to hold this one.
-                  setFilters((now) =>
-                    matchesFilter(employee, now.status)
-                      ? now
-                      : { ...now, status: everyone.status },
-                  );
-                  open(employee);
-                  focusAfterRender(() => heading.current);
-                })
-              }
-              positions={positions}
-              onEmployeeSaved={remember}
-              onReload={list.reload}
-              staffReady={!!list.currentData}
-            />
-          ) : (
-            list.loading && <LoadingLine text="Loading people…" />
-          )}
-        </>
+          <div className="people-matrix-body">
+            {status}
+            {listError}
+            {employees !== null ? (
+              <RoleMatrix
+                employees={visible}
+                allEmployees={employees}
+                label={label}
+                narrowed={narrowed}
+                onClearFilters={() => {
+                  clearFilters();
+                  focusAfterRender(() => searchBox.current);
+                }}
+                onAddPerson={() => leave(() => setAdding(true))}
+                onSelectEmployee={(employee) =>
+                  leave(() => {
+                    setView("people");
+                    // The table shows active people whatever the status filter
+                    // says, and the list beside the sheet has to hold this one.
+                    setFilters((now) =>
+                      matchesFilter(employee, now.status)
+                        ? now
+                        : { ...now, status: everyone.status },
+                    );
+                    open(employee);
+                    focusAfterRender(() => heading.current);
+                  })
+                }
+                positions={positions}
+                onEmployeeSaved={remember}
+                onReload={list.reload}
+                staffReady={!!list.currentData}
+              />
+            ) : (
+              list.loading && <LoadingLine text="Loading people…" />
+            )}
+          </div>
+        </div>
       ) : (
         <div className="people-shell">
           <header className="people-header">
@@ -736,7 +743,7 @@ function People({
             >
               People
             </h1>
-            <PeopleTabs />
+            <PeopleTabs employeeId={selectedId ?? null} />
             <span className="push" />
             <button
               type="button"
@@ -839,7 +846,7 @@ function People({
                       <button
                         key={chip.key}
                         type="button"
-                        className="pill is-on"
+                        className="pill is-active"
                         disabled={busy}
                         aria-label={`Remove filter: ${chip.label}`}
                         onClick={chip.clear}
@@ -847,6 +854,17 @@ function People({
                         {chip.label} ×
                       </button>
                     ))}
+                    <button
+                      type="button"
+                      className="btn-link people-clear-all"
+                      disabled={busy}
+                      onClick={() => {
+                        clearFilters();
+                        focusAfterRender(() => searchBox.current);
+                      }}
+                    >
+                      Clear all
+                    </button>
                   </div>
                 )}
                 <div className="people-meta-row">{status}</div>

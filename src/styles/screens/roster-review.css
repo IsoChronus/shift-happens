@@ -1,17 +1,11 @@
-@layer components {
+@layer screens {
   .roster-review {
     display: grid;
-    gap: 10px;
-    margin-block: 12px;
-    padding: 14px;
-    background: var(--board-2);
-    border: 1px solid var(--rule-alpha);
-    border-radius: 10px;
-    font-size: 13px;
+    gap: 14px;
+    max-width: 820px;
+    margin-block: 14px;
+    font-size: 14px;
     overflow-wrap: anywhere;
-  }
-  .boundary-kpi-strip {
-    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   }
   .boundary-alert-link {
     text-align: left;
@@ -28,17 +22,15 @@
     margin: 0;
   }
   .boundary-details {
-    padding: 8px 10px;
-    border: 1px solid var(--rule-alpha);
-    border-radius: 8px;
-    background: var(--board);
+    padding: 10px 0;
+    border-top: 1px solid var(--rule);
   }
   .boundary-runs {
     margin: 8px 0 0;
     padding: 0;
     list-style: none;
     display: grid;
-    gap: 6px;
+    gap: 4px;
   }
   .boundary-run-row {
     display: flex;
@@ -46,11 +38,12 @@
     align-items: center;
     justify-content: space-between;
     gap: 6px 12px;
-    padding: 7px 10px;
-    border: 1px solid var(--rule-alpha);
-    border-radius: 7px;
-    background: var(--board-2);
+    padding: 7px 0;
+    border-top: 1px solid var(--rule);
     margin: 0;
+  }
+  .boundary-run-row:first-child {
+    border-top: 0;
   }
   .boundary-run-main {
     display: flex;
@@ -62,7 +55,7 @@
     margin-top: 8px;
   }
   .boundary-ot-table {
-    font-size: 12.5px;
+    font-size: 13px;
   }
   .roster-review summary {
     cursor: pointer;
@@ -118,7 +111,7 @@
     gap: 6px;
     padding: 9px 11px;
     border: 1px solid var(--rule-alpha);
-    border-radius: 8px;
+    border-radius: var(--radius-md);
     background: var(--board);
   }
   .impact-item-head {
@@ -178,8 +171,12 @@
     gap: 5px;
   }
   .weekday-choices .btn[aria-pressed="true"] {
+    border-color: var(--highlight-border);
     background: var(--highlight);
     color: var(--on-highlight);
+  }
+  .weekday-choices .btn[aria-pressed="true"]:hover:not(:disabled) {
+    filter: brightness(0.95);
   }
   .dialog.roster-import {
     width: min(940px, 94vw);
@@ -212,7 +209,7 @@
   .import-step-strip li {
     padding: 3px 10px;
     border: 1px solid var(--rule-alpha);
-    border-radius: 999px;
+    border-radius: var(--radius-pill);
     background: var(--board-2);
     color: var(--ink-3);
   }
@@ -234,50 +231,13 @@
     gap: 8px 12px;
     padding: 10px 12px;
     border: 1px solid var(--rule-alpha);
-    border-radius: 9px;
+    border-radius: var(--radius-lg);
     background: var(--board-2);
   }
   .roster-accepted-pills {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
-  }
-  .roster-dropzone {
-    position: relative;
-    display: grid;
-    place-items: center;
-    min-height: 92px;
-    padding: 16px;
-    border: 1.5px dashed var(--rule-strong);
-    border-radius: 10px;
-    background: var(--board-2);
-    text-align: center;
-    transition:
-      border-color 120ms ease,
-      background-color 120ms ease;
-  }
-  .roster-dropzone:hover,
-  .roster-dropzone:has(:focus-visible),
-  .roster-dropzone.is-dragover {
-    border-color: var(--highlight);
-    background: var(--highlight-soft);
-  }
-  .roster-dropzone-input {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    opacity: 0;
-    cursor: pointer;
-  }
-  .roster-dropzone-copy {
-    display: grid;
-    gap: 3px;
-    pointer-events: none;
-  }
-  .roster-dropzone-copy span {
-    font-size: 12.5px;
-    color: var(--ink-2);
   }
   .roster-file-card {
     display: flex;
@@ -287,7 +247,7 @@
     gap: 8px 14px;
     padding: 12px 14px;
     border: 1px solid var(--rule-strong);
-    border-radius: 9px;
+    border-radius: var(--radius-lg);
     background: var(--board-2);
   }
   .roster-file-meta {

@@ -747,16 +747,8 @@ export function RosterImport({
         <>
           <p className="field-help" style={{ margin: 0 }}>
             New people start with the usual hours for their employment type.
-            Nobody already in the list is changed. A match is a person in the
-            list or the archive, or an earlier row, with the same name.
+            Nobody already in the list is changed.
           </p>
-          <div className="roster-col-map" aria-label="Column mapping">
-            {headers.map((h, i) => (
-              <span key={h} className="tag tag-ok">
-                Col {i + 1}: {h}
-              </span>
-            ))}
-          </div>
           <div className="roster-review-bar">
             <div
               ref={filters}
@@ -948,31 +940,34 @@ export function RosterImport({
               </button>
             </div>
           </div>
-          <div className="roster-col-map" aria-label="Expected columns">
-            {headers.map((h, idx) => {
-              const found = detectedColumns?.[idx]?.trim();
-              const optional = h === "Holiday group";
-              const matched = found && found.toLowerCase() === h.toLowerCase();
-              return (
-                <span
-                  key={h}
-                  className={`tag ${
-                    detectedColumns && (found || !optional)
-                      ? matched
-                        ? "tag-ok"
-                        : found
-                          ? "tag-warn"
-                          : "tag-danger"
-                      : "tag-muted"
-                  }`}
-                >
-                  {idx + 1}. {h}
-                  {optional && " (optional)"}
-                  {detectedColumns && found && !matched ? ` (“${found}”)` : ""}
-                </span>
-              );
-            })}
-          </div>
+          {detectedColumns && (
+            <div className="roster-col-map" aria-label="Detected columns">
+              {headers.map((h, idx) => {
+                const found = detectedColumns[idx]?.trim();
+                const optional = h === "Holiday group";
+                const matched =
+                  found && found.toLowerCase() === h.toLowerCase();
+                return (
+                  <span
+                    key={h}
+                    className={`tag ${
+                      found || !optional
+                        ? matched
+                          ? "tag-ok"
+                          : found
+                            ? "tag-warn"
+                            : "tag-danger"
+                        : "tag-muted"
+                    }`}
+                  >
+                    {idx + 1}. {h}
+                    {optional && " (optional)"}
+                    {found && !matched ? ` (“${found}”)` : ""}
+                  </span>
+                );
+              })}
+            </div>
+          )}
           {inputMode === "file" ? (
             file ? (
               <div className="roster-file-card">

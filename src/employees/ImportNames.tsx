@@ -6,6 +6,7 @@ import { desktopInvoke, readCommandResult } from "../lib/ipc";
 import { errorText } from "../lib/recordFeedback";
 import { announce, useAnnouncement } from "../lib/announce";
 import { LoadError } from "../RecordControls";
+import { FactRow } from "./FactRow";
 
 interface NameLink {
   label_key: string;
@@ -34,9 +35,11 @@ function controlBefore(row: HTMLElement | null): HTMLElement | null {
 export function ImportNames({
   employeeId,
   readOnly = false,
+  asRow = false,
 }: {
   employeeId: string;
   readOnly?: boolean;
+  asRow?: boolean;
 }) {
   const names = useCommandQuery(employeeId, () =>
     desktopInvoke<NameLink[]>("list_import_names", {
@@ -95,11 +98,13 @@ export function ImportNames({
     ? []
     : (names.data ?? []).filter((link) => !forgotten.includes(link.label_key));
   if (!list.length && !error) return null;
-  return (
-    <div className="import-names-known">
-      <span className="import-names-label">
-        Also matched in schedule imports as
-      </span>
+  const content = (
+    <div className={asRow ? "import-names-inline" : "import-names-known"}>
+      {!asRow && (
+        <span className="import-names-label">
+          Also matched in schedule imports as
+        </span>
+      )}
       <div className="import-names-chips" ref={chips}>
         {list.map((link, index) => (
           <span className="import-alias-chip" key={link.label_key}>
@@ -130,7 +135,7 @@ export function ImportNames({
                   className="import-alias-remove"
                   disabled={busy}
                   aria-label={`Forget ${link.label}`}
-                  title={`Forget "${link.label}" (takes effect right away)`}
+                  title={`Forget "${link.label}"`}
                   onClick={() => setConfirmKey(link.label_key)}
                 >
                   ×
@@ -139,13 +144,8 @@ export function ImportNames({
           </span>
         ))}
       </div>
-      {!readOnly && confirmKey && (
-        <span className="fine-print">
-          Forgetting removes this match immediately, even if you cancel name
-          edits.
-        </span>
-      )}
       {error && <span className="import-alias-error">{error}</span>}
     </div>
   );
+  return asRow ? <FactRow title="Import names">{content}</FactRow> : content;
 }

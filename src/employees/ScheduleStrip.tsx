@@ -240,6 +240,20 @@ export const ScheduleStrip = memo(function ScheduleStrip({
           );
         })}
       </ol>
+      <p className="person-legend">
+        <span>
+          <i className="is-worked-swatch" aria-hidden="true" />
+          Scheduled shift (click to open)
+        </span>
+        <span>
+          <i className="hatch-off" aria-hidden="true" />
+          Time off / unavailable
+        </span>
+        <span>
+          <i className="is-against" aria-hidden="true" />
+          Overlaps time off
+        </span>
+      </p>
     </div>
   );
 });

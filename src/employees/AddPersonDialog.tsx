@@ -49,6 +49,9 @@ export function AddPersonDialog({
     blankEmployee.can_work_evening_shift,
   );
   const [nights, setNights] = useState(blankEmployee.can_work_night_shift);
+  const [weekdays, setWeekdays] = useState(blankEmployee.can_work_weekdays);
+  const [weekends, setWeekends] = useState(blankEmployee.can_work_weekends);
+  const [weekdaysEdited, setWeekdaysEdited] = useState(false);
   const defaults = useCommandQuery(type, () => getEmploymentDefaults(type));
   // Inactive and archived people too: their names are on earlier schedules.
   const fallback = useCommandQuery(directory === null ? "all" : null, () =>
@@ -63,7 +66,9 @@ export function AddPersonDialog({
     type !== blankEmployee.employment_type ||
     days !== blankEmployee.can_work_day_shift ||
     evenings !== blankEmployee.can_work_evening_shift ||
-    nights !== blankEmployee.can_work_night_shift;
+    nights !== blankEmployee.can_work_night_shift ||
+    weekdays !== (type !== "prn") ||
+    weekends !== blankEmployee.can_work_weekends;
   const subject = display || "a new person";
   useWriteGuard(busy, subject, feedback?.failed);
   const { requestClose, confirmation } = useDialogDraft(
@@ -82,7 +87,8 @@ export function AddPersonDialog({
     can_work_day_shift: days,
     can_work_evening_shift: evenings,
     can_work_night_shift: nights,
-    can_work_weekdays: type !== "prn",
+    can_work_weekdays: weekdays,
+    can_work_weekends: weekends,
   };
   const names = useMemo(() => {
     const current = new Map<string, boolean>();
@@ -133,7 +139,7 @@ export function AddPersonDialog({
           reloadLabel="Close"
         />
         <fieldset
-          className="person-fields person-names"
+          className="person-fields person-names-grid"
           disabled={busy}
           aria-label="Name"
         >
@@ -156,13 +162,18 @@ export function AddPersonDialog({
               onChange={(event) => setLast(event.target.value)}
             />
           </label>
-          <label>
+          <label className="span-all">
             Name on schedules
             <input
               required
               maxLength={240}
               value={display}
-              onChange={(event) => setDisplay(event.target.value)}
+              placeholder={
+                `${first.trim()} ${last.trim()}`.trim() || "Shown on schedule"
+              }
+              onChange={(event) =>
+                setDisplay(event.target.value ? event.target.value : null)
+              }
             />
           </label>
         </fieldset>
@@ -177,15 +188,17 @@ export function AddPersonDialog({
           options={typeChoices}
           value={type}
           disabled={busy}
-          onChoose={setType}
+          onChoose={(nextType) => {
+            setType(nextType);
+            if (!weekdaysEdited) setWeekdays(nextType !== "prn");
+          }}
         />
         {defaults.error ? (
           <LoadError message={defaults.error} onRetry={defaults.reload} />
         ) : (
           <p className="field-help">
-            {data ? `${hoursSentence(data)}.` : "Loading the usual hours…"}
-            {data && !data.can_work_weekdays && " Starts without weekdays."} You
-            can change this on their sheet.
+            {data ? `${hoursSentence(data)}.` : "Loading the usual hours…"} You
+            can adjust this on their sheet.
           </p>
         )}
         <fieldset className="person-checks" disabled={busy}>
@@ -207,6 +220,21 @@ export function AddPersonDialog({
             checked={nights}
             disabled={busy}
             onChange={setNights}
+          />
+          <Check
+            label="Weekdays"
+            checked={weekdays}
+            disabled={busy}
+            onChange={(checked) => {
+              setWeekdaysEdited(true);
+              setWeekdays(checked);
+            }}
+          />
+          <Check
+            label="Weekends"
+            checked={weekends}
+            disabled={busy}
+            onChange={setWeekends}
           />
         </fieldset>
         <div className="dialog-actions">

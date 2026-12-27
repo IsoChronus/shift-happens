@@ -1,7 +1,8 @@
 import { useId } from "react";
 import { ActiveStatusField, NotesInput } from "../components/RecordFields";
+import { useCommandQuery } from "../hooks/useCommandQuery";
 import { useLocalToday } from "../hooks/useLocalToday";
-import type { EmployeeData } from "../lib/employees";
+import { getEmploymentDefaults, type EmployeeData } from "../lib/employees";
 import { localWeekday, parseLocalDate } from "../lib/localDate";
 import { TIMES_OF_DAY } from "../lib/timeOfDay";
 import { HoursInput } from "./HoursInput";
@@ -14,7 +15,12 @@ import {
   withMinimumRule,
   type MinimumRule,
 } from "./personRules";
-import { availabilitySentence, dayText, typeChoices } from "./sentences";
+import {
+  availabilitySentence,
+  dayText,
+  typeChoices,
+  typeWords,
+} from "./sentences";
 
 /** Each editor shows one fact of the record and hands back what changed. */
 export interface FactEditorProps {
@@ -91,220 +97,166 @@ const PERIOD_CHOICES = [
 
 export function HoursFields({ data, change, disabled }: FactEditorProps) {
   const rule = minimumRuleOf(data);
-  const minimumOptions: readonly (readonly [MinimumRule, string])[] = [
-    ["none", "No minimum"],
-    ["hours", "Paid hours"],
-    ["assignments", "Number of shifts"],
-  ];
-  const applyTypical = (preset: "ft40" | "ft36" | "pt24" | "prn") => {
-    if (preset === "ft40") {
-      change({
-        employment_type: "full_time",
-        minimum_period: "week",
-        minimum_paid_minutes: 2400,
-        minimum_assignment_count: null,
-        maximum_period: "none",
-        maximum_paid_minutes: null,
-      });
-    } else if (preset === "ft36") {
-      change({
-        employment_type: "full_time",
-        minimum_period: "week",
-        minimum_paid_minutes: 2160,
-        minimum_assignment_count: null,
-        maximum_period: "none",
-        maximum_paid_minutes: null,
-      });
-    } else if (preset === "pt24") {
-      change({
-        employment_type: "part_time",
-        minimum_period: "week",
-        minimum_paid_minutes: 1440,
-        minimum_assignment_count: null,
-        maximum_period: "week",
-        maximum_paid_minutes: 1920,
-      });
-    } else {
-      change({
-        employment_type: "prn",
-        minimum_period: "two_week",
-        minimum_paid_minutes: null,
-        minimum_assignment_count: 2,
-        maximum_period: "none",
-        maximum_paid_minutes: null,
-      });
-    }
-  };
-  const activePreset: "ft40" | "ft36" | "pt24" | "prn" | null =
-    data.employment_type === "full_time" &&
-    data.minimum_period === "week" &&
-    data.minimum_paid_minutes === 2400 &&
-    data.maximum_period === "none"
-      ? "ft40"
-      : data.employment_type === "full_time" &&
-          data.minimum_period === "week" &&
-          data.minimum_paid_minutes === 2160 &&
-          data.maximum_period === "none"
-        ? "ft36"
-        : data.employment_type === "part_time" &&
-            data.minimum_period === "week" &&
-            data.minimum_paid_minutes === 1440 &&
-            data.maximum_period === "week" &&
-            data.maximum_paid_minutes === 1920
-          ? "pt24"
-          : data.employment_type === "prn" &&
-              data.minimum_period === "two_week" &&
-              data.minimum_paid_minutes === null &&
-              data.minimum_assignment_count === 2 &&
-              data.maximum_period === "none"
-            ? "prn"
-            : null;
+  const defaults = useCommandQuery(data.employment_type, () =>
+    getEmploymentDefaults(data.employment_type),
+  );
+  const usual = defaults.currentData;
   return (
     <>
-      <Choices
-        label="Type"
-        options={typeChoices}
-        value={data.employment_type}
-        disabled={disabled}
-        onChoose={(employment_type) => change({ employment_type })}
-      />
-      <div className="pill-row" role="group" aria-label="Apply typical hours">
-        <span className="fine-print" style={{ alignSelf: "center" }}>
-          Apply typical hours:
-        </span>
+      <div className="hours-type-row">
+        <Choices
+          label="Type"
+          options={typeChoices}
+          value={data.employment_type}
+          disabled={disabled}
+          onChoose={(employment_type) => change({ employment_type })}
+        />
         <button
           type="button"
-          className="pill"
-          aria-pressed={activePreset === "ft40"}
-          disabled={disabled}
-          onClick={() => applyTypical("ft40")}
+          className="btn btn-sm"
+          disabled={disabled || !usual}
+          onClick={() => {
+            if (!usual) return;
+            change({
+              minimum_period: usual.minimum_period,
+              minimum_paid_minutes: usual.minimum_paid_minutes,
+              minimum_assignment_count: usual.minimum_assignment_count,
+              maximum_period: "none",
+              maximum_paid_minutes: null,
+            });
+          }}
         >
-          Full-time (40 h/wk)
-        </button>
-        <button
-          type="button"
-          className="pill"
-          aria-pressed={activePreset === "ft36"}
-          disabled={disabled}
-          onClick={() => applyTypical("ft36")}
-        >
-          3×12 (36 h/wk)
-        </button>
-        <button
-          type="button"
-          className="pill"
-          aria-pressed={activePreset === "pt24"}
-          disabled={disabled}
-          onClick={() => applyTypical("pt24")}
-        >
-          Part-time (24 h/wk, max 32 h)
-        </button>
-        <button
-          type="button"
-          className="pill"
-          aria-pressed={activePreset === "prn"}
-          disabled={disabled}
-          onClick={() => applyTypical("prn")}
-        >
-          PRN (2 shifts / 2 wk)
+          Use {typeWords[data.employment_type].toLowerCase()} defaults
         </button>
       </div>
-      <p className="field-help">
-        Changing the type alone leaves hours as they are. Pick a preset above or
-        customize below.
-      </p>
-      <Choices
-        label="At least"
-        options={minimumOptions}
-        value={rule}
-        disabled={disabled}
-        onChoose={(next) => change(withMinimumRule(data, next))}
-      />
-      {rule !== "none" && data.minimum_period !== "none" && (
-        <div className="person-fields">
-          {rule === "hours" ? (
-            <HoursInput
-              label="Hours"
+      <div className="hours-bounds-grid">
+        <div className="hours-bound-box">
+          <label>
+            Minimum
+            <select
               disabled={disabled}
-              minutes={data.minimum_paid_minutes}
-              onChange={(minimum_paid_minutes) =>
-                change({ minimum_paid_minutes })
+              value={rule}
+              onChange={(e) =>
+                change(withMinimumRule(data, e.target.value as MinimumRule))
               }
-            />
-          ) : (
-            <label>
-              Shifts
-              <input
-                type="number"
+            >
+              <option value="none">No minimum</option>
+              <option value="hours">Paid hours</option>
+              <option value="assignments">Number of shifts</option>
+            </select>
+          </label>
+          {rule !== "none" && data.minimum_period !== "none" && (
+            <div className="hours-bound-inputs">
+              {rule === "hours" ? (
+                <HoursInput
+                  label="Hours"
+                  disabled={disabled}
+                  minutes={data.minimum_paid_minutes}
+                  onChange={(minimum_paid_minutes) =>
+                    change({ minimum_paid_minutes })
+                  }
+                />
+              ) : (
+                <label>
+                  Shifts
+                  <input
+                    type="number"
+                    disabled={disabled}
+                    min={1}
+                    max={employeeRuleLimit}
+                    step={1}
+                    required
+                    value={data.minimum_assignment_count || ""}
+                    onChange={(e) =>
+                      change({
+                        minimum_assignment_count: Number(e.target.value),
+                      })
+                    }
+                  />
+                </label>
+              )}
+              <label>
+                Period
+                <select
+                  disabled={disabled}
+                  value={data.minimum_period}
+                  onChange={(e) =>
+                    change({
+                      minimum_period: e.target.value as "week" | "two_week",
+                    })
+                  }
+                >
+                  {PERIOD_CHOICES.map(([val, text]) => (
+                    <option key={val} value={val}>
+                      {text}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          )}
+        </div>
+        <div className="hours-bound-box">
+          <label>
+            Maximum
+            <select
+              disabled={disabled}
+              value={data.maximum_period === "none" ? "none" : "hours"}
+              onChange={(e) =>
+                change(
+                  e.target.value === "none"
+                    ? { maximum_period: "none", maximum_paid_minutes: null }
+                    : {
+                        maximum_period:
+                          data.maximum_period === "none"
+                            ? "week"
+                            : data.maximum_period,
+                        maximum_paid_minutes:
+                          data.maximum_paid_minutes ?? defaultPaidMinutes,
+                      },
+                )
+              }
+            >
+              <option value="none">No maximum</option>
+              <option value="hours">Paid hours</option>
+            </select>
+          </label>
+          {data.maximum_period !== "none" && (
+            <div className="hours-bound-inputs">
+              <HoursInput
+                label="Hours"
                 disabled={disabled}
-                min={1}
-                max={employeeRuleLimit}
-                step={1}
-                required
-                value={data.minimum_assignment_count || ""}
-                onChange={(e) =>
-                  // An empty box counts as 0, so the rule stays a number of
-                  // shifts and saving asks for one.
-                  change({ minimum_assignment_count: Number(e.target.value) })
+                minutes={data.maximum_paid_minutes}
+                onChange={(maximum_paid_minutes) =>
+                  change({ maximum_paid_minutes })
                 }
               />
-            </label>
+              <label>
+                Period
+                <select
+                  disabled={disabled}
+                  value={data.maximum_period}
+                  onChange={(e) =>
+                    change({
+                      maximum_period: e.target.value as "week" | "two_week",
+                    })
+                  }
+                >
+                  {PERIOD_CHOICES.map(([val, text]) => (
+                    <option key={val} value={val}>
+                      {text}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
           )}
-          <Choices
-            label="Counted"
-            options={PERIOD_CHOICES}
-            value={data.minimum_period}
-            disabled={disabled}
-            onChoose={(minimum_period) => change({ minimum_period })}
-          />
         </div>
-      )}
-      <Choices
-        label="At most"
-        options={[
-          ["none", "No maximum"],
-          ["hours", "Paid hours"],
-        ]}
-        value={data.maximum_period === "none" ? "none" : "hours"}
-        disabled={disabled}
-        onChoose={(next) =>
-          change(
-            next === "none"
-              ? { maximum_period: "none", maximum_paid_minutes: null }
-              : {
-                  maximum_period:
-                    data.maximum_period === "none"
-                      ? "week"
-                      : data.maximum_period,
-                  maximum_paid_minutes:
-                    data.maximum_paid_minutes ?? defaultPaidMinutes,
-                },
-          )
-        }
-      />
-      {data.maximum_period !== "none" && (
-        <div className="person-fields">
-          <HoursInput
-            label="Hours"
-            disabled={disabled}
-            minutes={data.maximum_paid_minutes}
-            onChange={(maximum_paid_minutes) =>
-              change({ maximum_paid_minutes })
-            }
-          />
-          <Choices
-            label="Counted"
-            options={PERIOD_CHOICES}
-            value={data.maximum_period}
-            disabled={disabled}
-            onChoose={(maximum_period) => change({ maximum_period })}
-          />
-        </div>
-      )}
+      </div>
       {(data.minimum_period === "two_week" ||
         data.maximum_period === "two_week") && (
         <p className="field-help">
-          The two weeks count from the pay-period start in Rules.
+          Two-week totals count from the pay-period start in Rules.
         </p>
       )}
     </>

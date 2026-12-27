@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useRef } from "react";
 import { hasPositionTraining } from "../lib/board";
 import {
   shortWeekdays,
@@ -81,9 +81,8 @@ export function UsualWeek({
   onToggleBand?: ((band: Band) => void) | undefined;
 }) {
   const titleId = useId();
-  const [mode, setMode] = useState<"worked" | "paint">("worked");
   const canPaint = Boolean(onToggleCell);
-  const paintMode = mode === "paint" && canPaint;
+  const paintMode = canPaint;
   // Skip busy controls when tabbing without blurring the one being saved.
   const paintLock = busy ? { "aria-disabled": true, tabIndex: -1 } : undefined;
   const editedCell = useRef<HTMLTableCellElement | null>(null);
@@ -249,43 +248,19 @@ export function UsualWeek({
     >
       <div className="person-week-head">
         <h3 id={titleId}>
-          A usual week{" "}
+          Recurring blocks{" "}
           <small>
             {paintMode
               ? "click cells, days, or rows to toggle recurring blocks"
               : caption}
           </small>
         </h3>
-        <div className="cluster" style={{ gap: 8 }}>
-          {paintMode && week !== null && (
-            <span className="tag display">
-              {week.openDayCount}/7 days · {week.openSlotCount}/21 slots open
-              {!data.can_work_weekdays ? " (weekdays avail. only)" : ""}
-            </span>
-          )}
-          {onToggleCell && (
-            <div
-              className="segmented person-week-mode"
-              role="group"
-              aria-label="Usual week mode"
-            >
-              <button
-                type="button"
-                aria-pressed={!paintMode}
-                onClick={() => setMode("worked")}
-              >
-                Worked
-              </button>
-              <button
-                type="button"
-                aria-pressed={paintMode}
-                onClick={() => setMode("paint")}
-              >
-                Paint blocks
-              </button>
-            </div>
-          )}
-        </div>
+        {week !== null && (
+          <span className="fine-print display">
+            {week.openDayCount}/7 days · {week.openSlotCount}/21 slots open
+            {!data.can_work_weekdays ? " (weekdays avail. only)" : ""}
+          </span>
+        )}
       </div>
       <table aria-labelledby={titleId}>
         <thead>

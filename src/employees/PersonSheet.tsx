@@ -35,6 +35,7 @@ import type { SchedulingPolicy, StaffMinimum } from "../lib/schedulingPolicy";
 import { plural } from "../lib/text";
 import { timeOfDayTitle } from "../lib/timeOfDay";
 import {
+  archiveRestriction,
   createRestriction,
   employeeData,
   getEmployee,
@@ -59,6 +60,7 @@ import type { Position } from "../lib/positionsCoverage";
 import type { ShiftTemplate } from "../lib/shiftTemplates";
 import { Popover } from "../Popover";
 import { LoadError, RecordFeedback, SaveStatusPill } from "../RecordControls";
+import { ScheduleStatusTag } from "../schedule/PlanTags";
 import { EmployeeRestrictions } from "./EmployeeRestrictions";
 import { EmployeeShifts } from "./EmployeeShifts";
 import {
@@ -111,8 +113,7 @@ const SHEET_TAB_LABELS: Record<SheetTab, string> = {
 };
 
 function factTab(fact: Fact): SheetTab {
-  if (fact === "never" || fact === "set" || fact === "availability")
-    return "rules";
+  if (fact === "never" || fact === "set") return "rules";
   return "overview";
 }
 
@@ -244,7 +245,7 @@ export function PersonSheet({
   const { saving } = useDraftSave();
   const focusAfterRender = useFocusAfterRender();
   const editor = useRef<HTMLDivElement>(null);
-  const shiftsPanel = useRef<HTMLElement>(null);
+  const shiftsPanel = useRef<HTMLDivElement>(null);
   const today = useLocalToday();
 
   // Restrictions and set schedules show the sheet's name and save by ID.
@@ -528,13 +529,16 @@ export function PersonSheet({
       (r) => !isActive(r) && !r.archived_at && sameRule(r, rule),
     );
     if (existing) {
-      // Pause instead of archiving so 1-click painting stays reversible.
+      // Archive clean single-slot unpainted blocks so Current stays zombie-free;
+      // pause rules that carry user notes so notes are preserved.
       void weekMutation.run(
         () =>
-          updateRestriction(existing, {
-            ...restrictionData(existing),
-            active_status: "inactive",
-          }),
+          existing.notes
+            ? updateRestriction(existing, {
+                ...restrictionData(existing),
+                active_status: "inactive",
+              })
+            : archiveRestriction(existing),
         {
           success: removedLabel,
         },
@@ -591,17 +595,25 @@ export function PersonSheet({
     );
   }
 
-  const quickCaps = [
-    ["can_work_day_shift", "Day", "day shifts"],
-    ["can_work_evening_shift", "Eve", "evening shifts"],
-    ["can_work_night_shift", "Night", "night shifts"],
-    ["can_work_weekdays", "Wkdy", "weekdays"],
-    ["can_work_weekends", "Wknd", "weekends"],
-    ["can_work_holidays", "Hol", "holidays"],
-    ["can_work_ortho_or", "OR", "ORTHO & OR"],
+  const capShiftGroup = [
+    ["can_work_day_shift", "Days", "day shifts"],
+    ["can_work_evening_shift", "Evenings", "evening shifts"],
+    ["can_work_night_shift", "Nights", "night shifts"],
   ] as const;
+  const capDayGroup = [
+    ["can_work_weekdays", "Weekdays", "weekdays"],
+    ["can_work_weekends", "Weekends", "weekends"],
+    ["can_work_holidays", "Holidays", "holidays"],
+  ] as const;
+  const capTrainingGroup = [
+    ["can_work_ortho_or", "ORTHO & OR", "ORTHO & OR"],
+  ] as const;
+  type QuickCapField =
+    | (typeof capShiftGroup)[number][0]
+    | (typeof capDayGroup)[number][0]
+    | (typeof capTrainingGroup)[number][0];
 
-  function quickToggleCap(field: (typeof quickCaps)[number][0], noun: string) {
+  function quickToggleCap(field: QuickCapField, noun: string) {
     if (archived || busy || dirty || mutation.busy) return;
     const nextVal = !record[field];
     const nextData: EmployeeData = { ...record, [field]: nextVal };
@@ -699,14 +711,6 @@ export function PersonSheet({
                   mutation.setFeedback(null);
               }}
             />
-            {fact === "name" && (
-              <fieldset
-                className="person-import-names"
-                disabled={mutation.busy}
-              >
-                <ImportNames employeeId={id} />
-              </fieldset>
-            )}
           </FactForm>
         </div>
       </FactRow>
@@ -748,6 +752,7 @@ export function PersonSheet({
                 templates={templates}
                 positions={positions}
                 week={week}
+                workweekStart={workweekStart}
               />
             ) : (
               <SetScheduleSection
@@ -762,10 +767,10 @@ export function PersonSheet({
             <div className="person-form-actions">
               <button
                 type="button"
-                className="btn"
+                className="btn btn-quiet"
                 onClick={() => onLeave(close)}
               >
-                Close
+                Done
               </button>
             </div>
           </div>
@@ -815,7 +820,6 @@ export function PersonSheet({
       </header>
       {standing && (
         <p className="person-summary-line">
-          <span>{hoursSentence(record)}</span>
           <span className={standing.short ? "is-short" : "muted"}>
             {standing.text}
           </span>
@@ -855,44 +859,47 @@ export function PersonSheet({
           <>
             <h3 className="person-section-head">Hours &amp; eligibility</h3>
             <dl className="person-facts">
-              {recordFact(
-                "hours",
-                <>
-                  {hoursSentence(record)}
-                  {standing && (
-                    <>
-                      {". "}
-                      <span className={standing.short ? "is-short" : undefined}>
-                        {standing.text}
-                      </span>
-                    </>
-                  )}
-                </>,
-              )}
-              {recordFact(
-                "works",
+              {recordFact("hours", hoursSentence(record))}
+              <FactRow
+                title={factTitles.works}
+                action={
+                  saved === "works" ? (
+                    <SaveStatusPill
+                      dirty={false}
+                      feedback={mutation.feedback}
+                    />
+                  ) : null
+                }
+              >
                 <div className="person-works-inline">
-                  <span>{worksSentence(record)}</span>
-                  {!archived && (
+                  {archived ? (
+                    <span>{worksSentence(record)}</span>
+                  ) : (
                     <div
-                      className="pill-row person-cap-pills"
+                      className="person-cap-groups"
                       role="group"
-                      aria-label={`Quick eligibility toggles for ${label}`}
+                      aria-label={`Eligibility toggles for ${label}`}
                     >
-                      {quickCaps.map(([field, short, noun]) => (
-                        <button
-                          key={field}
-                          type="button"
-                          className="pill"
-                          aria-pressed={record[field]}
-                          disabled={busy || dirty}
-                          aria-disabled={mutation.busy || undefined}
-                          title={`Toggle ${noun}`}
-                          onClick={() => quickToggleCap(field, noun)}
-                        >
-                          {short}
-                        </button>
-                      ))}
+                      {[capShiftGroup, capDayGroup, capTrainingGroup].map(
+                        (group, gi) => (
+                          <div key={gi} className="pill-row person-cap-pills">
+                            {group.map(([field, text, noun]) => (
+                              <button
+                                key={field}
+                                type="button"
+                                className="pill"
+                                aria-pressed={record[field]}
+                                disabled={busy || dirty}
+                                aria-disabled={mutation.busy || undefined}
+                                title={`Toggle ${noun}`}
+                                onClick={() => quickToggleCap(field, noun)}
+                              >
+                                {text}
+                              </button>
+                            ))}
+                          </div>
+                        ),
+                      )}
                     </div>
                   )}
                   {saved === "works" && (
@@ -904,8 +911,9 @@ export function PersonSheet({
                       reloadLabel="Reload latest record"
                     />
                   )}
-                </div>,
-              )}
+                </div>
+              </FactRow>
+              {recordFact("availability", availabilitySentence(record))}
               {recordFact("prefers", prefersSentence(record))}
               {recordFact("weekends", weekendSentence(record, today))}
               {recordFact("holidays", holidaySentence(record))}
@@ -920,13 +928,8 @@ export function PersonSheet({
                   "No notes"
                 ),
               )}
-              {recordFact(
-                "name",
-                <div className="person-works-inline">
-                  <span>{nameSentence(record)}</span>
-                  <ImportNames employeeId={id} readOnly />
-                </div>,
-              )}
+              {recordFact("name", nameSentence(record))}
+              <ImportNames employeeId={id} readOnly={archived} asRow />
               {recordFact(
                 "status",
                 archived
@@ -1012,7 +1015,6 @@ export function PersonSheet({
                   <LoadingLine text="Loading set schedule…" />
                 ),
               )}
-              {recordFact("availability", availabilitySentence(record))}
             </dl>
           </>
         )}
@@ -1021,7 +1023,39 @@ export function PersonSheet({
           <>
             {schedule ? (
               <>
-                <h3 className="person-section-head">Current schedule</h3>
+                <div className="person-schedule-head">
+                  <div className="person-schedule-title">
+                    <h3 className="person-section-head">{schedule.name}</h3>
+                    <span className="fine-print">{span}</span>
+                    <ScheduleStatusTag schedule={schedule} />
+                    {stats && (
+                      <span className="fine-print">{statsSentence(stats)}</span>
+                    )}
+                  </div>
+                  {shifts && shifts.length > 0 && (
+                    <div
+                      className="segmented"
+                      role="group"
+                      aria-label="Schedule display"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={!allShifts}
+                        onClick={() => setAllShifts(false)}
+                      >
+                        Calendar
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={allShifts}
+                        aria-controls={shiftsId}
+                        onClick={() => setAllShifts(true)}
+                      >
+                        Shift list ({shifts.length})
+                      </button>
+                    </div>
+                  )}
+                </div>
                 {assigned.error && (
                   <LoadError
                     message={assigned.error}
@@ -1031,54 +1065,8 @@ export function PersonSheet({
                 {timeOff.error && (
                   <LoadError message={timeOff.error} onRetry={timeOff.reload} />
                 )}
-                <ScheduleStrip
-                  schedule={schedule}
-                  shifts={shifts}
-                  timeOff={timeOff.data}
-                  workweekStart={workweekStart}
-                />
-              </>
-            ) : (
-              <p className="muted">No active schedule yet.</p>
-            )}
-            <dl className="person-facts">
-              {schedule && (
-                <FactRow
-                  title="This schedule"
-                  action={
-                    stats && stats.shifts > 0 ? (
-                      <button
-                        type="button"
-                        className="btn-link"
-                        aria-expanded={allShifts}
-                        aria-controls={shiftsId}
-                        onClick={() => {
-                          setAllShifts(!allShifts);
-                          if (!allShifts)
-                            focusAfterRender(() => {
-                              shiftsPanel.current?.scrollIntoView({
-                                block: "nearest",
-                              });
-                              return null;
-                            });
-                        }}
-                      >
-                        {allShifts ? "Hide shifts" : "List shifts"}
-                      </button>
-                    ) : null
-                  }
-                >
-                  {stats
-                    ? statsSentence(stats)
-                    : assigned.error
-                      ? "Not known"
-                      : "…"}
-                </FactRow>
-              )}
-              {allShifts && schedule && shifts && shifts.length > 0 && (
-                <div className="person-fact is-panel">
-                  <dt className="visually-hidden">Shifts</dt>
-                  <dd
+                {allShifts && shifts && shifts.length > 0 ? (
+                  <div
                     id={shiftsId}
                     ref={shiftsPanel}
                     className="employee-schedule"
@@ -1089,9 +1077,20 @@ export function PersonSheet({
                       minutes={minutes}
                       savingDays={savingDays}
                     />
-                  </dd>
-                </div>
-              )}
+                  </div>
+                ) : (
+                  <ScheduleStrip
+                    schedule={schedule}
+                    shifts={shifts}
+                    timeOff={timeOff.data}
+                    workweekStart={workweekStart}
+                  />
+                )}
+              </>
+            ) : (
+              <p className="muted">No active schedule yet.</p>
+            )}
+            <dl className="person-facts">
               <FactRow
                 title="Time off"
                 action={
