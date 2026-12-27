@@ -1,4 +1,4 @@
-import type { ReactNode, Ref } from "react";
+import type { Ref } from "react";
 import { Link } from "react-router";
 import type { RequestRow } from "../inbox/useRequestDecisions";
 import type { Feedback } from "../lib/recordFeedback";
@@ -17,6 +17,9 @@ export function RequestList({
   error,
   onRetry,
   busy,
+  canApprove = true,
+  approveDisabledTitle,
+  checkingApproveId = null,
   feedback,
   onReload,
   effectOf,
@@ -32,7 +35,6 @@ export function RequestList({
   onOpen,
   clear,
   onApproveClear,
-  addButton,
 }: {
   listRef: Ref<HTMLElement>;
   titleRef: Ref<HTMLHeadingElement>;
@@ -41,6 +43,9 @@ export function RequestList({
   error: string;
   onRetry: () => void;
   busy: boolean;
+  canApprove?: boolean;
+  approveDisabledTitle?: string | undefined;
+  checkingApproveId?: string | null;
   /** Only failures; the card itself says what was decided. */
   feedback: Feedback | null;
   onReload: () => void;
@@ -64,7 +69,6 @@ export function RequestList({
   /** How many requests can be approved together without moving a shift. */
   clear: number;
   onApproveClear: () => void;
-  addButton: ReactNode;
 }) {
   const waiting = rows.filter((row) => row.status === "requested").length;
   return (
@@ -172,13 +176,16 @@ export function RequestList({
                         type="button"
                         className="btn btn-primary"
                         aria-label={`Approve time off for ${about}`}
-                        aria-disabled={busy}
+                        aria-disabled={busy || !canApprove}
+                        title={!canApprove ? approveDisabledTitle : undefined}
                         data-approve
                         onClick={() => {
-                          if (!busy) onDecide(row, "approved");
+                          if (!busy && canApprove) onDecide(row, "approved");
                         }}
                       >
-                        Approve
+                        {checkingApproveId === entry.id
+                          ? "Checking…"
+                          : "Approve"}
                       </button>
                       <button
                         type="button"
@@ -227,17 +234,20 @@ export function RequestList({
       {clear > 1 && (
         <button
           type="button"
-          className="btn off-approve-clear"
-          aria-disabled={busy}
-          title="Requests with no shift to move or overlap with approved time off"
+          className="btn"
+          aria-disabled={busy || !canApprove}
+          title={
+            !canApprove
+              ? approveDisabledTitle
+              : "Requests with no shift to move or overlap with approved time off"
+          }
           onClick={() => {
-            if (!busy) onApproveClear();
+            if (!busy && canApprove) onApproveClear();
           }}
         >
           Approve the {clear} with nothing to move
         </button>
       )}
-      {addButton}
     </aside>
   );
 }

@@ -38,7 +38,6 @@ import {
   type Schedule,
 } from "../lib/schedules";
 import { plural } from "../lib/text";
-import { Popover } from "../Popover";
 import { Confirmation, LoadError, RecordFeedback } from "../RecordControls";
 import { AddChooser } from "./AddChooser";
 import { AnswerBar } from "./AnswerBar";
@@ -63,6 +62,7 @@ import {
   requestEffect,
   type Surroundings,
 } from "./requestEffect";
+import { usePtoApprovalGuard } from "./usePtoApprovalGuard";
 import {
   barsByPerson,
   nightStaffAway,
@@ -153,6 +153,9 @@ export function TimeOffView({
   onPage,
   onShow,
   onShowAll,
+  addRequest,
+  onAddHandled,
+  onBusyChange,
 }: {
   today: string;
   home: Home;
@@ -180,6 +183,9 @@ export function TimeOffView({
   onShow: (employeeId: string, date: string | null) => void;
   /** Clears the search and filter. */
   onShowAll: () => void;
+  addRequest?: { id: number; kind: EntryKind } | null | undefined;
+  onAddHandled?: (() => void) | undefined;
+  onBusyChange?: ((busy: boolean) => void) | undefined;
 }) {
   const table = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLElement>(null);
@@ -717,7 +723,9 @@ export function TimeOffView({
 
   /* ---------- Answers ---------- */
   const [answered, setAnswered] = useState<readonly string[]>([]);
+  const invalidateApprovalRef = useRef<() => void>(() => {});
   const reloadEntries = (kind?: "availability" | "pto") => {
+    invalidateApprovalRef.current();
     if (kind !== "availability") requests.reload();
     saved.reload(kind);
     if (!inStrip) outside.reload(kind);
@@ -737,7 +745,15 @@ export function TimeOffView({
     list.current?.querySelector<HTMLElement>(
       `[data-request="${CSS.escape(id)}"] ${part}`,
     );
-  function decide(row: RequestRow, status: Answer) {
+  const schedulesVersion = useMemo(
+    () => schedules.map((s) => `${s.id}:${s.revision}`).join(","),
+    [schedules],
+  );
+  const canApproveCurrent =
+    requests.currentData !== null && schedulesKnown && !requests.loading;
+  const { key: place, search: address } = useLocation();
+
+  function commitDecision(row: RequestRow, status: Answer) {
     decisions.change(row, status, (saved) => {
       clearQuickUndo(row.entry.id);
       setAnswered([row.entry.id]);
@@ -976,7 +992,58 @@ export function TimeOffView({
     applyEntry(entry);
   });
   const { draft, open } = editor;
-  const busy = decisions.busy || editor.busy || checkingQuick;
+  const openEntryForReview = useStableHandler((entry: Entry) => {
+    // Opens the editor after a failed approval lookup once checking clears;
+    // still guard against unrelated writes.
+    if (decisions.busy || editor.busy || checkingQuick) return;
+    onClearPrefill();
+    rememberOrigin();
+    open(entry, entryData(entry));
+  });
+  const approvalGuard = usePtoApprovalGuard<RequestRow>({
+    canApprove: canApproveCurrent,
+    busy: decisions.busy || editor.busy || checkingQuick,
+    deps: [
+      requests.currentData,
+      saved.currentData,
+      outside.currentData,
+      loadedShifts.currentData,
+      schedulesVersion,
+      schedulesKnown,
+      staff,
+      address,
+      place,
+    ],
+    isCurrentEntry: (entry) =>
+      requests.currentData?.some(
+        (item) =>
+          item.id === entry.id &&
+          item.revision === entry.revision &&
+          item.status === "requested",
+      ) ?? false,
+    onApproved: (row) => commitDecision(row, "approved"),
+    onLookupFailed: (row) => openEntryForReview(row.entry),
+  });
+  invalidateApprovalRef.current = approvalGuard.invalidate;
+  function decide(row: RequestRow, status: Answer) {
+    if (status === "denied") {
+      commitDecision(row, "denied");
+      return;
+    }
+    approvalGuard.approve(row);
+  }
+  const busy =
+    decisions.busy || editor.busy || checkingQuick || approvalGuard.checking;
+  const headerBusy = busy || approvalGuard.hasWarning;
+  useEffect(() => {
+    onBusyChange?.(headerBusy);
+  }, [headerBusy, onBusyChange]);
+  useEffect(
+    () => () => {
+      onBusyChange?.(false);
+    },
+    [onBusyChange],
+  );
   const [chooser, setChooser] = useState<{
     employeeId: string;
     from: string;
@@ -985,7 +1052,6 @@ export function TimeOffView({
     /** A shortcut or link can leave for another page or address. */
     place: string;
   } | null>(null);
-  const { key: place, search: address } = useLocation();
   if (chooser && chooser.place !== place) setChooser(null);
   const adding = useMemo(
     () =>
@@ -1082,6 +1148,21 @@ export function TimeOffView({
     days[0]?.date ??
     today;
   const onlyPerson = visible.length === 1 ? (visible[0]?.id ?? "") : "";
+  const handledAddId = useRef<number | null>(null);
+  useEffect(() => {
+    if (!addRequest || handledAddId.current === addRequest.id) return;
+    if (busy) return;
+    handledAddId.current = addRequest.id;
+    if (!draft && !approvalGuard.hasWarning) {
+      openNew(
+        addRequest.kind,
+        highlightedId ?? onlyPerson,
+        newDate,
+        prefill?.endDate ?? newDate,
+      );
+    }
+    onAddHandled?.();
+  });
 
   const waiting = rows.filter((row) => row.status === "requested").length;
   // Once opened for pending requests, keep the rail stable until explicitly closed.
@@ -1123,46 +1204,6 @@ export function TimeOffView({
           ›
         </button>
         <PeriodSwitch value={view.weeks} onChange={onWeeks} />
-        {staff.length > 0 && (
-          <Popover
-            label="+ Add entry"
-            className="btn btn-primary btn-sm off-add-top"
-            align="right"
-            panelLabel="What to add"
-            panelClassName="menu off-add-menu"
-          >
-            {(["Time off", "Availability"] as const).map((group, gi) => (
-              <div key={group} role="group" aria-label={group}>
-                {gi > 0 && <hr className="menu-sep" />}
-                <div className="menu-group-label">{group}</div>
-                {entryKinds
-                  .filter((kind) => kind.group === group)
-                  .map((kind) => (
-                    <button
-                      key={kind.label}
-                      type="button"
-                      className="menu-item"
-                      disabled={busy}
-                      onClick={() =>
-                        openNew(
-                          kind,
-                          highlightedId ?? onlyPerson,
-                          newDate,
-                          prefill?.endDate ?? newDate,
-                        )
-                      }
-                    >
-                      <span
-                        className={`off-swatch is-${kind.looks}${kind.swatchClass ? ` ${kind.swatchClass}` : ""}`}
-                        aria-hidden="true"
-                      />
-                      <span className="menu-item-label">{kind.label}</span>
-                    </button>
-                  ))}
-              </div>
-            ))}
-          </Popover>
-        )}
         <button
           type="button"
           className={`btn btn-sm${showRail ? " is-on" : ""}`}
@@ -1251,6 +1292,13 @@ export function TimeOffView({
             error={requests.error}
             onRetry={requests.reload}
             busy={busy}
+            canApprove={canApproveCurrent}
+            approveDisabledTitle={
+              !schedulesKnown
+                ? "Load schedules before approving requests"
+                : "Waiting for requests to finish loading"
+            }
+            checkingApproveId={approvalGuard.checkingId}
             feedback={decisions.feedback}
             onReload={() => {
               decisions.forget();
@@ -1273,10 +1321,10 @@ export function TimeOffView({
             onOpen={(row) => openEntry(row.entry)}
             clear={clear.length}
             onApproveClear={() => setConfirmApproveClear(true)}
-            addButton={null}
           />
         )}
       </div>
+      {approvalGuard.warningDialog}
       {confirmApproveClear && clear.length > 1 && (
         <Confirmation
           title={`Approve ${clear.length} time off requests?`}

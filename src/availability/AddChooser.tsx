@@ -10,8 +10,7 @@ import { entryKinds, type EntryKind } from "./entryKinds";
 
 const GROUPS = ["Time off", "Availability"] as const;
 
-/** 1-click quick-save popover for chosen days, with an option to open the full
- * drawer when partial hours, notes, or repeating patterns are needed. */
+/** Explicit quick-save vs details popover for chosen calendar days. */
 export function AddChooser({
   name,
   from,
@@ -32,7 +31,6 @@ export function AddChooser({
   onClose: () => void;
 }) {
   const panel = useRef<HTMLDivElement>(null);
-  const [customDetails, setCustomDetails] = useState(false);
   const [pos, setPos] = useState({ left: at.x, top: at.y });
   useLayoutEffect(() => {
     const el = panel.current;
@@ -50,19 +48,16 @@ export function AddChooser({
     setPos({ left, top });
   }, [at.x, at.y]);
   const onKey = useEffectEvent((event: KeyboardEvent) => {
-    // A shortcut can open a dialog over this. The keys are then the dialog's,
-    // and closing it returns focus here.
     if (document.querySelector("dialog[open]")) return;
     if (event.key === "Escape") {
       event.preventDefault();
       onClose();
       return;
     }
-    // The backdrop blocks the page, so Tab stays inside until Escape.
     if (event.key !== "Tab") return;
     const controls = [
       ...(panel.current?.querySelectorAll<HTMLElement>(
-        "button:not(:disabled), input:not(:disabled)",
+        "button:not(:disabled)",
       ) ?? []),
     ];
     const index = controls.findIndex((b) => b === document.activeElement);
@@ -92,10 +87,8 @@ export function AddChooser({
           <p id="off-chooser-title">
             <b>{name}</b>
             <span>
-              {rangeWithYear(from, to, dayTitle)} ·{" "}
-              {customDetails
-                ? "Pick a kind to customize"
-                : "1 click saves all-day"}
+              {rangeWithYear(from, to, dayTitle)} · click to save all-day, or
+              Details for hours/notes
             </span>
           </p>
           <button
@@ -111,42 +104,37 @@ export function AddChooser({
           {GROUPS.map((group) => (
             <div key={group} className="off-chooser-group">
               <span className="off-chooser-group-label">{group}</span>
-              <div className="off-chooser-kinds">
+              <div className="off-chooser-rows">
                 {entryKinds
                   .filter((kind) => kind.group === group)
                   .map((kind) => (
-                    <button
-                      key={kind.label}
-                      type="button"
-                      className="off-chooser-kind"
-                      disabled={busy}
-                      onClick={() =>
-                        customDetails
-                          ? onChooseDetails(kind)
-                          : onQuickSave(kind)
-                      }
-                    >
-                      <span
-                        className={`off-swatch is-${kind.looks}${kind.swatchClass ? ` ${kind.swatchClass}` : ""}`}
-                        aria-hidden="true"
-                      />
-                      {kind.label}
-                    </button>
+                    <div key={kind.label} className="off-chooser-row">
+                      <button
+                        type="button"
+                        className="off-chooser-kind"
+                        disabled={busy}
+                        onClick={() => onQuickSave(kind)}
+                      >
+                        <span
+                          className={`off-swatch is-${kind.looks}${kind.swatchClass ? ` ${kind.swatchClass}` : ""}`}
+                          aria-hidden="true"
+                        />
+                        <span>{kind.label}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-quiet off-chooser-details"
+                        disabled={busy}
+                        title={`Add ${kind.label} with custom hours, notes, or repeat`}
+                        onClick={() => onChooseDetails(kind)}
+                      >
+                        Details…
+                      </button>
+                    </div>
                   ))}
               </div>
             </div>
           ))}
-        </div>
-        <div className="off-chooser-foot">
-          <label className="off-chooser-toggle">
-            <input
-              type="checkbox"
-              checked={customDetails}
-              disabled={busy}
-              onChange={(event) => setCustomDetails(event.target.checked)}
-            />
-            <span>Customize hours, notes or repeat</span>
-          </label>
         </div>
       </div>
     </>

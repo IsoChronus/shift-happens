@@ -11,9 +11,10 @@ import { panelProps, tabProps, useTablistKeys } from "../hooks/useTablistKeys";
 import { pendingDrafts } from "../hooks/useWindowDraft";
 import { useAnnouncement } from "../lib/announce";
 import type { AvailabilityType, EntryFilters } from "../lib/availabilityPto";
-import { employmentLabels, type Employee } from "../lib/employees";
+import type { Employee } from "../lib/employees";
 import { calendarMonthRange, moveDate } from "../lib/localDate";
 import { DirtySwitchDialog, RecordFilterSelect } from "../RecordControls";
+import type { EntryKind } from "./entryKinds";
 import { EntryPanel } from "./EntryPanel";
 
 const RANGE_ERROR = "“From” date must be on or before “To” date.";
@@ -25,7 +26,7 @@ export interface ListChoices {
   readonly type: AvailabilityType;
 }
 
-/** Every entry on record, past and canceled ones too, in tables. */
+/** Single full-width table view of every Time off or Availability record. */
 export function EntryList({
   todayDate,
   saving,
@@ -34,17 +35,17 @@ export function EntryList({
   employeeId,
   chooseEmployee,
   visibleStaff,
-  staffSearch,
-  setStaffSearch,
   activeOnly,
   setActiveOnly,
   choices: { criteria, kind: newKind, type: newType },
   setChoices,
+  addRequest,
+  onAddHandled,
+  onBusyChange,
 }: {
   todayDate: string;
   saving: boolean;
   employees: readonly Employee[];
-  /** Null for all staff, undefined when the employee isn't on file. */
   chosen: Employee | null | undefined;
   employeeId: string | null;
   chooseEmployee: (id: string | null) => void;
@@ -55,6 +56,9 @@ export function EntryList({
   setActiveOnly: (value: boolean) => void;
   choices: ListChoices;
   setChoices: Dispatch<SetStateAction<ListChoices>>;
+  addRequest?: { id: number; kind: EntryKind } | null | undefined;
+  onAddHandled?: (() => void) | undefined;
+  onBusyChange?: ((busy: boolean) => void) | undefined;
 }) {
   const [pendingKind, setPendingKind] = useState<ListChoices["kind"] | null>(
     null,
@@ -75,7 +79,7 @@ export function EntryList({
     setChoices((choices) => ({ ...choices, kind }));
   };
   const onTabKeyDown = useTablistKeys(
-    ["availability", "pto"] as const,
+    ["pto", "availability"] as const,
     newKind,
     setNewKind,
   );
@@ -91,7 +95,6 @@ export function EntryList({
   useAnnouncement(dateRangeInvalid ? RANGE_ERROR : "");
   const allSelected = employeeId === null;
   const thisMonthRange = calendarMonthRange(todayDate.slice(0, 7));
-  // Both endpoints are included, and today is the first day.
   const next30End = moveDate(todayDate, 29) || "9999-12-31";
   const isThisMonth =
     thisMonthRange.ok &&
@@ -101,7 +104,7 @@ export function EntryList({
     filters.start_date === todayDate && filters.end_date === next30End;
 
   return (
-    <>
+    <div className="avail-list-flat">
       {pendingKind && (
         <DirtySwitchDialog
           subject={pendingDrafts() || "entry edits"}
@@ -117,8 +120,50 @@ export function EntryList({
       <div
         className="toolbar avail-list-toolbar"
         role="group"
-        aria-label="Date and status filters"
+        aria-label="List filters"
       >
+        <div
+          className="segmented"
+          role="tablist"
+          aria-label="Kinds of entries"
+          onKeyDown={onTabKeyDown}
+        >
+          <button
+            type="button"
+            disabled={saving}
+            {...tabProps(newKind === "pto", `${tabsId}-pto`)}
+            onClick={() => setNewKind("pto")}
+          >
+            Time off
+          </button>
+          <button
+            type="button"
+            disabled={saving}
+            {...tabProps(newKind === "availability", `${tabsId}-availability`)}
+            onClick={() => setNewKind("availability")}
+          >
+            Availability
+          </button>
+        </div>
+        <label>
+          Staff
+          <select
+            value={employeeId ?? ""}
+            onChange={(e) => chooseEmployee(e.target.value || null)}
+          >
+            <option value="">All staff ({visibleStaff.length})</option>
+            {visibleStaff.map((e) => (
+              <option key={e.id} value={e.id}>
+                {e.display_name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <RecordFilterSelect
+          label="Status"
+          value={filters.filter}
+          onChange={(filter) => setFilters((f) => ({ ...f, filter }))}
+        />
         <label>
           From
           <input
@@ -154,11 +199,6 @@ export function EntryList({
             }
           />
         </label>
-        <RecordFilterSelect
-          label="Status"
-          value={filters.filter}
-          onChange={(filter) => setFilters((f) => ({ ...f, filter }))}
-        />
         <div
           className="pill-row avail-date-presets"
           role="group"
@@ -208,14 +248,13 @@ export function EntryList({
               }));
             }}
           >
-            Next 30 days
+            Next 30d
           </button>
           {(filters.start_date || filters.end_date) && (
             <button
               type="button"
               className="btn btn-sm btn-quiet"
               onClick={(event) => {
-                // This button goes with the dates; the first preset stays.
                 event.currentTarget.parentElement
                   ?.querySelector("button")
                   ?.focus();
@@ -230,149 +269,54 @@ export function EntryList({
             </button>
           )}
         </div>
+        <label className="choice-line">
+          <input
+            type="checkbox"
+            checked={activeOnly}
+            onChange={(e) => setActiveOnly(e.target.checked)}
+          />
+          Active staff only
+        </label>
+        {chosen && (
+          <span className="cluster">
+            <RecordStatusTag record={chosen} />
+            <Link
+              className="btn btn-sm btn-quiet"
+              to={`/employees?employee=${encodeURIComponent(chosen.id)}${chosen.archived_at ? "&show=archived" : ""}`}
+            >
+              Open {chosen.display_name}
+            </Link>
+          </span>
+        )}
       </div>
       {dateRangeInvalid && <p className="notice notice-warn">{RANGE_ERROR}</p>}
 
-      <div className="split">
-        <div className="split-list">
-          <div className="avail-staff-filter">
-            <input
-              type="search"
-              placeholder="Search staff…"
-              aria-label="Search staff"
-              value={staffSearch}
-              onChange={(e) => setStaffSearch(e.target.value)}
-            />
-            <label className="avail-active-toggle">
-              <input
-                type="checkbox"
-                checked={activeOnly}
-                onChange={(e) => setActiveOnly(e.target.checked)}
-              />
-              <span>Active staff only</span>
-            </label>
-          </div>
-          <p className="split-list-header">
-            <span>
-              <span className="display">{visibleStaff.length}</span>{" "}
-              {visibleStaff.length === 1 ? "employee" : "employees"}
-            </span>
-          </p>
-          <ul className="record-list" aria-label="Show entries for">
-            <li>
-              <button
-                className={`record-item${allSelected ? " is-selected" : ""}`}
-                type="button"
-                aria-current={allSelected ? "true" : undefined}
-                onClick={() => chooseEmployee(null)}
-              >
-                <span className="record-title">All staff</span>
-                <span className="record-meta">
-                  Entries across all employees
-                </span>
-              </button>
-            </li>
-            {visibleStaff.map((e) => {
-              const selected = filters.employee_id === e.id;
-              return (
-                <li key={e.id}>
-                  <button
-                    className={`record-item${selected ? " is-selected" : ""}`}
-                    type="button"
-                    aria-current={selected ? "true" : undefined}
-                    onClick={() => chooseEmployee(e.id)}
-                  >
-                    <span className="record-title">
-                      {e.display_name}
-                      <RecordStatusTag record={e} />
-                    </span>
-                    <span className="record-meta">
-                      {employmentLabels[e.employment_type]}
-                      {e.requires_explicit_availability
-                        ? " · needs availability"
-                        : !e.can_work_weekdays &&
-                          " · needs weekday availability"}
-                    </span>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        </div>
-
-        <div className="split-detail">
-          <div className="detail-header">
-            <div>
-              <h2>
-                {chosen === null
-                  ? "All staff"
-                  : (chosen?.display_name ?? "Employee unavailable")}
-              </h2>
-            </div>
-            {chosen && (
-              <>
-                <RecordStatusTag record={chosen} />
-                <Link
-                  className="btn btn-sm btn-quiet"
-                  to={`/employees?employee=${encodeURIComponent(chosen.id)}${chosen.archived_at ? "&show=archived" : ""}`}
-                >
-                  Open {chosen.display_name}
-                </Link>
-              </>
-            )}
-          </div>
-
-          <div
-            className="tabs"
-            role="tablist"
-            aria-label="Kinds of entries"
-            onKeyDown={onTabKeyDown}
-          >
-            <button
-              type="button"
-              className="tab"
-              disabled={saving}
-              {...tabProps(
-                newKind === "availability",
-                `${tabsId}-availability`,
-              )}
-              onClick={() => setNewKind("availability")}
-            >
-              Availability
-            </button>
-            <button
-              type="button"
-              className="tab"
-              disabled={saving}
-              {...tabProps(newKind === "pto", `${tabsId}-pto`)}
-              onClick={() => setNewKind("pto")}
-            >
-              Time off
-            </button>
-          </div>
-
-          <div className="tab-panel" {...panelProps(`${tabsId}-${newKind}`)}>
-            <EntryPanel
-              kind={newKind}
-              todayDate={todayDate}
-              activeOnly={activeOnly}
-              newType={newType}
-              setNewType={(type) =>
-                setChoices((choices) => ({ ...choices, type }))
-              }
-              employees={list}
-              defaultEmployeeId={
-                chosen?.id ??
-                (allSelected && visibleStaff.length === 1
-                  ? (visibleStaff[0]?.id ?? "")
-                  : "")
-              }
-              filters={filters}
-              dateRangeInvalid={dateRangeInvalid}
-            />
-          </div>
-        </div>
+      <div className="tab-panel" {...panelProps(`${tabsId}-${newKind}`)}>
+        <EntryPanel
+          kind={newKind}
+          todayDate={todayDate}
+          activeOnly={activeOnly}
+          newType={newType}
+          setNewType={(type) => setChoices((choices) => ({ ...choices, type }))}
+          employees={list}
+          defaultEmployeeId={
+            chosen?.id ??
+            (allSelected && visibleStaff.length === 1
+              ? (visibleStaff[0]?.id ?? "")
+              : "")
+          }
+          filters={filters}
+          dateRangeInvalid={dateRangeInvalid}
+          addRequest={addRequest}
+          onAddHandled={onAddHandled}
+          onBusyChange={onBusyChange}
+          onSwitchKind={(nextKind) => {
+            if (nextKind !== newKind && !saving && !pendingDrafts()) {
+              setChoices((choices) => ({ ...choices, kind: nextKind }));
+            }
+          }}
+        />
       </div>
-    </>
+    </div>
   );
 }

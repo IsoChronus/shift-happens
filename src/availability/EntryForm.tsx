@@ -341,7 +341,7 @@ export function EntryForm({
                       }
                     }}
                   >
-                    Time off (PTO)
+                    Time off
                   </button>
                   <button
                     type="button"
@@ -413,8 +413,14 @@ export function EntryForm({
                   role="group"
                   aria-label="Approval"
                 >
-                  {(Object.entries(ptoLabels) as [PtoStatus, string][]).map(
-                    ([value, label]) => (
+                  {(Object.entries(ptoLabels) as [PtoStatus, string][])
+                    .filter(
+                      ([value]) =>
+                        row !== null ||
+                        value === "requested" ||
+                        value === "approved",
+                    )
+                    .map(([value, label]) => (
                       <button
                         key={value}
                         type="button"
@@ -428,8 +434,7 @@ export function EntryForm({
                       >
                         {label}
                       </button>
-                    ),
-                  )}
+                    ))}
                 </div>
               </div>
             )}
@@ -538,27 +543,23 @@ export function EntryForm({
           {!data.is_full_day && (
             <>
               <div className="fields-2 entry-time-pair">
-                <label>
-                  Start time
-                  <TimeInput
-                    value={data.start_time}
-                    showPresets
-                    onChange={(time) =>
-                      setData((d) => ({ ...d, start_time: time }))
-                    }
-                  />
-                </label>
-                <label>
-                  End time
-                  <TimeInput
-                    value={data.end_time}
-                    start={data.start_time}
-                    showPresets
-                    onChange={(time) =>
-                      setData((d) => ({ ...d, end_time: time }))
-                    }
-                  />
-                </label>
+                <TimeInput
+                  label="Start time"
+                  value={data.start_time}
+                  showPresets
+                  onChange={(time) =>
+                    setData((d) => ({ ...d, start_time: time }))
+                  }
+                />
+                <TimeInput
+                  label="End time"
+                  value={data.end_time}
+                  start={data.start_time}
+                  showPresets
+                  onChange={(time) =>
+                    setData((d) => ({ ...d, end_time: time }))
+                  }
+                />
               </div>
               <p id={lengthHelpId} className="field-help">
                 A partial day repeats the same hours on each included date. An
@@ -581,7 +582,7 @@ export function EntryForm({
             </>
           )}
           {!series.active && (
-            <p className="panel-quiet avail-preview" role="status">
+            <p className="avail-preview-line fine-print" role="status">
               {intervalPreview(data)}
             </p>
           )}
@@ -609,7 +610,7 @@ export function EntryForm({
             onChange={(text) => setData((d) => ({ ...d, notes: text || null }))}
           />
         </fieldset>
-        <div className="form-actions">
+        <div className="form-actions entry-form-footer">
           {!archived && (
             <button
               type="submit"
@@ -619,16 +620,12 @@ export function EntryForm({
               {busy
                 ? "Saving…"
                 : impact.checking
-                  ? "Checking impact…"
+                  ? "Checking…"
                   : following
                     ? `Save ${occurrences?.length ?? 0} ${occurrences?.length === 1 ? "date" : "dates"}`
                     : series.active
                       ? `Save ${series.selected?.length} ${series.selected?.length === 1 ? "date" : "dates"}`
-                      : "status" in data &&
-                          data.status === "approved" &&
-                          data.active_status === "active"
-                        ? "Save approved time off"
-                        : `Save ${"entry_type" in data ? "availability" : "time off"} entry`}
+                      : "Save"}
             </button>
           )}
           <button
@@ -648,7 +645,7 @@ export function EntryForm({
                 disabled={busy}
                 onClick={() => onArchive(dirty)}
               >
-                Archive entry
+                Archive
               </button>
             </>
           )}

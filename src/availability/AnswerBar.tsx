@@ -1,4 +1,10 @@
-import { useEffect, useEffectEvent, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import { useKeepUndoBarsOpen } from "../lib/theme";
 
 /** Long enough to read the sentence twice. The cards keep their own Undo. */
@@ -15,8 +21,8 @@ export function AnswerBar({
   children: ReactNode;
   busy: boolean;
   /** Left out when several were answered together. */
-  onUndo: (() => void) | null;
-  onClose: (byHand: boolean) => void;
+  onUndo: ((event: MouseEvent<HTMLButtonElement>) => void) | null;
+  onClose: (byHand: boolean, event?: MouseEvent<HTMLButtonElement>) => void;
 }) {
   const keepOpen = useKeepUndoBarsOpen();
   const [held, setHeld] = useState(false);
@@ -47,8 +53,8 @@ export function AnswerBar({
         <button
           type="button"
           aria-disabled={busy}
-          onClick={() => {
-            if (!busy) onUndo();
+          onClick={(event) => {
+            if (!busy) onUndo(event);
           }}
         >
           Undo
@@ -59,7 +65,7 @@ export function AnswerBar({
         className="off-answer-close"
         aria-label="Close this message"
         title="Close"
-        onClick={() => onClose(true)}
+        onClick={(event) => onClose(true, event)}
       >
         ✕
       </button>

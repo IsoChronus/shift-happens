@@ -526,139 +526,125 @@ export function TimeOffCalendar({
           </tfoot>
         </table>
       </div>
-      <div className="off-below">
-        {chosen >= 0 && people?.[chosen] ? (
-          (() => {
-            const day = days[chosen];
-            const info = people[chosen];
-            const nightAway = night?.away[chosen];
-            if (!day || !info) return null;
-            const totalAway =
-              info.off.length + info.away.length + info.asked.length;
-            return (
-              <div
-                className="off-day-card"
-                role="region"
-                aria-label="Selected day summary"
-              >
-                <div className="off-day-card-head">
-                  <div className="cluster">
-                    <strong>{day.longLabel}</strong>
-                    <span className="tag">{totalAway} away or asked</span>
-                    {night && nightAway && (
-                      <span
-                        className={`tag${nightAway.size > 0 ? " tag-warn" : " tag-ok"}`}
-                      >
-                        Night bench: {night.total - nightAway.size}/
-                        {night.total}
-                      </span>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-quiet"
-                    onClick={closeSummary}
-                  >
-                    Close
-                  </button>
-                </div>
-                <div className="off-day-card-body">
-                  {info.off.length > 0 && (
-                    <p>
-                      <b>Approved off:</b> {renderPeopleLinks(info.off)}
-                    </p>
-                  )}
-                  {info.away.length > 0 && (
-                    <p>
-                      <b>Cannot work:</b> {renderPeopleLinks(info.away)}
-                    </p>
-                  )}
-                  {info.asked.length > 0 && (
-                    <p>
-                      <b>Requested:</b> {renderPeopleLinks(info.asked)}
-                    </p>
-                  )}
-                  {totalAway === 0 && <p>Nobody is away on this day.</p>}
-                  {night && nightAway && nightAway.size > 0 && (
-                    <p>
-                      <b>Night staff away:</b>{" "}
-                      {renderPeopleLinks([...nightAway])}
-                    </p>
-                  )}
-                </div>
-              </div>
-            );
-          })()
-        ) : (
-          <p className="off-hint">
-            {notice ||
-              "Choose or drag across days to add time off. Choose a number in the footer to open a day capacity card."}
-          </p>
-        )}
-        <ul className="off-legend" aria-label="What the marks mean">
-          <li>
-            <span className="off-swatch is-off" aria-hidden="true" /> Approved
-            (✓)
-          </li>
-          <li>
-            <span className="off-swatch is-asked" aria-hidden="true" /> Asked
-            (?)
-          </li>
-          <li>
-            <span className="off-swatch is-away" aria-hidden="true" /> Cannot
-            work (–)
-          </li>
-          <li>
-            <span className="off-swatch is-away is-hard" aria-hidden="true" />{" "}
-            Hard block (⊘)
-          </li>
-          <li>
-            <span className="off-swatch is-can" aria-hidden="true" /> Available
-            (+)
-          </li>
-          <li>
-            <span
-              className="off-swatch is-can is-preferred"
-              aria-hidden="true"
-            />{" "}
-            Preferred (★)
-          </li>
-          <li>
-            <span className="off-swatch is-denied" aria-hidden="true" /> Denied
-            (✕)
-          </li>
-          {partial && (
-            <li>
-              <span className="off-swatch is-away is-part" aria-hidden="true" />{" "}
-              Part of the day
-            </li>
-          )}
-          <li>
-            <span className="off-legend-shifts" aria-hidden="true">
-              {TIMES_OF_DAY.map((time) => (
-                <i key={time} className={timeOfDayClass[time]} />
-              ))}
-            </span>{" "}
-            Scheduled shift
-          </li>
-          <li className="off-keys">
-            <Popover
-              label="Keyboard"
-              className="btn btn-sm btn-quiet"
-              align="right"
-              panelLabel="Calendar keyboard shortcuts"
-              panelClassName="off-keys-popover"
+      {chosen >= 0 &&
+        people?.[chosen] &&
+        (() => {
+          const day = days[chosen];
+          const info = people[chosen];
+          const nightAway = night?.away[chosen];
+          if (!day || !info) return null;
+          const totalAway =
+            info.off.length + info.away.length + info.asked.length;
+          return (
+            <div
+              className="off-day-card"
+              role="region"
+              aria-label="Selected day summary"
             >
-              <p id="off-keys">
-                Arrow keys move between days. Shift with Left or Right chooses
-                several days, and Enter adds to them. F2 goes to the entries on
-                a day, Up and Down move between them, Enter opens one and Escape
-                goes back. Left from the first day goes to the name, where Enter
-                opens the person.
-              </p>
-            </Popover>
-          </li>
-        </ul>
+              <div className="off-day-card-head">
+                <div className="cluster">
+                  <strong>{day.longLabel}</strong>
+                  <span className="tag">{totalAway} away or asked</span>
+                  {night && nightAway && (
+                    <span
+                      className={`tag${nightAway.size > 0 ? " tag-warn" : " tag-ok"}`}
+                    >
+                      Night bench: {night.total - nightAway.size}/{night.total}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-quiet"
+                  onClick={closeSummary}
+                >
+                  Close
+                </button>
+              </div>
+              <div className="off-day-card-body">
+                {info.off.length > 0 && (
+                  <p>
+                    <b>Approved off:</b> {renderPeopleLinks(info.off)}
+                  </p>
+                )}
+                {info.away.length > 0 && (
+                  <p>
+                    <b>Cannot work:</b> {renderPeopleLinks(info.away)}
+                  </p>
+                )}
+                {info.asked.length > 0 && (
+                  <p>
+                    <b>Requested:</b> {renderPeopleLinks(info.asked)}
+                  </p>
+                )}
+                {totalAway === 0 && <p>Nobody is away on this day.</p>}
+                {night && nightAway && nightAway.size > 0 && (
+                  <p>
+                    <b>Night staff away:</b> {renderPeopleLinks([...nightAway])}
+                  </p>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+      <div className="off-below">
+        <p className="off-hint">
+          {notice ||
+            "Drag across days to add time off. Click a footer count to inspect day capacity."}
+        </p>
+        <div className="off-keys">
+          <Popover
+            label="Legend & keys"
+            className="btn btn-sm btn-quiet"
+            align="right"
+            panelLabel="Calendar legend and keyboard shortcuts"
+            panelClassName="off-keys-popover"
+          >
+            <ul className="off-legend-list" aria-label="What the marks mean">
+              <li>
+                <span className="off-swatch is-off" aria-hidden="true" />{" "}
+                Approved time off (✓)
+              </li>
+              <li>
+                <span className="off-swatch is-asked" aria-hidden="true" />{" "}
+                Requested time off (?)
+              </li>
+              <li>
+                <span className="off-swatch is-away" aria-hidden="true" />{" "}
+                Unavailable (–) / Hard block (⊘)
+              </li>
+              <li>
+                <span className="off-swatch is-can" aria-hidden="true" />{" "}
+                Available (+) / Preferred (★)
+              </li>
+              <li>
+                <span className="off-swatch is-denied" aria-hidden="true" />{" "}
+                Denied (✕)
+              </li>
+              {partial && (
+                <li>
+                  <span
+                    className="off-swatch is-away is-part"
+                    aria-hidden="true"
+                  />{" "}
+                  Partial-day entry
+                </li>
+              )}
+              <li>
+                <span className="off-legend-shifts" aria-hidden="true">
+                  {TIMES_OF_DAY.map((time) => (
+                    <i key={time} className={timeOfDayClass[time]} />
+                  ))}
+                </span>{" "}
+                Scheduled shift
+              </li>
+            </ul>
+            <p id="off-keys" className="fine-print">
+              Arrow keys move between days. Shift+Arrow selects a range, Enter
+              adds. F2 enters day items, Escape returns.
+            </p>
+          </Popover>
+        </div>
       </div>
     </div>
   );
@@ -724,40 +710,16 @@ const NightRow = memo(function NightRow({
   night: NightStaff;
   names: (ids: readonly string[]) => string;
 }) {
-  // Six weeks leave too little room for a number per day, so equal days of a
-  // week share one.
-  const merge = days.length > 28;
-  const runs: { index: number; span: number }[] = [];
-  days.forEach((_, index) => {
-    const last = runs.at(-1);
-    if (
-      merge &&
-      last &&
-      index % 7 !== 0 &&
-      away[last.index]!.size === away[index]!.size &&
-      [...away[index]!].every((id) => away[last.index]!.has(id))
-    )
-      last.span++;
-    else runs.push({ index, span: 1 });
-  });
   return (
     <tr className="off-night-row">
       <th scope="row">Night staff here</th>
-      {runs.map(({ index, span }) => {
+      {days.map((day, index) => {
         const gone = away[index]!;
-        const first = days[index]!;
         return (
           <td
-            key={first.date}
-            colSpan={span}
-            className={
-              span === 1
-                ? first.className
-                : first.className
-                    .replace(/\bis-(?:weekend|today|cut)\b/g, "")
-                    .trim()
-            }
-            title={`${rangeText(first.date, days[index + span - 1]!.date)}: ${total - gone.size} of ${total} night staff here${gone.size ? `. Away: ${names([...gone])}` : ""}`}
+            key={day.date}
+            className={day.className}
+            title={`${rangeText(day.date, day.date)}: ${total - gone.size} of ${total} night staff here${gone.size ? `. Away: ${names([...gone])}` : ""}`}
           >
             <span className={`fill-count${gone.size ? " is-short" : ""}`}>
               {total - gone.size}/{total}
@@ -895,6 +857,24 @@ const PersonRow = memo(function PersonRow({
                   onOpen={onOpen}
                 />
               ) : null,
+            )}
+            {bars.length > 0 && (
+              <button
+                type="button"
+                tabIndex={-1}
+                className="off-cell-add"
+                title={`Add another entry for ${person.display_name} on ${day.label}`}
+                aria-label={`Add another entry for ${person.display_name} on ${day.label}`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onAdd(person.id, date, date, {
+                    x: event.clientX,
+                    y: event.clientY + 8,
+                  });
+                }}
+              >
+                +
+              </button>
             )}
             {working.length > 0 && (
               <span className="off-shifts" aria-hidden="true">

@@ -4,7 +4,7 @@ import {
   localWeekday,
   parseLocalDate,
 } from "../lib/localDate";
-import { shortMonths, shortWeekdays } from "../lib/calendar";
+import { shortMonths, shortWeekdays, weekdayNames } from "../lib/calendar";
 import { positionTitleWithSlot, positionWithSlot } from "../lib/board";
 import { memo, useMemo } from "react";
 import { Link } from "react-router";
@@ -88,31 +88,46 @@ export function ImpactPreview({
     return <LoadError message={query.error} onRetry={query.reload} />;
   if (!query.currentData) return <p>{checking}</p>;
   return (
-    <section className="roster-review">
-      <div className="impact-overlap-row">
+    <details
+      className="entry-impact-fold"
+      open={query.currentData.shifts.length > 0 || Boolean(overlap?.own)}
+    >
+      <summary className="entry-impact-summary">
+        <span>
+          <strong>
+            {plural(query.currentData.shifts.length, "affected shift")}
+          </strong>
+          {schedules}
+        </span>
+        <span className="cluster">
+          {withoutCover > 0 && (
+            <span className="tag tag-warn">{withoutCover} no replacement</span>
+          )}
+          {overlap && coworkers && (
+            <span className={count ? "tag tag-warn" : "tag tag-ok"}>
+              {coworkers}
+            </span>
+          )}
+        </span>
+      </summary>
+      <div className="entry-impact-body">
         {overlap?.own && (
           <p className="notice notice-warn">{ownTimeOffConflict}</p>
         )}
-        {approved.error ? (
+        {approved.error && (
           <LoadError message={approved.error} onRetry={approved.reload} />
-        ) : !overlap ? (
-          <span className="summary-line">{checking}</span>
-        ) : coworkers ? (
-          <span className={count ? "tag tag-warn" : "tag tag-ok"}>
-            {coworkers}
-          </span>
-        ) : null}
+        )}
+        <AffectedShifts
+          shifts={query.currentData.shifts}
+          schedules={schedules}
+          withoutCover={withoutCover}
+          labels={impact.labels}
+          employeeId={data.employee_id}
+          employees={employees}
+          onLeave={onLeave}
+        />
       </div>
-      <AffectedShifts
-        shifts={query.currentData.shifts}
-        schedules={schedules}
-        withoutCover={withoutCover}
-        labels={impact.labels}
-        employeeId={data.employee_id}
-        employees={employees}
-        onLeave={onLeave}
-      />
-    </section>
+    </details>
   );
 }
 
@@ -291,6 +306,11 @@ export function Recurrence({
   if (!("entry_type" in data)) return null;
   // `skip` also keeps dates that another range or weekday left out.
   const skipped = matches?.filter((date) => skip.has(date)).length ?? 0;
+  const weekdaysOnly =
+    days.length === 5 && [1, 2, 3, 4, 5].every((d) => days.includes(d));
+  const weekendsOnly =
+    days.length === 2 && days.includes(0) && days.includes(6);
+  const noMatches = Array.isArray(matches) && matches.length === 0;
   return (
     <>
       <label className="choice-line">
@@ -321,6 +341,7 @@ export function Recurrence({
                   key={day}
                   className="btn btn-sm"
                   type="button"
+                  aria-label={weekdayNames[i]}
                   aria-pressed={days.includes(i)}
                   onClick={() =>
                     setDays((current) =>
@@ -334,10 +355,11 @@ export function Recurrence({
                 </button>
               ))}
             </div>
-            <div className="cluster" style={{ gap: 6 }}>
+            <div className="cluster cluster-tight">
               <button
                 type="button"
                 className="btn btn-quiet btn-sm"
+                aria-pressed={weekdaysOnly}
                 onClick={() => setDays([1, 2, 3, 4, 5])}
               >
                 Mon–Fri
@@ -345,21 +367,45 @@ export function Recurrence({
               <button
                 type="button"
                 className="btn btn-quiet btn-sm"
+                aria-pressed={weekendsOnly}
                 onClick={() => setDays([0, 6])}
               >
                 Weekends
               </button>
             </div>
           </div>
-          {!matches || noDates ? (
-            <p>{summary}</p>
+          {!matches ? (
+            <p className="field-error">{RANGE_LIMIT}</p>
+          ) : noDates ? (
+            <p className="field-help">{intervalPreview(data)}</p>
+          ) : noMatches ? (
+            <p className="field-error">
+              No matching weekdays in this date range.
+            </p>
           ) : (
             <>
-              <strong>{summary}</strong>
-              <p className="field-help">
-                Uncheck exceptions. You can edit one saved date or change it and
-                the following dates together.
-              </p>
+              <strong>
+                {selected?.length} {selected?.length === 1 ? "date" : "dates"}
+                {!noHours && ` · ${entryHours(data)}`}
+              </strong>
+              {noHours && (
+                <p className="field-error">{intervalPreview(data)}</p>
+              )}
+              <div className="cluster-between">
+                <p className="field-help">
+                  Uncheck exceptions. You can edit one saved date or change it
+                  and the following dates together.
+                </p>
+                {skipped > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-quiet"
+                    onClick={() => setSkip(new Set())}
+                  >
+                    Reset exclusions
+                  </button>
+                )}
+              </div>
               <details className="recurrence-dates-disclosure">
                 <summary>
                   Exclude specific dates
@@ -411,21 +457,31 @@ const RecurrenceDates = memo(function RecurrenceDates({
         <div key={group.key} className="recurrence-month-group">
           <strong className="recurrence-month-label">{group.label}</strong>
           <div className="recurrence-dates">
-            {group.dates.map((date) => (
-              <label key={date} className="choice-line">
-                <input
-                  type="checkbox"
-                  checked={!skip.has(date)}
-                  onChange={(e) => {
-                    const next = new Set(skip);
-                    if (e.target.checked) next.delete(date);
-                    else next.add(date);
-                    setSkip(next);
-                  }}
-                />
-                {displayFriendlyDate(date)}
-              </label>
-            ))}
+            {group.dates.map((date) => {
+              const parsed = parseLocalDate(date);
+              const shortDay = parsed.ok
+                ? `${shortWeekdays[localWeekday(parsed.value)]} ${parsed.value.day}`
+                : displayFriendlyDate(date);
+              return (
+                <label
+                  key={date}
+                  className="choice-line"
+                  aria-label={displayFriendlyDate(date)}
+                >
+                  <input
+                    type="checkbox"
+                    checked={!skip.has(date)}
+                    onChange={(e) => {
+                      const next = new Set(skip);
+                      if (e.target.checked) next.delete(date);
+                      else next.add(date);
+                      setSkip(next);
+                    }}
+                  />
+                  {shortDay}
+                </label>
+              );
+            })}
           </div>
         </div>
       ))}

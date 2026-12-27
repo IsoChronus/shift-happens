@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link, useSearchParams } from "react-router";
+import { Link, useLocation, useSearchParams } from "react-router";
 import { PeopleTabs } from "../components/PeopleTabs";
 import { useCommandQuery } from "../hooks/useCommandQuery";
 import { useLocalToday } from "../hooks/useLocalToday";
@@ -18,6 +18,7 @@ import {
   LoadError,
 } from "../RecordControls";
 import { EntryList, type ListChoices } from "./EntryList";
+import { entryKinds, type EntryKind } from "./entryKinds";
 import type { CalendarTarget } from "./TimeOffCalendar";
 import { TimeOffView } from "./TimeOffView";
 import { calendarOrder, daysFrom, introText, weekWindow } from "./timeOffWeeks";
@@ -36,6 +37,7 @@ const passes = (employee: Employee, filter: RowFilter) =>
     : employee.can_work_weekends);
 
 export function AvailabilityPto() {
+  const { key: locationKey, search: locationSearch } = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const employeeId = searchParams.get("employee") || null;
   function chooseEmployee(id: string | null) {
@@ -82,6 +84,20 @@ export function AvailabilityPto() {
   const [staffSearch, setStaffSearch] = useState("");
   const [rowFilter, setRowFilter] = useState<RowFilter>("all");
   const [activeOnly, setActiveOnly] = useState(true);
+  const nextAddId = useRef(0);
+  const [viewBusy, setViewBusy] = useState(false);
+  const [addRequest, setAddRequest] = useState<{
+    id: number;
+    kind: EntryKind;
+  } | null>(null);
+  const clearAddRequest = useCallback(() => setAddRequest(null), []);
+  // Never replay an unconsumed Add request after switching views or navigating.
+  const addScope = `${mode}:${locationKey}:${locationSearch}`;
+  const [lastAddScope, setLastAddScope] = useState(addScope);
+  if (addScope !== lastAddScope) {
+    setLastAddScope(addScope);
+    if (addRequest !== null) setAddRequest(null);
+  }
   const [choices, setChoices] = useState<ListChoices>({
     criteria: { filter: "current", start_date: null, end_date: null },
     kind: "pto",
@@ -205,10 +221,12 @@ export function AvailabilityPto() {
   const filterCount = (rowFilter !== "all" ? 1 : 0) + (!activeOnly ? 1 : 0);
   const filtered = filterCount > 0;
   const nobody = list?.length === 0;
+  const addDisabled =
+    saving || viewBusy || (mode === "calendar" && (!home || !view));
 
   return (
     <section
-      className={`page time-off${mode === "calendar" ? " is-calendar" : ""}`}
+      className={`time-off-page${mode === "calendar" ? " is-calendar" : ""}`}
       aria-labelledby="page-title"
     >
       {/* Saving a series closes the drawer before navigation can resume. */}
@@ -226,8 +244,16 @@ export function AvailabilityPto() {
           }}
         />
       )}
-      <div className="off-top-bar">
-        <PeopleTabs />
+      <header className="people-header">
+        <h1
+          id="page-title"
+          ref={heading}
+          tabIndex={-1}
+          className="visually-hidden"
+        >
+          Time off
+        </h1>
+        <PeopleTabs employeeId={employeeId} />
         {!nobody && (
           <div className="segmented" role="group" aria-label="View">
             <button
@@ -248,48 +274,31 @@ export function AvailabilityPto() {
             </button>
           </div>
         )}
-      </div>
-      <header className="view-head">
-        <div>
-          <h1 id="page-title" ref={heading} tabIndex={-1}>
-            Time off
-          </h1>
-          <p>
-            {nobody
-              ? "Who is away, and who has asked to be."
-              : mode === "list"
-                ? "Every entry on record: time off, days people cannot work and extra days they can."
-                : intro || "\u00a0"}
-            {!nobody && mode === "calendar" && !atHome && (
-              <>
-                {" "}
-                <button
-                  type="button"
-                  className="off-back"
-                  onClick={() => {
-                    goTo(null);
-                    heading.current?.focus();
-                  }}
-                >
-                  {home?.schedule ? "Back to the schedule" : "Back to today"}
-                </button>
-              </>
-            )}
-          </p>
-        </div>
-        <div className="push off-tools">
+        {!nobody && mode === "calendar" && intro && (
+          <span className="off-header-intro fine-print">{intro}</span>
+        )}
+        {!nobody && mode === "calendar" && !atHome && (
+          <button
+            type="button"
+            className="btn btn-sm btn-quiet"
+            onClick={() => goTo(null)}
+          >
+            {home?.schedule ? "Back to schedule" : "Back to today"}
+          </button>
+        )}
+        <span className="push" />
+        <div className="off-tools">
           {mode === "calendar" && list && list.length > 0 && (
             <>
               {chosen && (
                 <button
                   type="button"
-                  className="btn btn-quiet off-chosen"
+                  className="btn btn-sm btn-quiet off-chosen"
                   aria-label={`Stop highlighting ${chosen.display_name}`}
                   title="Stop highlighting"
                   onClick={() => {
                     setLink(null);
                     chooseEmployee(null);
-                    heading.current?.focus();
                   }}
                 >
                   <span className="off-chosen-name">{chosen.display_name}</span>
@@ -301,7 +310,7 @@ export function AvailabilityPto() {
               <GoToDate onGo={goTo} />
               <Popover
                 label={filtered ? `Filter (${filterCount})` : "Filter"}
-                className={`btn${filtered ? " is-on" : ""}`}
+                className={`btn btn-sm${filtered ? " is-on" : ""}`}
                 panelLabel="Which people to show"
                 panelClassName="off-filter"
               >
@@ -330,92 +339,142 @@ export function AvailabilityPto() {
               </Popover>
             </>
           )}
+          {list && list.length > 0 && (
+            <Popover
+              label="+ Add entry"
+              className="btn btn-primary btn-sm"
+              disabled={addDisabled}
+              title={
+                addDisabled
+                  ? "Wait for the current action to finish before adding an entry"
+                  : undefined
+              }
+              align="right"
+              panelLabel="What to add"
+              panelClassName="menu off-add-menu"
+            >
+              {(["Time off", "Availability"] as const).map((group, gi) => (
+                <div key={group} role="group" aria-label={group}>
+                  {gi > 0 && <hr className="menu-sep" />}
+                  <div className="menu-group-label">{group}</div>
+                  {entryKinds
+                    .filter((kind) => kind.group === group)
+                    .map((kind) => (
+                      <button
+                        key={kind.label}
+                        type="button"
+                        className="menu-item"
+                        disabled={addDisabled}
+                        onClick={() => {
+                          if (addDisabled) return;
+                          nextAddId.current += 1;
+                          setAddRequest({ id: nextAddId.current, kind });
+                        }}
+                      >
+                        <span
+                          className={`off-swatch is-${kind.looks}${kind.swatchClass ? ` ${kind.swatchClass}` : ""}`}
+                          aria-hidden="true"
+                        />
+                        <span className="menu-item-label">{kind.label}</span>
+                      </button>
+                    ))}
+                </div>
+              ))}
+            </Popover>
+          )}
         </div>
       </header>
-
-      {employees.error && (
-        <LoadError
-          message={`The staff list couldn’t be loaded. ${employees.error}`}
-          onRetry={employees.reload}
-        />
-      )}
-      {homeError && mode === "calendar" && (
-        <LoadError
-          message={`The schedules couldn’t be loaded. ${homeError}`}
-          onRetry={reload}
-        />
-      )}
-      {loadingText && <p className="status-line">{loadingText}</p>}
-      {nobody && (
-        <div className="empty">
-          <h2>No staff yet</h2>
-          <p>Add your staff first. Then their time off goes here.</p>
-          <Link className="btn btn-primary" to="/employees">
-            Go to Staff
-          </Link>
-        </div>
-      )}
-      {list &&
-        !nobody &&
-        (mode === "list" ? (
-          <EntryList
-            todayDate={today}
-            saving={saving}
-            employees={list}
-            chosen={chosen}
-            employeeId={employeeId}
-            chooseEmployee={chooseEmployee}
-            visibleStaff={rows}
-            staffSearch={staffSearch}
-            setStaffSearch={setStaffSearch}
-            activeOnly={activeOnly}
-            setActiveOnly={setActiveOnly}
-            choices={choices}
-            setChoices={setChoices}
+      <div className="page time-off">
+        {employees.error && (
+          <LoadError
+            message={`The staff list couldn’t be loaded. ${employees.error}`}
+            onRetry={employees.reload}
           />
-        ) : (
-          home &&
-          view && (
-            <TimeOffView
-              today={today}
-              home={home}
-              schedules={ordered}
-              schedulesKnown={schedulesKnown}
-              reloadSchedules={reload}
-              view={view}
-              staff={list}
-              visible={rows}
-              highlightedId={chosen?.id ?? null}
-              link={link}
-              onClearPrefill={clearPrefill}
-              search={staffSearch}
-              onSearch={setStaffSearch}
-              onWeeks={(count) => {
-                clearPrefill();
-                setWeeks(count);
-              }}
-              onWeek={(start) => {
-                // A tile of a long view opens that one week.
-                if (view.weeks > 2) setWeeks(1);
-                goTo(start);
-              }}
-              onPage={(direction) =>
-                goTo(
-                  windowDate(date ?? home.opensOn, direction * view.step * 7),
-                )
-              }
-              onShow={(employee, start) => {
-                clearPrefill();
-                if (!rows.some((e) => e.id === employee)) resetRows();
-                if (start) setDate(start);
-              }}
-              onShowAll={() => {
-                resetRows();
-                if (!list.some(isActive)) setActiveOnly(false);
-              }}
+        )}
+        {homeError && mode === "calendar" && (
+          <LoadError
+            message={`The schedules couldn’t be loaded. ${homeError}`}
+            onRetry={reload}
+          />
+        )}
+        {loadingText && <p className="status-line">{loadingText}</p>}
+        {nobody && (
+          <div className="empty">
+            <h2>No staff yet</h2>
+            <p>Add your staff first. Then their time off goes here.</p>
+            <Link className="btn btn-primary" to="/employees">
+              Go to Staff
+            </Link>
+          </div>
+        )}
+        {list &&
+          !nobody &&
+          (mode === "list" ? (
+            <EntryList
+              todayDate={today}
+              saving={saving}
+              employees={list}
+              chosen={chosen}
+              employeeId={employeeId}
+              chooseEmployee={chooseEmployee}
+              visibleStaff={rows}
+              staffSearch={staffSearch}
+              setStaffSearch={setStaffSearch}
+              activeOnly={activeOnly}
+              setActiveOnly={setActiveOnly}
+              choices={choices}
+              setChoices={setChoices}
+              addRequest={addRequest}
+              onAddHandled={clearAddRequest}
+              onBusyChange={setViewBusy}
             />
-          )
-        ))}
+          ) : (
+            home &&
+            view && (
+              <TimeOffView
+                today={today}
+                home={home}
+                schedules={ordered}
+                schedulesKnown={schedulesKnown}
+                reloadSchedules={reload}
+                view={view}
+                staff={list}
+                visible={rows}
+                highlightedId={chosen?.id ?? null}
+                link={link}
+                onClearPrefill={clearPrefill}
+                search={staffSearch}
+                onSearch={setStaffSearch}
+                onWeeks={(count) => {
+                  clearPrefill();
+                  setWeeks(count);
+                }}
+                onWeek={(start) => {
+                  // A tile of a long view opens that one week.
+                  if (view.weeks > 2) setWeeks(1);
+                  goTo(start);
+                }}
+                onPage={(direction) =>
+                  goTo(
+                    windowDate(date ?? home.opensOn, direction * view.step * 7),
+                  )
+                }
+                onShow={(employee, start) => {
+                  clearPrefill();
+                  if (!rows.some((e) => e.id === employee)) resetRows();
+                  if (start) setDate(start);
+                }}
+                onShowAll={() => {
+                  resetRows();
+                  if (!list.some(isActive)) setActiveOnly(false);
+                }}
+                addRequest={addRequest}
+                onAddHandled={clearAddRequest}
+                onBusyChange={setViewBusy}
+              />
+            )
+          ))}
+      </div>
     </section>
   );
 }
