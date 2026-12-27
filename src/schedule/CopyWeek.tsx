@@ -1,4 +1,3 @@
-import { formatLocalTimestamp } from "../lib/fileDetails";
 import { slotLabel } from "../lib/board";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { useDialogDraft, useWriteGuard } from "../hooks/useWindowDraft";
@@ -11,11 +10,7 @@ import { desktopInvoke, readCommandResult } from "../lib/ipc";
 import { errorText } from "../lib/recordFeedback";
 import { exclusionLabels } from "../lib/generation";
 import { editorFindingLabel } from "../lib/editorText";
-import {
-  canCopyWeek,
-  planChoiceDetails,
-  type Schedule,
-} from "../lib/schedules";
+import { canCopyWeek, type Schedule } from "../lib/schedules";
 import {
   displayLocalDate,
   localWeekday,
@@ -57,6 +52,21 @@ const labels: Readonly<Record<string, string>> = {
   coverage_changed: "Position or shift changed",
 };
 
+/** 7-day week starts available inside a source schedule. */
+function sourceWeeks(source: Schedule): { label: string; start: string }[] {
+  const maxStart = moveDate(source.end_date, -6);
+  if (!maxStart) return [];
+  const list: { label: string; start: string }[] = [];
+  let cursor = source.start_date;
+  let index = 1;
+  while (cursor && cursor <= maxStart && index <= 12) {
+    list.push({ label: `Week ${index}`, start: cursor });
+    cursor = moveDate(cursor, 7);
+    index++;
+  }
+  return list;
+}
+
 export function CopyWeek({
   plans,
   openId,
@@ -70,13 +80,14 @@ export function CopyWeek({
   onClose: () => void;
 }) {
   const [createdId, setCreatedId] = useState("");
-  const sources = useMemo(() => {
-    const details = planChoiceDetails(plans);
-    return plans.filter(canCopyWeek).map((p) => ({
-      ...p,
-      label: `${planLabel(p)} · ${p.status === "final" ? "Final" : "Draft"} · ${details.get(p.id) ?? formatLocalTimestamp(p.created_at)}`,
-    }));
-  }, [plans]);
+  const sources = useMemo(
+    () =>
+      plans.filter(canCopyWeek).map((p) => ({
+        ...p,
+        label: `${planLabel(p)} · ${p.status === "final" ? "Final" : "Draft"}`,
+      })),
+    [plans],
+  );
   const [sourceId, setSourceId] = useState("");
   const first = openId ? sources.find((p) => p.id === openId) : sources[0];
   const source = sourceId ? sources.find((p) => p.id === sourceId) : first;
@@ -90,6 +101,7 @@ export function CopyWeek({
   const busy = action !== null;
   const [startTouched, setStartTouched] = useState(false);
   const [startEdited, setStartEdited] = useState(false);
+  const [editingDates, setEditingDates] = useState(false);
   const [error, setError] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const [exceptions, setExceptions] = useState(true);
@@ -129,19 +141,18 @@ export function CopyWeek({
             request: { request, token: preview.token },
           }),
         );
-        // Retire the draft before the router checks for unsaved edits.
         setCreatedId(plan.id);
       } else {
         const result = readCommandResult(
           await desktopInvoke<Preview>("preview_week_copy", { request }),
         );
         setPreview(result);
+        setEditingDates(false);
         setExceptions(result.rows.some(isException));
       }
     } catch (e) {
       setError(errorText(e));
       setPreview(null);
-      // Create goes away with the preview.
       if (save) focusAfterRender(() => previewButton.current);
     } finally {
       setAction(null);
@@ -156,7 +167,10 @@ export function CopyWeek({
       (exceptions ? preview?.rows.filter(isException) : preview?.rows) ?? [],
     [preview, exceptions],
   );
-  // The copy rejects a new week that starts on another weekday.
+  const weekChips = useMemo(
+    () => (source ? sourceWeeks(source) : []),
+    [source],
+  );
   const fromWeekday = weekdayOf(from);
   const startWeekday = weekdayOf(start);
   const weekdayMismatch =
@@ -171,7 +185,6 @@ export function CopyWeek({
         : null,
   );
   useAnnouncement(error || null, "assertive");
-  // Announced once the date is left, as other field errors are.
   useAnnouncement(
     startTouched && weekdayMismatch
       ? `The copied days start on a ${weekdayNames[fromWeekday]}. Start the new week on a ${weekdayNames[fromWeekday]} too.`
@@ -198,47 +211,54 @@ export function CopyWeek({
       <OpenCreated id={createdId} onCreated={onCreated} onClose={onClose} />
     );
   const footer = source ? (
-    <div className="cluster" style={{ width: "100%" }}>
-      <button
-        type="button"
-        className="btn"
-        disabled={busy}
-        onClick={requestClose}
-      >
-        Cancel
-      </button>
-      {/* Both stay focusable while they work, so focus is not lost. */}
-      <button
-        ref={previewButton}
-        type="button"
-        className={preview ? "btn" : "btn btn-primary"}
-        disabled={!from || !start || weekdayMismatch || !!draftNameError}
-        aria-disabled={busy}
-        onClick={() => void review(false)}
-      >
-        {preview ? "Refresh preview" : "Preview week"}
-      </button>
-      {preview && (
+    <div className="review-footer-bar">
+      <span className="summary-line" role="status">
+        {busy
+          ? action === "create"
+            ? "Creating draft…"
+            : "Checking the new week…"
+          : ""}
+      </span>
+      <div className="cluster">
         <button
           type="button"
-          className="btn btn-primary"
-          disabled={!!draftNameError}
-          aria-disabled={busy}
-          onClick={() => void review(true)}
+          className="btn"
+          disabled={busy}
+          onClick={requestClose}
         >
-          {action === "create" ? "Creating draft…" : "Create draft"}
+          Cancel
         </button>
-      )}
-      {busy && (
-        <span className="summary-line">
-          {action === "create" ? "Creating draft…" : "Checking the new week…"}
-        </span>
-      )}
+        <button
+          ref={previewButton}
+          type="button"
+          className={preview ? "btn" : "btn btn-primary"}
+          disabled={!from || !start || weekdayMismatch || !!draftNameError}
+          aria-disabled={busy}
+          onClick={() => void review(false)}
+        >
+          {preview ? "Refresh preview" : "Preview week"}
+        </button>
+        {preview && (
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={!!draftNameError}
+            aria-disabled={busy}
+            onClick={() => void review(true)}
+          >
+            {action === "create" ? "Creating draft…" : "Create draft"}
+          </button>
+        )}
+      </div>
     </div>
   ) : undefined;
+
+  const showForm = !preview || editingDates;
+
   return (
     <ReviewDialog
       title="Copy a week"
+      subtitle="Reuse seven days of assignments in a new draft starting on the same weekday. Notes and locks stay behind."
       busy={busy}
       footer={footer}
       onClose={requestClose}
@@ -248,92 +268,165 @@ export function CopyWeek({
         <p>A source schedule must span at least seven days.</p>
       ) : (
         <>
-          <p>
-            Reuse seven days of assignments in a new draft. Start on the same
-            weekday. Notes, locks and time-off records stay behind. The current
-            schedule stays selected.
-          </p>
-          <fieldset disabled={busy} className="review-fields">
-            <label>
-              Source schedule
-              <select
-                value={source.id}
-                onChange={(e) => {
-                  const next = sources.find((p) => p.id === e.target.value);
-                  if (next) {
-                    setSourceId(next.id);
-                    setFrom(next.start_date);
-                    setStart(moveDate(next.start_date, 7));
-                    setStartEdited(false);
-                    reset();
-                  }
-                }}
+          {preview && !editingDates && (
+            <div className="copy-summary-bar">
+              <div>
+                <strong>{effectiveName}</strong>
+                <span className="fine-print">
+                  From {source.label} ({displayLocalDate(from)} –{" "}
+                  {displayLocalDate(moveDate(from, 6))}) →{" "}
+                  {displayLocalDate(start)} –{" "}
+                  {displayLocalDate(moveDate(start, 6))}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy}
+                onClick={() => setEditingDates(true)}
               >
-                {sources.map((p) => (
-                  <option value={p.id} key={p.id}>
-                    {p.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              New draft name
-              <input
-                value={name}
-                placeholder={defaultName}
-                aria-invalid={draftNameError ? true : undefined}
-                onChange={(e) => {
-                  setName(e.target.value);
-                  setError("");
-                }}
-              />
-              {draftNameError && (
-                <span className="field-error">{draftNameError}</span>
-              )}
-            </label>
-            <label>
-              Copy from
-              <input
-                type="date"
-                min={source.start_date}
-                max={moveDate(source.end_date, -6)}
-                value={from}
-                onChange={(e) => {
-                  setFrom(e.target.value);
-                  if (!startEdited) setStart(moveDate(e.target.value, 7));
-                  reset();
-                }}
-              />
-              <span className="field-help">
-                Through{" "}
-                {moveDate(from, 6) ? displayLocalDate(moveDate(from, 6)) : "—"}
-              </span>
-            </label>
-            <label>
-              New week starts
-              <input
-                type="date"
-                value={start}
-                onChange={(e) => {
-                  setStart(e.target.value);
-                  setStartEdited(true);
-                  reset();
-                }}
-                onBlur={() => setStartTouched(true)}
-              />
-              <span className="field-help">
-                Through{" "}
-                {moveDate(start, 6)
-                  ? displayLocalDate(moveDate(start, 6))
-                  : "—"}
-              </span>
-            </label>
-          </fieldset>
-          <p className="fine-print">
-            Current coverage and rules apply. Unmatched shifts, hard conflicts
-            and requested PTO leave slots open. Check neighboring schedules
-            before finalizing.
-          </p>
+                Edit dates
+              </button>
+            </div>
+          )}
+
+          {showForm && (
+            <>
+              <fieldset disabled={busy} className="review-fields">
+                <label>
+                  Source schedule
+                  <select
+                    value={source.id}
+                    onChange={(e) => {
+                      const next = sources.find((p) => p.id === e.target.value);
+                      if (next) {
+                        setSourceId(next.id);
+                        setFrom(next.start_date);
+                        setStart(moveDate(next.start_date, 7));
+                        setStartEdited(false);
+                        reset();
+                      }
+                    }}
+                  >
+                    {sources.map((p) => (
+                      <option value={p.id} key={p.id}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  New draft name
+                  <input
+                    value={name}
+                    placeholder={defaultName}
+                    aria-invalid={draftNameError ? true : undefined}
+                    onChange={(e) => {
+                      setName(e.target.value);
+                      setError("");
+                    }}
+                  />
+                  {draftNameError && (
+                    <span className="field-error">{draftNameError}</span>
+                  )}
+                </label>
+                <div className="copy-date-field">
+                  <label>
+                    Copy from
+                    <input
+                      type="date"
+                      min={source.start_date}
+                      max={moveDate(source.end_date, -6)}
+                      value={from}
+                      onChange={(e) => {
+                        setFrom(e.target.value);
+                        if (!startEdited) setStart(moveDate(e.target.value, 7));
+                        reset();
+                      }}
+                    />
+                  </label>
+                  <span className="field-help">
+                    Through{" "}
+                    {moveDate(from, 6)
+                      ? displayLocalDate(moveDate(from, 6))
+                      : "—"}
+                  </span>
+                  {weekChips.length > 1 && (
+                    <div className="pill-row copy-week-chips">
+                      {weekChips.map((w) => (
+                        <button
+                          key={w.start}
+                          type="button"
+                          className="pill"
+                          aria-pressed={from === w.start}
+                          onClick={() => {
+                            setFrom(w.start);
+                            if (!startEdited) setStart(moveDate(w.start, 7));
+                            reset();
+                          }}
+                        >
+                          {w.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <div className="copy-date-field">
+                  <label>
+                    New week starts
+                    {fromWeekday !== null
+                      ? ` (${weekdayNames[fromWeekday]})`
+                      : ""}
+                    <input
+                      type="date"
+                      step={7}
+                      min={from ? moveDate(from, -364) : undefined}
+                      value={start}
+                      onChange={(e) => {
+                        setStart(e.target.value);
+                        setStartEdited(true);
+                        reset();
+                      }}
+                      onBlur={() => setStartTouched(true)}
+                    />
+                  </label>
+                  <span className="field-help">
+                    Through{" "}
+                    {moveDate(start, 6)
+                      ? displayLocalDate(moveDate(start, 6))
+                      : "—"}
+                  </span>
+                  {from && (
+                    <div className="pill-row copy-week-chips">
+                      {([1, 2, 4] as const).map((wks) => {
+                        const target = moveDate(from, wks * 7);
+                        if (!target) return null;
+                        return (
+                          <button
+                            key={wks}
+                            type="button"
+                            className="pill"
+                            aria-pressed={start === target}
+                            onClick={() => {
+                              setStart(target);
+                              setStartEdited(true);
+                              reset();
+                            }}
+                          >
+                            +{wks} wk{wks === 1 ? "" : "s"}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </fieldset>
+              <p className="fine-print">
+                Current coverage and rules apply. Conflicts, unmatched shifts,
+                and requested time off leave slots open.
+              </p>
+            </>
+          )}
           {weekdayMismatch &&
             (() => {
               const delta = (fromWeekday - startWeekday + 7) % 7;
@@ -366,17 +459,15 @@ export function CopyWeek({
           {preview && (
             <>
               <div className="kpi-strip" role="group" aria-label="Copy summary">
-                <div className="kpi-tile">
+                <div className="kpi-tile is-ok">
                   <span className="kpi-label">Copied</span>
-                  <strong className="kpi-value is-ok">
+                  <strong className="kpi-value">
                     {preview.rows.length - open}
                   </strong>
                 </div>
-                <div className="kpi-tile">
+                <div className={`kpi-tile${open > 0 ? " is-warn" : ""}`}>
                   <span className="kpi-label">Left open</span>
-                  <strong className={`kpi-value${open > 0 ? " is-warn" : ""}`}>
-                    {open}
-                  </strong>
+                  <strong className="kpi-value">{open}</strong>
                 </div>
                 <div className="kpi-tile">
                   <span className="kpi-label">Unmatched shifts</span>
