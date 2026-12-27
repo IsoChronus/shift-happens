@@ -107,13 +107,9 @@ export function PrintPages({
   onReload: () => void;
   onClose: () => void;
 }) {
-  const [previewScale, setPreviewScale] = useState<
-    "fit" | "actual" | "distance"
-  >("fit");
-  const effectiveScale =
-    choice.kind === "people" && previewScale === "distance"
-      ? "fit"
-      : previewScale;
+  const [previewScale, setPreviewScale] = useState<"fit" | "100" | "125">(
+    "fit",
+  );
   // Once used, keep the field mounted across ranges, including when the
   // last character is cleared while a shorter list has focus.
   const [peopleSearch, setPeopleSearch] = useState<string | null>(null);
@@ -251,15 +247,14 @@ export function PrintPages({
         back="Schedule"
         onBack={onClose}
         busy={locked}
-        title={choice.kind === "wall" ? "Wall page" : "Each person"}
+        title={choice.kind === "wall" ? "Wall calendar" : "Each person"}
         schedule={schedule}
         info={info}
         tabs={studioTabs}
       >
-        {/* Both stay focusable while pages load or a file is written. */}
         <button
           type="button"
-          className="btn"
+          className="btn btn-sm"
           aria-disabled={locked || !ready}
           onClick={savePdf}
         >
@@ -267,7 +262,7 @@ export function PrintPages({
         </button>
         <button
           type="button"
-          className="btn btn-primary"
+          className="btn btn-sm btn-primary"
           aria-disabled={locked || !ready}
           onClick={print}
         >
@@ -275,19 +270,21 @@ export function PrintPages({
           Print
         </button>
       </PrintBar>
-      <div className="wp-body">
+      <div className="print-studio-grid">
         <aside
-          className="wp-options export-controls"
+          className="print-studio-rail export-controls"
           aria-label="What to print"
         >
-          <fieldset disabled={locked}>
+          <fieldset className="print-studio-rail-body" disabled={locked}>
             {modeSwitcher}
-            <section>
-              <h2>How many weeks per page?</h2>
+            <div className="print-studio-group">
+              <span className="out-config-label">Weeks per page</span>
               <PeriodSwitch
                 value={choice.weeks}
                 onChange={chooseWeeks}
                 label="Weeks on a page"
+                disabled={locked}
+                compact
               />
               {ranges && ranges.ranges.length > MAX_RANGE_BUTTONS ? (
                 <select
@@ -318,12 +315,14 @@ export function PrintPages({
                   ))}
                 </div>
               ) : null}
-              {range && reach(range) && <p>{reach(range)}</p>}
-            </section>
+              {range && reach(range) && (
+                <p className="fine-print">{reach(range)}</p>
+              )}
+            </div>
             {choice.kind === "people" && people && (
-              <section>
+              <div className="print-studio-group">
                 <div className="wp-people-head">
-                  <h2>Page for</h2>
+                  <span className="out-config-label">Page for</span>
                   {choice.people && choice.people.length > 0 && (
                     <button
                       type="button"
@@ -347,42 +346,55 @@ export function PrintPages({
                     onChange={(e) => setPeopleSearch(e.target.value)}
                   />
                 )}
-                <div className="wp-picks" role="group" aria-label="Page for">
+                <div
+                  className="phone-cal-staff-list wp-staff-list"
+                  role="group"
+                  aria-label="Page for"
+                >
                   {!search && (
                     <button
                       type="button"
-                      className="is-wide"
+                      className="phone-cal-staff-btn is-master"
                       aria-pressed={choice.people === null}
                       onClick={() => {
                         if (choice.people) choose({ people: null });
                       }}
                     >
-                      Everyone
+                      <span className="phone-cal-staff-name">Everyone</span>
+                      <span className="phone-cal-staff-count display">
+                        {people.filter((p) => p.shifts > 0).length}
+                      </span>
                     </button>
                   )}
-                  {matches?.map(({ id, name }) => (
+                  {matches?.map(({ id, name, shifts }) => (
                     <button
                       key={id}
                       type="button"
+                      className="phone-cal-staff-btn"
                       title={name}
                       aria-pressed={selected?.has(id) ?? false}
                       onClick={() => togglePerson(id)}
                     >
-                      {names.get(id)}
+                      <span className="phone-cal-staff-name">
+                        {names.get(id) ?? name}
+                      </span>
+                      <span className="phone-cal-staff-count display">
+                        {shifts}
+                      </span>
                     </button>
                   ))}
                 </div>
                 {search && !matches?.length && (
-                  <p>No names match this search.</p>
+                  <p className="fine-print">No names match this search.</p>
                 )}
                 {choice.people === null && without > 0 && (
-                  <p>
+                  <p className="fine-print">
                     {without === 1
                       ? "1 person has no shifts on these days and gets no page."
                       : `${without} people have no shifts on these days and get no page.`}
                   </p>
                 )}
-              </section>
+              </div>
             )}
             {choice.kind === "wall" && (
               <div className="wp-key-legend" aria-label="Print shading key">
@@ -404,9 +416,13 @@ export function PrintPages({
                 </span>
               </div>
             )}
-            <section className="wp-paper">
-              <h2>Paper</h2>
-              <div className="segmented" role="group" aria-label="Paper">
+            <div className="print-studio-group">
+              <span className="out-config-label">Landscape paper</span>
+              <div
+                className="segmented print-studio-seg"
+                role="group"
+                aria-label="Paper"
+              >
                 {(["letter", "a4"] as const).map((paper) => (
                   <button
                     key={paper}
@@ -420,13 +436,18 @@ export function PrintPages({
                   </button>
                 ))}
               </div>
-            </section>
+            </div>
           </fieldset>
         </aside>
-        <div className="wp-canvas">
+        <div className="print-studio-canvas">
           {(changed || failure || file || notice || warnings.length > 0) && (
-            <div className="wp-notices export-controls">
-              {changed && !busy && <ScheduleChanged onReload={onReload} />}
+            <div className="print-studio-notices export-controls">
+              {changed && !busy && (
+                <ScheduleChanged
+                  onReload={onReload}
+                  busy={busy || Boolean(confirmation)}
+                />
+              )}
               {failure && !changed && (
                 <Failure
                   error={failure}
@@ -452,6 +473,7 @@ export function PrintPages({
                 <Diagnostics
                   values={file.diagnostics}
                   omitted={file.omitted_diagnostic_count}
+                  announceKey={file}
                 />
               )}
               {warnings.map((w, i) => (
@@ -464,7 +486,7 @@ export function PrintPages({
           )}
           <div
             ref={stage}
-            className={`wp-stage is-${choice.paper}${effectiveScale === "actual" ? " is-actual" : effectiveScale === "distance" ? " is-distance" : ""}`}
+            className={`wp-stage is-${choice.paper}${previewScale === "100" ? " is-actual" : previewScale === "125" ? " is-zoom-125" : ""}`}
             aria-busy={query.loading}
           >
             {query.loading && (
@@ -515,42 +537,22 @@ export function PrintPages({
             >
               <div className="segmented" role="group" aria-label="Preview size">
                 {(
-                  (choice.kind === "wall"
-                    ? [
-                        ["fit", "Fit"],
-                        ["actual", "100%"],
-                        ["distance", "3-ft wall"],
-                      ]
-                    : [
-                        ["fit", "Fit"],
-                        ["actual", "100%"],
-                      ]) as readonly (readonly [
-                    "fit" | "actual" | "distance",
-                    string,
-                  ])[]
+                  [
+                    ["fit", "Fit"],
+                    ["100", "100%"],
+                    ["125", "125%"],
+                  ] as const
                 ).map(([mode, label]) => (
                   <button
                     key={mode}
                     type="button"
-                    aria-pressed={effectiveScale === mode}
-                    title={
-                      mode === "distance"
-                        ? "Simulate viewing the breakroom printout from 3 feet away"
-                        : undefined
-                    }
+                    aria-pressed={previewScale === mode}
                     onClick={() => setPreviewScale(mode)}
                   >
                     {label}
                   </button>
                 ))}
               </div>
-              {effectiveScale === "distance" && choice.kind === "wall" && (
-                <span className="wp-dock-tip">
-                  {choice.weeks > 2
-                    ? "Breakroom 3-ft check: if names look tight, try 2 weeks per page."
-                    : "Breakroom 3-ft check: simulated viewing distance for posting."}
-                </span>
-              )}
             </div>
           )}
         </div>

@@ -46,7 +46,7 @@ const SIZE: f32 = 10.;
 // Source limits bound text bytes, not layout: accepted notes may hold thousands
 // of one-character lines, each a retained run. Every page holds a bounded number
 // of runs, so admitting pages bounds retained runs, PDF content and readback work.
-const PAGE_LIMIT: usize = 25_000;
+pub(crate) const PAGE_LIMIT: usize = 25_000;
 pub const SUPPORT: &str = "Left-to-right NFC characters supported by the bundled Noto Sans font (Latin, Greek, clinical symbols, arrows, math and common punctuation). Right-to-left scripts, remaining combining marks, and glyphs absent from Noto Sans are unsupported.";
 
 fn supported(c: char) -> bool {
@@ -258,15 +258,19 @@ impl Preflight {
 }
 /// The font for wall and calendar pages, or why their text cannot be saved.
 pub fn preflight_sheets(sheets: &[Sheet]) -> AppResult<PdfFont> {
+    preflight_sheets_for(sheets, false)
+}
+
+/// Validates sheet text against the bundled font, reporting whether an Excel
+/// workbook alternative is available.
+pub fn preflight_sheets_for(sheets: &[Sheet], xlsx_available: bool) -> AppResult<PdfFont> {
     let mut preflight = Preflight::new()?;
     for mark in sheets.iter().flat_map(|sheet| &sheet.marks) {
         if let Mark::Text { text, .. } = mark {
             preflight.inspect(text, None, "name");
         }
     }
-    // A wall or calendar can include people without shifts and neighboring
-    // schedules that the current schedule's workbook would omit.
-    preflight.finish(false)
+    preflight.finish(xlsx_available)
 }
 const COMPACT_FIELDS: [&str; 10] = [
     "date", "date", "holiday", "coverage", "position", "shift", "date", "employee", "shift",
@@ -286,7 +290,9 @@ pub fn preflight(snapshot: &ExportSnapshot) -> AppResult<PdfFont> {
     for value in snapshot.metadata() {
         preflight.inspect(&value, None, "name");
     }
-    preflight.inspect(&snapshot.schedule_notes, None, "notes");
+    if !snapshot.omit_notes {
+        preflight.inspect(&snapshot.schedule_notes, None, "notes");
+    }
     for (row_index, row) in snapshot.rows.iter().enumerate() {
         let row_number = Some(row_index + 1);
         for (col_index, value) in row.compact.iter().enumerate() {
@@ -297,7 +303,9 @@ pub fn preflight(snapshot: &ExportSnapshot) -> AppResult<PdfFont> {
             continue;
         }
         if snapshot.compact_manager {
-            if let ExportCell::Text(note) = &row.cells[19] {
+            if !snapshot.omit_notes
+                && let ExportCell::Text(note) = &row.cells[19]
+            {
                 preflight.inspect(note, row_number, "notes");
             }
             continue;
@@ -653,71 +661,23 @@ pub fn layout(snapshot: &ExportSnapshot, font: &PdfFont, paper: Paper) -> AppRes
     }
     let roster_pages = pages.len();
     if snapshot.compact_manager {
-        // The compact table already includes every shift. Keep full notes and
-        // identify exceptions without repeating the entire source record.
-        let mut started = false;
-        if !snapshot.schedule_notes.trim().is_empty() {
-            y = add_page(&mut pages, snapshot, font, false, page_size, &col_widths)?;
-            started = true;
-            detail_text(
-                &mut pages,
-                snapshot,
-                font,
-                &mut y,
-                page_size,
-                &col_widths,
-                true,
-                "Schedule Notes:",
-            )?;
-            detail_text(
-                &mut pages,
-                snapshot,
-                font,
-                &mut y,
-                page_size,
-                &col_widths,
-                false,
-                &snapshot.schedule_notes,
-            )?;
-            y -= 8.;
-        }
-        for row in &snapshot.rows {
-            let note = row.cells[19].text();
-            let flags = &row.compact[9];
-            if note.is_empty()
-                && row.cells[12].text() != "Open"
-                && row.cells[16].text() != "Yes"
-                && row.cells[18].text() != "Yes"
-            {
-                continue;
-            }
-            // Require at least two lines of room so a shift heading is never
-            // orphaned from its note at the bottom of a page.
-            let min_room = if note.is_empty() { LINE } else { 2. * LINE };
-            if !started || y < BODY_BOTTOM + min_room {
+        if !snapshot.omit_notes {
+            // The compact table already includes every shift. Keep full notes and
+            // identify exceptions without repeating the entire source record.
+            let mut started = false;
+            if !snapshot.schedule_notes.trim().is_empty() {
                 y = add_page(&mut pages, snapshot, font, false, page_size, &col_widths)?;
                 started = true;
-            }
-            let line = format!(
-                "{} | {} | {} | {} | {} | {}",
-                row.compact[0],
-                row.compact[4],
-                row.compact[3],
-                row.compact[6].replace('\n', " - "),
-                row.cells[11].text(),
-                flags
-            );
-            detail_text(
-                &mut pages,
-                snapshot,
-                font,
-                &mut y,
-                page_size,
-                &col_widths,
-                true,
-                &line,
-            )?;
-            if !note.is_empty() {
+                detail_text(
+                    &mut pages,
+                    snapshot,
+                    font,
+                    &mut y,
+                    page_size,
+                    &col_widths,
+                    true,
+                    "Schedule Notes:",
+                )?;
                 detail_text(
                     &mut pages,
                     snapshot,
@@ -726,10 +686,60 @@ pub fn layout(snapshot: &ExportSnapshot, font: &PdfFont, paper: Paper) -> AppRes
                     page_size,
                     &col_widths,
                     false,
-                    &format!("Notes: {note}"),
+                    &snapshot.schedule_notes,
                 )?;
+                y -= 8.;
             }
-            y -= 6.;
+            for row in &snapshot.rows {
+                let note = row.cells[19].text();
+                let flags = &row.compact[9];
+                if note.is_empty()
+                    && row.cells[12].text() != "Open"
+                    && row.cells[16].text() != "Yes"
+                    && row.cells[18].text() != "Yes"
+                {
+                    continue;
+                }
+                // Require at least two lines of room so a shift heading is never
+                // orphaned from its note at the bottom of a page.
+                let min_room = if note.is_empty() { LINE } else { 2. * LINE };
+                if !started || y < BODY_BOTTOM + min_room {
+                    y = add_page(&mut pages, snapshot, font, false, page_size, &col_widths)?;
+                    started = true;
+                }
+                let line = format!(
+                    "{} | {} | {} | {} | {} | {}",
+                    row.compact[0],
+                    row.compact[4],
+                    row.compact[3],
+                    row.compact[6].replace('\n', " - "),
+                    row.cells[11].text(),
+                    flags
+                );
+                detail_text(
+                    &mut pages,
+                    snapshot,
+                    font,
+                    &mut y,
+                    page_size,
+                    &col_widths,
+                    true,
+                    &line,
+                )?;
+                if !note.is_empty() {
+                    detail_text(
+                        &mut pages,
+                        snapshot,
+                        font,
+                        &mut y,
+                        page_size,
+                        &col_widths,
+                        false,
+                        &format!("Notes: {note}"),
+                    )?;
+                }
+                y -= 6.;
+            }
         }
     } else if !snapshot.staff_copy {
         y = add_page(&mut pages, snapshot, font, false, page_size, &col_widths)?;

@@ -3,9 +3,10 @@ use crate::{
     error::{AppError, AppResult, CommandResult, ErrorCode},
     export_pdf::{self, PdfFont, PdfLayout},
     export_snapshot::{self, ExportDiagnostic, ExportFormat, ExportSnapshot},
+    export_weekly_grid::{self, WeeklyGridOptions},
     export_xlsx,
     metadata::{MetadataClock, clock_timestamp},
-    print_pages::{self, PagesChoice, PagesRequest, Paper, PrintPages},
+    print_pages::{self, PagesChoice, PagesRequest, Paper, PrintPages, Sheet},
     safe_destination::{
         self, DestinationPolicy, OwnedTemporary, PreparedDestination, PreparedResult,
         SafeDestinationService,
@@ -33,6 +34,10 @@ pub struct ExportRequest {
     pub staff_copy: bool,
     #[serde(default)]
     pub compact_manager: bool,
+    /// When true on a compact manager PDF, omits schedule notes, shift notes,
+    /// and the exceptions appendix so the PDF matches the Shift log Summary preview.
+    #[serde(default)]
+    pub omit_notes: bool,
     #[serde(default)]
     pub paper: Paper,
     pub expected_revision: Option<i64>,
@@ -44,6 +49,9 @@ pub struct ExportRequest {
     pub pages: Option<PagesChoice>,
     /// What those pages were when they were last shown.
     pub expected_digest: Option<String>,
+    /// Saves the Weekly Grid staff layout matching `WallGridPreview`.
+    #[serde(default)]
+    pub weekly_grid: Option<WeeklyGridOptions>,
 }
 #[derive(Serialize)]
 pub struct ExportFile {
@@ -66,11 +74,15 @@ pub async fn print_snapshot(
     match export_snapshot::read_snapshot(
         paths,
         &request.schedule_id,
-        request.preview_format.unwrap_or(ExportFormat::Print),
         clock,
-        request.staff_copy,
-        request.compact_manager,
-        request.preview_format.is_some() && !pdf,
+        export_snapshot::SnapshotOptions {
+            format: request.preview_format.unwrap_or(ExportFormat::Print),
+            staff_copy: request.staff_copy,
+            compact_manager: request.compact_manager,
+            sample: request.preview_format.is_some() && !pdf,
+            omit_notes: false,
+            wall_grid_mode: false,
+        },
     )
     .await
     {
@@ -161,6 +173,7 @@ pub async fn export(
 /// What goes in the file.
 enum Document {
     Schedule(ExportSnapshot, Paper),
+    WeeklyGrid(ExportSnapshot, Paper, WeeklyGridOptions),
     Pages {
         pages: PrintPages,
         exported_at_utc: String,
@@ -172,8 +185,8 @@ async fn read_document(
     request: ExportRequest,
     format: ExportFormat,
 ) -> AppResult<Document> {
-    let (document, current) = match request.pages {
-        Some(pages) => {
+    let (document, current) = match (request.pages, request.weekly_grid) {
+        (Some(pages), _) => {
             let request_pages = PagesRequest {
                 schedule_id: request.schedule_id,
                 pages,
@@ -193,15 +206,42 @@ async fn read_document(
                 current,
             )
         }
-        None => {
+        (None, Some(grid_options)) => {
             let snapshot = export_snapshot::read_snapshot(
                 paths,
                 &request.schedule_id,
-                format,
                 clock,
-                request.staff_copy,
-                request.compact_manager,
-                false,
+                export_snapshot::SnapshotOptions {
+                    format,
+                    staff_copy: true,
+                    compact_manager: false,
+                    sample: false,
+                    omit_notes: true,
+                    wall_grid_mode: true,
+                },
+            )
+            .await?;
+            let current = request
+                .expected_revision
+                .is_none_or(|revision| revision == snapshot.revision);
+            (
+                Document::WeeklyGrid(snapshot, request.paper, grid_options),
+                current,
+            )
+        }
+        (None, None) => {
+            let snapshot = export_snapshot::read_snapshot(
+                paths,
+                &request.schedule_id,
+                clock,
+                export_snapshot::SnapshotOptions {
+                    format,
+                    staff_copy: request.staff_copy,
+                    compact_manager: request.compact_manager,
+                    sample: false,
+                    omit_notes: request.omit_notes,
+                    wall_grid_mode: false,
+                },
             )
             .await?;
             let current = request
@@ -224,6 +264,7 @@ enum Ready<'a> {
     Text(&'a str),
     Workbook(&'a ExportSnapshot),
     Report(PdfFont, PdfLayout),
+    WeeklyGrid(PdfFont, Vec<Sheet>, (f32, f32), &'a str),
     Pages(PdfFont, &'a PrintPages),
 }
 impl<'a> Ready<'a> {
@@ -239,6 +280,16 @@ impl<'a> Ready<'a> {
                 export_pdf::preflight_sheets(&pages.pages)?,
                 pages,
             )),
+            (Document::WeeklyGrid(snapshot, paper, options), ExportFormat::Pdf) => {
+                let sheets = export_weekly_grid::build_sheets(snapshot, *paper, *options)?;
+                let font = export_pdf::preflight_sheets_for(&sheets, snapshot.xlsx_available)?;
+                Ok(Self::WeeklyGrid(
+                    font,
+                    sheets,
+                    paper.size(),
+                    &snapshot.schedule_name,
+                ))
+            }
             (Document::Schedule(snapshot, paper), ExportFormat::Pdf) => {
                 let font = export_pdf::preflight(snapshot)?;
                 let layout = export_pdf::layout(snapshot, &font, *paper)?;
@@ -248,7 +299,7 @@ impl<'a> Ready<'a> {
                 export_xlsx::preflight(snapshot)?;
                 Ok(Self::Workbook(snapshot))
             }
-            (Document::Pages { .. }, _) => Err(AppError::new(
+            (Document::Pages { .. } | Document::WeeklyGrid(..), _) => Err(AppError::new(
                 ErrorCode::InvalidDestination,
                 "These pages can only be saved as a PDF.",
             )),
@@ -274,6 +325,9 @@ impl<'a> Ready<'a> {
             }
             Self::Workbook(snapshot) => export_xlsx::write(snapshot, temporary),
             Self::Report(font, layout) => export_pdf::write(font, layout, temporary),
+            Self::WeeklyGrid(font, sheets, size, title) => {
+                export_pdf::write_sheets(font, sheets, *size, title, temporary)
+            }
             Self::Pages(font, pages) => export_pdf::write_sheets(
                 font,
                 &pages.pages,
@@ -304,6 +358,7 @@ impl<'a> Ready<'a> {
             }
             Self::Workbook(snapshot) => export_xlsx::validate(snapshot, temporary),
             Self::Report(_, layout) => export_pdf::validate(layout, temporary),
+            Self::WeeklyGrid(_, sheets, _, _) => export_pdf::validate_sheets(sheets, temporary),
             Self::Pages(_, pages) => export_pdf::validate_sheets(&pages.pages, temporary),
         }
     }
@@ -392,7 +447,7 @@ impl Document {
             file_size_bytes,
         } = file;
         match self {
-            Document::Schedule(snapshot, _) => ExportFile {
+            Document::Schedule(snapshot, _) | Document::WeeklyGrid(snapshot, _, _) => ExportFile {
                 format,
                 destination_path,
                 file_size_bytes,

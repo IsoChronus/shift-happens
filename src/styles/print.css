@@ -34,7 +34,7 @@
 }
 .schedule-print-table {
   width: 100%;
-  min-width: 900px;
+  min-width: 0;
   table-layout: fixed;
   border-collapse: collapse;
   color: #16202a;
@@ -235,9 +235,8 @@
   body:has(dialog.help-dialog[open]) dialog:not(.help-dialog) {
     display: none;
   }
-  body:not(:has(dialog.help-dialog[open], dialog.print-dialog[open])) .sidebar,
   body:not(:has(dialog.help-dialog[open], dialog.print-dialog[open]))
-    :is(.app-rail, .setup-nav),
+    :is(.app-rail, .setup-subnav),
   body:not(:has(dialog.help-dialog[open], dialog.print-dialog[open]))
     .dock-inspector {
     display: none;
@@ -245,11 +244,15 @@
   /* Fixed elements repeat on every page. A skip link moved off the top of one
      page would show at the foot of the page before it. */
   .skip-link,
-  .status-rail,
   .shell-notices,
+  .shell-toast,
   .dirty-bar,
   .window-close-error,
-  .popover {
+  .popover,
+  .type-it,
+  .ws-result-bar,
+  .off-answer,
+  .board-floating-dock {
     display: none;
   }
   /* The shell and the lists on each screen scroll inside the window. Printed
@@ -610,13 +613,63 @@
     ) {
     page: qr-slip;
   }
-  .wp-bar {
+  .wp-bar,
+  .wp-sheet-caption {
     display: none;
   }
   .print-page-content,
-  .wp-body {
+  .print-studio-grid,
+  .print-studio-canvas,
+  .phone-cal-panel,
+  .phone-cal-canvas,
+  .phone-cal-detail,
+  .phone-cal-qr-card {
     display: block;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    background: #ffffff;
+    color: #0f172a;
+    overflow: visible;
     container: none;
+  }
+  .roster-change-sheet {
+    padding: 0;
+    border: 0;
+    background: #ffffff;
+    color: #16202a;
+  }
+  .roster-change-sheet .change-sheet th,
+  .roster-change-sheet .change-sheet td {
+    border-color: #cfd6db;
+    color: #16202a;
+  }
+  .roster-change-sheet .change-sheet th {
+    background: #eef1f3;
+  }
+  .roster-change-sheet .change-pill.is-removed {
+    background: #fdecea;
+    color: #b42318;
+    border-left-color: #b42318;
+  }
+  .roster-change-sheet .change-pill.is-added {
+    background: #e4f4ea;
+    color: #1d6b3f;
+    border-left-color: #1d6b3f;
+  }
+  .phone-cal-slip {
+    max-width: 4.5in;
+    margin: 0.4in auto 0;
+    padding: 18px 20px;
+    border: 1.5px solid #0f172a;
+    border-radius: 10px;
+    background: #ffffff;
+    color: #0f172a;
+    break-inside: avoid;
+  }
+  .phone-cal-slip-schedule,
+  .phone-cal-slip-tip {
+    color: #334155;
   }
   .wp-stage {
     padding: 0;
@@ -625,13 +678,12 @@
   .wp-stage .wp-sheet {
     width: calc(var(--page-width) * 1pt);
     max-width: none;
-    /* A hair under the page, so rounding can't push out an empty one. */
     height: calc(var(--page-height) * 1pt - 0.5pt);
     margin: 0;
+    border: 0;
     overflow: hidden;
     box-shadow: none;
     opacity: 1;
-    filter: none !important;
     break-inside: avoid;
   }
   .wp-sheet:not(:last-child) {

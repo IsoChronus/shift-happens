@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useRef } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { rangeWithYear, shortWeekdays, weekdayOffset } from "../lib/calendar";
 import { monthDay } from "../inbox/words";
 import {
@@ -486,6 +486,28 @@ const ShiftListPreview = memo(function ShiftListPreview({
   includeDetails: boolean;
   paper: WallPaper;
 }) {
+  const [showAllDetails, setShowAllDetails] = useState(false);
+  const annotatedRows = useMemo(
+    () =>
+      includeDetails
+        ? snapshot.rows
+            .map((row, index) => ({ row, index }))
+            .filter(({ row }) =>
+              row.details.some(
+                (d) =>
+                  d.value &&
+                  (d.label.toLowerCase().includes("note") ||
+                    d.label.toLowerCase().includes("source") ||
+                    d.label.toLowerCase().includes("lock")),
+              ),
+            )
+        : [],
+    [includeDetails, snapshot.rows],
+  );
+  const detailRows =
+    showAllDetails || annotatedRows.length === 0
+      ? snapshot.rows.map((row, index) => ({ row, index }))
+      : annotatedRows;
   return (
     <article
       className={`schedule-print-preview wall-paper-${paper} is-summary-sheet`}
@@ -538,12 +560,28 @@ const ShiftListPreview = memo(function ShiftListPreview({
       )}
       {includeDetails && (
         <section className="schedule-print-details">
-          <h2>Assignment details</h2>
+          <div className="cluster-between">
+            <h2>Assignment details</h2>
+            {annotatedRows.length > 0 &&
+              annotatedRows.length < snapshot.rows.length && (
+                <label className="choice-line export-controls">
+                  <input
+                    type="checkbox"
+                    checked={showAllDetails}
+                    onChange={(e) => setShowAllDetails(e.target.checked)}
+                  />
+                  <span>
+                    Include all {snapshot.rows.length} shifts (showing{" "}
+                    {annotatedRows.length} with notes or edits)
+                  </span>
+                </label>
+              )}
+          </div>
           <h3>Schedule notes</h3>
           <p className="literal-text">
             {snapshot.schedule_notes || "No schedule notes."}
           </p>
-          {snapshot.rows.map((row, index) => (
+          {detailRows.map(({ row, index }) => (
             <section key={row.detail_key} className="print-assignment-detail">
               <h3>
                 Shift {index + 1}: {column(row, "Schedule date")} /{" "}

@@ -59,28 +59,36 @@ export const PrintSheet = memo(function PrintSheet({
   height: number;
 }) {
   const uid = useId();
+  const seenClips = new Map<string, string>();
   const clips: {
     id: string;
     rect: readonly [number, number, number, number];
   }[] = [];
-  const clipIds = page.marks.map((mark, i) => {
+  const clipIds = page.marks.map((mark) => {
     if (mark.kind === "text" && mark.clip) {
-      const id = `${uid}-c-${i}`;
-      clips.push({ id, rect: mark.clip });
+      const key = mark.clip.join(",");
+      let id = seenClips.get(key);
+      if (!id) {
+        id = `${uid}-c-${clips.length}`;
+        seenClips.set(key, id);
+        clips.push({ id, rect: mark.clip });
+      }
       return id;
     }
     return undefined;
   });
   return (
-    <div
+    <figure
       className="wp-sheet"
+      aria-label={page.label}
       style={
         { "--page-width": width, "--page-height": height } as CSSProperties
       }
     >
+      <figcaption className="wp-sheet-caption">{page.label}</figcaption>
       <svg
         viewBox={`0 0 ${width} ${height}`}
-        role="img"
+        role="document"
         aria-label={page.label}
       >
         {clips.length > 0 && (
@@ -96,6 +104,6 @@ export const PrintSheet = memo(function PrintSheet({
           <Mark key={i} mark={mark} clipId={clipIds[i]} />
         ))}
       </svg>
-    </div>
+    </figure>
   );
 });

@@ -196,6 +196,16 @@ export async function buildRawShiftQrPayload(
     .join("\r\n");
 }
 
+/** Thrown when a generated `.ics` calendar exceeds the desktop 4 MiB export cap. */
+export class CalendarSizeError extends Error {
+  constructor(
+    message = "This calendar exceeds 4 MB. Save individual staff calendars or turn off reminders.",
+  ) {
+    super(message);
+    this.name = "CalendarSizeError";
+  }
+}
+
 export async function buildRawScheduleIcs<T>(options: {
   scheduleName: string;
   /** Optional stable calendar title; defaults to person + scheduleName. */
@@ -224,10 +234,7 @@ export async function buildRawScheduleIcs<T>(options: {
     const part = lines.map(foldIcsLine).join("\r\n") + "\r\n";
     if (desktop) {
       size += utf8.encode(part).length;
-      if (size > 4 * 1024 * 1024)
-        throw new Error(
-          "This calendar exceeds 4 MB. Save individual staff calendars or turn off reminders.",
-        );
+      if (size > 4 * 1024 * 1024) throw new CalendarSizeError();
     }
     parts.push(part);
   }
@@ -349,6 +356,16 @@ export function textExportWriter(
     try {
       content ??= await build();
     } catch (cause) {
+      if (cause instanceof CalendarSizeError) {
+        return {
+          status: "validation_error",
+          error: {
+            code: "export_text_budget_exceeded",
+            message: errorText(cause),
+            context: {},
+          },
+        };
+      }
       return {
         status: "failure",
         error: {

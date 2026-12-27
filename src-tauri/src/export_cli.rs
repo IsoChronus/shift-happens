@@ -44,6 +44,7 @@ async fn run(
             ExportRequest {
                 staff_copy: false,
                 compact_manager,
+                omit_notes: false,
                 paper: crate::print_pages::Paper::Letter,
                 expected_revision: None,
                 schedule_id: schedule_id.clone(),
@@ -51,6 +52,7 @@ async fn run(
                 overwrite_token,
                 pages: None,
                 expected_digest: None,
+                weekly_grid: None,
             },
             format,
         )

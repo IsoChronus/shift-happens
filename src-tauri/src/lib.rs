@@ -19,6 +19,7 @@ mod error;
 mod export_cli;
 mod export_pdf;
 mod export_snapshot;
+mod export_weekly_grid;
 mod export_xlsx;
 mod exports;
 mod generation;

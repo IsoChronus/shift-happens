@@ -2,8 +2,7 @@ import type { ReactNode } from "react";
 import type { Schedule } from "../lib/schedules";
 import { ScheduleStatusTag } from "./PlanTags";
 
-/** Clean two-tier studio header: Row 1 holds navigation, schedule context,
- * and primary actions; Row 2 holds the format tablist cleanly on its own line. */
+/** Compact single-row studio header on desktop (wraps tabs below on narrow viewports). */
 export function PrintBar({
   back,
   onBack,
@@ -21,16 +20,21 @@ export function PrintBar({
   schedule?: Schedule | undefined;
   info: string;
   tabs?: ReactNode;
-  children: ReactNode;
+  children?: ReactNode;
 }) {
   return (
     <header className="wp-bar">
       <div className="wp-bar-top">
-        <button type="button" className="btn" disabled={busy} onClick={onBack}>
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={busy}
+          onClick={onBack}
+        >
           <span aria-hidden="true">‹</span> {back}
         </button>
         <div className="wp-bar-title">
-          <h1 id="print-title">
+          <h1 id="print-title" tabIndex={-1}>
             {schedule ? (
               <>
                 {schedule.name}
@@ -43,9 +47,9 @@ export function PrintBar({
           {schedule && <ScheduleStatusTag schedule={schedule} />}
           {info && <p>{info}</p>}
         </div>
-        <div className="wp-bar-actions">{children}</div>
+        {tabs && <div className="wp-bar-tabs">{tabs}</div>}
+        {children && <div className="wp-bar-actions">{children}</div>}
       </div>
-      {tabs && <div className="wp-bar-tabs">{tabs}</div>}
     </header>
   );
 }

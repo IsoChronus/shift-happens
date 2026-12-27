@@ -142,6 +142,8 @@ pub struct PdfPages {
 #[derive(Serialize)]
 pub struct ExportSnapshot {
     pub compact_manager: bool,
+    #[serde(skip)]
+    pub omit_notes: bool,
     pub pdf_pages: Option<PdfPages>,
     pub staff_copy: bool,
     pub assignment_count: usize,
@@ -427,15 +429,30 @@ fn raw<'a>(row: &'a SqliteRow, field: &str) -> AppResult<&'a str> {
 fn integer(row: &SqliteRow, field: &str) -> AppResult<i64> {
     row.try_get::<i64, _>(field).map_err(|_| structural())
 }
+#[derive(Clone, Copy)]
+pub struct SnapshotOptions {
+    pub format: ExportFormat,
+    pub staff_copy: bool,
+    pub compact_manager: bool,
+    pub sample: bool,
+    pub omit_notes: bool,
+    pub wall_grid_mode: bool,
+}
+
 async fn load(
     tx: &mut Transaction<'_, Sqlite>,
     schedule_id: &str,
-    requested: ExportFormat,
     clock: &dyn MetadataClock,
-    staff_copy: bool,
-    compact_manager: bool,
-    sample: bool,
+    options: SnapshotOptions,
 ) -> AppResult<ExportSnapshot> {
+    let SnapshotOptions {
+        format: requested,
+        staff_copy,
+        compact_manager,
+        sample,
+        omit_notes,
+        wall_grid_mode,
+    } = options;
     let mut budget = TextBudget {
         used: 0,
         xlsx_available: true,
@@ -478,10 +495,11 @@ async fn load(
     // manager notes must not consume the text budget of a staff copy.
     let mut schedule_text = SCHEDULE_TEXT.to_vec();
     let mut row_text = ROW_TEXT.to_vec();
-    let wall_grid = staff_copy && matches!(format, ExportFormat::Print);
-    // The printed summary has no exceptions appendix. The compact PDF and manager
-    // Excel workbook include schedule notes.
-    let include_notes = !staff_copy && !(compact_manager && matches!(format, ExportFormat::Print));
+    let wall_grid = staff_copy && (matches!(format, ExportFormat::Print) || wall_grid_mode);
+    // The printed summary and notes-omitted Summary PDF have no exceptions
+    // appendix or manager notes. Full log PDF and manager Excel include notes.
+    let include_notes =
+        !staff_copy && !omit_notes && !(compact_manager && matches!(format, ExportFormat::Print));
     let include_schedule_notes = include_notes;
     if include_schedule_notes {
         schedule_text.push("notes");
@@ -533,6 +551,7 @@ async fn load(
     let timestamp = budget.derived(clock_timestamp(clock)?)?;
     let mut snapshot = ExportSnapshot {
         compact_manager: compact_manager && !staff_copy && !matches!(format, ExportFormat::Xlsx),
+        omit_notes: omit_notes && !staff_copy && !matches!(format, ExportFormat::Xlsx),
         pdf_pages: None,
         staff_copy,
         assignment_count: count,
@@ -666,7 +685,7 @@ async fn load(
             budget.measured(sizes[index].1 as usize)?;
             index += 1;
             let mut row = build_row(tx, &r, index, &context, &mut budget, &mut diagnostics).await?;
-            if matches!(format, ExportFormat::Print) && !context.appendix {
+            if (matches!(format, ExportFormat::Print) || wall_grid) && !context.appendix {
                 row.detail_key = index.to_string();
                 if wall_grid
                     && let Some(id) = r
@@ -735,26 +754,14 @@ struct RowContext<'a> {
 pub async fn read_snapshot(
     paths: &DatabasePaths,
     schedule_id: &str,
-    format: ExportFormat,
     clock: &dyn MetadataClock,
-    staff_copy: bool,
-    compact_manager: bool,
-    sample: bool,
+    options: SnapshotOptions,
 ) -> AppResult<ExportSnapshot> {
     crate::text::normalize_required_text(schedule_id)?;
     let mut connection = database::open_validation_reader(paths).await?;
     let loaded = async {
         let mut tx = connection.begin().await?;
-        let result = load(
-            &mut tx,
-            schedule_id,
-            format,
-            clock,
-            staff_copy,
-            compact_manager,
-            sample,
-        )
-        .await;
+        let result = load(&mut tx, schedule_id, clock, options).await;
         tx.rollback().await?;
         result
     }

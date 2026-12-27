@@ -1,13 +1,20 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { CopyPath } from "../components/CopyPath";
 import { PrintIcon } from "../components/icons";
 import { useAsyncQuery } from "../hooks/useCommandQuery";
+import type { useFileSave } from "../hooks/useFileSave";
 import { useScheduleChanged } from "../hooks/useScheduleChanged";
 import { useAnnouncement } from "../lib/announce";
+import { describeWarnings } from "../lib/errors";
 import {
   buildPrintDto,
+  chooseExportDestination,
+  exportSchedule,
+  type ExportFile,
   type PagesChoice,
   type PrintLayoutMode,
 } from "../lib/exports";
+import { formatFileSize, formatLocalTimestamp } from "../lib/fileDetails";
 import { focusNearestHeading } from "../lib/focusNearestHeading";
 import type { Weekday } from "../lib/ipc";
 import type { Schedule } from "../lib/schedules";
@@ -43,6 +50,7 @@ export function PrintLayouts({
   onChoose,
   pagesPaper,
   onPaper,
+  save,
   back,
   studioTabs,
   modeSwitcher,
@@ -57,6 +65,7 @@ export function PrintLayouts({
   /** The paper of the wall page and the calendars, which all layouts share. */
   pagesPaper: PagesChoice["paper"];
   onPaper: (paper: PagesChoice["paper"]) => void;
+  save: ReturnType<typeof useFileSave<ExportFile>>;
   /** Names the page that `onBack` returns to. */
   back: string;
   studioTabs?: ReactNode;
@@ -65,6 +74,16 @@ export function PrintLayouts({
 }) {
   const { mode: layoutMode, size } = choice;
   const paper: WallPaper = pagesPaper === "a4" ? "A4" : "Letter";
+  const {
+    busy: savingPdf,
+    failure: pdfFailure,
+    file: savedPdf,
+    confirmation: pdfConfirmation,
+    notice: pdfNotice,
+    warnings: pdfWarnings,
+    clearResult: clearPdfResult,
+  } = save;
+  const locked = savingPdf || Boolean(pdfConfirmation);
   const [wallMeta, setWallMeta] = useState<WallPreviewMeta | null>(null);
   const [zoomMode, setZoomMode] = useState<"fit" | "100" | "125">("fit");
   const [stageWidth, setStageWidth] = useState(960);
@@ -102,8 +121,40 @@ export function PrintLayouts({
   );
   const failure = currentData?.failure;
   const snapshot = currentData?.snapshot ?? null;
-  const changed = useScheduleChanged(schedule, snapshot);
+  const changed =
+    useScheduleChanged(schedule, snapshot) ||
+    pdfFailure?.code === "stale_revision";
   const preview = changed ? null : snapshot;
+
+  function savePdf() {
+    if (locked || !preview) return;
+    const isGrid = layoutMode === "wall_grid";
+    const isSummary = layoutMode === "summary";
+    const suffix = isGrid
+      ? "Weekly grid"
+      : isSummary
+        ? "Manager summary"
+        : "Manager log";
+    void save.start(
+      () => chooseExportDestination("pdf", preview.schedule_name, suffix),
+      (path, token) =>
+        exportSchedule(
+          schedule.id,
+          "pdf",
+          path,
+          isGrid,
+          isSummary,
+          preview.revision,
+          token,
+          pagesPaper,
+          isGrid
+            ? { weeklyGrid: { week_start: weekStart, size } }
+            : isSummary
+              ? { omitNotes: true }
+              : undefined,
+        ),
+    );
+  }
 
   // Natural sheet width in CSS px reflects the chosen landscape paper size across all layouts.
   const naturalSheetWidth =
@@ -137,10 +188,19 @@ export function PrintLayouts({
       : null;
   useAnnouncement(wallSummary);
   useAnnouncement(loading ? "Preparing print preview…" : null);
+  useAnnouncement(
+    savingPdf ? "Creating and checking the PDF… Keep this window open." : null,
+  );
+  useAnnouncement(
+    [pdfNotice, describeWarnings(pdfWarnings)].filter(Boolean).join(" "),
+    "polite",
+    savedPdf ?? pdfNotice,
+  );
   useAnnouncement(notice, "assertive");
 
   function chooseLayout(mode: PrintLayoutMode) {
-    if (mode === layoutMode) return;
+    if (mode === layoutMode || locked) return;
+    clearPdfResult();
     onChoose({ ...choice, mode });
     // The next layout opens at its top.
     setActiveWeek(0);
@@ -197,7 +257,8 @@ export function PrintLayouts({
       <PrintBar
         back={back}
         onBack={onBack}
-        title={layoutMode === "wall_grid" ? "Weekly grid" : "Summary & log"}
+        busy={locked}
+        title={layoutMode === "wall_grid" ? "Weekly grid" : "Shift log"}
         schedule={schedule}
         tabs={studioTabs}
         info={
@@ -210,8 +271,16 @@ export function PrintLayouts({
       >
         <button
           type="button"
-          className="btn btn-primary"
-          disabled={!preview}
+          className="btn btn-sm"
+          aria-disabled={locked || !preview}
+          onClick={savePdf}
+        >
+          {savingPdf ? "Saving PDF…" : "Save PDF…"}
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm btn-primary"
+          disabled={locked || !preview}
           onClick={() => window.print()}
         >
           <PrintIcon />
@@ -269,8 +338,12 @@ export function PrintLayouts({
                   <button
                     key={option}
                     type="button"
+                    disabled={locked}
                     aria-pressed={pagesPaper === option}
-                    onClick={() => onPaper(option)}
+                    onClick={() => {
+                      clearPdfResult();
+                      onPaper(option);
+                    }}
                   >
                     {option === "a4" ? "A4" : "Letter"}
                   </button>
@@ -297,8 +370,12 @@ export function PrintLayouts({
                       <button
                         key={value}
                         type="button"
+                        disabled={locked}
                         aria-pressed={size === value}
-                        onClick={() => onChoose({ ...choice, size: value })}
+                        onClick={() => {
+                          clearPdfResult();
+                          onChoose({ ...choice, size: value });
+                        }}
                       >
                         {label}
                       </button>
@@ -347,21 +424,76 @@ export function PrintLayouts({
                 )}
               </>
             )}
-
-            {layoutMode === "details" && (
-              <UnsavedNotesNotice count={unsavedNotes} />
-            )}
-
-            {preview && (
-              <Diagnostics
-                values={preview.diagnostics}
-                omitted={preview.omitted_diagnostic_count}
-              />
-            )}
           </div>
         </aside>
 
         <div className="print-studio-canvas">
+          {(changed ||
+            failure ||
+            pdfFailure ||
+            notice ||
+            pdfNotice ||
+            savedPdf ||
+            (layoutMode === "details" && unsavedNotes > 0) ||
+            (preview &&
+              preview.diagnostics.length + preview.omitted_diagnostic_count >
+                0)) && (
+            <div className="print-studio-notices export-controls">
+              {changed && (
+                <ScheduleChanged onReload={onReload} busy={loading || locked} />
+              )}
+              {savedPdf && (
+                <div className="notice notice-success">
+                  <div className="cluster">
+                    <strong>PDF saved and verified</strong>
+                    <span className="display">
+                      {formatFileSize(savedPdf.file_size_bytes)} ·{" "}
+                      {formatLocalTimestamp(savedPdf.exported_at_utc)}
+                    </span>
+                    <CopyPath path={savedPdf.destination_path} />
+                  </div>
+                  <p className="literal">{savedPdf.destination_path}</p>
+                </div>
+              )}
+              {pdfNotice && !savedPdf && (
+                <p className="notice notice-info">{pdfNotice}</p>
+              )}
+              {pdfWarnings.length > 0 && (
+                <p className="notice notice-warn">
+                  {describeWarnings(pdfWarnings)}
+                </p>
+              )}
+              {pdfFailure && !changed && (
+                <Failure error={pdfFailure} onRetry={savePdf} />
+              )}
+              {failure && <Failure error={failure} onRetry={retry} />}
+              {notice && (
+                <div className="notice notice-error export-controls">
+                  <p>{notice}</p>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={(event) => {
+                      focusNearestHeading(event);
+                      retry();
+                    }}
+                  >
+                    Try again
+                  </button>
+                </div>
+              )}
+              {layoutMode === "details" && (
+                <UnsavedNotesNotice count={unsavedNotes} />
+              )}
+              {preview && (
+                <Diagnostics
+                  values={preview.diagnostics}
+                  omitted={preview.omitted_diagnostic_count}
+                  announceKey={preview}
+                />
+              )}
+            </div>
+          )}
           <div
             ref={stageRef}
             className="print-studio-stage"
@@ -369,31 +501,16 @@ export function PrintLayouts({
             onScrollEnd={markWeekInView}
           >
             {loading && <p className="status-line">Preparing print preview…</p>}
-            {changed && <ScheduleChanged onReload={onReload} />}
-            {failure && <Failure error={failure} onRetry={retry} />}
-            {notice && (
-              <div className="notice notice-error export-controls">
-                <p>{notice}</p>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={(event) => {
-                    focusNearestHeading(event);
-                    retry();
-                  }}
-                >
-                  Try again
-                </button>
-              </div>
-            )}
             {preview && (
               <div
                 className="print-studio-zoom-frame"
                 data-paper={paper}
                 style={
-                  {
-                    "--preview-zoom": String(effectiveZoom),
-                  } as React.CSSProperties
+                  layoutMode === "wall_grid"
+                    ? ({
+                        "--preview-zoom": String(effectiveZoom),
+                      } as React.CSSProperties)
+                    : undefined
                 }
               >
                 <PrintPreview
@@ -402,10 +519,9 @@ export function PrintLayouts({
                   weekStart={weekStart}
                   paper={paper}
                   size={size}
-                  previewZoom={effectiveZoom}
+                  previewZoom={layoutMode === "wall_grid" ? effectiveZoom : 1}
                   onWallMetaChange={(meta) => {
                     setWallMeta(meta);
-                    // A new zoom, paper or text size moves the weeks.
                     markWeekInView();
                   }}
                 />
@@ -413,7 +529,7 @@ export function PrintLayouts({
             )}
           </div>
 
-          {preview && (
+          {preview && layoutMode === "wall_grid" && (
             <div
               className="print-studio-dock export-controls"
               role="toolbar"

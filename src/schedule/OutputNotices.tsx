@@ -24,7 +24,7 @@ function diagnosticSummary(d: ExportDiagnostic): string {
   const prefix = d.row ? `Shift ${d.row}: ` : "";
   switch (d.code) {
     case "legacy_control_replaced":
-      return `${prefix}Unprintable characters in the ${fieldLabel(d.field, d.row === null)} appear as [U+…] markers.`;
+      return `${prefix}Unprintable characters in the ${fieldLabel(d.field, d.row === null)} appear as placeholder codes.`;
     case "incomplete_employee_snapshot":
       return `${prefix}The saved employee name was incomplete, so the current name is shown.`;
     case "unknown_assigned_employee":
@@ -61,20 +61,50 @@ interface UnrenderableExample {
 export function Diagnostics({
   values,
   omitted,
+  announceKey = values,
 }: {
   values: readonly ExportDiagnostic[];
   omitted: number;
+  announceKey?: unknown;
 }) {
-  if (!values.length && !omitted) return null;
+  const totalNotes = values.length + omitted;
+  useAnnouncement(
+    totalNotes > 0
+      ? `${plural(totalNotes, "export formatting note")}. Review the notes below.`
+      : null,
+    "polite",
+    announceKey,
+  );
+  if (!totalNotes) return null;
+  const shown = values.slice(0, 3);
+  const rest = values.slice(3);
   return (
     <div className="notice notice-warn export-controls">
-      <p>Export formatting notes (your saved schedule was not changed):</p>
-      <ul className="bullets">
-        {values.map((d, i) => (
-          <li key={i}>{diagnosticSummary(d)}</li>
-        ))}
-      </ul>
-      {omitted > 0 && <p>{omitted} additional notes not shown.</p>}
+      <p>
+        Export formatting notes ({totalNotes}; your saved schedule was not
+        changed):
+      </p>
+      {shown.length > 0 && (
+        <ul className="bullets">
+          {shown.map((d, i) => (
+            <li key={i}>{diagnosticSummary(d)}</li>
+          ))}
+        </ul>
+      )}
+      {rest.length > 0 && (
+        <details>
+          <summary>
+            Show {rest.length} more formatting{" "}
+            {rest.length === 1 ? "note" : "notes"}
+          </summary>
+          <ul className="bullets">
+            {rest.map((d, i) => (
+              <li key={i}>{diagnosticSummary(d)}</li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {omitted > 0 && <p>{plural(omitted, "additional note")} not shown.</p>}
     </div>
   );
 }
@@ -162,8 +192,14 @@ export function Failure({
       )}
       {context.destination_path && (
         <div className="cluster">
-          <span className="literal">{context.destination_path}</span>
-          <CopyPath path={context.destination_path} />
+          <span>
+            Destination:{" "}
+            <span className="literal">{context.destination_path}</span>
+          </span>
+          <CopyPath
+            path={context.destination_path}
+            label="Copy destination path"
+          />
         </div>
       )}
       {context.recovery_path && (
@@ -172,14 +208,27 @@ export function Failure({
             Previous file saved at:{" "}
             <span className="literal">{context.recovery_path}</span>
           </span>
-          <CopyPath path={context.recovery_path} />
+          <CopyPath
+            path={context.recovery_path}
+            label="Copy previous file path"
+          />
         </div>
       )}
       {context.cleanup_warnings?.map((w, i) => (
-        <p key={i}>
-          {w.message}{" "}
-          <span className="literal">{w.context.destination_path}</span>
-        </p>
+        <div key={i} className="cluster">
+          <span>
+            {w.message}
+            {w.context.destination_path && (
+              <>
+                {" "}
+                <span className="literal">{w.context.destination_path}</span>
+              </>
+            )}
+          </span>
+          {w.context.destination_path && (
+            <CopyPath path={w.context.destination_path} />
+          )}
+        </div>
       ))}
       {onRetry && !lasting.has(error.code) && (
         <button
@@ -213,12 +262,27 @@ export function UnsavedNotesNotice({ count }: { count: number }) {
 const scheduleChangedText =
   "The schedule changed. Reload it to review the latest shifts before sharing.";
 
-export function ScheduleChanged({ onReload }: { onReload: () => void }) {
+export function ScheduleChanged({
+  onReload,
+  busy = false,
+}: {
+  onReload: () => void;
+  busy?: boolean | undefined;
+}) {
   useAnnouncement(scheduleChangedText, "assertive");
   return (
     <div className="notice notice-error export-controls">
       <p>{scheduleChangedText}</p>
-      <button type="button" className="btn btn-sm" onClick={onReload}>
+      <button
+        type="button"
+        className="btn btn-sm"
+        disabled={busy}
+        onClick={(event) => {
+          if (busy) return;
+          focusNearestHeading(event);
+          onReload();
+        }}
+      >
         Reload schedule
       </button>
     </div>

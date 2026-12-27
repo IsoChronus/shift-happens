@@ -143,6 +143,11 @@ export const previewExport = (
       paper,
     },
   });
+export interface WeeklyGridPdfOptions {
+  readonly week_start: Weekday;
+  readonly size: "standard" | "large" | "fit";
+}
+
 export const exportSchedule = (
   scheduleId: string,
   format: ExportFormat,
@@ -152,6 +157,10 @@ export const exportSchedule = (
   expectedRevision: number,
   overwriteToken: string | null = null,
   paper: PagesPaper = "letter",
+  options?: {
+    readonly omitNotes?: boolean | undefined;
+    readonly weeklyGrid?: WeeklyGridPdfOptions | undefined;
+  },
 ) =>
   desktopInvoke<ExportFile>(
     format === "xlsx" ? "export_schedule_xlsx" : "export_schedule_pdf",
@@ -160,10 +169,12 @@ export const exportSchedule = (
         schedule_id: scheduleId,
         staff_copy: staffCopy,
         compact_manager: compactManager,
+        omit_notes: options?.omitNotes ?? false,
         expected_revision: expectedRevision,
         destination_path: destinationPath,
         overwrite_token: overwriteToken,
         paper,
+        ...(options?.weeklyGrid ? { weekly_grid: options.weeklyGrid } : {}),
       },
     },
   );
