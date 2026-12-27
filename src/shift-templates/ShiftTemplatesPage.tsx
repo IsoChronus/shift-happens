@@ -523,7 +523,7 @@ export function ShiftTemplates() {
       <Activity mode={restricting ? "hidden" : "visible"}>
         {day && (
           <div className="shift-summary-bar">
-            <span className="shift-summary-text">
+            <p className="shift-summary-text" ref={listHeading} tabIndex={-1}>
               {day.total === 0
                 ? "No shift templates yet."
                 : day.active === 0
@@ -531,7 +531,7 @@ export function ShiftTemplates() {
                   : day.gaps.length === 0
                     ? "Every hour of the day has a shift."
                     : `Coverage gap: ${day.gaps.join(", ")}.`}
-            </span>
+            </p>
             {day.total > 0 && (
               <span className="shift-totals">
                 {day.gaps.length > 0 && (
@@ -554,6 +554,9 @@ export function ShiftTemplates() {
             )}
             {list.data && (
               <div className="shift-summary-controls">
+                {!open && feedback && (
+                  <SaveStatusPill dirty={false} feedback={feedback} />
+                )}
                 {(day.total > 0 || withArchived || search !== "") && (
                   <input
                     type="search"
@@ -577,6 +580,14 @@ export function ShiftTemplates() {
             )}
           </div>
         )}
+        {!open && feedback && (
+          <RecordFeedback
+            feedback={feedback}
+            busy={busy}
+            errorsOnly
+            onReload={reloadSelected}
+          />
+        )}
         {day && day.total === 0 && !withArchived && !loading && !list.error ? (
           <div className="empty">
             <p>
@@ -593,7 +604,7 @@ export function ShiftTemplates() {
             </button>
           </div>
         ) : (
-          <div className="shift-workspace">
+          <div className={`shift-workspace${open ? " has-inspector" : ""}`}>
             <div className="shift-clock" style={lines} ref={lanes}>
               {(day === null || day.total > 0 || showingArchived) && (
                 <div className="shift-axis" aria-hidden="true">
@@ -649,8 +660,8 @@ export function ShiftTemplates() {
                 </section>
               )}
             </div>
-            <aside className="shift-inspector" aria-label="Shift inspector">
-              {open ? (
+            {open && (
+              <aside className="shift-inspector" aria-label="Shift inspector">
                 <ShiftEditor
                   key={open.row.id}
                   row={open.row}
@@ -684,40 +695,8 @@ export function ShiftTemplates() {
                   onReload={reloadSelected}
                   onClose={() => requestSwitch({ kind: "close" })}
                 />
-              ) : (
-                <div className="shift-inspector-empty">
-                  {feedback && (
-                    <RecordFeedback
-                      feedback={feedback}
-                      busy={busy}
-                      errorsOnly
-                      onReload={reloadSelected}
-                    />
-                  )}
-                  <div className="shift-dock-line">
-                    <p ref={listHeading} tabIndex={-1} className="shift-says">
-                      {day?.total === 0
-                        ? "Add a shift to inspect and adjust its hours here."
-                        : "Select any shift on the timeline to adjust its hours, drag its bar or handles, or edit rules."}
-                    </p>
-                    {feedback && (
-                      <SaveStatusPill dirty={false} feedback={feedback} />
-                    )}
-                  </div>
-                  {day?.total === 0 && (
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      style={{ marginTop: 10 }}
-                      disabled={busy}
-                      onClick={() => setAdding(true)}
-                    >
-                      Add a shift
-                    </button>
-                  )}
-                </div>
-              )}
-            </aside>
+              </aside>
+            )}
           </div>
         )}
       </Activity>

@@ -270,29 +270,15 @@ export function ShiftEditor({
               use={use}
             />
           </div>
-          {dirty ? (
-            <>
-              <button
-                type="button"
-                className="btn"
-                disabled={busy}
-                onClick={onPutBack}
-              >
-                Discard
-              </button>
-              <button
-                type="submit"
-                className="btn btn-primary"
-                title="Save shift (Ctrl+S)"
-                aria-disabled={!canSave || undefined}
-              >
-                {busy ? "Saving…" : "Save"}
-                {!busy && <kbd className="dirty-bar-kbd">Ctrl+S</kbd>}
-              </button>
-            </>
-          ) : (
-            <SaveStatusPill dirty={false} feedback={feedback} />
-          )}
+          {!dirty && <SaveStatusPill dirty={false} feedback={feedback} />}
+          <button
+            type="button"
+            className="btn btn-sm btn-quiet"
+            disabled={busy}
+            onClick={onClose}
+          >
+            Close
+          </button>
         </div>
         <div className="shift-dock-line">
           <fieldset
@@ -336,10 +322,14 @@ export function ShiftEditor({
             onChange={(display_label) => onChange({ display_label })}
           />
           <div className="field-group">
-            <span className="field-label">Time of day</span>
+            <span className="field-label" id={`${moreId}-tod`}>
+              Time of day
+            </span>
             <TimeOfDayChoice
               value={data.time_of_day}
               disabled={locked}
+              labelledBy={`${moreId}-tod`}
+              fill
               onChange={(time_of_day) => onChange({ time_of_day })}
             />
           </div>
@@ -368,20 +358,12 @@ export function ShiftEditor({
         <div className="shift-dock-line">
           <button
             type="button"
-            className="btn btn-quiet"
+            className="btn btn-sm btn-quiet"
             aria-expanded={more}
             aria-controls={moreId}
             onClick={() => onMore(!more)}
           >
             {more ? "Hide rules & notes" : "Rules & notes"}
-          </button>
-          <button
-            type="button"
-            className="btn btn-quiet push"
-            disabled={busy}
-            onClick={onClose}
-          >
-            Close
           </button>
         </div>
       </div>
@@ -429,17 +411,40 @@ export function ShiftEditor({
             onChange={(text) => onChange({ notes: text || null })}
           />
         </fieldset>
-        {!archived && (
+      </div>
+      {!archived && (
+        <div className="shift-editor-footer">
           <button
             type="button"
-            className="btn btn-danger"
+            className="btn btn-sm btn-danger"
             disabled={busy}
             onClick={onArchive}
           >
-            Archive this shift
+            Archive
           </button>
-        )}
-      </div>
+          <span className="push" />
+          {dirty && (
+            <>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy}
+                onClick={onPutBack}
+              >
+                Discard
+              </button>
+              <button
+                type="submit"
+                className="btn btn-sm btn-primary"
+                title="Save shift (Ctrl+S)"
+                aria-disabled={!canSave || undefined}
+              >
+                {busy ? "Saving…" : "Save"}
+              </button>
+            </>
+          )}
+        </div>
+      )}
     </form>
   );
 }

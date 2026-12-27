@@ -109,10 +109,13 @@ export function AddShift({
               {breakRule}
             </p>
             <div className="field-group">
-              <span className="field-label">Time of day</span>
+              <span className="field-label" id={`${titleId}-tod`}>
+                Time of day
+              </span>
               <TimeOfDayChoice
                 value={timeOfDay}
                 disabled={busy}
+                labelledBy={`${titleId}-tod`}
                 onChange={(time_of_day) => change({ time_of_day })}
               />
               <span className="field-help">
