@@ -199,7 +199,7 @@
     align-items: start;
   }
   .ws-dock-shell.has-dock {
-    grid-template-columns: minmax(0, 1fr) 6px auto;
+    grid-template-columns: minmax(0, 1fr) 10px auto;
     gap: 0;
   }
   .ws-dock-shell.is-resizing-dock {
@@ -229,8 +229,8 @@
     touch-action: none;
     position: relative;
     align-self: stretch;
-    width: 6px;
-    margin-inline: 2px;
+    width: 100%;
+    margin-inline: 0;
     cursor: col-resize;
     border-radius: var(--radius-sm);
     transition: background-color var(--dur-fast) ease;
