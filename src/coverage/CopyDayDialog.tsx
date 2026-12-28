@@ -8,6 +8,7 @@ import type { Weekday } from "../lib/ipc";
 export function CopyDayDialog({
   start,
   days,
+  counts,
   disabled,
   onCopy,
   onClose,
@@ -15,6 +16,7 @@ export function CopyDayDialog({
   start: Weekday;
   /** The days that can be read and changed. */
   days: readonly Weekday[];
+  counts?: Partial<Record<Weekday, number>> | undefined;
   disabled: boolean;
   onCopy: (from: Weekday, to: readonly Weekday[]) => string | void;
   onClose: () => void;
@@ -135,6 +137,9 @@ export function CopyDayDialog({
                   }}
                 />
                 {shortWeekdays[sundayFirst.indexOf(day)]}
+                {counts?.[day] !== undefined && (
+                  <span className="fine-print"> ({counts[day]})</span>
+                )}
               </label>
             ))}
         </fieldset>

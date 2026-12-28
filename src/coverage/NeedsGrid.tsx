@@ -3,6 +3,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
+  type ReactNode,
   type RefObject,
 } from "react";
 import { shortWeekdays, sundayFirst, weekdayLabels } from "../lib/calendar";
@@ -50,6 +51,7 @@ export interface PlanMatrixColumn {
   readonly shifts: number;
   readonly minutes: number;
   readonly onSelectHeader?: (() => void) | undefined;
+  readonly headerActions?: ReactNode;
 }
 
 /**
@@ -165,18 +167,24 @@ export function PlanMatrixGrid({
       )
       ?.focus();
   }
+  const posById = new Map(positions.map((p) => [p.id, p]));
   function isCellLocked(columnId: string) {
     return locked || Boolean(colById.get(columnId)?.locked);
   }
   function step(cell: PlanMatrixCell, by: number) {
     typed.current = null;
+    if (isCellLocked(cell.columnId)) return;
     const lines = linesAt(cell.columnId, cell.positionId);
+    const position = posById.get(cell.positionId);
+    const retired = position ? !isActivePosition(position) : false;
+    // Split cells combine multiple shifts; open Choose shifts so the user picks
+    // which shift changes instead of silently bumping one shift line.
+    if (lines.length > 1 && !retired) {
+      onOpen(cell);
+      return;
+    }
     const total = cellTotal(lines) + by;
-    if (
-      !isCellLocked(cell.columnId) &&
-      total >= 0 &&
-      (by < 0 || total <= MAX_NEEDED)
-    )
+    if (total >= 0 && (by < 0 || total <= MAX_NEEDED))
       onNumber(cell, total, lines);
   }
   function move(cell: PlanMatrixCell, down: number, across: number) {
@@ -272,6 +280,7 @@ export function PlanMatrixGrid({
                   className={
                     [
                       col.isWeekend ? "is-weekend" : "",
+                      col.locked ? "is-locked-col" : "",
                       col.isSelected ? "is-selected-plan" : "",
                     ]
                       .filter(Boolean)
@@ -279,33 +288,38 @@ export function PlanMatrixGrid({
                   }
                   title={col.title || undefined}
                 >
-                  {col.onSelectHeader ? (
-                    <button
-                      type="button"
-                      className="wn-plan-head-btn"
-                      aria-pressed={col.isSelected}
-                      onClick={col.onSelectHeader}
-                    >
-                      <span>{col.label}</span>
-                      {col.badge && (
-                        <small className="wn-plan-badge">{col.badge}</small>
-                      )}
-                    </button>
-                  ) : (
-                    <>
-                      {col.srLabel ? (
-                        <>
-                          <span aria-hidden="true">{col.label}</span>
-                          <span className="visually-hidden">{col.srLabel}</span>
-                        </>
-                      ) : (
+                  <div className="wn-col-head">
+                    {col.onSelectHeader ? (
+                      <button
+                        type="button"
+                        className="wn-plan-head-btn"
+                        aria-pressed={col.isSelected}
+                        onClick={col.onSelectHeader}
+                      >
                         <span>{col.label}</span>
-                      )}
-                      {col.badge && (
-                        <small className="wn-plan-badge">{col.badge}</small>
-                      )}
-                    </>
-                  )}
+                        {col.badge && (
+                          <small className="wn-plan-badge">{col.badge}</small>
+                        )}
+                      </button>
+                    ) : (
+                      <span className="wn-col-head-title">
+                        {col.srLabel ? (
+                          <>
+                            <span aria-hidden="true">{col.label}</span>
+                            <span className="visually-hidden">
+                              {col.srLabel}
+                            </span>
+                          </>
+                        ) : (
+                          <span>{col.label}</span>
+                        )}
+                        {col.badge && (
+                          <small className="wn-plan-badge">{col.badge}</small>
+                        )}
+                      </span>
+                    )}
+                    {col.headerActions}
+                  </div>
                   {col.missing && <small>{col.missing}</small>}
                 </th>
               ))}
@@ -369,6 +383,7 @@ export function PlanMatrixGrid({
                         className={
                           [
                             col.isWeekend ? "is-weekend" : "",
+                            col.locked ? "is-locked-col" : "",
                             col.isSelected ? "is-selected-plan" : "",
                           ]
                             .filter(Boolean)
@@ -448,7 +463,14 @@ export function PlanMatrixGrid({
               {columns.map((col) => (
                 <td
                   key={col.id}
-                  className={col.isWeekend ? "is-weekend" : undefined}
+                  className={
+                    [
+                      col.isWeekend ? "is-weekend" : "",
+                      col.locked ? "is-locked-col" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ") || undefined
+                  }
                 >
                   {col.missing ? "–" : col.shifts}
                 </td>
@@ -466,7 +488,14 @@ export function PlanMatrixGrid({
               {columns.map((col) => (
                 <td
                   key={col.id}
-                  className={col.isWeekend ? "is-weekend" : undefined}
+                  className={
+                    [
+                      col.isWeekend ? "is-weekend" : "",
+                      col.locked ? "is-locked-col" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ") || undefined
+                  }
                 >
                   {col.missing ? "–" : hoursText(col.minutes)}
                 </td>

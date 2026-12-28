@@ -39,6 +39,7 @@ import { errorText } from "../lib/recordFeedback";
 import { isActive, matchesFilter, type RecordFilter } from "../lib/records";
 import type { ShiftTemplate } from "../lib/shiftTemplates";
 import { plural } from "../lib/text";
+import { Popover } from "../Popover";
 import {
   Confirmation,
   LoadError,
@@ -51,18 +52,22 @@ import { CoverageTemplateForm } from "./CoverageTemplateForm";
 import { PlanMatrixGrid, type PlanMatrixColumn } from "./NeedsGrid";
 import type { WeeklyNeeds as WeekNeedsState } from "./useWeeklyNeeds";
 import {
+  computeMatrixNumberChange,
+  findUnavailableMatrixKeys,
+  hasNewInactiveShiftLine,
+  sortMatrixPositions,
+  useMatrixCatalog,
+  useMatrixUiState,
+} from "./useMatrixEditing";
+import {
   cellHours,
   cellTotal,
   coverageClock,
-  coveragePositions,
-  coverageShifts,
   fingerprint,
   lineKey,
   mainLine,
-  mixOf,
   planCellKey,
   positionName,
-  withTotal,
   type CellEdit,
   type NeedLine,
   type PlanMatrixCell,
@@ -368,18 +373,30 @@ export function PlanNeedsEditor({
   const [savingCells, setSavingCells] = useState(false);
   const [lastCellFailed, setLastCellFailed] = useState(false);
   const savingCellsRef = useRef(false);
-  const [selection, setSelection] = useState<PlanMatrixCell | null>(null);
-  const [picking, setPicking] = useState<{
-    cell: PlanMatrixCell;
-    templateId: string;
-    /** Earlier pending-edit baseline if present, otherwise saved at open. */
-    base: string;
-    /** Exact saved contents of this cell when Choose shifts opened. */
-    openedSaved: string;
-    initialLines: readonly NeedLine[];
-    startCount: number;
-    typedAt?: number | undefined;
-  } | null>(null);
+  const {
+    gridRef,
+    selection,
+    setSelection,
+    picking,
+    setPicking,
+    outcome,
+    setOutcome,
+    blocked,
+    setBlocked,
+  } = useMatrixUiState<
+    PlanMatrixCell,
+    {
+      cell: PlanMatrixCell;
+      templateId: string;
+      /** Earlier pending-edit baseline if present, otherwise saved at open. */
+      base: string;
+      /** Exact saved contents of this cell when Choose shifts opened. */
+      openedSaved: string;
+      initialLines: readonly NeedLine[];
+      startCount: number;
+      typedAt?: number | undefined;
+    }
+  >();
   const [removals, setRemovals] = useState<{
     changes: ReadonlyMap<string, CellEdit>;
     snapshot: ReadonlyMap<string, PlanLoad> | null;
@@ -387,11 +404,6 @@ export function PlanNeedsEditor({
     steps: readonly SaveStep[];
     lines: readonly { id: string; text: string }[];
   } | null>(null);
-  const [outcome, setOutcome] = useState<{
-    saved: number;
-    failures: readonly { key: string; name: string; message: string }[];
-  } | null>(null);
-  const [blocked, setBlocked] = useState("");
 
   const planMutation = useRecordMutation(onSavingChange);
   const busy = savingCells || planMutation.busy;
@@ -401,19 +413,15 @@ export function PlanNeedsEditor({
     lastCellFailed || planMutation.feedback?.failed,
   );
 
-  const positions = useMemo(
-    () => coveragePositions(rawPositions),
-    [rawPositions],
-  );
-  const shifts = useMemo(() => coverageShifts(rawShifts), [rawShifts]);
-  const byId = useMemo(
-    () => new Map(positions.map((p) => [p.id, p])),
-    [positions],
-  );
-  const shiftsById = useMemo(
-    () => new Map(shifts.map((s) => [s.id, s])),
-    [shifts],
-  );
+  const {
+    positions: catalogPositions,
+    shifts: catalogShifts,
+    byId,
+    shiftsById,
+    canPick,
+  } = useMatrixCatalog(rawPositions, rawShifts);
+  const positions = useMemo(() => catalogPositions ?? [], [catalogPositions]);
+  const shifts = useMemo(() => catalogShifts ?? [], [catalogShifts]);
 
   const saved = useMemo(() => {
     const map = new Map<string, NeedLine[]>();
@@ -494,25 +502,17 @@ export function PlanNeedsEditor({
     };
   }, [hasUnsavedCells, planDraft, setDirty]);
 
-  const unavailable = useMemo(() => {
-    const keys: string[] = [];
-    if (sourcesCurrent) {
-      for (const [key, { lines }] of changed) {
-        if (!lines.length) continue;
-        const pos = byId.get(splitPlanKey(key).positionId);
-        if (
-          !pos ||
-          !isActive(pos) ||
-          lines.some(({ shiftId }) => {
-            const s = shiftsById.get(shiftId);
-            return !s || !isActive(s);
-          })
-        )
-          keys.push(key);
-      }
-    }
-    return keys;
-  }, [byId, changed, shiftsById, sourcesCurrent]);
+  const unavailable = useMemo(
+    () =>
+      findUnavailableMatrixKeys(
+        changed,
+        byId,
+        shiftsById,
+        sourcesCurrent,
+        (key) => splitPlanKey(key).positionId,
+      ),
+    [byId, changed, shiftsById, sourcesCurrent],
+  );
 
   const ready =
     !visiblePlans.length ||
@@ -559,14 +559,12 @@ export function PlanNeedsEditor({
     for (const [key, lines] of current) {
       if (lines.length) used.add(splitPlanKey(key).positionId);
     }
-    return positions
-      .filter((p) => isActive(p) || used.has(p.id))
-      .sort((a, b) => a.sort_order - b.sort_order);
+    return sortMatrixPositions(positions, used);
   }, [positions, current]);
 
-  const columns = useMemo<PlanMatrixColumn[]>(() => {
-    return visiblePlans.map((plan) => {
-      const load = plansById.get(plan.id);
+  const columnTotals = useMemo(() => {
+    const map = new Map<string, { shifts: number; minutes: number }>();
+    for (const plan of visiblePlans) {
       let totalShifts = 0;
       let totalMinutes = 0;
       for (const pos of rows) {
@@ -579,48 +577,10 @@ export function PlanNeedsEditor({
             line.count * (shiftsById.get(line.shiftId)?.paid_minutes ?? 0);
         }
       }
-      const label = planLabels.get(plan.id) ?? plan.name;
-      const badge = plan.archived_at
-        ? "Archived"
-        : !isActive(plan)
-          ? "Inactive"
-          : isWeekdayScope && plan.is_default
-            ? "Default"
-            : undefined;
-      return {
-        id: plan.id,
-        label,
-        title: plan.is_default
-          ? `${label} (${dayLabels[plan.day_type]} default — edit in Normal week)`
-          : !isActive(plan)
-            ? `${label} (${plan.archived_at ? "archived" : "inactive"} — read-only)`
-            : `${label} (${dayLabels[plan.day_type]})`,
-        badge,
-        missing: load?.error
-          ? "Not loaded"
-          : !load && itemsQuery.loading
-            ? "Loading…"
-            : "",
-        locked:
-          !canEditPlan(plan) || Boolean(load?.error) || !itemsQuery.currentData,
-        isSelected: selectedPlan?.id === plan.id,
-        shifts: totalShifts,
-        minutes: totalMinutes,
-        onSelectHeader: () => setSelectedPlanId(plan.id),
-      };
-    });
-  }, [
-    visiblePlans,
-    plansById,
-    rows,
-    current,
-    shiftsById,
-    planLabels,
-    isWeekdayScope,
-    itemsQuery.currentData,
-    itemsQuery.loading,
-    selectedPlan,
-  ]);
+      map.set(plan.id, { shifts: totalShifts, minutes: totalMinutes });
+    }
+    return map;
+  }, [visiblePlans, rows, current, shiftsById]);
 
   const active =
     selection &&
@@ -635,14 +595,9 @@ export function PlanNeedsEditor({
     ? visiblePlans.find((p) => p.id === active.columnId)
     : undefined;
 
-  const gridRef = useRef<HTMLTableElement>(null);
   const formHeading = useRef<HTMLHeadingElement>(null);
   const focusAfterRender = useFocusAfterRender();
 
-  function canPick(positionId: string) {
-    const pos = byId.get(positionId);
-    return !!pos && isActive(pos);
-  }
   function cellDisplayName(key: string) {
     const { columnId, positionId } = splitPlanKey(key);
     return `${positionName(byId.get(positionId))} on ${planLabels.get(columnId) ?? "plan"}`;
@@ -743,14 +698,7 @@ export function PlanNeedsEditor({
       return "This coverage plan is no longer editable (it became inactive, archived, or default). Cancel without applying these shifts.";
     if (lines.length > 0 && !canPick(target.cell.positionId))
       return "This position is no longer active. Remove all lines or cancel.";
-    const hasNewInactiveShift = lines.some((line) => {
-      const shift = shiftsById.get(line.shiftId);
-      if (shift && isActive(shift)) return false;
-      return !target.initialLines.some(
-        (orig) => lineKey(orig) === lineKey(line) && orig.count === line.count,
-      );
-    });
-    if (hasNewInactiveShift)
+    if (hasNewInactiveShiftLine(lines, target.initialLines, shiftsById))
       return "A selected shift is no longer active. Pick an active shift, remove that line, or cancel.";
     const key = planCellKey(target.cell);
     const existing = cellEdits.get(key);
@@ -790,8 +738,9 @@ export function PlanNeedsEditor({
     const key = planCellKey(cell);
     if (orphaned.includes(key)) return;
     if (!canPick(cell.positionId) && total >= cellTotal(from)) return;
-    const lines = withTotal(
-      mixOf(from, saved.get(key) ?? NO_LINES),
+    const lines = computeMatrixNumberChange(
+      from,
+      saved.get(key) ?? NO_LINES,
       total,
       usualLineForPlan(cell),
     );
@@ -1074,6 +1023,194 @@ export function PlanNeedsEditor({
     />
   );
 
+  const otherEditablePlanIds = active
+    ? visiblePlans
+        .filter((plan) => {
+          if (plan.id === active.columnId) return false;
+          const load = itemsQuery.currentData?.get(plan.id);
+          return Boolean(load && !load.error && canEditPlan(load.template));
+        })
+        .map((plan) => plan.id)
+    : [];
+  const columns: PlanMatrixColumn[] = visiblePlans.map((plan) => {
+    const load = plansById.get(plan.id);
+    const planPopulated = load && !load.error ? load.items.length > 0 : null;
+    const planArchiveBlock = plan.is_default
+      ? "Choose another default plan first."
+      : planPopulated
+        ? "Set all cells in this plan to 0 and save before archiving."
+        : "";
+    const totals = columnTotals.get(plan.id) ?? { shifts: 0, minutes: 0 };
+    const label = planLabels.get(plan.id) ?? plan.name;
+    const badge = plan.archived_at
+      ? "Archived"
+      : !isActive(plan)
+        ? "Inactive"
+        : isWeekdayScope && plan.is_default
+          ? "Default"
+          : undefined;
+    const canCopyHere =
+      canEditPlan(plan) &&
+      itemsQuery.currentData?.get(plan.id) &&
+      !itemsQuery.currentData.get(plan.id)?.error &&
+      rows.length > 0 &&
+      orderedWeekdays.some(weekNeeds.canCopyDay);
+    return {
+      id: plan.id,
+      label,
+      title: [
+        plan.is_default
+          ? `${label} (${dayLabels[plan.day_type]} default — edit in Normal week)`
+          : !isActive(plan)
+            ? `${label} (${plan.archived_at ? "archived" : "inactive"} — read-only)`
+            : `${label} (${dayLabels[plan.day_type]})`,
+        plan.notes?.trim() ? plan.notes.trim() : "",
+      ]
+        .filter(Boolean)
+        .join(" · "),
+      badge,
+      missing: load?.error
+        ? "Not loaded"
+        : !load && itemsQuery.loading
+          ? "Loading…"
+          : "",
+      locked:
+        !canEditPlan(plan) || Boolean(load?.error) || !itemsQuery.currentData,
+      isSelected: selectedPlan?.id === plan.id,
+      shifts: totals.shifts,
+      minutes: totals.minutes,
+      onSelectHeader: () => setSelectedPlanId(plan.id),
+      headerActions: (
+        <Popover
+          label="⋯"
+          ariaLabel={`Manage ${label}`}
+          title={`Manage ${label}`}
+          className="btn btn-sm btn-quiet"
+          align="right"
+          disabled={busy}
+          panelRole="dialog"
+          panelLabel={`${label} actions`}
+          panelClassName="wn-plan-col-menu"
+        >
+          <div className="wn-plan-col-menu-head">
+            <div className="cluster">
+              <strong>{label}</strong>
+              {isWeekdayScope &&
+                (plan.is_default ? (
+                  <span className="tag tag-current">Default</span>
+                ) : (
+                  <span className="tag">Alternative</span>
+                ))}
+              <RecordStatusTag record={plan} />
+            </div>
+            {plan.notes && <p className="fine-print">{plan.notes}</p>}
+          </div>
+          {plan.archived_at === null ? (
+            <div className="wn-plan-col-menu-actions">
+              {canCopyHere && (
+                <label className="wn-copy-inline">
+                  <span className="visually-hidden">
+                    Copy shifts from a normal weekday into {label}
+                  </span>
+                  <select
+                    aria-label={`Copy from normal weekday into ${label}`}
+                    value={copyDaySource}
+                    disabled={busy}
+                    onChange={(e) => {
+                      const val = e.target.value as Weekday | "";
+                      if (val) {
+                        setSelectedPlanId(plan.id);
+                        copyFromNormalDay(plan, val);
+                      }
+                    }}
+                  >
+                    <option value="">Copy from weekday…</option>
+                    {orderedWeekdays.filter(weekNeeds.canCopyDay).map((d) => (
+                      <option key={d} value={d}>
+                        {weekdayLabels[d]}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm btn-quiet"
+                disabled={busy}
+                onClick={() => {
+                  setSelectedPlanId(plan.id);
+                  openPlanDraft(plan, coverageTemplateData(plan));
+                }}
+              >
+                Edit details…
+              </button>
+              {isWeekdayScope && !plan.is_default && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-quiet"
+                  disabled={
+                    busy ||
+                    totalPending > 0 ||
+                    normalWeekDirty ||
+                    !isActive(plan) ||
+                    !currentDefault ||
+                    !planPopulated
+                  }
+                  title={
+                    normalWeekDirty
+                      ? "Save or discard unsaved Normal week edits first."
+                      : totalPending > 0
+                        ? "Save or discard unsaved numbers first."
+                        : !isActive(plan)
+                          ? "Make this plan active first."
+                          : planPopulated === false
+                            ? "Add at least one shift and save first."
+                            : undefined
+                  }
+                  onClick={() => {
+                    if (currentDefault) {
+                      setSelectedPlanId(plan.id);
+                      setPlanConfirm({
+                        kind: "default",
+                        row: plan,
+                        previous: currentDefault,
+                      });
+                    }
+                  }}
+                >
+                  Set as default…
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm btn-quiet"
+                disabled={
+                  busy ||
+                  totalPending > 0 ||
+                  planPopulated === null ||
+                  Boolean(planArchiveBlock)
+                }
+                title={
+                  totalPending > 0
+                    ? "Save or discard unsaved numbers first."
+                    : planArchiveBlock || undefined
+                }
+                onClick={() => {
+                  setSelectedPlanId(plan.id);
+                  setPlanConfirm({ kind: "archive", row: plan });
+                }}
+              >
+                Archive plan…
+              </button>
+            </div>
+          ) : (
+            <p className="fine-print">Archived plans are read-only.</p>
+          )}
+        </Popover>
+      ),
+    };
+  });
+
   return (
     <div className="stack">
       <div className="toolbar wn-plan-toolbar">
@@ -1125,7 +1262,7 @@ export function PlanNeedsEditor({
         />
         <div className="toolbar-end cluster">
           <SaveStatusPill
-            dirty={totalPending > 0}
+            dirty={false}
             feedback={
               outcome && !outcome.failures.length
                 ? {
@@ -1159,124 +1296,6 @@ export function PlanNeedsEditor({
         <p className="notice notice-warn" role="status">
           {dayLabels[day]} has no active default coverage plan.
         </p>
-      )}
-      {selectedPlan && (
-        <div className="wn-plan-strip">
-          <div className="cluster">
-            <strong>
-              {planLabels.get(selectedPlan.id) ?? selectedPlan.name}
-            </strong>
-            {isWeekdayScope &&
-              (selectedPlan.is_default ? (
-                <span className="tag tag-current">Default</span>
-              ) : (
-                <span className="tag">Alternative</span>
-              ))}
-            <RecordStatusTag record={selectedPlan} />
-            {selectedPlan.notes && (
-              <span className="fine-print">{selectedPlan.notes}</span>
-            )}
-          </div>
-          {selectedPlan.archived_at === null && (
-            <div className="cluster">
-              {canEditPlan(selectedPlan) &&
-                itemsQuery.currentData?.get(selectedPlan.id) &&
-                !itemsQuery.currentData.get(selectedPlan.id)?.error &&
-                rows.length > 0 &&
-                orderedWeekdays.some(weekNeeds.canCopyDay) && (
-                  <label className="wn-copy-inline">
-                    <span className="visually-hidden">
-                      Copy shifts from a normal weekday
-                    </span>
-                    <select
-                      aria-label="Copy from normal weekday"
-                      value={copyDaySource}
-                      disabled={busy}
-                      onChange={(e) => {
-                        const val = e.target.value as Weekday | "";
-                        if (val) copyFromNormalDay(selectedPlan, val);
-                      }}
-                    >
-                      <option value="">Copy from weekday…</option>
-                      {orderedWeekdays.filter(weekNeeds.canCopyDay).map((d) => (
-                        <option key={d} value={d}>
-                          {weekdayLabels[d]}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={busy}
-                onClick={() =>
-                  openPlanDraft(
-                    selectedPlan,
-                    coverageTemplateData(selectedPlan),
-                  )
-                }
-              >
-                Edit details
-              </button>
-              {isWeekdayScope && !selectedPlan.is_default && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={
-                    busy ||
-                    totalPending > 0 ||
-                    normalWeekDirty ||
-                    !isActive(selectedPlan) ||
-                    !currentDefault ||
-                    !selectedPopulated
-                  }
-                  title={
-                    normalWeekDirty
-                      ? "Save or discard unsaved Normal week edits first."
-                      : totalPending > 0
-                        ? "Save or discard unsaved numbers first."
-                        : !isActive(selectedPlan)
-                          ? "Make this plan active first."
-                          : selectedPopulated === false
-                            ? "Add at least one shift and save first."
-                            : undefined
-                  }
-                  onClick={() => {
-                    if (currentDefault)
-                      setPlanConfirm({
-                        kind: "default",
-                        row: selectedPlan,
-                        previous: currentDefault,
-                      });
-                  }}
-                >
-                  Set as default
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn btn-sm btn-danger"
-                disabled={
-                  busy ||
-                  totalPending > 0 ||
-                  selectedPopulated === null ||
-                  Boolean(archiveBlock)
-                }
-                title={
-                  totalPending > 0
-                    ? "Save or discard unsaved numbers first."
-                    : archiveBlock || undefined
-                }
-                onClick={() =>
-                  setPlanConfirm({ kind: "archive", row: selectedPlan })
-                }
-              >
-                Archive plan
-              </button>
-            </div>
-          )}
-        </div>
       )}
 
       {orphaned.length > 0 && (
@@ -1411,14 +1430,34 @@ export function PlanNeedsEditor({
                 itemsQuery.currentData?.get(active.columnId) &&
                 !itemsQuery.currentData.get(active.columnId)?.error &&
                 canPick(active.positionId) ? (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={busy}
-                    onClick={() => openPicking(active, 1)}
-                  >
-                    Choose shifts…
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy}
+                      onClick={() => openPicking(active, 1)}
+                    >
+                      Choose shifts…
+                    </button>
+                    {otherEditablePlanIds.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-quiet"
+                        disabled={
+                          busy || unavailable.includes(planCellKey(active))
+                        }
+                        onClick={() =>
+                          fillRow(
+                            active.positionId,
+                            active.columnId,
+                            otherEditablePlanIds,
+                          )
+                        }
+                      >
+                        Fill across row
+                      </button>
+                    )}
+                  </>
                 ) : canEditPlan(activePlan) &&
                   itemsQuery.currentData?.get(active.columnId) &&
                   !itemsQuery.currentData.get(active.columnId)?.error ? (

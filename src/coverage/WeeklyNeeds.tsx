@@ -1,9 +1,9 @@
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { DirtyBar } from "../components/DirtyBar";
 import { Confirmation, LoadError, SaveStatusPill } from "../RecordControls";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { announce, useAnnouncement } from "../lib/announce";
-import { shortWeekdays, sundayFirst, weekdayLabels } from "../lib/calendar";
+import { sundayFirst, weekdayLabels } from "../lib/calendar";
 import type { DraftSwitch } from "../hooks/useDraftSwitch";
 import type { Weekday } from "../lib/ipc";
 import type { CoverageTemplate, Position } from "../lib/positionsCoverage";
@@ -23,22 +23,26 @@ import {
   cellHours,
   cellTotal,
   coverageClock,
-  coveragePositions,
-  coverageShifts,
   dayList,
   fingerprint,
   hourlyStaffing,
   lineKey,
-  mixOf,
   peopleAtWork,
   positionName,
   saveSteps,
   usualLine,
-  withTotal,
   type Cell,
   type NeedLine,
   type SaveStep,
 } from "./weeklyNeeds";
+import {
+  computeMatrixNumberChange,
+  findUnavailableMatrixKeys,
+  hasNewInactiveShiftLine,
+  sortMatrixPositions,
+  useMatrixCatalog,
+  useMatrixUiState,
+} from "./useMatrixEditing";
 
 export type NeedsScope = "normal" | "holiday" | "alternatives";
 
@@ -59,7 +63,6 @@ export function WeeklyNeeds({
   onSavingChange,
   onOpenPositions,
   sourcesCurrent,
-  subNav,
   children,
 }: {
   needs: Needs;
@@ -78,25 +81,34 @@ export function WeeklyNeeds({
   onSavingChange: (saving: boolean) => void;
   onOpenPositions: () => void;
   sourcesCurrent: boolean;
-  subNav?: ReactNode | undefined;
   /** Page messages, shown above the week. */
   children: ReactNode;
 }) {
-  const grid = useRef<HTMLTableElement>(null);
-  const heading = useRef<HTMLHeadingElement>(null);
   const focusAfterRender = useFocusAfterRender();
-  const [selection, setSelection] = useState<Cell | null>(null);
-  const [picking, setPicking] = useState<{
-    cell: Cell;
-    templateId: string;
-    /** Earlier pending-edit baseline if present, otherwise saved at open. */
-    base: string;
-    /** Exact saved contents of this cell when Choose shifts opened. */
-    openedSaved: string;
-    initialLines: readonly NeedLine[];
-    startCount: number;
-    typedAt?: number | undefined;
-  } | null>(null);
+  const {
+    gridRef: grid,
+    selection,
+    setSelection,
+    picking,
+    setPicking,
+    outcome,
+    setOutcome,
+    blocked,
+    setBlocked,
+  } = useMatrixUiState<
+    Cell,
+    {
+      cell: Cell;
+      templateId: string;
+      /** Earlier pending-edit baseline if present, otherwise saved at open. */
+      base: string;
+      /** Exact saved contents of this cell when Choose shifts opened. */
+      openedSaved: string;
+      initialLines: readonly NeedLine[];
+      startCount: number;
+      typedAt?: number | undefined;
+    }
+  >();
   const [copying, setCopying] = useState<{
     readonly planIds: ReadonlyMap<Weekday, string>;
     readonly baselines: ReadonlyMap<string, string>;
@@ -111,53 +123,28 @@ export function WeeklyNeeds({
     steps: readonly SaveStep[];
     lines: readonly { id: string; text: string }[];
   } | null>(null);
-  const [outcome, setOutcome] = useState<{
-    saved: number;
-    failures: readonly { key: string; name: string; message: string }[];
-  } | null>(null);
-  const [blocked, setBlocked] = useState("");
   const [showCurve, setShowCurve] = useState(false);
   const [curveDay, setCurveDay] = useState<Weekday | "avg" | "active">(
     "active",
   );
   const { week, changed, saving, current: needsCurrent } = needs;
-  const positions = useMemo(
-    () => rawPositions && coveragePositions(rawPositions),
-    [rawPositions],
-  );
-  const shifts = useMemo(
-    () => rawShifts && coverageShifts(rawShifts),
-    [rawShifts],
-  );
-  const byId = useMemo(
-    () => new Map(positions?.map((p) => [p.id, p])),
-    [positions],
-  );
-  const shiftsById = useMemo(
-    () => new Map(shifts?.map((s) => [s.id, s])),
-    [shifts],
+  const { positions, shifts, byId, shiftsById, canPick } = useMatrixCatalog(
+    rawPositions,
+    rawShifts,
   );
   // An unsaved shift can outlive its position or template. Check the entire
   // draft before the first write, but still allow clearing a retired entry.
-  const unavailable = useMemo(() => {
-    const keys: string[] = [];
-    if (sourcesCurrent) {
-      for (const [key, { lines }] of changed) {
-        if (!lines.length) continue;
-        const position = byId.get(cellOf(key).positionId);
-        if (
-          !position ||
-          !isActive(position) ||
-          lines.some(({ shiftId }) => {
-            const shift = shiftsById.get(shiftId);
-            return !shift || !isActive(shift);
-          })
-        )
-          keys.push(key);
-      }
-    }
-    return keys;
-  }, [byId, changed, shiftsById, sourcesCurrent]);
+  const unavailable = useMemo(
+    () =>
+      findUnavailableMatrixKeys(
+        changed,
+        byId,
+        shiftsById,
+        sourcesCurrent,
+        (key) => cellOf(key).positionId,
+      ),
+    [byId, changed, shiftsById, sourcesCurrent],
+  );
   const orphaned = needs.orphaned;
   const count = changed.size;
   const totalPending = count + orphaned.length;
@@ -213,12 +200,14 @@ export function WeeklyNeeds({
   const canFill = sourcesCurrent && needs.ready && !saving;
   const canCopy = canFill && !unavailable.length && open.length > 1;
   const complete = !!week && !failed.length;
-  const rows = useMemo(() => {
-    const used = new Set(cells.map((cell) => cell.positionId));
-    return (positions ?? [])
-      .filter((p) => isActive(p) || used.has(p.id))
-      .sort((a, b) => a.sort_order - b.sort_order);
-  }, [positions, cells]);
+  const rows = useMemo(
+    () =>
+      sortMatrixPositions(
+        positions,
+        new Set(cells.map((cell) => cell.positionId)),
+      ),
+    [positions, cells],
+  );
   // Clearing a retired position's last cell removes the whole row.
   const active =
     selection &&
@@ -244,7 +233,7 @@ export function WeeklyNeeds({
   const focusCell = (key?: string) =>
     grid.current?.querySelector<HTMLElement>(
       key ? `[data-cell="${CSS.escape(key)}"]` : '[data-cell][tabindex="0"]',
-    ) ?? heading.current;
+    ) ?? document.getElementById("page-title");
   function change(next: ReadonlyMap<string, readonly NeedLine[]>) {
     setOutcome(null);
     setBlocked("");
@@ -253,10 +242,6 @@ export function WeeklyNeeds({
   function restoreCells(keys: readonly string[]) {
     change(new Map(keys.map((key) => [key, needs.saved.get(key) ?? []])));
     focusAfterRender(() => focusCell());
-  }
-  function canPick(positionId: string) {
-    const position = byId.get(positionId);
-    return !!position && isActive(position);
   }
   function openPicking(cell: Cell, startCount: number, typedAt?: number) {
     if (saving || !sourcesCurrent) return;
@@ -317,8 +302,9 @@ export function WeeklyNeeds({
       // Keep keyboard focus when the last edit held the row in the grid.
       if (!total) focusAfterRender(() => focusCell(), true);
     }
-    const lines = withTotal(
-      mixOf(from, needs.saved.get(key) ?? []),
+    const lines = computeMatrixNumberChange(
+      from,
+      needs.saved.get(key) ?? [],
       total,
       usualLine(cell, needs.saved, needs.current, shiftsById),
     );
@@ -431,15 +417,9 @@ export function WeeklyNeeds({
           return `${weekdayLabels[day]}’s saved coverage changed while this dialog was open. Cancel and reopen Copy a day to review the updated numbers.`;
         }
         const currentTargetLines = needs.linesAt(day, position.id);
-        const hasNewInactiveShift = proposedLines.some((line) => {
-          const shift = shiftsById.get(line.shiftId);
-          if (shift && isActive(shift)) return false;
-          return !currentTargetLines.some(
-            (orig) =>
-              lineKey(orig) === lineKey(line) && orig.count === line.count,
-          );
-        });
-        if (hasNewInactiveShift) {
+        if (
+          hasNewInactiveShiftLine(proposedLines, currentTargetLines, shiftsById)
+        ) {
           return `A shift on ${weekdayLabels[from]} is no longer active. Cancel and update it before copying.`;
         }
         entries.set(key, {
@@ -595,66 +575,36 @@ export function WeeklyNeeds({
 
   return (
     <>
-      <header className="view-head wn-head">
-        <div>
-          <h1 id="page-title" ref={heading} tabIndex={-1}>
-            Weekly &amp; holiday needs
-          </h1>
-          <p>
-            Normal week defaults, holiday plans, and alternative weekday plans.
-          </p>
-        </div>
-        <div className="push cluster">
-          {scope === "normal" && (
-            <SaveStatusPill
-              dirty={totalPending > 0}
-              feedback={
-                outcome && !outcome.failures.length
-                  ? {
-                      message: `Saved ${plural(outcome.saved, "change")}.`,
-                      stale: false,
-                      failed: false,
-                    }
-                  : null
-              }
-            />
-          )}
-        </div>
-      </header>
-      {subNav}
-      <div className="wn-scope-bar">
-        <div className="segmented" role="group" aria-label="Coverage plan set">
-          <button
-            type="button"
-            aria-pressed={scope === "normal"}
-            disabled={saving}
-            onClick={() => onScopeChange("normal")}
+      {scope !== "normal" && (
+        <div className="wn-scope-bar">
+          <div
+            className="segmented"
+            role="group"
+            aria-label="Coverage plan type"
           >
-            Normal week
-            {totalPending > 0 && scope !== "normal" ? " •" : ""}
-          </button>
-          <button
-            type="button"
-            aria-pressed={scope === "holiday"}
-            disabled={saving}
-            onClick={() => onScopeChange("holiday")}
-          >
-            Holiday plans
-            {holidayPlansCount !== null ? ` (${holidayPlansCount})` : ""}
-          </button>
-          <button
-            type="button"
-            aria-pressed={scope === "alternatives"}
-            disabled={saving}
-            onClick={() => onScopeChange("alternatives")}
-          >
-            Weekday alternatives
-            {alternativePlansCount !== null
-              ? ` (${alternativePlansCount})`
-              : ""}
-          </button>
+            <button
+              type="button"
+              aria-pressed={scope === "holiday"}
+              disabled={saving}
+              onClick={() => onScopeChange("holiday")}
+            >
+              Holiday plans
+              {holidayPlansCount !== null ? ` (${holidayPlansCount})` : ""}
+            </button>
+            <button
+              type="button"
+              aria-pressed={scope === "alternatives"}
+              disabled={saving}
+              onClick={() => onScopeChange("alternatives")}
+            >
+              Weekday alternatives
+              {alternativePlansCount !== null
+                ? ` (${alternativePlansCount})`
+                : ""}
+            </button>
+          </div>
         </div>
-      </div>
+      )}
       {children}
       {scope !== "normal" ? (
         templates && rawPositions && rawShifts ? (
@@ -855,6 +805,18 @@ export function WeeklyNeeds({
                       </p>
                     )}
                     <div className="push cluster">
+                      <SaveStatusPill
+                        dirty={false}
+                        feedback={
+                          outcome && !outcome.failures.length
+                            ? {
+                                message: `Saved ${plural(outcome.saved, "change")}.`,
+                                stale: false,
+                                failed: false,
+                              }
+                            : null
+                        }
+                      />
                       {stackedCurve && (
                         <button
                           type="button"
@@ -903,37 +865,24 @@ export function WeeklyNeeds({
                           </span>
                         </div>
                         <div
-                          className="pill-row"
+                          className="segmented"
                           role="group"
                           aria-label="Select day for 24-hour curve"
                         >
                           <button
                             type="button"
-                            className="pill"
-                            aria-pressed={curveDay === "active"}
+                            aria-pressed={curveDay !== "avg"}
                             onClick={() => setCurveDay("active")}
                           >
-                            Follow cell
+                            Selected day
                           </button>
                           <button
                             type="button"
-                            className="pill"
                             aria-pressed={curveDay === "avg"}
                             onClick={() => setCurveDay("avg")}
                           >
-                            Avg
+                            Week avg
                           </button>
-                          {orderedWeekdays.map((d) => (
-                            <button
-                              key={d}
-                              type="button"
-                              className="pill"
-                              aria-pressed={curveDay === d}
-                              onClick={() => setCurveDay(d)}
-                            >
-                              {shortWeekdays[sundayFirst.indexOf(d)]}
-                            </button>
-                          ))}
                         </div>
                       </div>
                       <div className="wn-curve-body">
@@ -1134,6 +1083,7 @@ export function WeeklyNeeds({
                 active?.day ?? (open.includes("monday") ? "monday" : open[0]!)
               }
               days={open}
+              counts={Object.fromEntries(days.map((d) => [d.day, d.shifts]))}
               disabled={!canCopy}
               onCopy={copyDay}
               onClose={() => setCopying(null)}

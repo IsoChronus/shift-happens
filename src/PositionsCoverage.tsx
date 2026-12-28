@@ -23,19 +23,11 @@ import {
   listPositions,
 } from "./lib/positionsCoverage";
 
-/** Streamlined 3-tab Coverage setup (A-197):
- * Weekly & holiday needs (normal week + holiday & alternative plans),
- * Single-date overrides, and Positions. */
+/** Flattened 4-tab Coverage & positions setup:
+ * Normal week, Holiday & alt plans, Single-date overrides, and Positions. */
 type View = "week" | "date" | "positions";
+type TopTab = "normal" | "plans" | "date" | "positions";
 
-const titles: Record<Exclude<View, "week">, string> = {
-  date: "Single-date overrides",
-  positions: "Positions",
-};
-const intros: Record<Exclude<View, "week">, string> = {
-  date: "Ask for more or fewer people on a single date.",
-  positions: "Names, codes and the order on the board.",
-};
 /** What the open view's unsaved changes are to, for the question before leaving. */
 const subjects: Record<View, string> = {
   week: "coverage plan numbers",
@@ -170,11 +162,25 @@ function PositionsCoverageScreen({
   useAnnouncement(loading ? loadingText : null);
 
   const focusAfterRender = useFocusAfterRender();
-  function open(next: View) {
-    if (next === view || savingCoverage || needs.saving) return;
+  const activeTab: TopTab =
+    view === "week" ? (needsScope === "normal" ? "normal" : "plans") : view;
+  function openTab(next: TopTab, focusHeading = false) {
+    if (next === activeTab || savingCoverage || needs.saving) return;
     edits.change(() => {
-      setView(next);
-      focusAfterRender(() => document.getElementById("page-title"));
+      if (next === "normal") {
+        setView("week");
+        setNeedsScope("normal");
+      } else if (next === "plans") {
+        setView("week");
+        setNeedsScope((cur) => (cur === "normal" ? "holiday" : cur));
+      } else {
+        setView(next);
+      }
+      focusAfterRender(() =>
+        focusHeading
+          ? document.getElementById("page-title")
+          : document.getElementById(`coverage-tab-${next}`),
+      );
     });
   }
   function changeScope(next: NeedsScope) {
@@ -217,28 +223,37 @@ function PositionsCoverageScreen({
     <LoadError message={error} onRetry={refreshSources} />
   );
   const navTabs: readonly {
-    id: View;
+    id: TopTab;
     label: string;
     count?: number | null;
     dirty?: boolean;
   }[] = [
     {
-      id: "week",
-      label: "Weekly & holiday needs",
-      dirty: (weekDirty || (edits.dirty && view === "week")) && view !== "week",
+      id: "normal",
+      label: "Normal week",
+      dirty: weekDirty && activeTab !== "normal",
+    },
+    {
+      id: "plans",
+      label: "Holiday & alt plans",
+      dirty:
+        edits.dirty &&
+        view === "week" &&
+        needsScope !== "normal" &&
+        activeTab !== "plans",
     },
     { id: "date", label: "Single-date overrides" },
     {
       id: "positions",
       label: "Positions",
       count: activePositionsCount,
-      dirty: positionDirty && view !== "positions",
+      dirty: positionDirty && activeTab !== "positions",
     },
   ];
   const onTabsKeyDown = useTablistKeys(
     navTabs.map((t) => t.id),
-    view,
-    open,
+    activeTab,
+    openTab,
   );
   const subNav = (
     <nav className="wn-subtabs" aria-label="Coverage sections">
@@ -252,9 +267,9 @@ function PositionsCoverageScreen({
           <button
             key={tab.id}
             type="button"
-            {...tabProps(view === tab.id)}
+            {...tabProps(activeTab === tab.id, `coverage-tab-${tab.id}`)}
             aria-disabled={savingCoverage || needs.saving || edits.saving}
-            onClick={() => open(tab.id)}
+            onClick={() => openTab(tab.id)}
           >
             {tab.label}
             {tab.count !== undefined && tab.count !== null
@@ -295,6 +310,18 @@ function PositionsCoverageScreen({
           onDiscard={edits.discard}
         />
       )}
+      <header className="view-head wn-head">
+        <div>
+          <h1 id="page-title" tabIndex={-1}>
+            Coverage &amp; positions
+          </h1>
+          <p>
+            Weekly staffing targets, holiday plans, date overrides, and
+            positions.
+          </p>
+        </div>
+      </header>
+      {subNav}
       {view === "week" ? (
         <WeeklyNeeds
           needs={needs}
@@ -312,28 +339,18 @@ function PositionsCoverageScreen({
           version={version}
           refreshSources={refreshSources}
           onSavingChange={setSavingCoverage}
-          onOpenPositions={() => open("positions")}
+          onOpenPositions={() => openTab("positions", true)}
           sourcesCurrent={
             !!positions.currentData &&
             !!shifts.currentData &&
             !!templates.currentData
           }
-          subNav={subNav}
         >
           {loadError}
           {loading && <p className="status-line">{loadingText}</p>}
         </WeeklyNeeds>
       ) : (
         <>
-          <header className="view-head wn-head">
-            <div>
-              <h1 id="page-title" tabIndex={-1}>
-                {titles[view]}
-              </h1>
-              <p>{intros[view]}</p>
-            </div>
-          </header>
-          {subNav}
           {loadError}
           {loading && <p className="status-line">{loadingText}</p>}
         </>

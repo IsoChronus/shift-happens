@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Link } from "react-router";
 import { DirtyBar } from "../components/DirtyBar";
-import { Confirmation, LoadError, RecordFeedback } from "../RecordControls";
+import {
+  Confirmation,
+  LoadError,
+  RecordFeedback,
+  SaveStatusPill,
+} from "../RecordControls";
 import { useCommandQuery } from "../hooks/useCommandQuery";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { useLocalToday } from "../hooks/useLocalToday";
@@ -312,10 +317,14 @@ export function DateCoverage({
             </select>
           </label>
         )}
+        <div className="toolbar-end">
+          <SaveStatusPill dirty={false} feedback={mutation.feedback} />
+        </div>
       </div>
       <RecordFeedback
         feedback={mutation.feedback}
         busy={mutation.busy}
+        errorsOnly
         onReload={() => {
           mutation.setFeedback(null);
           refocus.current = true;
@@ -428,21 +437,6 @@ function DayEditor({
   const listed = changesOnly
     ? items.filter(({ i, changed }) => changed || edited.has(i))
     : items;
-  function adjustAll(delta: number) {
-    clearFeedback();
-    // Scope bulk stepping strictly to visible rows so filtered-out rows stay untouched.
-    const visibleIndexes = new Set(listed.map(({ i }) => i));
-    const touched = new Set(edited);
-    const next = items.map(({ parsed, i }) => {
-      if (!visibleIndexes.has(i) || parsed === null) return values[i] ?? "";
-      const count = Math.max(0, Math.min(MAX_NEEDED, parsed + delta));
-      if (count === parsed) return values[i]!;
-      if (changesOnly) touched.add(i);
-      return String(count);
-    });
-    if (changesOnly) setEdited(touched);
-    setValues(next);
-  }
   function discard() {
     setEdited(new Set());
     setValues(initial);
@@ -475,9 +469,8 @@ function DayEditor({
         {saved > 0 && <span className="tag tag-warn">Date exception</span>}
       </div>
       <p className="field-help">
-        New schedules and copied weeks use these numbers. Schedules and
-        recurring templates you already made stay as they are. Enter 0 for a
-        shift nobody needs on this date.
+        Overrides apply to new schedules and copied weeks only. Enter 0 for a
+        shift not needed on this date.
       </p>
       {stale && <p className="notice notice-warn">{staleNotice}</p>}
       <div className="cluster" style={{ justifyContent: "space-between" }}>
@@ -501,26 +494,6 @@ function DayEditor({
             </label>
           )}
         </div>
-        {!stale && day.lines.length > 0 && (
-          <div className="cluster" style={{ gap: 6 }}>
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={busy || listed.length === 0}
-              onClick={() => adjustAll(1)}
-            >
-              {changesOnly ? "+1 visible" : "+1 all"}
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={busy || listed.length === 0}
-              onClick={() => adjustAll(-1)}
-            >
-              {changesOnly ? "−1 visible" : "−1 all"}
-            </button>
-          </div>
-        )}
       </div>
       {day.lines.length === 0 ? (
         <p>Add shifts to this plan before editing by date.</p>
@@ -679,7 +652,7 @@ function DayEditor({
             disabled={busy}
             onClick={() => setConfirm("reset")}
           >
-            Restore weekday default…
+            Clear date overrides…
           </button>
         )}
       </div>

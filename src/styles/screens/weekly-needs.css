@@ -23,19 +23,44 @@
   .wn-plan-toolbar {
     margin-bottom: 10px;
   }
-  .wn-plan-strip {
-    display: flex;
-    flex-wrap: wrap;
+  .wn-col-head {
+    display: inline-flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px 14px;
-    margin-bottom: 10px;
-    padding: 8px 12px;
-    border: 1px solid var(--rule);
-    border-radius: var(--radius-lg);
-    background: var(--board-2);
+    justify-content: center;
+    gap: 2px;
+    max-width: 100%;
+  }
+  .wn-col-head-title {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    min-width: 0;
+  }
+  .wn-plan-col-menu {
+    width: min(260px, calc(100vw - 24px));
+    padding: 10px 12px;
+    text-align: left;
+  }
+  /* Keep closed native popovers hidden from paint, hit-testing, and a11y. */
+  .wn-plan-col-menu:popover-open {
+    display: grid;
+    gap: 6px;
+  }
+  .wn-plan-col-menu-head {
+    display: grid;
+    gap: 4px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--rule-alpha);
+  }
+  .wn-plan-col-menu-actions {
+    display: grid;
+    gap: 4px;
+  }
+  .wn-plan-col-menu-actions > button {
+    justify-content: flex-start;
   }
   .wn-copy-inline select {
+    width: 100%;
     min-height: var(--ctrl-sm);
     font-size: var(--text-sm);
   }
@@ -44,7 +69,7 @@
     flex-direction: column;
     align-items: center;
     gap: 2px;
-    width: 100%;
+    min-width: 0;
     padding: 4px 6px;
     border: 0;
     border-radius: var(--radius-sm);
@@ -55,6 +80,14 @@
   }
   .wn-plan-head-btn:hover {
     background: color-mix(in oklab, var(--highlight-soft) 65%, transparent);
+  }
+  .wn-grid th.is-locked-col,
+  .wn-grid td.is-locked-col {
+    background: var(--board-2);
+    color: var(--ink-3);
+  }
+  .wn-grid td.is-locked-col .wn-cell {
+    opacity: 0.72;
   }
   .wn-grid th.is-selected-plan,
   .wn-grid td.is-selected-plan {
@@ -106,7 +139,7 @@
   .wn-curve-plot svg {
     display: block;
     width: 100%;
-    height: 58px;
+    height: clamp(58px, 7.5dvh, 104px);
     border-bottom: 1px solid var(--rule-strong);
   }
   .wn-curve-gridline {
@@ -170,9 +203,6 @@
     right: 28px;
     bottom: auto;
   }
-  .wn-exception-chips {
-    margin-top: -4px;
-  }
   .wn-head {
     align-items: center;
     margin-bottom: 12px;
@@ -197,11 +227,11 @@
     display: inline-flex;
     align-items: baseline;
     gap: 6px;
-    font-size: 13.5px;
+    font-size: var(--text-sm);
   }
   .wn-supply-label {
     color: var(--ink-2);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
   }
   .wn-supply-item strong {
     color: var(--ink);
@@ -271,7 +301,7 @@
     user-select: none;
   }
   .wn-col-position {
-    width: 236px;
+    width: clamp(200px, 18cqi, 320px);
   }
   .wn-col-week {
     width: 84px;
@@ -295,7 +325,7 @@
   .wn-grid thead th {
     position: sticky;
     top: 0;
-    z-index: 4;
+    z-index: var(--z-head);
     height: 32px;
     font-size: 14px;
     font-weight: 700;
@@ -343,7 +373,7 @@
     font-weight: 600;
   }
   .wn-week {
-    font-size: 15.5px;
+    font-size: var(--text-md);
     font-weight: 700;
   }
   .wn-missing {
@@ -354,7 +384,7 @@
     position: relative;
     display: flex;
     align-items: center;
-    height: 36px;
+    height: clamp(36px, 4.4dvh, 54px);
     border-radius: var(--radius-md);
     background: var(--tod, transparent);
     color: var(--tod-ink, var(--ink-2));
@@ -383,7 +413,7 @@
     position: absolute;
     right: -3px;
     bottom: -3px;
-    z-index: 1;
+    z-index: var(--z-raise);
     width: 10px;
     height: 10px;
     border: 1.5px solid var(--board);
@@ -447,7 +477,7 @@
   .wn-step {
     position: absolute;
     top: 50%;
-    z-index: 2;
+    z-index: var(--z-cell);
     transform: translateY(-50%);
     width: 28px;
     height: 28px;
@@ -529,17 +559,17 @@
     .wn-grid thead th {
       position: sticky;
       top: 0;
-      z-index: 4;
+      z-index: var(--z-head);
     }
     .wn-grid th[scope="row"],
     .wn-grid thead th:first-child {
       position: sticky;
       left: 0;
-      z-index: 3;
+      z-index: var(--z-col);
       border-right: 1px solid var(--rule);
     }
     .wn-grid thead th:first-child {
-      z-index: 6;
+      z-index: var(--z-corner);
     }
   }
 
