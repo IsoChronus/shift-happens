@@ -596,6 +596,7 @@ export function DraftPage({
       held ||
       closed ||
       !plan.canUndo ||
+      !plan.canEdit ||
       event.defaultPrevented ||
       event.repeat ||
       event.isComposing ||
@@ -1097,6 +1098,14 @@ export function DraftPage({
         errorsOnly
       />
       {plan.note && <p className="status-line">{plan.note}</p>}
+      {plan.detail && !closed && plan.error && (
+        <LoadError
+          message={`This draft could not be refreshed. ${plan.error}`}
+          retryLabel="Reload the draft"
+          disabled={held}
+          onRetry={plan.reload}
+        />
+      )}
       {plan.detail && !closed && (error || plan.detail.besideError) && (
         <LoadError
           message={

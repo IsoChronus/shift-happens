@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Link } from "react-router";
 import { LoadingLine } from "../components/LoadingLine";
 import { RebuildIcon } from "../components/icons";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
@@ -13,6 +14,7 @@ import { formatHours } from "../lib/duration";
 import {
   exclusionLabels,
   rebuildReasonLabels,
+  warningLabels,
   type GenerationResult,
   type RebuildChange,
   type RebuildProblem,
@@ -24,10 +26,9 @@ import { shiftBeforeDate } from "../lib/localDateTime";
 import type { Assignment } from "../lib/schedules";
 import { plural } from "../lib/text";
 import { MenuChevron, Popover } from "../Popover";
-import { Confirmation } from "../RecordControls";
 import { LockIcon } from "../schedule/Magnet";
 import { dayNumber } from "../year/yearPlan";
-import { BuildNotes } from "./BuildNotes";
+import { KEEP_DRAFT } from "./unkeptDrafts";
 import type { DraftPlan } from "./useDraftPlan";
 
 const MOST_LINES = 100;
@@ -101,8 +102,16 @@ export function LockPanel({
 }) {
   const { roster, rebuilt, canUndo } = plan;
   const focusAfterRender = useFocusAfterRender();
-  const [notesOpen, setNotesOpen] = useState(false);
-  const [confirmUnlockAll, setConfirmUnlockAll] = useState(false);
+  const lockMenuTrigger = useRef<HTMLButtonElement>(null);
+  const [pendingUnlock, setPendingUnlock] = useState<{
+    readonly scheduleId: string;
+    readonly revision: number;
+    readonly refresh: number;
+    readonly openedFeedback: DraftPlan["feedback"];
+    readonly targetIds: readonly string[];
+  } | null>(null);
+  const scheduleId = plan.detail?.schedule.id ?? "";
+  const scheduleRevision = plan.detail?.schedule.revision ?? -1;
   const startDate = plan.detail?.schedule.start_date ?? "";
   const endDate = plan.detail?.schedule.end_date ?? "";
   const scheduleDays =
@@ -140,6 +149,27 @@ export function LockPanel({
       byHand,
     };
   }, [roster, today, week1End, showWeek1]);
+  const lockedIds = useMemo(
+    () => counts.lockedRows.map((row) => row.id).sort(),
+    [counts.lockedRows],
+  );
+  const canEdit = plan.canEdit;
+  const editBlocked = busy || !canEdit;
+  const unlockMatches =
+    pendingUnlock !== null &&
+    canEdit &&
+    plan.currentRefresh === pendingUnlock.refresh &&
+    !(
+      plan.feedback?.failed && plan.feedback !== pendingUnlock.openedFeedback
+    ) &&
+    pendingUnlock.scheduleId === scheduleId &&
+    pendingUnlock.revision === scheduleRevision &&
+    pendingUnlock.targetIds.length > 1 &&
+    pendingUnlock.targetIds.length === lockedIds.length &&
+    pendingUnlock.targetIds.every((id, index) => id === lockedIds[index]);
+  // Passively invalidate stale consent when locks, revision, reload, undo,
+  // unavailable reads, or new failures occur, without stealing board focus.
+  if (pendingUnlock !== null && !unlockMatches) setPendingUnlock(null);
 
   const open = plan.reading && rebuilt ? rebuilt.open_after : counts.open;
   const filled = `${counts.total - open}/${counts.total} filled.`;
@@ -159,8 +189,8 @@ export function LockPanel({
   if (!roster) return null;
 
   const rest = counts.total - counts.locked;
-  // Nothing to rebuild, or something has to finish first.
-  const still = rest === 0 || busy;
+  // Nothing to rebuild, or something has to finish or reload first.
+  const still = rest === 0 || editBlocked;
   const noted = rebuilt?.changes.filter((change) => change.has_note) ?? [];
   const notes = rebuilt ?? built;
   /** As on the board, which tells people with the same name apart. */
@@ -199,12 +229,6 @@ export function LockPanel({
     counts.unlockedNights.length > 0 ||
     counts.unlockedWeek1.length > 0;
   const hasBulkActions = hasLockChoices || counts.locked > 0;
-  const protectHint = [
-    counts.past.length > 0 && plural(counts.past.length, "past shift"),
-    counts.byHand.length > 0 && plural(counts.byHand.length, "manual edit"),
-  ]
-    .filter(Boolean)
-    .join(" and ");
 
   return (
     <section className="draft-locks" aria-labelledby="draft-locks">
@@ -216,6 +240,7 @@ export function LockPanel({
         </h2>
         {hasBulkActions && (
           <Popover
+            triggerRef={lockMenuTrigger}
             className="btn btn-sm"
             align="right"
             disabled={busy}
@@ -232,7 +257,7 @@ export function LockPanel({
               <button
                 type="button"
                 className="menu-item"
-                disabled={busy}
+                disabled={editBlocked}
                 onClick={() => lockAll(counts.past)}
               >
                 Lock past shifts ({counts.past.length})
@@ -242,7 +267,7 @@ export function LockPanel({
               <button
                 type="button"
                 className="menu-item"
-                disabled={busy}
+                disabled={editBlocked}
                 onClick={() => lockAll(counts.byHand)}
               >
                 Lock manual edits ({counts.byHand.length})
@@ -252,7 +277,7 @@ export function LockPanel({
               <button
                 type="button"
                 className="menu-item"
-                disabled={busy}
+                disabled={editBlocked}
                 onClick={() => lockAll(counts.unlockedNights)}
               >
                 Lock nights ({counts.unlockedNights.length})
@@ -262,7 +287,7 @@ export function LockPanel({
               <button
                 type="button"
                 className="menu-item"
-                disabled={busy}
+                disabled={editBlocked}
                 onClick={() => lockAll(counts.unlockedWeek1)}
               >
                 Lock Week 1 ({counts.unlockedWeek1.length})
@@ -274,11 +299,31 @@ export function LockPanel({
                 <button
                   type="button"
                   className="menu-item"
-                  disabled={busy}
-                  aria-haspopup={counts.locked > 1 ? "dialog" : undefined}
+                  disabled={editBlocked}
+                  title={
+                    plan.needsReload
+                      ? "Reload this draft before unlocking shifts"
+                      : plan.currentRefresh === null
+                        ? "Wait for the draft to finish loading"
+                        : undefined
+                  }
                   onClick={() => {
-                    if (counts.locked > 1) setConfirmUnlockAll(true);
-                    else unlockAll(counts.lockedRows);
+                    if (
+                      counts.locked > 1 &&
+                      scheduleId &&
+                      canEdit &&
+                      plan.currentRefresh !== null
+                    ) {
+                      setPendingUnlock({
+                        scheduleId,
+                        revision: scheduleRevision,
+                        refresh: plan.currentRefresh,
+                        openedFeedback: plan.feedback,
+                        targetIds: lockedIds,
+                      });
+                    } else if (counts.locked === 1 && canEdit) {
+                      unlockAll(counts.lockedRows);
+                    }
                   }}
                 >
                   Unlock all ({counts.locked})
@@ -288,12 +333,56 @@ export function LockPanel({
           </Popover>
         )}
       </div>
-      <p>
-        {ordinary
-          ? "Click an assigned shift to lock or unlock it; everything else can move when you rebuild."
-          : "Click an assigned shift to lock or unlock it. Click an open shift to see cover options."}
-      </p>
+      {pendingUnlock && unlockMatches && (
+        <div
+          className="notice notice-warn"
+          role="region"
+          aria-label="Confirm unlock all"
+        >
+          <p>
+            Unlock all {plural(pendingUnlock.targetIds.length, "locked shift")}?
+            Everything can move on the next rebuild (Ctrl+Z undoes).
+          </p>
+          <div className="cluster">
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={editBlocked}
+              onClick={() => {
+                if (editBlocked || !unlockMatches) {
+                  setPendingUnlock(null);
+                  return;
+                }
+                const targetSet = new Set(pendingUnlock.targetIds);
+                const targets = counts.lockedRows.filter((row) =>
+                  targetSet.has(row.id),
+                );
+                setPendingUnlock(null);
+                if (targets.length === pendingUnlock.targetIds.length) {
+                  unlockAll(targets);
+                }
+              }}
+            >
+              Unlock {pendingUnlock.targetIds.length}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              disabled={busy}
+              onClick={() => {
+                setPendingUnlock(null);
+                focusAfterRender(() => lockMenuTrigger.current ?? heading());
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
       <div className="draft-stats-row">
+        <span>
+          Filled <b>{counts.total - open}</b>/{counts.total}
+        </span>
         <span>
           Open <b>{open}</b>
         </span>
@@ -306,18 +395,31 @@ export function LockPanel({
           <span>
             <LockIcon /> Locked
           </span>
-          {plan.changed.size > 0 && (
-            <span>
-              <span className="draft-swatch is-inline" /> Changed
-            </span>
-          )}
         </span>
       </div>
-      {protectHint && (
-        <p className="draft-protect-hint">
-          {protectHint} unlocked. Use <b>Lock…</b> above to protect before
-          rebuilding.
-        </p>
+      {(counts.past.length > 0 || counts.byHand.length > 0) && (
+        <div className="cluster">
+          {counts.past.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={editBlocked}
+              onClick={() => lockAll(counts.past)}
+            >
+              Lock {counts.past.length} past
+            </button>
+          )}
+          {counts.byHand.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={editBlocked}
+              onClick={() => lockAll(counts.byHand)}
+            >
+              Lock {counts.byHand.length} manual
+            </button>
+          )}
+        </div>
       )}
       <button
         type="button"
@@ -339,16 +441,17 @@ export function LockPanel({
       {plan.rebuilding ? (
         <LoadingLine text="Rebuilding…" />
       ) : (
-        <p className="draft-result">
-          {plan.changed.size > 0 && (
-            <span className="draft-swatch" aria-hidden="true" />
-          )}
-          <span>
-            {said && `${said} `}
-            {filled}
-            {!said && first && " First version."}
-          </span>
-        </p>
+        (said || first) && (
+          <p className="draft-result">
+            {plan.changed.size > 0 && (
+              <span className="draft-swatch" aria-hidden="true" />
+            )}
+            <span>
+              {said && `${said} `}
+              {!said && first && "First version."}
+            </span>
+          </p>
+        )
       )}
       {rebuilt && noted.length > 0 && (
         <p className="draft-result">
@@ -360,8 +463,8 @@ export function LockPanel({
           . Read {noted.length === 1 ? "it" : "them"} under What changed.
         </p>
       )}
-      <div className="cluster">
-        {canUndo && (
+      {canUndo && (
+        <div className="cluster">
           <button
             type="button"
             className="btn btn-sm"
@@ -369,26 +472,34 @@ export function LockPanel({
               plan.undoes ? `Undo: ${plan.undoes} (Ctrl+Z)` : "Undo (Ctrl+Z)"
             }
             aria-label={plan.undoes ? `Undo: ${plan.undoes}` : "Undo"}
-            aria-disabled={busy}
+            aria-disabled={editBlocked}
             onClick={() => {
-              if (busy) return;
+              if (editBlocked) return;
               plan.takeBack();
             }}
           >
             Undo <kbd>Ctrl+Z</kbd>
           </button>
-        )}
-        {notes && notes.total_warning_count > 0 && (
-          <button
-            type="button"
-            className="btn btn-sm"
-            aria-haspopup="dialog"
-            onClick={() => setNotesOpen(true)}
-          >
-            {plural(notes.total_warning_count, "note")} from building
-          </button>
-        )}
-      </div>
+        </div>
+      )}
+      {notes && notes.total_warning_count > 0 && (
+        <details className="draft-more">
+          <summary>Build notes ({notes.total_warning_count})</summary>
+          <ul className="ruled-list draft-counts">
+            {Object.entries(notes.warning_counts).map(([code, count]) => (
+              <li key={code}>
+                <span>{warningLabels[code as keyof typeof warningLabels]}</span>{" "}
+                <span className="display">{count}</span>
+              </li>
+            ))}
+          </ul>
+          <p style={{ marginTop: 8 }}>
+            <Link className="btn btn-sm" to={issuesHref} state={KEEP_DRAFT}>
+              {fresh ? "Keep & open in Issues →" : "Open in Issues →"}
+            </Link>
+          </p>
+        </details>
+      )}
       {rebuilt && rebuilt.changes.length > 0 && (
         <details className="draft-more">
           <summary>What changed ({rebuilt.changes.length})</summary>
@@ -454,32 +565,6 @@ export function LockPanel({
             )}
           </Lines>
         </details>
-      )}
-      {notes && notesOpen && (
-        <BuildNotes
-          built={notes}
-          roster={roster}
-          issuesHref={issuesHref}
-          fresh={fresh}
-          onClose={() => setNotesOpen(false)}
-        />
-      )}
-      {confirmUnlockAll && (
-        <Confirmation
-          title={`Unlock all ${plural(counts.locked, "locked shift")}?`}
-          confirmLabel={`Unlock ${counts.locked} shifts`}
-          busy={busy}
-          onCancel={() => setConfirmUnlockAll(false)}
-          onConfirm={() => {
-            setConfirmUnlockAll(false);
-            unlockAll(counts.lockedRows);
-          }}
-        >
-          <p>
-            Every locked shift on this draft will be free to move on the next
-            rebuild. You can undo right after with Ctrl+Z.
-          </p>
-        </Confirmation>
       )}
     </section>
   );

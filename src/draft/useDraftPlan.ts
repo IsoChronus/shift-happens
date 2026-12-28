@@ -73,6 +73,7 @@ export function useDraftPlan(
   const [rebuilt, setRebuilt] = useState<RebuildResult | null>(null);
   // Clicks show at once and are saved one after another behind them.
   const [asked, setAsked] = useState(noLocks);
+  const [askedRefresh, setAskedRefresh] = useState(plan.currentRefresh);
   // Undo here takes back the last click whole, and not what was changed before
   // this page.
   const [done, setDone] = useState<readonly string[]>([]);
@@ -83,10 +84,34 @@ export function useDraftPlan(
     setFeedback(null);
     setRebuilt(null);
     setAsked(noLocks);
+    setAskedRefresh(plan.currentRefresh);
     setDone([]);
   }
-  // A failed save takes back the clicks that still waited behind it.
-  const wanted = feedback?.failed ? noLocks : asked;
+  // Until the rebuilt shifts are read, the board shows the ones before them.
+  const reading =
+    rebuilt !== null &&
+    detail !== null &&
+    detail.schedule.revision < rebuilt.schedule.revision;
+  const staleReloadRequired = Boolean(feedback?.failed && feedback.stale);
+  const needsReload =
+    staleReloadRequired || Boolean(plan.error) || (reading && !plan.loading);
+  const canEdit =
+    detail !== null &&
+    !plan.loading &&
+    !reading &&
+    !plan.error &&
+    !staleReloadRequired &&
+    plan.currentRefresh !== null;
+  // Retire queued optimistic clicks at the owner whenever a write fails, a
+  // full-plan read fails or starts/completes a new refresh (including automatic
+  // reloads or neighbor retries taking the full-read path), or a rebuild is
+  // unread, so old clicks can never resurrect after a later successful read.
+  const refreshChanged = plan.currentRefresh !== askedRefresh;
+  if (refreshChanged) setAskedRefresh(plan.currentRefresh);
+  const invalidated =
+    Boolean(feedback?.failed || plan.error || reading) || refreshChanged;
+  if (invalidated && asked.size > 0) setAsked(noLocks);
+  const wanted = invalidated ? noLocks : asked;
   // Only undo a click from this visit, and only while it is the live head.
   const head = detail?.history.undo;
   const undo = head && head.entry_id === done.at(-1) ? head : null;
@@ -143,6 +168,12 @@ export function useDraftPlan(
       ) ?? [],
     [rows, wanted],
   );
+  // Once no write is in flight and every remaining queued click already matches
+  // the committed row (e.g., toggling a second row twice while another row saved),
+  // retire the no-op entries so a later reload cannot turn them into stale writes.
+  if (!operation.busy && waiting.length === 0 && wanted.size > 0) {
+    setAsked(noLocks);
+  }
   const roster = useMemo(() => {
     if (!detail) return null;
     return waiting.length ? withLocks(detail.roster, wanted) : detail.roster;
@@ -157,12 +188,13 @@ export function useDraftPlan(
     const together = waiting.filter((row) => clickOf(row) === next);
     edits.batchEdit(together, together[0]?.locked ? "unlock" : "lock");
   });
-  const canSave = !operation.busy && !plan.loading && waiting.length > 0;
+  const canSave = !operation.busy && canEdit && waiting.length > 0;
   useEffect(() => {
     if (canSave) saveWaiting();
   }, [canSave, waiting]);
 
   function setLocks(shifts: readonly Assignment[], locked: boolean) {
+    if (!canEdit) return;
     const startOver = feedback?.failed;
     if (startOver) setFeedback(null);
     const click = (clicks.current += 1);
@@ -174,7 +206,7 @@ export function useDraftPlan(
   }
 
   function rebuild() {
-    if (!detail || waiting.length > 0 || plan.loading) return;
+    if (!detail || !canEdit || waiting.length > 0 || operation.busy) return;
     const { id, revision } = detail.schedule;
     void operation.run(async (isCurrent) => {
       setFeedback(null);
@@ -235,11 +267,6 @@ export function useDraftPlan(
     });
   }
 
-  // Until the rebuilt shifts are read, the board shows the ones before them.
-  const reading =
-    rebuilt !== null &&
-    detail !== null &&
-    detail.schedule.revision < rebuilt.schedule.revision;
   const changed = useMemo(
     () =>
       rebuilt?.changes.length && !reading
@@ -248,7 +275,7 @@ export function useDraftPlan(
     [rebuilt, reading],
   );
   function takeBack() {
-    if (!undo) return;
+    if (!undo || !canEdit || operation.busy || waiting.length > 0) return;
     setFeedback(null);
     setAsked(noLocks);
     edits.replay(undo);
@@ -259,7 +286,7 @@ export function useDraftPlan(
     label: string,
     assignmentsById: ReadonlyMap<string, string | null>,
   ) {
-    if (!detail || waiting.length > 0 || plan.loading) return;
+    if (!detail || !canEdit || waiting.length > 0 || operation.busy) return;
     void operation.run(async (isCurrent) => {
       setFeedback(null);
       setAsked(noLocks);
@@ -333,6 +360,8 @@ export function useDraftPlan(
     roster,
     error: plan.error,
     currentRefresh: plan.currentRefresh,
+    canEdit,
+    needsReload,
     reload: () => {
       if (writing) return;
       setFeedback(null);
