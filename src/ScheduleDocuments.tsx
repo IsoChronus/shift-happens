@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { flushSync } from "react-dom";
+import { useEffect, useRef, useState } from "react";
+import { createPortal, flushSync } from "react-dom";
 import { CopyPath } from "./components/CopyPath";
 import { ModalDialog } from "./components/ModalDialog";
 import { useAsyncQuery } from "./hooks/useCommandQuery";
@@ -28,7 +28,6 @@ import { readCommandResult, type Weekday } from "./lib/ipc";
 import { localDateOrdinal, parseLocalDate } from "./lib/localDate";
 import { PERIOD_WEEKS, type PeriodWeeks } from "./lib/periods";
 import type { Schedule } from "./lib/schedules";
-import { plural } from "./lib/text";
 import {
   Confirmation as RecordConfirmation,
   HowItWorks,
@@ -53,7 +52,6 @@ function ExportSample({ data }: { data: ExportSnapshot }) {
   const columns = headers
     .map((_, i) => i)
     .filter((i) => !data.staff_copy || (i < 16 && i !== 3 && i !== 4));
-  const includedColumnNames = columns.map((i) => headers[i]).filter(Boolean);
   return (
     <div className="export-sample-card">
       <div className="export-sample-head">
@@ -61,13 +59,9 @@ function ExportSample({ data }: { data: ExportSnapshot }) {
           Preview rows ({data.rows.length} of {data.assignment_count} shifts)
         </strong>
         <span className="fine-print">
-          {includedColumnNames.length} columns:{" "}
-          {includedColumnNames.slice(0, 6).join(", ")}
-          {includedColumnNames.length > 6
-            ? ` + ${includedColumnNames.length - 6} more`
-            : ""}
+          {columns.length} columns
           {!data.staff_copy && data.schedule_notes
-            ? " · Includes schedule notes"
+            ? " · Includes Notes sheet"
             : ""}
         </span>
       </div>
@@ -103,18 +97,18 @@ function ExportStudioPane({
   options,
   onOptionsChange,
   onReload,
-  studioTabs,
-  onClose,
+  barActionsSlot,
   onBusyChange,
+  printHint,
 }: {
   unsavedNotes: number;
   schedule: Schedule;
   options: ExportOptions;
   onOptionsChange: (next: ExportOptions) => void;
   onReload: () => void;
-  studioTabs: ReactNode;
-  onClose: () => void;
+  barActionsSlot: HTMLElement | null;
   onBusyChange: (busy: boolean) => void;
+  printHint?: string | null | undefined;
 }) {
   const { staffCopy } = options;
   const sample = useAsyncQuery(
@@ -147,6 +141,10 @@ function ExportStudioPane({
     failure?.code === "stale_revision";
   const preview = changed ? null : currentSample;
   const controlsDisabled = locked || changed;
+  useAnnouncement(sample.loading ? "Loading preview…" : null);
+  useAnnouncement(sample.error || null, "assertive");
+  useAnnouncement(busy ? "Creating and checking the Excel file…" : null);
+  useAnnouncement(notice || describeWarnings(warnings) || null);
   function start() {
     if (controlsDisabled || !preview) return;
     void save.start(
@@ -169,50 +167,27 @@ function ExportStudioPane({
         ),
     );
   }
-  const info = preview
-    ? `${plural(preview.assignment_count, "shift")}, ${staffCopy ? "Staff copy" : "Manager detail"}`
-    : "Excel workbook (.xlsx)";
-  useAnnouncement(sample.loading ? "Loading preview…" : null);
-  useAnnouncement(sample.error, "assertive");
-  useAnnouncement(
-    busy ? "Creating and checking the file… Keep this window open." : null,
-  );
-  useAnnouncement(
-    [notice, describeWarnings(warnings)].filter(Boolean).join(" "),
-    "polite",
-    file ?? notice,
-  );
   return (
     <>
-      <PrintBar
-        back="Schedule"
-        onBack={onClose}
-        busy={locked}
-        title="Excel workbook"
-        schedule={schedule}
-        info={info}
-        tabs={studioTabs}
-      >
-        <button
-          ref={exportButton}
-          type="button"
-          className="btn btn-primary"
-          aria-disabled={controlsDisabled || !preview}
-          onClick={start}
-        >
-          {busy ? "Exporting…" : "Export as Excel…"}
-        </button>
-      </PrintBar>
-      <div className="print-studio-grid">
-        <aside
-          className="print-studio-rail export-controls"
-          aria-label="Export settings"
-        >
-          <div className="print-studio-rail-body">
-            <div className="print-studio-group">
-              <span className="out-config-label">Audience &amp; privacy</span>
+      {barActionsSlot &&
+        createPortal(
+          <button
+            ref={exportButton}
+            type="button"
+            className="btn btn-sm btn-primary"
+            aria-disabled={controlsDisabled || !preview}
+            onClick={start}
+          >
+            {busy ? "Exporting…" : "Export as Excel…"}
+          </button>,
+          barActionsSlot,
+        )}
+      <div className="print-studio-canvas">
+        <div className="export-studio-stage export-controls">
+          <div className="export-audience-bar">
+            <div className="cluster">
               <div
-                className="segmented print-studio-seg"
+                className="segmented"
                 role="group"
                 aria-label="Export audience"
               >
@@ -231,114 +206,108 @@ function ExportStudioPane({
                   </button>
                 ))}
               </div>
-              <p className="fine-print">
+              <span className="fine-print">
                 {staffCopy
-                  ? "Includes names, shifts and scheduled hours. Omits notes, internal IDs and editing history."
-                  : "Includes the schedule ID, shift notes, schedule notes, coverage and edit flags."}
-              </p>
+                  ? "Names, shifts, and scheduled hours only. Omits notes and IDs."
+                  : "Includes schedule ID, shift notes, schedule notes, coverage, and edit flags."}
+              </span>
             </div>
-            <div className="print-studio-group">
-              <span className="out-config-label">Workbook format</span>
-              <p className="fine-print">
-                Excel workbook (.xlsx) with AutoFilter, print layout, non-Latin
-                text, and a Notes sheet when notes exist. Up to{" "}
-                <span className="display">100,000</span> rows. Need a PDF? Use
-                the <strong>Print &amp; PDF</strong> tab.
+            <HowItWorks label="About .xlsx">
+              <p>
+                Excel workbook (.xlsx) with AutoFilter, print layout, and a
+                Notes sheet when notes exist (up to{" "}
+                <span className="display">100,000</span> rows,{" "}
+                <span className="display">64</span> MB text).
               </p>
-            </div>
-            <HowItWorks label="About exported files">
               <p>
                 Exported files aren&rsquo;t encrypted, so save them in a folder
-                only authorized staff can access. Workbooks support up to{" "}
-                <span className="display">64</span> MB of text.
-              </p>
-              <p>
-                Each export uses the schedule as it is right now. Paid hours use
-                clock time with no daylight-saving adjustment.
+                only authorized staff can access. Paid hours use clock time with
+                no daylight-saving adjustment.
               </p>
             </HowItWorks>
           </div>
-        </aside>
-        <div className="print-studio-canvas">
-          <div className="export-studio-stage export-controls">
-            <div className="print-studio-notices">
-              {!staffCopy && <UnsavedNotesNotice count={unsavedNotes} />}
-              {changed && !busy && (
-                <ScheduleChanged onReload={onReload} busy={locked} />
-              )}
-              {busy && (
-                <p className="status-line">
-                  Creating and checking the file… Keep this window open.
-                </p>
-              )}
-              {notice && <p className="notice notice-info">{notice}</p>}
-              {failure && !changed && (
-                <Failure
-                  error={failure}
-                  onRetry={() => {
-                    exportButton.current?.focus();
-                    start();
-                  }}
-                />
-              )}
-              {warnings.length > 0 && (
-                <div className="notice notice-warn">
-                  {warnings.map((w, i) => (
-                    <p key={i}>
-                      {w.message}{" "}
-                      <span className="literal">
-                        {w.context.destination_path}
-                      </span>
-                    </p>
-                  ))}
-                </div>
-              )}
-              {file && (
-                <div className="out-result">
-                  <div className="cluster">
-                    <h3>Excel file saved</h3>
-                    <CopyPath path={file.destination_path} />
-                  </div>
-                  <dl className="facts">
-                    <dt>File</dt>
-                    <dd className="literal">{file.destination_path}</dd>
-                    <dt>Size</dt>
-                    <dd>{formatFileSize(file.file_size_bytes)}</dd>
-                    <dt>Shifts</dt>
-                    <dd className="display">
-                      {file.assignment_count.toLocaleString()}
-                    </dd>
-                    <dt>Saved</dt>
-                    <dd>{formatLocalTimestamp(file.exported_at_utc)}</dd>
-                  </dl>
-                  <Diagnostics
-                    values={file.diagnostics}
-                    omitted={file.omitted_diagnostic_count}
-                    announceKey={file}
-                  />
-                </div>
-              )}
-            </div>
-            {sample.loading && <p className="status-line">Loading preview…</p>}
-            {sampleFailure && !changed && (
-              <Failure error={sampleFailure} onRetry={sample.reload} />
+          <div className="print-studio-notices">
+            {!staffCopy && <UnsavedNotesNotice count={unsavedNotes} />}
+            {changed && !busy && (
+              <ScheduleChanged onReload={onReload} busy={locked} />
             )}
-            {sample.error && (
-              <p className="notice notice-error">
-                {sample.error}{" "}
-                <button
-                  className="btn"
-                  onClick={(event) => {
-                    focusNearestHeading(event);
-                    sample.reload();
-                  }}
-                >
-                  Retry
-                </button>
+            {busy && (
+              <p className="status-line">
+                Creating and checking the file… Keep this window open.
               </p>
             )}
-            {preview && <ExportSample data={preview} />}
+            {notice && <p className="notice notice-info">{notice}</p>}
+            {!notice && printHint && (
+              <p className="notice notice-info" role="status">
+                {printHint}
+              </p>
+            )}
+            {failure && !changed && (
+              <Failure
+                error={failure}
+                onRetry={() => {
+                  exportButton.current?.focus();
+                  start();
+                }}
+              />
+            )}
+            {warnings.length > 0 && (
+              <div className="notice notice-warn">
+                {warnings.map((w, i) => (
+                  <p key={i}>
+                    {w.message}{" "}
+                    <span className="literal">
+                      {w.context.destination_path}
+                    </span>
+                  </p>
+                ))}
+              </div>
+            )}
+            {file && (
+              <div className="out-result">
+                <div className="cluster">
+                  <h3>Excel file saved</h3>
+                  <CopyPath path={file.destination_path} />
+                </div>
+                <dl className="facts">
+                  <dt>File</dt>
+                  <dd className="literal">{file.destination_path}</dd>
+                  <dt>Size</dt>
+                  <dd>{formatFileSize(file.file_size_bytes)}</dd>
+                  <dt>Shifts</dt>
+                  <dd className="display">
+                    {file.assignment_count.toLocaleString()}
+                  </dd>
+                  <dt>Saved</dt>
+                  <dd>{formatLocalTimestamp(file.exported_at_utc)}</dd>
+                </dl>
+                <Diagnostics
+                  values={file.diagnostics}
+                  omitted={file.omitted_diagnostic_count}
+                  announceKey={file}
+                />
+              </div>
+            )}
           </div>
+          {sample.loading && <p className="status-line">Loading preview…</p>}
+          {sampleFailure && !changed && (
+            <Failure error={sampleFailure} onRetry={sample.reload} />
+          )}
+          {sample.error && (
+            <p className="notice notice-error">
+              {sample.error}{" "}
+              <button
+                className="btn"
+                onClick={(event) => {
+                  focusNearestHeading(event);
+                  sample.reload();
+                }}
+              >
+                Retry
+              </button>
+            </p>
+          )}
+          {preview && <ExportSample data={preview} />}
         </div>
       </div>
       {confirmation && (
@@ -383,10 +352,7 @@ function wholeSchedule({ start_date, end_date }: Schedule): PeriodWeeks {
   return PERIOD_WEEKS.find((weeks) => weeks * 7 >= days) ?? 6;
 }
 
-export type StudioTab =
-  "wall" | "people" | "weekly" | "summary" | "export" | "phone";
-
-type TopStudioTab = "print" | "export" | "phone";
+export type TopStudioTab = "print" | "export" | "phone";
 type PrintSubMode = "wall" | "people" | "weekly" | "log";
 
 const TOP_TABS: readonly { id: TopStudioTab; label: string }[] = [
@@ -396,19 +362,8 @@ const TOP_TABS: readonly { id: TopStudioTab; label: string }[] = [
 ];
 const TOP_TAB_IDS = TOP_TABS.map((t) => t.id);
 
-function initialTopTab(tab: StudioTab): TopStudioTab {
-  if (tab === "export" || tab === "phone") return tab;
-  return "print";
-}
-
-function initialPrintMode(tab: StudioTab): PrintSubMode {
-  if (tab === "people" || tab === "weekly") return tab;
-  if (tab === "summary") return "log";
-  return "wall";
-}
-
 /** Unified 3-tab Output Studio layered over the schedule:
- * Print & PDF (Wall calendar, Each person, Weekly grid, Shift log — each with Print & Save PDF),
+ * Print & PDF (Wall poster, Each person, Weekly table, Shift log — each with Print & Save PDF),
  * Excel workbook (.xlsx), and Phone calendar (.ics & QR). */
 export function PrintDialog({
   unsavedNotes,
@@ -416,7 +371,7 @@ export function PrintDialog({
   roster,
   onReload,
   weekStart,
-  initialTab = "wall",
+  initialTab = "print",
   onClose,
 }: {
   schedule: Schedule;
@@ -424,21 +379,23 @@ export function PrintDialog({
   weekStart: Weekday;
   unsavedNotes: number;
   onReload: () => void;
-  initialTab?: StudioTab | undefined;
+  initialTab?: TopStudioTab | undefined;
   onClose: () => void;
 }) {
-  const [topTab, setTopTab] = useState<TopStudioTab>(() =>
-    initialTopTab(initialTab),
+  const [topTab, setTopTab] = useState<TopStudioTab>(initialTab);
+  const [printMode, setPrintMode] = useState<PrintSubMode>("wall");
+  const [zoomMode, setZoomMode] = useState<"fit" | "100" | "125">("fit");
+  const [barActionsSlot, setBarActionsSlot] = useState<HTMLDivElement | null>(
+    null,
   );
-  const [printMode, setPrintMode] = useState<PrintSubMode>(() =>
-    initialPrintMode(initialTab),
-  );
+  const [railSlot, setRailSlot] = useState<HTMLDivElement | null>(null);
   const [exportBusy, setExportBusy] = useState(false);
+  const [exportPrintHint, setExportPrintHint] = useState<string | null>(null);
   const [exportOptions, setExportOptions] = useState<ExportOptions>({
     staffCopy: true,
   });
   const [choice, setChoice] = useState<PagesChoice>(() => ({
-    kind: initialTab === "people" ? "people" : "wall",
+    kind: "wall",
     weeks: wholeSchedule(schedule),
     range: null,
     paper: "letter",
@@ -446,7 +403,7 @@ export function PrintDialog({
     people: null,
   }));
   const [layout, setLayout] = useState<LayoutChoice>({
-    mode: initialTab === "summary" ? "summary" : "wall_grid",
+    mode: "wall_grid",
     size: "standard",
   });
   const save = useFileSave<ExportFile>("Export");
@@ -464,6 +421,7 @@ export function PrintDialog({
   function switchTopTab(next: TopStudioTab) {
     if (busy || next === topTab) return;
     save.clearResult();
+    setExportPrintHint(null);
     flushSync(() => {
       setTopTab(next);
     });
@@ -489,8 +447,8 @@ export function PrintDialog({
 
   const onTabKeyDown = useTablistKeys(TOP_TAB_IDS, topTab, switchTopTab);
 
-  // Intercept Ctrl/Cmd+P inside Output Studio so fonts are ready on Wall/People
-  // and dark file-export chrome never prints on the Excel tab.
+  // Intercept Ctrl/Cmd+P inside Output Studio so every tab runs its own
+  // readiness, busy, and font-loading safeguards instead of raw window.print().
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if (
@@ -505,23 +463,17 @@ export function PrintDialog({
       event.preventDefault();
       if (busy) return;
       if (topTab === "export") {
-        announce(
-          "Excel workbook exports save to a file. Switch to Print & PDF to print.",
-        );
+        const message =
+          "Excel workbook exports save to a file. Switch to Print & PDF to print.";
+        setExportPrintHint(message);
+        announce(message);
         return;
       }
-      if (
-        topTab === "print" &&
-        (printMode === "wall" || printMode === "people")
-      ) {
-        printTriggerRef.current?.();
-        return;
-      }
-      window.print();
+      printTriggerRef.current?.();
     }
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [busy, topTab, printMode]);
+  }, [busy, topTab]);
 
   const studioTabs = (
     <div
@@ -555,15 +507,16 @@ export function PrintDialog({
       >
         {(
           [
-            ["wall", "Wall calendar"],
-            ["people", "Each person"],
-            ["weekly", "Weekly grid"],
-            ["log", "Shift log"],
+            ["wall", "Wall poster", "Multi-week posted wall calendar"],
+            ["people", "Each person", "Personal calendar per staff member"],
+            ["weekly", "Weekly table", "Staff-by-day weekly table"],
+            ["log", "Shift log", "Chronological shift list and notes"],
           ] as const
-        ).map(([mode, label]) => (
+        ).map(([mode, label, tip]) => (
           <button
             key={mode}
             type="button"
+            title={tip}
             disabled={busy}
             aria-pressed={printMode === mode}
             onClick={() => switchPrintMode(mode)}
@@ -577,6 +530,18 @@ export function PrintDialog({
 
   const usesPrintPages =
     topTab === "print" && (printMode === "wall" || printMode === "people");
+  const studioTitle =
+    topTab === "export"
+      ? "Excel workbook"
+      : topTab === "phone"
+        ? "Phone calendar"
+        : printMode === "wall"
+          ? "Wall poster"
+          : printMode === "people"
+            ? "Each person"
+            : printMode === "weekly"
+              ? "Weekly table"
+              : "Shift log";
 
   return (
     <>
@@ -594,21 +559,71 @@ export function PrintDialog({
           className="print-page-content"
           {...panelProps(`studio-tab-${topTab}`)}
         >
-          {usesPrintPages ? (
-            <PrintPages
-              schedule={schedule}
-              choice={choice}
-              onChoose={(next) => {
-                setChoice(next);
-                if (next.kind !== printMode) setPrintMode(next.kind);
-              }}
-              save={save}
-              studioTabs={studioTabs}
-              modeSwitcher={printModeSwitcher}
-              printRef={printTriggerRef}
-              onReload={onReload}
-              onClose={onClose}
-            />
+          <PrintBar
+            back="Schedule"
+            onBack={onClose}
+            busy={busy}
+            title={studioTitle}
+            schedule={schedule}
+            info=""
+            tabs={studioTabs}
+          >
+            <div ref={setBarActionsSlot} className="cluster" />
+          </PrintBar>
+          {topTab === "print" ? (
+            <div className="print-studio-grid">
+              <aside
+                className="print-studio-rail export-controls"
+                aria-label="Print layout settings"
+              >
+                <div className="print-studio-rail-body">
+                  {printModeSwitcher}
+                  <div ref={setRailSlot} className="print-studio-rail-extra" />
+                </div>
+              </aside>
+              {usesPrintPages ? (
+                <PrintPages
+                  schedule={schedule}
+                  choice={choice}
+                  onChoose={(next) => {
+                    setChoice(next);
+                    if (next.kind !== printMode) setPrintMode(next.kind);
+                  }}
+                  save={save}
+                  zoomMode={zoomMode}
+                  onZoomMode={setZoomMode}
+                  barActionsSlot={barActionsSlot}
+                  railSlot={railSlot}
+                  printRef={printTriggerRef}
+                  onReload={onReload}
+                />
+              ) : (
+                <PrintLayouts
+                  schedule={schedule}
+                  weekStart={weekStart}
+                  unsavedNotes={unsavedNotes}
+                  onReload={onReload}
+                  choice={
+                    printMode === "weekly"
+                      ? { ...layout, mode: "wall_grid" }
+                      : {
+                          ...layout,
+                          mode:
+                            layout.mode === "details" ? "details" : "summary",
+                        }
+                  }
+                  onChoose={(next) => setLayout(next)}
+                  pagesPaper={choice.paper}
+                  onPaper={(paper) => setChoice({ ...choice, paper })}
+                  save={save}
+                  zoomMode={zoomMode}
+                  onZoomMode={setZoomMode}
+                  barActionsSlot={barActionsSlot}
+                  railSlot={railSlot}
+                  printRef={printTriggerRef}
+                />
+              )}
+            </div>
           ) : topTab === "export" ? (
             <ExportStudioPane
               schedule={schedule}
@@ -616,51 +631,19 @@ export function PrintDialog({
               options={exportOptions}
               onOptionsChange={setExportOptions}
               onReload={onReload}
-              studioTabs={studioTabs}
-              onClose={onClose}
+              barActionsSlot={barActionsSlot}
               onBusyChange={setExportBusy}
+              printHint={exportPrintHint}
             />
-          ) : topTab === "phone" ? (
-            <>
-              <PrintBar
-                back="Schedule"
-                onBack={onClose}
-                busy={busy}
-                title="Phone calendar"
-                schedule={schedule}
-                info="Apple Calendar, Google & Outlook"
-                tabs={studioTabs}
-              />
-              <PhoneCalendarPanel
-                key={schedule.id + ":" + schedule.revision}
-                schedule={schedule}
-                roster={roster}
-                onReload={onReload}
-                onBusyChange={setExportBusy}
-              />
-            </>
           ) : (
-            <PrintLayouts
+            <PhoneCalendarPanel
+              key={schedule.id + ":" + schedule.revision}
               schedule={schedule}
-              weekStart={weekStart}
-              unsavedNotes={unsavedNotes}
+              roster={roster}
+              barActionsSlot={barActionsSlot}
+              printRef={printTriggerRef}
               onReload={onReload}
-              choice={
-                printMode === "weekly"
-                  ? { ...layout, mode: "wall_grid" }
-                  : {
-                      ...layout,
-                      mode: layout.mode === "details" ? "details" : "summary",
-                    }
-              }
-              onChoose={(next) => setLayout(next)}
-              pagesPaper={choice.paper}
-              onPaper={(paper) => setChoice({ ...choice, paper })}
-              save={save}
-              back="Schedule"
-              studioTabs={studioTabs}
-              modeSwitcher={printModeSwitcher}
-              onBack={onClose}
+              onBusyChange={setExportBusy}
             />
           )}
         </div>

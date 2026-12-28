@@ -43,9 +43,7 @@ export function ScheduleOutputActions({
         weekStart={weekStart}
         schedule={schedule}
         roster={roster}
-        initialTab={
-          open === "export" ? "export" : open === "phone" ? "phone" : "wall"
-        }
+        initialTab={open}
         onClose={() => setOpen(null)}
       />
     </Suspense>

@@ -1,11 +1,5 @@
-import {
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-  type RefObject,
-} from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import { CopyPath } from "../components/CopyPath";
 import { PeriodSwitch } from "../components/PeriodSwitch";
 import { PrintIcon } from "../components/icons";
@@ -32,7 +26,6 @@ import { staffNameKey } from "../lib/staffLabels";
 import { shortNames } from "../lib/shortNames";
 import { plural } from "../lib/text";
 import { Diagnostics, Failure, ScheduleChanged } from "./OutputNotices";
-import { PrintBar } from "./PrintBar";
 import { PrintSheet } from "./PrintSheet";
 import { useStableHandler } from "./useStableHandler";
 
@@ -91,25 +84,24 @@ export function PrintPages({
   choice,
   onChoose,
   save,
-  studioTabs,
-  modeSwitcher,
+  zoomMode,
+  onZoomMode,
+  barActionsSlot,
+  railSlot,
   printRef,
   onReload,
-  onClose,
 }: {
   schedule: Schedule;
   choice: PagesChoice;
   onChoose: (choice: PagesChoice) => void;
   save: ReturnType<typeof useFileSave<ExportFile>>;
-  studioTabs?: ReactNode;
-  modeSwitcher?: ReactNode;
+  zoomMode: "fit" | "100" | "125";
+  onZoomMode: (mode: "fit" | "100" | "125") => void;
+  barActionsSlot: HTMLElement | null;
+  railSlot: HTMLElement | null;
   printRef?: RefObject<(() => void) | null>;
   onReload: () => void;
-  onClose: () => void;
 }) {
-  const [previewScale, setPreviewScale] = useState<"fit" | "100" | "125">(
-    "fit",
-  );
   // Once used, keep the field mounted across ranges, including when the
   // last character is cleared while a shorter list has focus.
   const [peopleSearch, setPeopleSearch] = useState<string | null>(null);
@@ -241,321 +233,303 @@ export function PrintPages({
     file ?? notice,
   );
 
-  return (
+  const barActions = (
     <>
-      <PrintBar
-        back="Schedule"
-        onBack={onClose}
-        busy={locked}
-        title={choice.kind === "wall" ? "Wall calendar" : "Each person"}
-        schedule={schedule}
-        info={info}
-        tabs={studioTabs}
+      <button
+        type="button"
+        className="btn btn-sm"
+        aria-disabled={locked || !ready}
+        onClick={savePdf}
       >
-        <button
-          type="button"
-          className="btn btn-sm"
-          aria-disabled={locked || !ready}
-          onClick={savePdf}
-        >
-          {busy ? "Saving…" : "Save PDF…"}
-        </button>
-        <button
-          type="button"
-          className="btn btn-sm btn-primary"
-          aria-disabled={locked || !ready}
-          onClick={print}
-        >
-          <PrintIcon />
-          Print
-        </button>
-      </PrintBar>
-      <div className="print-studio-grid">
-        <aside
-          className="print-studio-rail export-controls"
-          aria-label="What to print"
-        >
-          <fieldset className="print-studio-rail-body" disabled={locked}>
-            {modeSwitcher}
-            <div className="print-studio-group">
-              <span className="out-config-label">Weeks per page</span>
-              <PeriodSwitch
-                value={choice.weeks}
-                onChange={chooseWeeks}
-                label="Weeks on a page"
-                disabled={locked}
-                compact
-              />
-              {ranges && ranges.ranges.length > MAX_RANGE_BUTTONS ? (
-                <select
-                  className="input"
-                  aria-label="Days"
-                  value={range?.id ?? ""}
-                  onChange={(event) => choose({ range: event.target.value })}
-                >
-                  {ranges.ranges.map(({ id, label }) => (
-                    <option key={id} value={id}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-              ) : ranges && ranges.ranges.length > 1 ? (
-                <div className="wp-picks" role="group" aria-label="Days">
-                  {ranges.ranges.map(({ id, label }) => (
-                    <button
-                      key={id}
-                      type="button"
-                      aria-pressed={id === range?.id}
-                      onClick={() => {
-                        if (id !== range?.id) choose({ range: id });
-                      }}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-              {range && reach(range) && (
-                <p className="fine-print">{reach(range)}</p>
-              )}
-            </div>
-            {choice.kind === "people" && people && (
-              <div className="print-studio-group">
-                <div className="wp-people-head">
-                  <span className="out-config-label">Page for</span>
-                  {choice.people && choice.people.length > 0 && (
-                    <button
-                      type="button"
-                      className="btn-link"
-                      onClick={() => {
-                        setPeopleSearch("");
-                        choose({ people: null });
-                      }}
-                    >
-                      Clear ({choice.people.length})
-                    </button>
-                  )}
-                </div>
-                {(people.length >= 6 || peopleSearch !== null) && (
-                  <input
-                    type="search"
-                    className="wp-people-search"
-                    aria-label="Filter people"
-                    placeholder="Filter people…"
-                    value={peopleSearch ?? ""}
-                    onChange={(e) => setPeopleSearch(e.target.value)}
-                  />
-                )}
-                <div
-                  className="phone-cal-staff-list wp-staff-list"
-                  role="group"
-                  aria-label="Page for"
-                >
-                  {!search && (
-                    <button
-                      type="button"
-                      className="phone-cal-staff-btn is-master"
-                      aria-pressed={choice.people === null}
-                      onClick={() => {
-                        if (choice.people) choose({ people: null });
-                      }}
-                    >
-                      <span className="phone-cal-staff-name">Everyone</span>
-                      <span className="phone-cal-staff-count display">
-                        {people.filter((p) => p.shifts > 0).length}
-                      </span>
-                    </button>
-                  )}
-                  {matches?.map(({ id, name, shifts }) => (
-                    <button
-                      key={id}
-                      type="button"
-                      className="phone-cal-staff-btn"
-                      title={name}
-                      aria-pressed={selected?.has(id) ?? false}
-                      onClick={() => togglePerson(id)}
-                    >
-                      <span className="phone-cal-staff-name">
-                        {names.get(id) ?? name}
-                      </span>
-                      <span className="phone-cal-staff-count display">
-                        {shifts}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-                {search && !matches?.length && (
-                  <p className="fine-print">No names match this search.</p>
-                )}
-                {choice.people === null && without > 0 && (
-                  <p className="fine-print">
-                    {without === 1
-                      ? "1 person has no shifts on these days and gets no page."
-                      : `${without} people have no shifts on these days and get no page.`}
-                  </p>
-                )}
-              </div>
-            )}
-            {choice.kind === "wall" && (
-              <div className="wp-key-legend" aria-label="Print shading key">
-                <span>
-                  <i className="wp-key-swatch is-night" aria-hidden="true" />
-                  Night
-                </span>
-                <span>
-                  <i className="wp-key-swatch is-evening" aria-hidden="true" />
-                  Evening
-                </span>
-                <span>
-                  <i className="wp-key-swatch is-day" aria-hidden="true" />
-                  Day
-                </span>
-                <span>
-                  <i className="wp-key-swatch is-open" aria-hidden="true" />
-                  Open
-                </span>
-              </div>
-            )}
-            <div className="print-studio-group">
-              <span className="out-config-label">Landscape paper</span>
-              <div
-                className="segmented print-studio-seg"
-                role="group"
-                aria-label="Paper"
-              >
-                {(["letter", "a4"] as const).map((paper) => (
-                  <button
-                    key={paper}
-                    type="button"
-                    aria-pressed={choice.paper === paper}
-                    onClick={() => {
-                      if (choice.paper !== paper) choose({ paper });
-                    }}
-                  >
-                    {paper === "a4" ? "A4" : "Letter"}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </fieldset>
-        </aside>
-        <div className="print-studio-canvas">
-          {(changed || failure || file || notice || warnings.length > 0) && (
-            <div className="print-studio-notices export-controls">
-              {changed && !busy && (
-                <ScheduleChanged
-                  onReload={onReload}
-                  busy={busy || Boolean(confirmation)}
-                />
-              )}
-              {failure && !changed && (
-                <Failure
-                  error={failure}
-                  retryLabel={stale ? "Refresh preview" : "Try again"}
-                  onRetry={stale ? save.clearResult : savePdf}
-                />
-              )}
-              {failure?.code === "pdf_text_not_renderable" && !changed && (
-                <p>Choose Print and check the names in the print preview.</p>
-              )}
-              {file ? (
-                <div className="notice notice-success wp-saved">
-                  <p>
-                    <strong>{earlierReceipt ?? "PDF saved."}</strong>{" "}
-                    <span className="literal">{file.destination_path}</span>
-                  </p>
-                  <CopyPath path={file.destination_path} />
-                </div>
-              ) : (
-                notice && <p className="notice notice-info">{notice}</p>
-              )}
-              {file && (
-                <Diagnostics
-                  values={file.diagnostics}
-                  omitted={file.omitted_diagnostic_count}
-                  announceKey={file}
-                />
-              )}
-              {warnings.map((w, i) => (
-                <p key={i} className="notice notice-warn">
-                  {w.message}{" "}
-                  <span className="literal">{w.context.destination_path}</span>
-                </p>
-              ))}
-            </div>
-          )}
-          <div
-            ref={stage}
-            className={`wp-stage is-${choice.paper}${previewScale === "100" ? " is-actual" : previewScale === "125" ? " is-zoom-125" : ""}`}
-            aria-busy={query.loading}
+        {busy ? "Saving…" : "Save PDF…"}
+      </button>
+      <button
+        type="button"
+        className="btn btn-sm btn-primary"
+        aria-disabled={locked || !ready}
+        onClick={print}
+      >
+        <PrintIcon />
+        Print
+      </button>
+    </>
+  );
+
+  const railControls = (
+    <fieldset className="print-studio-rail-fieldset" disabled={locked}>
+      <div className="print-studio-group">
+        <span className="out-config-label">Weeks per page</span>
+        <PeriodSwitch
+          value={choice.weeks}
+          onChange={chooseWeeks}
+          label="Weeks on a page"
+          disabled={locked}
+          compact
+        />
+        {ranges && ranges.ranges.length > MAX_RANGE_BUTTONS ? (
+          <select
+            className="input"
+            aria-label="Days"
+            value={range?.id ?? ""}
+            onChange={(event) => choose({ range: event.target.value })}
           >
-            {query.loading && (
-              <p className="status-line export-controls">
-                Laying out the pages…
-              </p>
-            )}
-            {query.currentData?.failure && !changed && (
-              <Failure
-                error={query.currentData.failure}
-                onRetry={query.reload}
-              />
-            )}
-            {query.error && !changed && (
-              <div className="notice notice-error export-controls">
-                <p>{query.error}</p>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={(event) => {
-                    focusNearestHeading(event);
-                    query.reload();
-                  }}
-                >
-                  Try again
-                </button>
-              </div>
-            )}
-            {emptyMessage && (
-              <p className="notice notice-info export-controls">
-                {emptyMessage}
-              </p>
-            )}
-            {pages?.pages.map((page, i) => (
-              <PrintSheet
-                key={i}
-                page={page}
-                width={pages.width}
-                height={pages.height}
-              />
+            {ranges.ranges.map(({ id, label }) => (
+              <option key={id} value={id}>
+                {label}
+              </option>
+            ))}
+          </select>
+        ) : ranges && ranges.ranges.length > 1 ? (
+          <div className="wp-picks" role="group" aria-label="Days">
+            {ranges.ranges.map(({ id, label }) => (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={id === range?.id}
+                onClick={() => {
+                  if (id !== range?.id) choose({ range: id });
+                }}
+              >
+                {label}
+              </button>
             ))}
           </div>
-          {pages && pages.pages.length > 0 && (
-            <div
-              className="print-studio-dock export-controls"
-              role="toolbar"
-              aria-label="Preview scale"
-            >
-              <div className="segmented" role="group" aria-label="Preview size">
-                {(
-                  [
-                    ["fit", "Fit"],
-                    ["100", "100%"],
-                    ["125", "125%"],
-                  ] as const
-                ).map(([mode, label]) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    aria-pressed={previewScale === mode}
-                    onClick={() => setPreviewScale(mode)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </div>
+        ) : null}
+        {range && reach(range) && <p className="fine-print">{reach(range)}</p>}
+      </div>
+      {choice.kind === "people" && people && (
+        <div className="print-studio-group">
+          <div className="wp-people-head">
+            <span className="out-config-label">Page for</span>
+            {choice.people && choice.people.length > 0 && (
+              <button
+                type="button"
+                className="btn-link"
+                onClick={() => {
+                  setPeopleSearch("");
+                  choose({ people: null });
+                }}
+              >
+                Clear ({choice.people.length})
+              </button>
+            )}
+          </div>
+          {(people.length >= 6 || peopleSearch !== null) && (
+            <input
+              type="search"
+              className="wp-people-search"
+              aria-label="Filter people"
+              placeholder="Filter people…"
+              value={peopleSearch ?? ""}
+              onChange={(e) => setPeopleSearch(e.target.value)}
+            />
+          )}
+          <div
+            className="phone-cal-staff-list wp-staff-list"
+            role="group"
+            aria-label="Page for"
+          >
+            {!search && (
+              <button
+                type="button"
+                className="phone-cal-staff-btn is-master"
+                aria-pressed={choice.people === null}
+                onClick={() => {
+                  if (choice.people) choose({ people: null });
+                }}
+              >
+                <span className="phone-cal-staff-name">Everyone</span>
+                <span className="phone-cal-staff-count display">
+                  {people.filter((p) => p.shifts > 0).length}
+                </span>
+              </button>
+            )}
+            {matches?.map(({ id, name, shifts }) => (
+              <button
+                key={id}
+                type="button"
+                className="phone-cal-staff-btn"
+                title={name}
+                aria-pressed={selected?.has(id) ?? false}
+                onClick={() => togglePerson(id)}
+              >
+                <span className="phone-cal-staff-name">
+                  {names.get(id) ?? name}
+                </span>
+                <span className="phone-cal-staff-count display">{shifts}</span>
+              </button>
+            ))}
+          </div>
+          {search && !matches?.length && (
+            <p className="fine-print">No names match this search.</p>
+          )}
+          {choice.people === null && without > 0 && (
+            <p className="fine-print">
+              {without === 1
+                ? "1 person has no shifts on these days and gets no page."
+                : `${without} people have no shifts on these days and get no page.`}
+            </p>
           )}
         </div>
+      )}
+      {choice.kind === "wall" && (
+        <div className="wp-key-legend" aria-label="Print shading key">
+          <span>
+            <i className="wp-key-swatch is-night" aria-hidden="true" />
+            Night
+          </span>
+          <span>
+            <i className="wp-key-swatch is-evening" aria-hidden="true" />
+            Evening
+          </span>
+          <span>
+            <i className="wp-key-swatch is-day" aria-hidden="true" />
+            Day
+          </span>
+          <span>
+            <i className="wp-key-swatch is-open" aria-hidden="true" />
+            Open
+          </span>
+        </div>
+      )}
+      <div className="print-studio-group">
+        <span className="out-config-label">Landscape paper</span>
+        <div
+          className="segmented print-studio-seg"
+          role="group"
+          aria-label="Paper"
+        >
+          {(["letter", "a4"] as const).map((paper) => (
+            <button
+              key={paper}
+              type="button"
+              aria-pressed={choice.paper === paper}
+              onClick={() => {
+                if (choice.paper !== paper) choose({ paper });
+              }}
+            >
+              {paper === "a4" ? "A4" : "Letter"}
+            </button>
+          ))}
+        </div>
+      </div>
+    </fieldset>
+  );
+
+  return (
+    <>
+      {barActionsSlot && createPortal(barActions, barActionsSlot)}
+      {railSlot && createPortal(railControls, railSlot)}
+      <div className="print-studio-canvas">
+        {(changed || failure || file || notice || warnings.length > 0) && (
+          <div className="print-studio-notices export-controls">
+            {changed && !busy && (
+              <ScheduleChanged
+                onReload={onReload}
+                busy={busy || Boolean(confirmation)}
+              />
+            )}
+            {failure && !changed && (
+              <Failure
+                error={failure}
+                retryLabel={stale ? "Refresh preview" : "Try again"}
+                onRetry={stale ? save.clearResult : savePdf}
+              />
+            )}
+            {failure?.code === "pdf_text_not_renderable" && !changed && (
+              <p>Choose Print and check the names in the print preview.</p>
+            )}
+            {file ? (
+              <div className="notice notice-success wp-saved">
+                <p>
+                  <strong>{earlierReceipt ?? "PDF saved."}</strong>{" "}
+                  <span className="literal">{file.destination_path}</span>
+                </p>
+                <CopyPath path={file.destination_path} />
+              </div>
+            ) : (
+              notice && <p className="notice notice-info">{notice}</p>
+            )}
+            {file && (
+              <Diagnostics
+                values={file.diagnostics}
+                omitted={file.omitted_diagnostic_count}
+                announceKey={file}
+              />
+            )}
+            {warnings.map((w, i) => (
+              <p key={i} className="notice notice-warn">
+                {w.message}{" "}
+                <span className="literal">{w.context.destination_path}</span>
+              </p>
+            ))}
+          </div>
+        )}
+        <div
+          ref={stage}
+          className={`wp-stage is-${choice.paper}${zoomMode === "100" ? " is-actual" : zoomMode === "125" ? " is-zoom-125" : ""}`}
+          aria-busy={query.loading}
+        >
+          {query.loading && (
+            <p className="status-line export-controls">Laying out the pages…</p>
+          )}
+          {query.currentData?.failure && !changed && (
+            <Failure error={query.currentData.failure} onRetry={query.reload} />
+          )}
+          {query.error && !changed && (
+            <div className="notice notice-error export-controls">
+              <p>{query.error}</p>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={(event) => {
+                  focusNearestHeading(event);
+                  query.reload();
+                }}
+              >
+                Try again
+              </button>
+            </div>
+          )}
+          {emptyMessage && (
+            <p className="notice notice-info export-controls">{emptyMessage}</p>
+          )}
+          {pages?.pages.map((page, i) => (
+            <PrintSheet
+              key={i}
+              page={page}
+              width={pages.width}
+              height={pages.height}
+            />
+          ))}
+        </div>
+        {pages && pages.pages.length > 0 && (
+          <div
+            className="print-studio-dock export-controls"
+            role="toolbar"
+            aria-label="Preview scale"
+          >
+            {info && <span className="fine-print">{info}</span>}
+            <div className="segmented" role="group" aria-label="Preview size">
+              {(
+                [
+                  ["fit", "Fit"],
+                  ["100", "100%"],
+                  ["125", "125%"],
+                ] as const
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  aria-pressed={zoomMode === mode}
+                  onClick={() => onZoomMode(mode)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </>
   );

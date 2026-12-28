@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useLayoutEffect, useMemo, useRef } from "react";
 import { rangeWithYear, shortWeekdays, weekdayOffset } from "../lib/calendar";
 import { monthDay } from "../inbox/words";
 import {
@@ -14,6 +14,7 @@ import {
   cellText,
   compactHeaders,
   exportHeaders,
+  isAnnotatedExportRow,
   previewCellTitle,
   type ExportRow,
   type ExportSnapshot,
@@ -445,6 +446,7 @@ export function PrintPreview({
   paper = "Letter",
   size = "standard",
   previewZoom = 1,
+  showAllDetails = false,
   onWallMetaChange,
 }: {
   snapshot: ExportSnapshot;
@@ -453,6 +455,7 @@ export function PrintPreview({
   paper?: WallPaper | undefined;
   size?: WallSize | undefined;
   previewZoom?: number | undefined;
+  showAllDetails?: boolean | undefined;
   onWallMetaChange?: ((meta: WallPreviewMeta) => void) | undefined;
 }) {
   if (mode === "wall_grid")
@@ -470,6 +473,7 @@ export function PrintPreview({
     <ShiftListPreview
       snapshot={snapshot}
       includeDetails={mode === "details"}
+      showAllDetails={showAllDetails}
       paper={paper}
     />
   );
@@ -480,27 +484,20 @@ export function PrintPreview({
 const ShiftListPreview = memo(function ShiftListPreview({
   snapshot,
   includeDetails,
+  showAllDetails,
   paper,
 }: {
   snapshot: ExportSnapshot;
   includeDetails: boolean;
+  showAllDetails: boolean;
   paper: WallPaper;
 }) {
-  const [showAllDetails, setShowAllDetails] = useState(false);
   const annotatedRows = useMemo(
     () =>
       includeDetails
         ? snapshot.rows
             .map((row, index) => ({ row, index }))
-            .filter(({ row }) =>
-              row.details.some(
-                (d) =>
-                  d.value &&
-                  (d.label.toLowerCase().includes("note") ||
-                    d.label.toLowerCase().includes("source") ||
-                    d.label.toLowerCase().includes("lock")),
-              ),
-            )
+            .filter(({ row }) => isAnnotatedExportRow(row))
         : [],
     [includeDetails, snapshot.rows],
   );
@@ -508,6 +505,11 @@ const ShiftListPreview = memo(function ShiftListPreview({
     showAllDetails || annotatedRows.length === 0
       ? snapshot.rows.map((row, index) => ({ row, index }))
       : annotatedRows;
+  const isFilteredDetails =
+    includeDetails &&
+    !showAllDetails &&
+    annotatedRows.length > 0 &&
+    annotatedRows.length < snapshot.rows.length;
   return (
     <article
       className={`schedule-print-preview wall-paper-${paper} is-summary-sheet`}
@@ -560,23 +562,13 @@ const ShiftListPreview = memo(function ShiftListPreview({
       )}
       {includeDetails && (
         <section className="schedule-print-details">
-          <div className="cluster-between">
-            <h2>Assignment details</h2>
-            {annotatedRows.length > 0 &&
-              annotatedRows.length < snapshot.rows.length && (
-                <label className="choice-line export-controls">
-                  <input
-                    type="checkbox"
-                    checked={showAllDetails}
-                    onChange={(e) => setShowAllDetails(e.target.checked)}
-                  />
-                  <span>
-                    Include all {snapshot.rows.length} shifts (showing{" "}
-                    {annotatedRows.length} with notes or edits)
-                  </span>
-                </label>
-              )}
-          </div>
+          <h2>Assignment details</h2>
+          {isFilteredDetails && (
+            <p className="fine-print">
+              Showing {annotatedRows.length} shifts with notes, locks, or manual
+              edits out of {snapshot.rows.length} total.
+            </p>
+          )}
           <h3>Schedule notes</h3>
           <p className="literal-text">
             {snapshot.schedule_notes || "No schedule notes."}

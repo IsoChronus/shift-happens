@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import { PrintIcon } from "../components/icons";
 import { useCommandQuery } from "../hooks/useCommandQuery";
 import { useScheduleChanged } from "../hooks/useScheduleChanged";
 import { useCalendarSave, useShiftQr } from "./useCalendarSave";
 import { useReviewPages } from "../hooks/useReviewPages";
+import { announce } from "../lib/announce";
 import {
   boardShiftClock,
   isOpen,
@@ -106,19 +108,25 @@ export function QrCodeGraphic({
 export function PhoneCalendarPanel({
   schedule,
   roster,
+  barActionsSlot,
+  printRef,
   onReload,
   onBusyChange,
 }: {
   schedule: Schedule;
   roster: AssignmentIndex;
+  barActionsSlot: HTMLElement | null;
+  printRef?: RefObject<(() => void) | null> | undefined;
   onBusyChange: (busy: boolean) => void;
   onReload: () => void;
 }) {
   const [chosenPersonId, setChosenPersonId] = useState<string | null>(null);
   const [staffSearch, setStaffSearch] = useState("");
   const [includeReminder, setIncludeReminder] = useState(true);
+  const [qrOpen, setQrOpen] = useState(false);
   const [shiftId, setShiftId] = useState<string>("");
   const [page, setPage] = useState(0);
+  const [printHint, setPrintHint] = useState<string | null>(null);
   // The board already holds every shift at this revision, in print order.
   const query = useCommandQuery(
     `phone-cal:${schedule.id}:${schedule.revision}`,
@@ -199,10 +207,14 @@ export function PhoneCalendarPanel({
     reload: reloadQr,
     message: qrMessage,
     timeHint,
-  } = useShiftQr(activeShift ? calendarShift(activeShift) : null, target);
+  } = useShiftQr(
+    qrOpen && activeShift ? calendarShift(activeShift) : null,
+    target,
+  );
 
   function selectPerson(id: string) {
     setChosenPersonId(id);
+    setPrintHint(null);
     showPage(0);
     clearResult();
   }
@@ -224,14 +236,78 @@ export function PhoneCalendarPanel({
     );
   });
   const canSave = Boolean(current && filteredShifts.length > 0 && !locked);
-  const canPrint = Boolean(current && selectedPerson && qr && !locked);
+  const canPrint = Boolean(
+    current && selectedPerson && qrOpen && qr && !locked,
+  );
   const printQr = useStableHandler(() => {
-    if (canPrint) window.print();
+    if (canPrint) {
+      setPrintHint(null);
+      window.print();
+    }
   });
+  useEffect(() => {
+    if (!printRef) return;
+    printRef.current = () => {
+      if (canPrint) {
+        setPrintHint(null);
+        window.print();
+        return;
+      }
+      const message = locked
+        ? "Wait for the current action to finish before printing."
+        : changed
+          ? "Reload the schedule before printing a QR slip."
+          : !current
+            ? "Wait for scheduled shifts to finish loading before printing."
+            : !selectedPerson
+              ? "Select one staff member to print a QR slip. All staff has no QR slip."
+              : filteredShifts.length === 0
+                ? "No assigned shifts are available to print."
+                : !qrOpen
+                  ? "Open Camera QR slip below to print a single-shift QR slip."
+                  : qrLoading
+                    ? "Wait for the QR code to finish preparing before printing."
+                    : "The QR slip is not ready to print.";
+      setPrintHint(message);
+      announce(message);
+    };
+    return () => {
+      printRef.current = null;
+    };
+  }, [
+    printRef,
+    canPrint,
+    locked,
+    changed,
+    current,
+    selectedPerson,
+    filteredShifts.length,
+    qrOpen,
+    qrLoading,
+  ]);
+
+  const bar = barActionsSlot
+    ? createPortal(
+        <button
+          type="button"
+          className="btn btn-sm btn-primary"
+          disabled={!canSave}
+          onClick={saveCalendarFile}
+        >
+          {saving
+            ? "Saving…"
+            : target === "apple"
+              ? "Save Apple (.ics)…"
+              : "Save calendar (.ics)…"}
+        </button>,
+        barActionsSlot,
+      )
+    : null;
 
   if (query.error) {
     return (
       <>
+        {bar}
         <div className="phone-cal-panel phone-cal-empty">
           <LoadError message={query.error} onRetry={query.reload} />
           {feedback}
@@ -243,6 +319,7 @@ export function PhoneCalendarPanel({
   if (changed) {
     return (
       <>
+        {bar}
         <div className="phone-cal-panel phone-cal-empty">
           <ScheduleChanged onReload={onReload} busy={locked} />
           {feedback}
@@ -254,6 +331,7 @@ export function PhoneCalendarPanel({
   if (!current) {
     return (
       <>
+        {bar}
         <div className="phone-cal-panel phone-cal-empty">
           <p className="status-line">Loading scheduled shifts…</p>
           {feedback}
@@ -264,242 +342,279 @@ export function PhoneCalendarPanel({
   }
 
   return (
-    <div className="print-studio-grid phone-cal-panel">
-      <aside
-        className="print-studio-rail phone-cal-rail export-controls"
-        aria-label="Choose staff member"
-      >
-        <div className="print-studio-rail-body phone-cal-rail-body">
-          <div className="print-studio-group">
-            <span className="out-config-label">Whose shifts</span>
-            {staff.length >= 6 && (
-              <input
-                type="search"
-                className="wp-people-search"
-                aria-label="Filter staff"
-                placeholder="Filter staff…"
-                value={staffSearch}
-                onChange={(e) => setStaffSearch(e.target.value)}
-              />
-            )}
-          </div>
-          <div className="phone-cal-staff-list" role="group" aria-label="Staff">
-            {!staffSearch.trim() && (
-              <button
-                type="button"
-                className="phone-cal-staff-btn is-master"
-                aria-pressed={personId === "all"}
-                disabled={locked}
-                onClick={() => selectPerson("all")}
+    <>
+      {bar}
+      <div className="print-studio-grid phone-cal-panel">
+        <aside
+          className="print-studio-rail phone-cal-rail export-controls"
+          aria-label="Choose calendar app and staff member"
+        >
+          <div className="print-studio-rail-body phone-cal-rail-body">
+            <div className="print-studio-group">
+              <span className="out-config-label">Calendar app</span>
+              <div
+                className="segmented print-studio-seg"
+                role="group"
+                aria-label="Choose calendar app"
               >
-                <span className="phone-cal-staff-name">
-                  All staff (master file)
-                </span>
-                <span className="phone-cal-staff-count display">
-                  {assigned.length}
-                </span>
-              </button>
-            )}
-            {filteredStaff.map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                className="phone-cal-staff-btn"
-                aria-pressed={personId === s.id}
-                disabled={locked}
-                onClick={() => selectPerson(s.id)}
-              >
-                <span className="phone-cal-staff-name" title={s.name}>
-                  {s.name}
-                </span>
-                <span className="phone-cal-staff-count display">{s.count}</span>
-              </button>
-            ))}
-            {staffSearch.trim() && filteredStaff.length === 0 && (
-              <p className="fine-print">No matching staff on this schedule.</p>
-            )}
-          </div>
-        </div>
-      </aside>
-
-      <div className="print-studio-canvas phone-cal-canvas">
-        <div className="phone-cal-detail">
-          <div className="phone-cal-intro export-controls">
-            <div>
-              <h2>
-                {selectedPerson
-                  ? selectedPerson.name
-                  : "All staff (master file)"}
-              </h2>
-              <p className="muted">
-                {plural(filteredShifts.length, "shift")} ready. Includes the
-                schedule name, positions, shifts and times. Manager notes are
-                omitted.
-              </p>
+                <button
+                  type="button"
+                  aria-pressed={target === "apple"}
+                  disabled={locked}
+                  onClick={() => selectTarget("apple")}
+                >
+                  Apple
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={target === "standard"}
+                  disabled={locked}
+                  onClick={() => selectTarget("standard")}
+                >
+                  Google &amp; Outlook
+                </button>
+              </div>
             </div>
-            <CalendarTargets
-              target={target}
-              selectTarget={selectTarget}
-              saving={locked}
-            />
-          </div>
-
-          {assigned.length === 0 ? (
-            <p className="notice notice-info export-controls">
-              No assigned shifts in this schedule yet. Assign shifts first to
-              share them to a phone calendar.
-            </p>
-          ) : (
-            <>
-              {!selectedPerson && (
-                <p className="notice notice-info export-controls">
-                  <strong>Master calendar file:</strong> includes every staff
-                  member&rsquo;s shifts. Share with managers, or select one
-                  person on the left for a personal phone calendar and QR slip.
+            <div className="print-studio-group">
+              <span className="out-config-label">Whose shifts</span>
+              {staff.length >= 6 && (
+                <input
+                  type="search"
+                  className="wp-people-search"
+                  aria-label="Filter staff"
+                  placeholder="Filter staff…"
+                  value={staffSearch}
+                  onChange={(e) => setStaffSearch(e.target.value)}
+                />
+              )}
+            </div>
+            <div
+              className="phone-cal-staff-list"
+              role="group"
+              aria-label="Staff"
+            >
+              {!staffSearch.trim() && (
+                <button
+                  type="button"
+                  className="phone-cal-staff-btn is-master"
+                  aria-pressed={personId === "all"}
+                  disabled={locked}
+                  onClick={() => selectPerson("all")}
+                >
+                  <span className="phone-cal-staff-name">
+                    All staff (master file)
+                  </span>
+                  <span className="phone-cal-staff-count display">
+                    {assigned.length}
+                  </span>
+                </button>
+              )}
+              {filteredStaff.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  className="phone-cal-staff-btn"
+                  aria-pressed={personId === s.id}
+                  disabled={locked}
+                  onClick={() => selectPerson(s.id)}
+                >
+                  <span className="phone-cal-staff-name" title={s.name}>
+                    {s.name}
+                  </span>
+                  <span className="phone-cal-staff-count display">
+                    {s.count}
+                  </span>
+                </button>
+              ))}
+              {staffSearch.trim() && filteredStaff.length === 0 && (
+                <p className="fine-print">
+                  No matching staff on this schedule.
                 </p>
               )}
+            </div>
+          </div>
+        </aside>
 
-              <section
-                className="phone-cal-card phone-cal-ics-card export-controls"
-                aria-label="Save calendar file"
-              >
-                <div className="phone-cal-card-head">
-                  <h3>Calendar file (.ics)</h3>
-                  <span className="tag display">
-                    {plural(filteredShifts.length, "shift")}
-                  </span>
-                </div>
-                <p className="fine-print">{timeHint}</p>
-                <div className="phone-cal-ics-actions">
-                  <label className="choice-line">
-                    <input
-                      type="checkbox"
-                      disabled={locked}
-                      checked={includeReminder}
-                      onChange={(e) => {
-                        setIncludeReminder(e.target.checked);
-                        clearResult();
-                      }}
-                    />
-                    <span>1-hour reminder before each shift</span>
-                  </label>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={!canSave}
-                    onClick={saveCalendarFile}
-                  >
-                    {saving
-                      ? "Saving…"
-                      : target === "apple"
-                        ? "Save for Apple Calendar (.ics)…"
-                        : "Save calendar file (.ics)…"}
-                  </button>
-                </div>
-                {feedback}
-              </section>
+        <div className="print-studio-canvas phone-cal-canvas">
+          <div className="phone-cal-detail">
+            {printHint && (
+              <p className="notice notice-info export-controls" role="status">
+                {printHint}
+              </p>
+            )}
 
-              {selectedPerson && (
+            {assigned.length === 0 ? (
+              <p className="notice notice-info export-controls">
+                No assigned shifts in this schedule yet. Assign shifts first to
+                share them to a phone calendar.
+              </p>
+            ) : (
+              <>
                 <section
-                  className="phone-cal-card phone-cal-qr-card"
-                  aria-label="Scan shift QR code"
+                  className="phone-cal-card phone-cal-ics-card export-controls"
+                  aria-label="Save calendar file"
                 >
-                  <div className="phone-cal-card-head export-controls">
+                  <div className="phone-cal-card-head">
                     <div>
-                      <h3>Camera QR slip (single shift)</h3>
+                      <h2>
+                        {selectedPerson
+                          ? selectedPerson.name
+                          : "All staff (master file)"}
+                      </h2>
                       <p className="fine-print">
-                        Click any shift to update the QR slip, then scan with a
-                        phone camera or print a portrait slip.
+                        {selectedPerson
+                          ? "Personal .ics calendar file with schedule name, positions, and shift times. Manager notes are omitted."
+                          : "Master .ics file with every staff member’s shifts. Select one person on the left for a personal file or QR slip."}
                       </p>
                     </div>
+                    <span className="tag display">
+                      {plural(filteredShifts.length, "shift")}
+                    </span>
+                  </div>
+                  <p className="fine-print">{timeHint}</p>
+                  <div className="phone-cal-ics-actions">
+                    <label className="choice-line">
+                      <input
+                        type="checkbox"
+                        disabled={locked}
+                        checked={includeReminder}
+                        onChange={(e) => {
+                          setIncludeReminder(e.target.checked);
+                          clearResult();
+                        }}
+                      />
+                      <span>1-hour reminder before each shift</span>
+                    </label>
                     <button
                       type="button"
-                      className="btn btn-sm"
-                      disabled={!canPrint}
-                      onClick={printQr}
+                      className="btn btn-sm btn-primary"
+                      disabled={!canSave}
+                      onClick={saveCalendarFile}
                     >
-                      <PrintIcon />
-                      Print QR slip
+                      {saving
+                        ? "Saving…"
+                        : target === "apple"
+                          ? "Save for Apple Calendar (.ics)…"
+                          : "Save calendar file (.ics)…"}
                     </button>
                   </div>
+                  {feedback}
+                </section>
 
-                  {pages.top && (
-                    <div className="export-controls">{pages.top}</div>
-                  )}
-                  <label className="phone-cal-shift-select export-controls">
-                    <span>Shift</span>
-                    <select
-                      className="input"
-                      value={activeShift?.id ?? ""}
-                      onChange={(e) => setShiftId(e.target.value)}
-                    >
-                      {shiftsByDate.map((group) => (
-                        <optgroup key={group.date} label={dayTitle(group.date)}>
-                          {group.rows.map((row) => (
-                            <option key={row.id} value={row.id}>
-                              {positionLabel(row)} · {boardShiftClock(row)}
-                            </option>
-                          ))}
-                        </optgroup>
-                      ))}
-                    </select>
-                  </label>
-                  {activeShift && (
-                    <div className="phone-cal-slip">
-                      {qrError ? (
-                        <div className="export-controls">
-                          <LoadError message={qrMessage} onRetry={reloadQr} />
-                        </div>
-                      ) : (
-                        <>
-                          <div className="phone-cal-qr-box">
-                            {qr ? (
-                              <QrCodeGraphic
-                                qr={qr}
-                                size={168}
-                                label={`Calendar QR code for ${calendarName(activeShift)}, ${positionDescriptionWithSlot(activeShift)}, ${interval}`}
-                              />
-                            ) : (
-                              <div
-                                className="phone-cal-qr-placeholder export-controls"
-                                role="status"
+                {selectedPerson && (
+                  <details
+                    className="phone-cal-card phone-cal-qr-card"
+                    open={qrOpen}
+                    onToggle={(e) => {
+                      const next = e.currentTarget.open;
+                      setQrOpen(next);
+                      if (next) setPrintHint(null);
+                    }}
+                  >
+                    <summary className="phone-cal-qr-summary export-controls">
+                      <span>Camera QR slip (single shift)</span>
+                      <span className="fine-print">
+                        Scan one shift with a phone camera or print a portrait
+                        slip
+                      </span>
+                    </summary>
+
+                    <div className="phone-cal-qr-body">
+                      <div className="phone-cal-card-head export-controls">
+                        <label className="phone-cal-shift-select">
+                          <span>Choose shift</span>
+                          <select
+                            className="input"
+                            value={activeShift?.id ?? ""}
+                            onChange={(e) => setShiftId(e.target.value)}
+                          >
+                            {shiftsByDate.map((group) => (
+                              <optgroup
+                                key={group.date}
+                                label={dayTitle(group.date)}
                               >
-                                {qrLoading ? "Preparing QR…" : qrMessage}
+                                {group.rows.map((row) => (
+                                  <option key={row.id} value={row.id}>
+                                    {positionLabel(row)} ·{" "}
+                                    {boardShiftClock(row)}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            ))}
+                          </select>
+                        </label>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={!canPrint}
+                          onClick={printQr}
+                        >
+                          <PrintIcon />
+                          Print QR slip
+                        </button>
+                      </div>
+
+                      {activeShift && qrOpen && (
+                        <div className="phone-cal-slip">
+                          {qrError ? (
+                            <div className="export-controls">
+                              <LoadError
+                                message={qrMessage}
+                                onRetry={reloadQr}
+                              />
+                            </div>
+                          ) : (
+                            <>
+                              <div className="phone-cal-qr-box">
+                                {qr ? (
+                                  <QrCodeGraphic
+                                    qr={qr}
+                                    size={168}
+                                    label={`Calendar QR code for ${calendarName(activeShift)}, ${positionDescriptionWithSlot(activeShift)}, ${interval}`}
+                                  />
+                                ) : (
+                                  <div
+                                    className="phone-cal-qr-placeholder export-controls"
+                                    role="status"
+                                  >
+                                    {qrLoading ? "Preparing QR…" : qrMessage}
+                                  </div>
+                                )}
                               </div>
-                            )}
-                          </div>
-                          <div className="phone-cal-slip-meta">
-                            <span className="phone-cal-slip-schedule">
-                              {schedule.name}
-                            </span>
-                            <strong>{calendarName(activeShift)}</strong>
-                            <span title={positionTitle(activeShift)}>
-                              {positionLabel(activeShift)}
-                            </span>
-                            <span className="display phone-cal-slip-clock">
-                              {interval}
-                            </span>
-                            <span className="phone-cal-slip-tip">
-                              {target === "apple"
-                                ? "Scan with iPhone or iPad Camera, then tap Add to Calendar."
-                                : "Scan with your phone camera or calendar scanner to add this shift."}
-                            </span>
-                          </div>
-                        </>
+                              <div className="phone-cal-slip-meta">
+                                <span className="phone-cal-slip-schedule">
+                                  {schedule.name}
+                                </span>
+                                <strong>{calendarName(activeShift)}</strong>
+                                <span title={positionTitle(activeShift)}>
+                                  {positionLabel(activeShift)}
+                                </span>
+                                <span className="display phone-cal-slip-clock">
+                                  {interval}
+                                </span>
+                                <span className="phone-cal-slip-tip">
+                                  {target === "apple"
+                                    ? "Scan with iPhone or iPad Camera, then tap Add to Calendar."
+                                    : "Scan with your phone camera or calendar scanner to add this shift."}
+                                </span>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      )}
+                      {pages.bottom && (
+                        <div className="export-controls">{pages.bottom}</div>
                       )}
                     </div>
-                  )}
-                  {pages.bottom && (
-                    <div className="export-controls">{pages.bottom}</div>
-                  )}
-                </section>
-              )}
-            </>
-          )}
+                  </details>
+                )}
+              </>
+            )}
+          </div>
         </div>
-      </div>
 
-      {confirmation}
-    </div>
+        {confirmation}
+      </div>
+    </>
   );
 }

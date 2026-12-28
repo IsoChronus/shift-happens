@@ -1,14 +1,22 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
+import { createPortal } from "react-dom";
 import { CopyPath } from "../components/CopyPath";
 import { PrintIcon } from "../components/icons";
 import { useAsyncQuery } from "../hooks/useCommandQuery";
 import type { useFileSave } from "../hooks/useFileSave";
 import { useScheduleChanged } from "../hooks/useScheduleChanged";
-import { useAnnouncement } from "../lib/announce";
+import { announce, useAnnouncement } from "../lib/announce";
 import { describeWarnings } from "../lib/errors";
 import {
   buildPrintDto,
   chooseExportDestination,
+  countAnnotatedRows,
   exportSchedule,
   type ExportFile,
   type PagesChoice,
@@ -25,13 +33,13 @@ import {
   ScheduleChanged,
   UnsavedNotesNotice,
 } from "./OutputNotices";
-import { PrintBar } from "./PrintBar";
 import {
   PrintPreview,
   type WallPaper,
   type WallPreviewMeta,
   type WallSize,
 } from "./PrintPreview";
+import { useStableHandler } from "./useStableHandler";
 
 /** Which of these layouts to show, and the text size of the weekly grid. */
 export interface LayoutChoice {
@@ -51,10 +59,11 @@ export function PrintLayouts({
   pagesPaper,
   onPaper,
   save,
-  back,
-  studioTabs,
-  modeSwitcher,
-  onBack,
+  zoomMode,
+  onZoomMode,
+  barActionsSlot,
+  railSlot,
+  printRef,
 }: {
   schedule: Schedule;
   weekStart: Weekday;
@@ -66,11 +75,11 @@ export function PrintLayouts({
   pagesPaper: PagesChoice["paper"];
   onPaper: (paper: PagesChoice["paper"]) => void;
   save: ReturnType<typeof useFileSave<ExportFile>>;
-  /** Names the page that `onBack` returns to. */
-  back: string;
-  studioTabs?: ReactNode;
-  modeSwitcher?: ReactNode;
-  onBack: () => void;
+  zoomMode: "fit" | "100" | "125";
+  onZoomMode: (mode: "fit" | "100" | "125") => void;
+  barActionsSlot: HTMLElement | null;
+  railSlot: HTMLElement | null;
+  printRef?: RefObject<(() => void) | null> | undefined;
 }) {
   const { mode: layoutMode, size } = choice;
   const paper: WallPaper = pagesPaper === "a4" ? "A4" : "Letter";
@@ -85,9 +94,13 @@ export function PrintLayouts({
   } = save;
   const locked = savingPdf || Boolean(pdfConfirmation);
   const [wallMeta, setWallMeta] = useState<WallPreviewMeta | null>(null);
-  const [zoomMode, setZoomMode] = useState<"fit" | "100" | "125">("fit");
+  const [showAllDetails, setShowAllDetails] = useState(false);
   const [stageWidth, setStageWidth] = useState(960);
   const [activeWeek, setActiveWeek] = useState(0);
+  const [printHintState, setPrintHintState] = useState<{
+    key: string;
+    message: string;
+  } | null>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const scrollRaf = useRef<number | null>(null);
 
@@ -125,6 +138,39 @@ export function PrintLayouts({
     useScheduleChanged(schedule, snapshot) ||
     pdfFailure?.code === "stale_revision";
   const preview = changed ? null : snapshot;
+  const canPrint = !locked && Boolean(preview);
+  const printHintKey = `${schedule.id}:${schedule.revision}:${layoutMode}`;
+  const printHint =
+    !canPrint && printHintState?.key === printHintKey
+      ? printHintState.message
+      : null;
+  const triggerPrint = useStableHandler(() => {
+    if (canPrint) {
+      setPrintHintState(null);
+      window.print();
+      return;
+    }
+    const message = locked
+      ? "Wait for the current PDF action to finish before printing."
+      : changed
+        ? "Reload the schedule before printing."
+        : loading
+          ? "Wait for the print preview to finish loading before printing."
+          : failure || notice
+            ? "Fix or retry the print preview error before printing."
+            : "The print preview is not ready to print.";
+    setPrintHintState({ key: printHintKey, message });
+    announce(message);
+  });
+  useEffect(() => {
+    if (!printRef) return;
+    printRef.current = triggerPrint;
+    return () => {
+      printRef.current = null;
+    };
+  }, [printRef, triggerPrint]);
+  const annotatedCount =
+    preview && layoutMode === "details" ? countAnnotatedRows(preview) : 0;
 
   function savePdf() {
     if (locked || !preview) return;
@@ -252,330 +298,347 @@ export function PrintLayouts({
     });
   }
 
-  return (
+  const dockInfo =
+    layoutMode !== "wall_grid"
+      ? `Landscape ${paper}`
+      : wallMeta && preview
+        ? `${plural(wallMeta.pages, "page")}, landscape ${paper}`
+        : `Landscape ${paper}`;
+
+  const barActions = (
     <>
-      <PrintBar
-        back={back}
-        onBack={onBack}
-        busy={locked}
-        title={layoutMode === "wall_grid" ? "Weekly grid" : "Shift log"}
-        schedule={schedule}
-        tabs={studioTabs}
-        info={
-          layoutMode !== "wall_grid"
-            ? `Landscape ${paper}`
-            : wallMeta && preview
-              ? `${plural(wallMeta.pages, "page")}, landscape ${paper}`
-              : `Landscape ${paper}`
-        }
+      <button
+        type="button"
+        className="btn btn-sm"
+        aria-disabled={locked || !preview}
+        onClick={savePdf}
       >
-        <button
-          type="button"
-          className="btn btn-sm"
-          aria-disabled={locked || !preview}
-          onClick={savePdf}
-        >
-          {savingPdf ? "Saving PDF…" : "Save PDF…"}
-        </button>
-        <button
-          type="button"
-          className="btn btn-sm btn-primary"
-          disabled={locked || !preview}
-          onClick={() => window.print()}
-        >
-          <PrintIcon />
-          Print
-        </button>
-      </PrintBar>
-      <div className="print-studio-grid">
-        <aside
-          className="print-studio-rail export-controls"
-          aria-label="Print layout settings"
-        >
-          <div className="print-studio-rail-body">
-            {modeSwitcher}
-            {layoutMode !== "wall_grid" && (
-              <div className="print-studio-group">
-                <span className="out-config-label">Report detail</span>
-                <div
-                  className="segmented print-studio-seg"
-                  role="group"
-                  aria-label="Summary or full log"
-                >
-                  <button
-                    type="button"
-                    aria-pressed={layoutMode === "summary"}
-                    title="Compact summary table"
-                    onClick={() => chooseLayout("summary")}
-                  >
-                    Summary
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={layoutMode === "details"}
-                    title="Manager detail · Full shift log"
-                    onClick={() => chooseLayout("details")}
-                  >
-                    Full log
-                  </button>
-                </div>
-                <p className="fine-print">
-                  {layoutMode === "summary"
-                    ? "Compact chronological table of every scheduled shift."
-                    : "Complete manager record with schedule notes, shift notes, and IDs."}
-                </p>
-              </div>
-            )}
+        {savingPdf ? "Saving PDF…" : "Save PDF…"}
+      </button>
+      <button
+        type="button"
+        className="btn btn-sm btn-primary"
+        disabled={!canPrint}
+        onClick={triggerPrint}
+      >
+        <PrintIcon />
+        Print
+      </button>
+    </>
+  );
 
-            <div className="print-studio-group">
-              <span className="out-config-label">Landscape paper</span>
-              <div
-                className="segmented print-studio-seg"
-                role="group"
-                aria-label="Landscape paper"
-              >
-                {(["letter", "a4"] as const).map((option) => (
-                  <button
-                    key={option}
-                    type="button"
-                    disabled={locked}
-                    aria-pressed={pagesPaper === option}
-                    onClick={() => {
-                      clearPdfResult();
-                      onPaper(option);
-                    }}
-                  >
-                    {option === "a4" ? "A4" : "Letter"}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {layoutMode === "wall_grid" && (
+  const railControls = (
+    <>
+      {layoutMode !== "wall_grid" && (
+        <div className="print-studio-group">
+          <span className="out-config-label">Report detail</span>
+          <div
+            className="segmented print-studio-seg"
+            role="group"
+            aria-label="Summary or full log"
+          >
+            <button
+              type="button"
+              aria-pressed={layoutMode === "summary"}
+              title="Compact summary table"
+              onClick={() => chooseLayout("summary")}
+            >
+              Summary
+            </button>
+            <button
+              type="button"
+              aria-pressed={layoutMode === "details"}
+              title="Manager detail · Full shift log"
+              onClick={() => chooseLayout("details")}
+            >
+              Full log
+            </button>
+          </div>
+          <p className="fine-print">
+            {layoutMode === "summary"
+              ? "Compact chronological table of every scheduled shift."
+              : "Complete manager record with schedule notes, shift notes, and IDs."}
+          </p>
+          {layoutMode === "details" &&
+            preview &&
+            annotatedCount > 0 &&
+            annotatedCount < preview.rows.length && (
               <>
-                <div className="print-studio-group">
-                  <span className="out-config-label">Text &amp; fit</span>
-                  <div
-                    className="segmented print-studio-seg"
-                    role="group"
-                    aria-label="Weekly grid size"
-                  >
-                    {(
-                      [
-                        ["standard", "Standard"],
-                        ["large", "Larger"],
-                        ["fit", "Fit week"],
-                      ] as const
-                    ).map(([value, label]) => (
-                      <button
-                        key={value}
-                        type="button"
-                        disabled={locked}
-                        aria-pressed={size === value}
-                        onClick={() => {
-                          clearPdfResult();
-                          onChoose({ ...choice, size: value });
-                        }}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {wallMeta && preview && (
-                  <div className="print-studio-status">
-                    <div className="print-studio-status-top">
-                      <span
-                        className={`tag ${hasWallWarning ? "tag-warn" : "tag-ok"} display`}
-                      >
-                        {wallMeta.pages}{" "}
-                        {wallMeta.pages === 1 ? "page" : "pages"} · {paper}
-                      </span>
-                      <span className="fine-print">Print at 100%</span>
-                    </div>
-                    {wallMeta.sparse && (
-                      <p className="fine-print">
-                        Large roster: each week shows only staff scheduled that
-                        week.
-                      </p>
-                    )}
-                    {hasWallWarning && (
-                      <div className="notice notice-warn">
-                        {wallMeta.cramped > 0 && (
-                          <span>
-                            {wallMeta.cramped} staff{" "}
-                            {wallMeta.cramped === 1
-                              ? "name wraps"
-                              : "names wrap"}{" "}
-                            onto multiple lines.{" "}
-                          </span>
-                        )}
-                        {size === "fit" && wallMeta.spill > 0 && (
-                          <span>
-                            {wallMeta.spill}{" "}
-                            {wallMeta.spill === 1 ? "week needs" : "weeks need"}{" "}
-                            extra pages at minimum readable size.
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
+                <label className="choice-line">
+                  <input
+                    type="checkbox"
+                    disabled={locked}
+                    checked={showAllDetails}
+                    onChange={(e) => setShowAllDetails(e.target.checked)}
+                  />
+                  <span>
+                    Include all {preview.rows.length} shifts in preview &amp;
+                    print ({annotatedCount} with notes, locks, or edits)
+                  </span>
+                </label>
+                <p className="fine-print">
+                  Save PDF always exports the complete manager log.
+                </p>
               </>
             )}
-          </div>
-        </aside>
+        </div>
+      )}
 
-        <div className="print-studio-canvas">
-          {(changed ||
-            failure ||
-            pdfFailure ||
-            notice ||
-            pdfNotice ||
-            savedPdf ||
-            (layoutMode === "details" && unsavedNotes > 0) ||
-            (preview &&
-              preview.diagnostics.length + preview.omitted_diagnostic_count >
-                0)) && (
-            <div className="print-studio-notices export-controls">
-              {changed && (
-                <ScheduleChanged onReload={onReload} busy={loading || locked} />
-              )}
-              {savedPdf && (
-                <div className="notice notice-success">
-                  <div className="cluster">
-                    <strong>PDF saved and verified</strong>
-                    <span className="display">
-                      {formatFileSize(savedPdf.file_size_bytes)} ·{" "}
-                      {formatLocalTimestamp(savedPdf.exported_at_utc)}
-                    </span>
-                    <CopyPath path={savedPdf.destination_path} />
-                  </div>
-                  <p className="literal">{savedPdf.destination_path}</p>
-                </div>
-              )}
-              {pdfNotice && !savedPdf && (
-                <p className="notice notice-info">{pdfNotice}</p>
-              )}
-              {pdfWarnings.length > 0 && (
-                <p className="notice notice-warn">
-                  {describeWarnings(pdfWarnings)}
+      <div className="print-studio-group">
+        <span className="out-config-label">Landscape paper</span>
+        <div
+          className="segmented print-studio-seg"
+          role="group"
+          aria-label="Landscape paper"
+        >
+          {(["letter", "a4"] as const).map((option) => (
+            <button
+              key={option}
+              type="button"
+              disabled={locked}
+              aria-pressed={pagesPaper === option}
+              onClick={() => {
+                clearPdfResult();
+                onPaper(option);
+              }}
+            >
+              {option === "a4" ? "A4" : "Letter"}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {layoutMode === "wall_grid" && (
+        <>
+          <div className="print-studio-group">
+            <span className="out-config-label">Text &amp; fit</span>
+            <div
+              className="segmented print-studio-seg"
+              role="group"
+              aria-label="Weekly grid size"
+            >
+              {(
+                [
+                  ["standard", "Standard"],
+                  ["large", "Larger"],
+                  ["fit", "Fit week"],
+                ] as const
+              ).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  disabled={locked}
+                  aria-pressed={size === value}
+                  onClick={() => {
+                    clearPdfResult();
+                    onChoose({ ...choice, size: value });
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {wallMeta && preview && (
+            <div className="print-studio-status">
+              <div className="print-studio-status-top">
+                <span
+                  className={`tag ${hasWallWarning ? "tag-warn" : "tag-ok"} display`}
+                >
+                  {wallMeta.pages} {wallMeta.pages === 1 ? "page" : "pages"} ·{" "}
+                  {paper}
+                </span>
+                <span className="fine-print">Print at 100%</span>
+              </div>
+              {wallMeta.sparse && (
+                <p className="fine-print">
+                  Large roster: each week shows only staff scheduled that week.
                 </p>
               )}
-              {pdfFailure && !changed && (
-                <Failure error={pdfFailure} onRetry={savePdf} />
-              )}
-              {failure && <Failure error={failure} onRetry={retry} />}
-              {notice && (
-                <div className="notice notice-error export-controls">
-                  <p>{notice}</p>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={(event) => {
-                      focusNearestHeading(event);
-                      retry();
-                    }}
-                  >
-                    Try again
-                  </button>
+              {hasWallWarning && (
+                <div className="notice notice-warn">
+                  {wallMeta.cramped > 0 && (
+                    <span>
+                      {wallMeta.cramped} staff{" "}
+                      {wallMeta.cramped === 1 ? "name wraps" : "names wrap"}{" "}
+                      onto multiple lines.{" "}
+                    </span>
+                  )}
+                  {size === "fit" && wallMeta.spill > 0 && (
+                    <span>
+                      {wallMeta.spill}{" "}
+                      {wallMeta.spill === 1 ? "week needs" : "weeks need"} extra
+                      pages at minimum readable size.
+                    </span>
+                  )}
                 </div>
-              )}
-              {layoutMode === "details" && (
-                <UnsavedNotesNotice count={unsavedNotes} />
-              )}
-              {preview && (
-                <Diagnostics
-                  values={preview.diagnostics}
-                  omitted={preview.omitted_diagnostic_count}
-                  announceKey={preview}
-                />
               )}
             </div>
           )}
-          <div
-            ref={stageRef}
-            className="print-studio-stage"
-            onScroll={handleScroll}
-            onScrollEnd={markWeekInView}
-          >
-            {loading && <p className="status-line">Preparing print preview…</p>}
-            {preview && (
-              <div
-                className="print-studio-zoom-frame"
-                data-paper={paper}
-                style={
-                  layoutMode === "wall_grid"
-                    ? ({
-                        "--preview-zoom": String(effectiveZoom),
-                      } as React.CSSProperties)
-                    : undefined
-                }
-              >
-                <PrintPreview
-                  snapshot={preview}
-                  mode={layoutMode}
-                  weekStart={weekStart}
-                  paper={paper}
-                  size={size}
-                  previewZoom={layoutMode === "wall_grid" ? effectiveZoom : 1}
-                  onWallMetaChange={(meta) => {
-                    setWallMeta(meta);
-                    markWeekInView();
-                  }}
-                />
+        </>
+      )}
+    </>
+  );
+
+  return (
+    <>
+      {barActionsSlot && createPortal(barActions, barActionsSlot)}
+      {railSlot && createPortal(railControls, railSlot)}
+      <div className="print-studio-canvas">
+        {(changed ||
+          failure ||
+          pdfFailure ||
+          notice ||
+          pdfNotice ||
+          printHint ||
+          savedPdf ||
+          (layoutMode === "details" && unsavedNotes > 0) ||
+          (preview &&
+            preview.diagnostics.length + preview.omitted_diagnostic_count >
+              0)) && (
+          <div className="print-studio-notices export-controls">
+            {changed && (
+              <ScheduleChanged onReload={onReload} busy={loading || locked} />
+            )}
+            {printHint && !pdfNotice && (
+              <p className="notice notice-info" role="status">
+                {printHint}
+              </p>
+            )}
+            {savedPdf && (
+              <div className="notice notice-success">
+                <div className="cluster">
+                  <strong>PDF saved and verified</strong>
+                  <span className="display">
+                    {formatFileSize(savedPdf.file_size_bytes)} ·{" "}
+                    {formatLocalTimestamp(savedPdf.exported_at_utc)}
+                  </span>
+                  <CopyPath path={savedPdf.destination_path} />
+                </div>
+                <p className="literal">{savedPdf.destination_path}</p>
               </div>
             )}
-          </div>
-
-          {preview && layoutMode === "wall_grid" && (
-            <div
-              className="print-studio-dock export-controls"
-              role="toolbar"
-              aria-label="Preview navigation and zoom"
-            >
-              {layoutMode === "wall_grid" &&
-                wallMeta &&
-                wallMeta.weekCount > 1 && (
-                  <div
-                    className="segmented print-studio-weeks"
-                    role="group"
-                    aria-label="Jump to week"
-                  >
-                    {Array.from({ length: wallMeta.weekCount }, (_, idx) => (
-                      <button
-                        key={idx}
-                        type="button"
-                        aria-pressed={activeWeek === idx}
-                        onClick={() => jumpToWeek(idx)}
-                      >
-                        Wk {idx + 1}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              <div className="segmented" role="group" aria-label="Preview zoom">
-                {(
-                  [
-                    ["fit", `Fit (${Math.round(effectiveZoom * 100)}%)`],
-                    ["100", "100%"],
-                    ["125", "125%"],
-                  ] as const
-                ).map(([val, lbl]) => (
-                  <button
-                    key={val}
-                    type="button"
-                    aria-pressed={zoomMode === val}
-                    onClick={() => setZoomMode(val)}
-                  >
-                    {val === "fit" && zoomMode !== "fit" ? "Fit" : lbl}
-                  </button>
-                ))}
+            {pdfNotice && !savedPdf && (
+              <p className="notice notice-info">{pdfNotice}</p>
+            )}
+            {pdfWarnings.length > 0 && (
+              <p className="notice notice-warn">
+                {describeWarnings(pdfWarnings)}
+              </p>
+            )}
+            {pdfFailure && !changed && (
+              <Failure error={pdfFailure} onRetry={savePdf} />
+            )}
+            {failure && <Failure error={failure} onRetry={retry} />}
+            {notice && (
+              <div className="notice notice-error export-controls">
+                <p>{notice}</p>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={(event) => {
+                    focusNearestHeading(event);
+                    retry();
+                  }}
+                >
+                  Try again
+                </button>
               </div>
+            )}
+            {layoutMode === "details" && (
+              <UnsavedNotesNotice count={unsavedNotes} />
+            )}
+            {preview && (
+              <Diagnostics
+                values={preview.diagnostics}
+                omitted={preview.omitted_diagnostic_count}
+                announceKey={preview}
+              />
+            )}
+          </div>
+        )}
+        <div
+          ref={stageRef}
+          className="print-studio-stage"
+          onScroll={handleScroll}
+          onScrollEnd={markWeekInView}
+        >
+          {loading && <p className="status-line">Preparing print preview…</p>}
+          {preview && (
+            <div
+              className="print-studio-zoom-frame"
+              data-paper={paper}
+              style={
+                {
+                  "--preview-zoom": String(effectiveZoom),
+                } as React.CSSProperties
+              }
+            >
+              <PrintPreview
+                snapshot={preview}
+                mode={layoutMode}
+                weekStart={weekStart}
+                paper={paper}
+                size={size}
+                previewZoom={effectiveZoom}
+                showAllDetails={showAllDetails}
+                onWallMetaChange={(meta) => {
+                  setWallMeta(meta);
+                  markWeekInView();
+                }}
+              />
             </div>
           )}
         </div>
+
+        {preview && (
+          <div
+            className="print-studio-dock export-controls"
+            role="toolbar"
+            aria-label="Preview navigation and zoom"
+          >
+            <span className="fine-print">{dockInfo}</span>
+            {layoutMode === "wall_grid" &&
+              wallMeta &&
+              wallMeta.weekCount > 1 && (
+                <div
+                  className="segmented print-studio-weeks"
+                  role="group"
+                  aria-label="Jump to week"
+                >
+                  {Array.from({ length: wallMeta.weekCount }, (_, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      aria-pressed={activeWeek === idx}
+                      onClick={() => jumpToWeek(idx)}
+                    >
+                      Wk {idx + 1}
+                    </button>
+                  ))}
+                </div>
+              )}
+            <div className="segmented" role="group" aria-label="Preview zoom">
+              {(
+                [
+                  ["fit", `Fit (${Math.round(effectiveZoom * 100)}%)`],
+                  ["100", "100%"],
+                  ["125", "125%"],
+                ] as const
+              ).map(([val, lbl]) => (
+                <button
+                  key={val}
+                  type="button"
+                  aria-pressed={zoomMode === val}
+                  onClick={() => onZoomMode(val)}
+                >
+                  {val === "fit" && zoomMode !== "fit" ? "Fit" : lbl}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </>
   );

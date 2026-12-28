@@ -1662,12 +1662,9 @@
     .wn-cell.is-active,
     .print-studio-tab[aria-selected="true"],
     .print-preset-btn[aria-pressed="true"],
-    .phone-cal-staff-item[aria-current="true"],
-    .phone-cal-shift-btn[aria-pressed="true"],
-    .first-launch-swatch[aria-pressed="true"],
-    .sb-lens-pill[aria-pressed="true"],
-    .cause-filter-pill[aria-pressed="true"],
-    .tm-pill.is-current {
+    .phone-cal-staff-btn[aria-pressed="true"],
+    .phone-cal-target[aria-pressed="true"],
+    .first-launch-swatch[aria-pressed="true"] {
       outline: 2px solid Highlight;
       outline-offset: -2px;
       &:is(:focus-visible, [data-drag-over]) {

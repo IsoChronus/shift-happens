@@ -300,3 +300,28 @@ export const chooseExportDestination = (
       },
     ],
   });
+
+const LOCKED_COL = exportHeaders.indexOf("Locked");
+const SOURCE_COL = exportHeaders.indexOf("Source");
+const MANUAL_EDITED_COL = exportHeaders.indexOf("Manually edited");
+const NOTES_COL = exportHeaders.indexOf("Notes");
+
+/** Whether an export row carries manager annotations (notes, lock, or manual source/edit).
+ * Reads the canonical `cells` columns populated by `src-tauri/src/export_snapshot/row.rs`. */
+export function isAnnotatedExportRow(row: ExportRow): boolean {
+  const locked = cellText(row.cells[LOCKED_COL]).trim();
+  const source = cellText(row.cells[SOURCE_COL]).trim().toLowerCase();
+  const edited = cellText(row.cells[MANUAL_EDITED_COL]).trim();
+  const notes = cellText(row.cells[NOTES_COL]).trim();
+  return (
+    notes.length > 0 ||
+    locked === "Yes" ||
+    edited === "Yes" ||
+    (source.length > 0 && source !== "generated")
+  );
+}
+
+/** Counts shifts in a print snapshot that have notes, locks, or manual edits/sources. */
+export function countAnnotatedRows(snapshot: ExportSnapshot): number {
+  return snapshot.rows.filter(isAnnotatedExportRow).length;
+}

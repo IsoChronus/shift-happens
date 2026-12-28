@@ -332,37 +332,8 @@
     cursor: pointer;
     font-weight: 600;
   }
-  .export-sample-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 6px 14px;
-    margin-bottom: 8px;
-  }
-  .export-sample-table {
-    max-height: calc(100dvh - 260px);
-    scroll-padding-top: 42px;
-  }
-  .export-sample-table td {
-    max-width: 280px;
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
 
   /* Publication rows & dialogs */
-  .dialog.record-pub-dialog {
-    width: min(640px, calc(100vw - 32px));
-    padding: 0;
-    overflow: hidden;
-  }
-  .dialog.record-pub-dialog[open] {
-    display: flex;
-    flex-direction: column;
-  }
-  .dialog.record-pub-dialog .print-dialog-body {
-    padding: 18px 20px 22px;
-  }
   .print-dialog .publication-controls {
     margin-block: 12px;
     padding: 12px 14px;
