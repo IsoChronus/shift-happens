@@ -499,6 +499,9 @@ export function CopyWeek({
               {shown.length ? (
                 <ReviewTable
                   key={String(exceptions)}
+                  rowKey={(r) =>
+                    `${r.date}:${r.position}:${r.slot_index}:${r.start}`
+                  }
                   headers={[
                     "Date",
                     "Position",

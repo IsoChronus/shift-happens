@@ -1976,6 +1976,7 @@ export function PlanWorkspace({
         tool && (
           <Suspense fallback={<p className="status-line">Loading…</p>}>
             <ScheduleTools
+              key={tool}
               tool={tool}
               openId={scheduleId}
               openReady={openedSchedule !== null}
@@ -2005,13 +2006,11 @@ export function PlanWorkspace({
                 planChanged();
               }}
               onCreated={() => {
-                // A staged edit can keep this board open. The new plan can
-                // replace a neighbor and an import can add staff and PTO.
-                if (hasPageDraft()) {
-                  pinSchedule();
-                  if (tool === "import") reload();
-                  else planData.reloadNeighbors();
-                }
+                // Staged edits or a failed leave/close can keep this board
+                // mounted. Pin only when no leave is pending, and refresh
+                // neighbors so rest/hours include the newly created schedule.
+                if (hasPageDraft()) pinSchedule();
+                planData.reloadNeighbors();
                 onPlansChanged();
               }}
               onChanged={applyCompared}

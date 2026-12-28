@@ -770,6 +770,7 @@ function SchedulesPage() {
               currentScheduleId={currentId}
               onChanged={reload}
               onReloadPlans={reload}
+              onCreated={reload}
               onOpenKeptDraft={openKeptDraft}
               key={tool}
               tool={tool}

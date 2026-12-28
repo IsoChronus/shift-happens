@@ -7,7 +7,7 @@ import { useAnnouncement } from "../lib/announce";
 import { listSchedules, type Schedule } from "../lib/schedules";
 import type { SavedEdit } from "./editSentence";
 import type { ComparisonSource } from "./usePlanData";
-import { ReviewDialog } from "./ReviewDialog";
+import { ReviewDialog, ReviewDialogHost } from "./ReviewDialog";
 
 const CompareDrafts = lazy(() =>
   import("./CompareDrafts").then((m) => ({ default: m.CompareDrafts })),
@@ -15,14 +15,10 @@ const CompareDrafts = lazy(() =>
 const CopyWeek = lazy(() =>
   import("./CopyWeek").then((m) => ({ default: m.CopyWeek })),
 );
-const ImportSchedule = lazy(() =>
-  import("./ImportSchedule").then((m) => ({ default: m.ImportSchedule })),
-);
 
-export type ScheduleTool = "import" | "copy" | "compare";
+export type ScheduleTool = "copy" | "compare";
 
 const TOOL_TITLES: Record<ScheduleTool, string> = {
-  import: "Import schedule",
   copy: "Copy a week",
   compare: "Compare drafts",
 };
@@ -64,9 +60,6 @@ export function ScheduleTools({
   const [copySources] = useState(available);
   let content: ReactNode;
   switch (tool) {
-    case "import":
-      content = <ImportSchedule onCreated={onCreated} onClose={onClose} />;
-      break;
     case "copy":
       content = (
         <WithSchedules
@@ -119,15 +112,11 @@ export function ScheduleTools({
       break;
   }
   return (
-    <Suspense
-      fallback={
-        <ReviewDialog title={TOOL_TITLES[tool]} onClose={onClose}>
-          <LoadingLine text="Loading schedule tools…" />
-        </ReviewDialog>
-      }
-    >
-      {content}
-    </Suspense>
+    <ReviewDialogHost initialTitle={TOOL_TITLES[tool]} onClose={onClose}>
+      <Suspense fallback={<LoadingLine text="Loading schedule tools…" />}>
+        {content}
+      </Suspense>
+    </ReviewDialogHost>
   );
 }
 
