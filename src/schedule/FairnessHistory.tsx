@@ -1,13 +1,11 @@
 import { formatLocalTimestamp } from "../lib/fileDetails";
-import { Activity, Fragment, useMemo, useRef, useState } from "react";
+import { Fragment, useId, useMemo, useRef, useState } from "react";
 import { useCommandQuery } from "../hooks/useCommandQuery";
-import { useLocalToday } from "../hooks/useLocalToday";
 import { useRecordChanges } from "../hooks/useOtherScreenChanges";
 import { useReviewPages } from "../hooks/useReviewPages";
+import { panelProps, tabProps, useTablistKeys } from "../hooks/useTablistKeys";
 import { useAnnouncement } from "../lib/announce";
-import { useDraftSwitch } from "../hooks/useDraftSwitch";
-import { useWindowDraft } from "../hooks/useWindowDraft";
-import { DirtySwitchDialog, HowItWorks } from "../RecordControls";
+import { HowItWorks } from "../RecordControls";
 import { desktopInvoke } from "../lib/ipc";
 import { listEmployees, employmentLabels } from "../lib/employees";
 import { durationClock, formatHours } from "../lib/duration";
@@ -25,7 +23,6 @@ import {
   parseLocalDate,
 } from "../lib/localDate";
 import { CoverageHistory, type CoverageReport } from "./CoverageHistory";
-import { Publication } from "./Publication";
 import { ReviewDialog } from "./ReviewDialog";
 import { buildSafeCsv } from "../lib/calendarExport";
 import { useHistoryCsv } from "./useHistoryCsv";
@@ -52,7 +49,7 @@ type Sort =
   | "weekendShare";
 
 type WindowPreset = "4w" | "8w" | "12w" | "custom";
-type AnalyticsTab = "fairness" | "coverage" | "publications";
+type AnalyticsTab = "fairness" | "coverage";
 
 const WINDOW_PRESETS: readonly {
   id: WindowPreset;
@@ -127,42 +124,32 @@ export function FairnessHistory({
   onClose,
   initialEnd,
   schedules,
-  mode,
+  mode = "history",
 }: {
-  mode: "history" | "coverage";
+  mode?: "history" | "coverage" | undefined;
   onClose: (publicationChanged: boolean) => void;
   initialEnd?: string | undefined;
   schedules?: readonly Schedule[] | undefined;
 }) {
+  const tabsId = useId();
   const [listedFinals] = useState(() =>
     schedules?.filter((plan) => plan.status === "final"),
   );
   const plans = useCommandQuery(listedFinals ? null : "finals", () =>
     listSchedules("all_finals"),
   );
-  const dates = useDraftSwitch();
-  useWindowDraft(dates.dirty, "publication dates", "dialog");
   const [saving, setSaving] = useState(0);
   const [activeTab, setActiveTab] = useState<AnalyticsTab>(
     mode === "coverage" ? "coverage" : "fairness",
   );
+  const onTabsKeyDown = useTablistKeys(
+    ["fairness", "coverage"] as const,
+    activeTab,
+    setActiveTab,
+  );
   const finals = listedFinals ?? plans.data ?? [];
   const latest = finals.find((plan) => !plan.archived_at) ?? finals[0];
-  const [publicationChanged, setPublicationChanged] = useState(false);
-  const dirtyPlans = useRef(new Set<string>());
-  function markDate(id: string, dirty: boolean) {
-    if (dirty) dirtyPlans.current.add(id);
-    else dirtyPlans.current.delete(id);
-    dates.setDirty(dirtyPlans.current.size > 0);
-  }
-  function changeReport(action: () => void) {
-    dates.change(() => {
-      dirtyPlans.current.clear();
-      dates.setDirty(false);
-      action();
-    });
-  }
-  const handleClose = () => dates.change(() => onClose(publicationChanged));
+  const handleClose = () => onClose(false);
   useAnnouncement(plans.loading ? "Finding final schedules…" : null);
   useAnnouncement(plans.loading ? null : plans.error, "assertive");
   return (
@@ -171,36 +158,24 @@ export function FairnessHistory({
       subtitle="Review finalized schedules across any window up to 1 year"
       busy={saving > 0}
       onClose={handleClose}
-      footer={
-        <div className="review-footer-bar">
-          <span className="fine-print">
-            Totals use finalized schedules. Publication dates and reminders save
-            immediately.
-          </span>
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={saving > 0}
-            onClick={handleClose}
-          >
-            Close
-          </button>
-        </div>
-      }
     >
-      <div className="segmented" role="tablist" aria-label="Analytics sections">
+      <div
+        className="segmented"
+        role="tablist"
+        aria-label="Analytics sections"
+        onKeyDown={onTabsKeyDown}
+      >
         {(
           [
             ["fairness", "Fairness"],
             ["coverage", "Coverage"],
-            ["publications", "Publications"],
           ] as const
         ).map(([id, label]) => (
           <button
             key={id}
             type="button"
-            role="tab"
-            aria-selected={activeTab === id}
+            {...tabProps(activeTab === id, `${tabsId}-${id}`)}
+            aria-controls={`${tabsId}-panel`}
             disabled={saving > 0}
             onClick={() => setActiveTab(id)}
           >
@@ -208,31 +183,23 @@ export function FairnessHistory({
           </button>
         ))}
       </div>
-      {dates.pending && (
-        <DirtySwitchDialog
-          subject="publication dates"
-          onCancel={dates.cancel}
-          onDiscard={dates.discard}
-        />
-      )}
-      {plans.loading ? (
-        <p>Finding final schedules…</p>
-      ) : plans.error ? (
-        <p className="notice notice-error">{plans.error}</p>
-      ) : !latest ? (
-        <p>Finalize a schedule to review staffing across rosters.</p>
-      ) : (
-        <History
-          activeTab={activeTab}
-          changeReport={changeReport}
-          markDate={markDate}
-          onPublicationSaved={() => setPublicationChanged(true)}
-          saving={saving > 0}
-          onBusy={(busy) => setSaving((n) => n + (busy ? 1 : -1))}
-          plans={finals}
-          initialEnd={initialEnd || latest.end_date}
-        />
-      )}
+      <div id={`${tabsId}-panel`} {...panelProps(`${tabsId}-${activeTab}`)}>
+        {plans.loading ? (
+          <p>Finding final schedules…</p>
+        ) : plans.error ? (
+          <p className="notice notice-error">{plans.error}</p>
+        ) : !latest ? (
+          <p>Finalize a schedule to review staffing across rosters.</p>
+        ) : (
+          <History
+            activeTab={activeTab}
+            saving={saving > 0}
+            onBusy={(busy) => setSaving((n) => n + (busy ? 1 : -1))}
+            plans={finals}
+            initialEnd={initialEnd || latest.end_date}
+          />
+        )}
+      </div>
     </ReviewDialog>
   );
 }
@@ -241,22 +208,15 @@ function History({
   plans,
   initialEnd,
   activeTab,
-  changeReport,
-  markDate,
-  onPublicationSaved,
   saving,
   onBusy,
 }: {
   activeTab: AnalyticsTab;
   plans: readonly Schedule[];
   initialEnd: string;
-  changeReport: (action: () => void) => void;
-  markDate: (id: string, dirty: boolean) => void;
-  onPublicationSaved: () => void;
   saving: boolean;
   onBusy: (busy: boolean) => void;
 }) {
-  const today = useLocalToday();
   const [preset, setPreset] = useState<WindowPreset>("8w");
   const [end, setEnd] = useState(initialEnd);
   const [customStart, setCustomStart] = useState(
@@ -277,10 +237,8 @@ function History({
   const lighterIds = useLighterLoadIds();
 
   function changeWindow(change: () => void) {
-    changeReport(() => {
-      setPage(0);
-      change();
-    });
+    setPage(0);
+    change();
   }
 
   function buildCsv() {
@@ -452,7 +410,7 @@ function History({
   );
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const needFairness = activeTab === "fairness";
-  const needCoverage = activeTab === "coverage" || activeTab === "publications";
+  const needCoverage = activeTab === "coverage";
   const keepFairness =
     needFairness || (reportKey !== null && loadedKey === reportKey);
   const work = useCommandQuery(
@@ -897,7 +855,7 @@ function History({
           </button>
         </div>
       )}
-      {ready && gaps.length > 0 && activeTab !== "publications" && (
+      {ready && gaps.length > 0 && (
         <div className="notice notice-warn">
           <p>
             <strong>Partial history:</strong> {gaps.length} of {dates.length}{" "}
@@ -915,35 +873,6 @@ function History({
           onBusy={onBusy}
         />
       )}
-
-      <Activity mode={activeTab === "publications" ? "visible" : "hidden"}>
-        {ready && (
-          <section className="publication-history">
-            <p className="fine-print">
-              Record when staff received each final roster. Lead time uses the
-              roster&rsquo;s start date. Archived records are read-only.
-            </p>
-            {report.error ? (
-              <p className="notice notice-error">{report.error}</p>
-            ) : !report.data ? (
-              <p className="status-line">Loading publication dates…</p>
-            ) : (
-              selected.map((plan) => (
-                <Publication
-                  key={plan.id + ":" + plan.revision}
-                  plan={plan}
-                  detail={details.get(plan.id)}
-                  initial={report.data?.publications[plan.id] ?? null}
-                  today={today}
-                  onSaved={onPublicationSaved}
-                  onDirty={(dirty) => markDate(plan.id, dirty)}
-                  onBusy={onBusy}
-                />
-              ))
-            )}
-          </section>
-        )}
-      </Activity>
 
       {error && <p className="notice notice-error">{error}</p>}
       {ready &&
@@ -995,7 +924,10 @@ function History({
                         {sortHeader("shifts", "Shifts", true)}
                         {sortHeader("nightShare", "Night share", true)}
                         {sortHeader("weekendShare", "Weekend share", true)}
-                        {sortHeader("holidays", "Holidays & reminder", true)}
+                        {sortHeader("holidays", "Holidays", true)}
+                        <th scope="col" className="num">
+                          Next schedule
+                        </th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1055,32 +987,26 @@ function History({
                                   barTone="weekend"
                                 />
                               </td>
+                              <td className="num display">{r.holidays}</td>
                               <td className="num">
-                                <div className="hist-hard">
-                                  <span className="display">
-                                    {r.holidays > 0
-                                      ? `${r.holidays} hol`
-                                      : "0 hol"}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    className={`btn btn-sm${protectedNext ? " btn-primary" : " btn-quiet"}`}
-                                    aria-pressed={protectedNext}
-                                    aria-label={`Fewer nights and weekends next time for ${r.name}`}
-                                    disabled={csv.busy}
-                                    title="Save a local reminder on this PC for the next schedule"
-                                    onClick={() => toggleLighterLoad(r.id)}
-                                  >
-                                    {protectedNext
-                                      ? "Lighter next"
-                                      : "Lighter next?"}
-                                  </button>
-                                </div>
+                                <button
+                                  type="button"
+                                  className={`pill${protectedNext ? " is-active" : ""}`}
+                                  aria-pressed={protectedNext}
+                                  aria-label={`Fewer nights and weekends next time for ${r.name}`}
+                                  disabled={csv.busy}
+                                  title="Save a local reminder on this PC for the next schedule"
+                                  onClick={() => toggleLighterLoad(r.id)}
+                                >
+                                  {protectedNext
+                                    ? "Lighter next"
+                                    : "Lighter next?"}
+                                </button>
                               </td>
                             </tr>
                             {isExpanded && hasDates && (
                               <tr className="hist-detail-row">
-                                <td colSpan={6}>
+                                <td colSpan={7}>
                                   <div className="hist-detail-box">
                                     {r.nightDates.length > 0 && (
                                       <p>
