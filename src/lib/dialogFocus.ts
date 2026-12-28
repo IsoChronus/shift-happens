@@ -66,13 +66,18 @@ function tabbable(control: HTMLElement, dialog: HTMLElement) {
 }
 
 /**
- * Keep keyboard navigation inside the modal, including WebView focus
+ * Keep keyboard navigation inside a modal `<dialog>`, including WebView focus
  * boundaries: Tab past the last stop wraps to the first, and Shift+Tab before
  * the first wraps to the last. Elsewhere the browser moves focus itself.
  */
-export function trapDialogFocus(event: KeyboardEvent<HTMLDialogElement>) {
+export function trapDialogFocusIn(
+  event: Pick<
+    KeyboardEvent<HTMLElement>,
+    "key" | "shiftKey" | "defaultPrevented" | "preventDefault"
+  >,
+  dialog: HTMLDialogElement,
+) {
   if (event.key !== "Tab" || event.defaultPrevented) return;
-  const dialog = event.currentTarget;
   const active = document.activeElement ?? dialog;
   if (active.closest("dialog") !== dialog) return;
   const controls = [...dialog.querySelectorAll<HTMLElement>(CANDIDATES)];
@@ -94,6 +99,10 @@ export function trapDialogFocus(event: KeyboardEvent<HTMLDialogElement>) {
   const target = controls.find((control) => tabbable(control, dialog));
   if (target) target.focus();
   else dialog.focus();
+}
+
+export function trapDialogFocus(event: KeyboardEvent<HTMLDialogElement>) {
+  trapDialogFocusIn(event, event.currentTarget);
 }
 
 // An empty contenteditable and "plaintext-only" are editable too.

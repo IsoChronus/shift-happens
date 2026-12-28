@@ -11,6 +11,7 @@ type DialogName =
  * so Escape and outside clicks honor the same draft and write guards. */
 export function ModalDialog({
   busy,
+  onOpen,
   onClose,
   onKeyDown,
   className,
@@ -24,6 +25,7 @@ export function ModalDialog({
   ...name
 }: DialogName & {
   busy: boolean;
+  onOpen?: ((modal: HTMLDialogElement) => boolean | void) | undefined;
   onClose?: (() => void) | undefined;
   onKeyDown?: ((event: KeyboardEvent<HTMLDialogElement>) => void) | undefined;
   className?: string | undefined;
@@ -37,13 +39,14 @@ export function ModalDialog({
   dataRestarting?: boolean | undefined;
   children: ReactNode;
 }) {
-  const dialog = useModalDialog();
+  const dialog = useModalDialog(onOpen);
   const locked = busy || nonDismissible || !onClose;
   const resolvedClass = className ?? (variant === "sheet" ? "sheet" : "dialog");
   const content = (
     <dialog
       {...name}
       tabIndex={-1}
+      aria-busy={busy || undefined}
       closedby={locked ? "none" : closedby}
       data-restarting={dataRestarting ? "" : undefined}
       ref={dialog}
