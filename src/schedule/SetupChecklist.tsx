@@ -45,7 +45,11 @@ function Items({
                   {done ? <CheckIcon /> : item.state === "blocking" ? "!" : "•"}
                 </span>
                 {isNext ? (
-                  <strong>{item.title}</strong>
+                  <strong>
+                    <Link to={item.path} onClick={onNavigate}>
+                      {item.title}
+                    </Link>
+                  </strong>
                 ) : (
                   <Link to={item.path} onClick={onNavigate}>
                     {item.title}

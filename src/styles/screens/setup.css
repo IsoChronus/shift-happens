@@ -4,7 +4,7 @@
     position: relative;
     container: setup-pane / inline-size;
   }
-  .setup-pane > .page {
+  :where(.setup-pane) > .page {
     padding: 20px 28px 40px;
   }
   .setup-subnav-badge {

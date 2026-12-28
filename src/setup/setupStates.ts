@@ -21,8 +21,12 @@ export interface SetupLine {
   readonly text?: string;
   /** Compact inline count shown in the horizontal sub-nav tab. */
   readonly short?: string;
-  /** What needs a look, in words. */
+  /** Actionable issue that warrants a sub-nav badge. */
   readonly alert?: string;
+  /** Severity tier: only "error" and "warn" raise shell/tab badges. */
+  readonly severity?: "error" | "warn" | "info";
+  /** Non-alarming informational detail (e.g., standby templates not in weekly needs). */
+  readonly note?: string;
 }
 
 const loaders = {
@@ -33,14 +37,18 @@ const loaders = {
       listShiftTemplates("active").then(readCommandResult),
       weekly.catch(() => null),
     ]);
-    if (shifts.length === 0) return { alert: "No active shifts" };
+    if (shifts.length === 0)
+      return { alert: "No active shifts", severity: "error" };
     const unused = usage
       ? shifts.filter((row) => !usage.shifts.has(row.id)).length
       : 0;
     return {
       text: plural(shifts.length, "shift time"),
       short: String(shifts.length),
-      ...(unused > 0 && { alert: `${unused} not used` }),
+      ...(unused > 0 && {
+        note: `${unused} not in weekly needs`,
+        severity: "info" as const,
+      }),
     };
   },
   needs: async (
@@ -48,7 +56,7 @@ const loaders = {
   ): Promise<SetupLine> => {
     const usage = await weekly;
     return usage.total === 0
-      ? { alert: "No shifts set" }
+      ? { alert: "No shifts set", severity: "error" }
       : {
           text: `${plural(usage.total, "shift")} a week`,
           short: `${usage.total}/wk`,
@@ -68,6 +76,7 @@ const loaders = {
           : `${formatHours(policy.minimumRestMinutes)} · ${policy.maxConsecutiveWorkdays}d`,
       ...(policy.twoWeekAnchorDate === null && {
         alert: "Pay-period start not set",
+        severity: "warn" as const,
       }),
     };
   },
@@ -94,6 +103,7 @@ const loaders = {
       short: String(rows.length),
       ...(collisions > 0 && {
         alert: plural(collisions, "date collision"),
+        severity: "error" as const,
       }),
     };
   },
@@ -109,8 +119,12 @@ const newest = new Map<LoadedKey, symbol>();
 
 function show(next: SetupLines) {
   lines = next;
-  // The rail stays mounted after Save & continue. Inbox owns backup warnings.
-  setShellSetupAlert(Object.values(lines).some((line) => Boolean(line?.alert)));
+  // Only actionable errors or warnings light up the rail Setup indicator.
+  setShellSetupAlert(
+    Object.values(lines).some(
+      (line) => line?.severity === "error" || line?.severity === "warn",
+    ),
+  );
   for (const listener of listeners) listener();
 }
 

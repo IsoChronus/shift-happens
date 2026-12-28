@@ -68,7 +68,7 @@ export function SetupLayout({ children }: { children: ReactNode }) {
             const active = entry.to === here;
             const line = lines[entry.line];
             const isDirty = dirty && active;
-            const summary = [line?.text, line?.alert]
+            const summary = [line?.text, line?.alert ?? line?.note]
               .filter(Boolean)
               .join(" · ");
             return (
@@ -85,13 +85,22 @@ export function SetupLayout({ children }: { children: ReactNode }) {
                     <span className="tag tag-warn setup-subnav-badge">
                       Unsaved
                     </span>
-                  ) : line?.alert ? (
+                  ) : line?.alert && line.severity === "error" ? (
                     <span
                       className="tag tag-danger setup-subnav-badge"
                       title={line.alert}
                     >
-                      Check
+                      {line.alert}
                     </span>
+                  ) : line?.alert && line.severity === "warn" ? (
+                    <span
+                      className="tag tag-warn setup-subnav-badge"
+                      title={line.alert}
+                    >
+                      {line.alert}
+                    </span>
+                  ) : line?.short ? (
+                    <span className="fine-print display">{line.short}</span>
                   ) : null}
                 </Link>
               </li>

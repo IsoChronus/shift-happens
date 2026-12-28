@@ -1722,7 +1722,6 @@
     }
     .dirty-dot,
     .rail-alert-dot,
-    .setup-subnav-dot,
     .ws-status-dot,
     .inbox-card > h3::before {
       border: 2px solid Highlight;
