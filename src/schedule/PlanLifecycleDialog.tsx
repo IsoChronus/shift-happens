@@ -232,16 +232,11 @@ export function PlanLifecycleDialog({
         >
           {identityLine()}
           <p>
-            The schedule and its shifts stay available, read-only, under{" "}
-            <strong>Archived</strong> in All schedules.
+            Moves this schedule to <strong>Archived</strong> in All schedules as
+            read-only. Archiving cannot be undone.
+            {isCurrent && " It also stops being the current schedule."}
+            {discardWarning}
           </p>
-          <div className="notice notice-warn">
-            <p>
-              Archiving cannot be undone.
-              {isCurrent && " It also stops being the current schedule."}
-              {discardWarning}
-            </p>
-          </div>
         </Confirmation>
       )}
       {lifecycle.kind === "delete" && (
@@ -255,16 +250,13 @@ export function PlanLifecycleDialog({
           busyLabel="Deleting…"
         >
           {identityLine(plural(lifecycle.preview.assignment_count, "shift"))}
-          <div className="notice notice-warn">
-            <p>
-              <strong>Permanent deletion:</strong>{" "}
-              {deletionSubject(lifecycle.preview.assignment_count)} will be
-              removed and cannot be recovered.
-              {discardWarning}
-              {lifecycle.preview.is_current &&
-                " Your current schedule selection will also be cleared."}
-            </p>
-          </div>
+          <p>
+            {deletionSubject(lifecycle.preview.assignment_count)} will be
+            permanently removed and cannot be recovered.
+            {discardWarning}
+            {lifecycle.preview.is_current &&
+              " Your current schedule selection will also be cleared."}
+          </p>
           {lifecycleError && (
             <p className="notice notice-error">{lifecycleError}</p>
           )}

@@ -474,12 +474,6 @@
   .plan-details-head h2 {
     margin: 0;
   }
-  .plan-details-meta {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px 10px;
-  }
   .plan-details-facts {
     margin-top: 18px;
     padding-top: 14px;

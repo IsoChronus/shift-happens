@@ -69,55 +69,58 @@ export function PlanDetailsDialog({
           </span>
         </div>
         {editable ? (
-          <form id="plan-details-form" onSubmit={submit}>
-            <div className="stack">
-              <RecordNameField
-                label="Schedule name"
-                value={name}
-                disabled={busy}
-                onChange={setName}
-              />
-              <label>
-                Notes
-                <NotesInput
-                  value={notes}
-                  rows={3}
+          <>
+            <form id="plan-details-form" onSubmit={submit}>
+              <div className="stack">
+                <RecordNameField
+                  label="Schedule name"
+                  value={name}
                   disabled={busy}
-                  onChange={setNotes}
+                  onChange={setName}
                 />
-              </label>
-              <p className="field-help">
-                Date ranges stay fixed once a schedule is created. Build a new
-                draft if you need different dates.
-              </p>
-            </div>
-          </form>
-        ) : null}
-        <dl className="facts plan-details-facts">
-          {!editable && (
-            <>
-              <dt>Name</dt>
-              <dd>{schedule.name}</dd>
-              <dt>Notes</dt>
-              <dd className="prewrap">{schedule.notes || "No notes."}</dd>
-            </>
-          )}
-          <dt>Dates</dt>
-          <dd className="display">
-            {displayLocalDate(schedule.start_date)} –{" "}
-            {displayLocalDate(schedule.end_date)}
-          </dd>
-          <dt>Created</dt>
-          <dd>{formatLocalTimestamp(schedule.created_at)}</dd>
-          <dt>Last updated</dt>
-          <dd>{formatLocalTimestamp(schedule.updated_at)}</dd>
-          {schedule.archived_at && (
-            <>
-              <dt>Archived</dt>
-              <dd>{formatLocalTimestamp(schedule.archived_at)}</dd>
-            </>
-          )}
-        </dl>
+                <label>
+                  Notes
+                  <NotesInput
+                    value={notes}
+                    rows={3}
+                    disabled={busy}
+                    onChange={setNotes}
+                  />
+                </label>
+              </div>
+            </form>
+            <p className="fine-print">
+              <span className="display">
+                {displayLocalDate(schedule.start_date)} –{" "}
+                {displayLocalDate(schedule.end_date)}
+              </span>{" "}
+              · Created {formatLocalTimestamp(schedule.created_at)} · Updated{" "}
+              {formatLocalTimestamp(schedule.updated_at)}
+            </p>
+          </>
+        ) : (
+          <dl className="facts plan-details-facts">
+            <dt>Name</dt>
+            <dd>{schedule.name}</dd>
+            <dt>Notes</dt>
+            <dd className="prewrap">{schedule.notes || "No notes."}</dd>
+            <dt>Dates</dt>
+            <dd className="display">
+              {displayLocalDate(schedule.start_date)} –{" "}
+              {displayLocalDate(schedule.end_date)}
+            </dd>
+            <dt>Created</dt>
+            <dd>{formatLocalTimestamp(schedule.created_at)}</dd>
+            <dt>Last updated</dt>
+            <dd>{formatLocalTimestamp(schedule.updated_at)}</dd>
+            {schedule.archived_at && (
+              <>
+                <dt>Archived</dt>
+                <dd>{formatLocalTimestamp(schedule.archived_at)}</dd>
+              </>
+            )}
+          </dl>
+        )}
         {error && (
           <div className="notice notice-error stack">
             <p>
