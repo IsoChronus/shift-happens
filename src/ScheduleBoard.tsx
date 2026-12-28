@@ -61,6 +61,8 @@ import {
 import type { Employee } from "./lib/employees";
 import type { Assignment, Schedule } from "./lib/schedules";
 import type { Candidates } from "./lib/scheduleEditor";
+import type { BatchEditResult } from "./schedule/useAssignmentEdits";
+import { useOverlayClearance } from "./schedule/useOverlayClearance";
 import {
   computeFatigueHighlights,
   computeStaffWindowMetrics,
@@ -209,6 +211,7 @@ export function ScheduleBoard({
     | ((
         targets: readonly Assignment[],
         kind: "lock" | "unlock" | "open",
+        onComplete?: (result: BatchEditResult) => boolean,
       ) => void)
     | undefined;
   onSwapShifts?: ((first: Assignment, second: Assignment) => void) | undefined;
@@ -235,9 +238,24 @@ export function ScheduleBoard({
     () => new Set(),
   );
   const lastMultiAnchorRef = useRef<string | null>(null);
+  const selectionVersionRef = useRef(0);
+  const scheduleIdRef = useRef(schedule.id);
   const [pendingBatchOpen, setPendingBatchOpen] = useState<
     readonly Assignment[] | null
   >(null);
+  const [selectionScheduleId, setSelectionScheduleId] = useState(schedule.id);
+  if (selectionScheduleId !== schedule.id) {
+    setSelectionScheduleId(schedule.id);
+    if (multiSelectedIds.size > 0) setMultiSelectedIds(new Set());
+    if (pendingBatchOpen !== null) setPendingBatchOpen(null);
+  }
+  useLayoutEffect(() => {
+    if (scheduleIdRef.current !== schedule.id) {
+      scheduleIdRef.current = schedule.id;
+      lastMultiAnchorRef.current = null;
+      selectionVersionRef.current += 1;
+    }
+  }, [schedule.id]);
   /** The person whose name was clicked. Everyone else is dimmed. */
   const [pickedId, setPickedId] = useState<string | null>(null);
   const [openCollapsedPref, setOpenCollapsedPref] = useState<boolean | null>(
@@ -284,37 +302,80 @@ export function ScheduleBoard({
     disabledRef.current = disabled;
   });
 
-  const visibleOrderRef = useRef<readonly string[]>([]);
-  const toggleMultiSelected = useCallback(
+  const effectiveMultiSelected = useMemo(() => {
+    if (readOnly || !multiSelectedIds.size) return [] as Assignment[];
+    const list: Assignment[] = [];
+    for (const id of multiSelectedIds) {
+      const a = roster.get(id);
+      if (a) list.push(a);
+    }
+    return list;
+  }, [readOnly, multiSelectedIds, roster]);
+
+  const effectiveMultiSelectedMinutes = useMemo(
+    () => totalPaidMinutes(effectiveMultiSelected),
+    [effectiveMultiSelected],
+  );
+
+  const clearSelection = useCallback((announceClear = false) => {
+    selectionVersionRef.current += 1;
+    setMultiSelectedIds((prev) => (prev.size > 0 ? new Set() : prev));
+    lastMultiAnchorRef.current = null;
+    if (announceClear) announce("Selection cleared.");
+  }, []);
+
+  const readRenderedAssignmentOrder = useCallback((): string[] => {
+    const root = wrapRef.current;
+    if (!root) return [];
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    const buttons = root.querySelectorAll<HTMLButtonElement>(
+      'tbody button.sb-card[data-assignment-id]:not(.is-elsewhere):not([aria-disabled="true"]):not(:disabled)',
+    );
+    for (const btn of buttons) {
+      const id = btn.dataset.assignmentId;
+      if (id && !seen.has(id) && roster.get(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    }
+    return ids;
+  }, [roster]);
+
+  const toggleMultiSelected = useStableHandler(
     (shift: Assignment, range = false) => {
-      setMultiSelectedIds((prev) => {
-        const next = new Set(prev);
-        if (range && lastMultiAnchorRef.current) {
-          const order = visibleOrderRef.current;
-          const a = order.indexOf(lastMultiAnchorRef.current);
-          const b = order.indexOf(shift.id);
-          if (a >= 0 && b >= 0) {
-            const [lo, hi] = a <= b ? [a, b] : [b, a];
-            for (let i = lo; i <= hi; i++) next.add(order[i]!);
-            lastMultiAnchorRef.current = shift.id;
-            announce(
-              `${next.size} ${next.size === 1 ? "shift" : "shifts"} selected.`,
-            );
-            return next;
-          }
+      if (disabledRef.current) return;
+      const prev = new Set(effectiveMultiSelected.map((a) => a.id));
+      const next = new Set(prev);
+      const anchor = lastMultiAnchorRef.current;
+      let nextAnchor: string | null;
+      if (range && anchor && prev.has(anchor)) {
+        const order = readRenderedAssignmentOrder();
+        const a = order.indexOf(anchor);
+        const b = order.indexOf(shift.id);
+        if (a >= 0 && b >= 0) {
+          const [lo, hi] = a <= b ? [a, b] : [b, a];
+          for (let i = lo; i <= hi; i++) next.add(order[i]!);
+          nextAnchor = shift.id;
+        } else {
+          if (next.has(shift.id)) next.delete(shift.id);
+          else next.add(shift.id);
+          nextAnchor = next.has(shift.id) ? shift.id : null;
         }
+      } else {
         if (next.has(shift.id)) next.delete(shift.id);
         else next.add(shift.id);
-        lastMultiAnchorRef.current = next.has(shift.id) ? shift.id : null;
-        announce(
-          next.size === 0
-            ? "Selection cleared."
-            : `${next.size} ${next.size === 1 ? "shift" : "shifts"} selected.`,
-        );
-        return next;
-      });
+        nextAnchor = next.has(shift.id) ? shift.id : null;
+      }
+      selectionVersionRef.current += 1;
+      lastMultiAnchorRef.current = nextAnchor;
+      setMultiSelectedIds(next);
+      announce(
+        next.size === 0
+          ? "Selection cleared."
+          : `${next.size} ${next.size === 1 ? "shift" : "shifts"} selected.`,
+      );
     },
-    [],
   );
 
   const {
@@ -413,6 +474,8 @@ export function ScheduleBoard({
     strip,
     showWeek,
   } = navigation;
+
+  useOverlayClearance(boardRef, view, dayOpen);
 
   const recovery = useMemo(() => {
     if (!fatigueLens || view !== "employees" || !firstVisible || !lastVisible)
@@ -601,29 +664,13 @@ export function ScheduleBoard({
     ]);
   }, [strip, nearby.assignments, ownCoverage, startDate, endDate]);
 
-  const effectiveMultiSelected = useMemo(() => {
-    if (readOnly || !multiSelectedIds.size) return [] as Assignment[];
-    const list: Assignment[] = [];
-    for (const id of multiSelectedIds) {
-      const a = roster.get(id);
-      if (a) list.push(a);
-    }
-    return list;
-  }, [readOnly, multiSelectedIds, roster]);
-
-  const effectiveMultiSelectedMinutes = useMemo(
-    () => totalPaidMinutes(effectiveMultiSelected),
-    [effectiveMultiSelected],
-  );
-
   const selectCard = useCallback(
     (shift: Assignment) => {
       if (disabledRef.current) return;
-      setMultiSelectedIds((prev) => (prev.size > 0 ? new Set() : prev));
-      lastMultiAnchorRef.current = null;
+      clearSelection();
       handleCardClick(shift);
     },
-    [handleCardClick],
+    [clearSelection, handleCardClick],
   );
   const openShiftMenu = useCallback(
     (e: React.MouseEvent<HTMLButtonElement>, target: Assignment) => {
@@ -892,11 +939,6 @@ export function ScheduleBoard({
     }
   }
   const { rows, beside } = boardRows;
-  useLayoutEffect(() => {
-    visibleOrderRef.current = rows.flatMap((row) =>
-      days.flatMap((day) => (row.byDate.get(day.date) ?? []).map((a) => a.id)),
-    );
-  }, [rows, days]);
   const projected = useMemo(() => {
     if (!moves.length) return null;
     const ids = new Set<string>();
@@ -930,12 +972,12 @@ export function ScheduleBoard({
       )
         return;
       event.preventDefault();
-      if (selecting) setMultiSelectedIds(new Set());
+      if (selecting) clearSelection(true);
       else setPickedId(null);
     }
     document.addEventListener("keydown", escape);
     return () => document.removeEventListener("keydown", escape);
-  }, [selecting, picking]);
+  }, [selecting, picking, clearSelection]);
 
   const markedDate = previewDate ?? focus?.date;
 
@@ -1163,10 +1205,40 @@ export function ScheduleBoard({
     ],
   );
 
-  const clearSelection = useCallback(() => {
-    setMultiSelectedIds(new Set());
-    lastMultiAnchorRef.current = null;
-  }, []);
+  const commitBatchAction = useCallback(
+    (eligible: readonly Assignment[], kind: "lock" | "unlock" | "open") => {
+      if (!onBatchEdit || !eligible.length) return;
+      const startedVersion = selectionVersionRef.current;
+      const startedScheduleId = scheduleIdRef.current;
+      const eligibleIds = new Set(eligible.map((s) => s.id));
+      onBatchEdit(eligible, kind, (outcome) => {
+        if (
+          scheduleIdRef.current !== startedScheduleId ||
+          selectionVersionRef.current !== startedVersion
+        )
+          return false;
+        if (outcome.status === "completed") {
+          clearSelection();
+          return true;
+        }
+        if (outcome.status === "partial") {
+          const remaining = [...eligibleIds].filter(
+            (id) => !outcome.committedIds.has(id),
+          );
+          selectionVersionRef.current += 1;
+          setMultiSelectedIds(new Set(remaining));
+          const currentAnchor = lastMultiAnchorRef.current;
+          lastMultiAnchorRef.current =
+            currentAnchor && remaining.includes(currentAnchor)
+              ? currentAnchor
+              : (remaining.at(-1) ?? null);
+          return true;
+        }
+        return true;
+      });
+    },
+    [onBatchEdit, clearSelection],
+  );
   const runBatchAction = useCallback(
     (targets: readonly Assignment[], kind: "lock" | "unlock" | "open") => {
       if (!onBatchEdit) return;
@@ -1176,10 +1248,9 @@ export function ScheduleBoard({
         setPendingBatchOpen(eligible);
         return;
       }
-      onBatchEdit(eligible, kind);
-      clearSelection();
+      commitBatchAction(eligible, kind);
     },
-    [onBatchEdit, clearSelection],
+    [onBatchEdit, commitBatchAction],
   );
 
   if (!range)
@@ -1250,15 +1321,7 @@ export function ScheduleBoard({
                     kind === "open" ? "btn btn-sm btn-danger" : "btn btn-sm"
                   }
                   disabled={disabled}
-                  onClick={() => {
-                    if (kind === "open" && eligible.length > 1) {
-                      setPendingBatchOpen(eligible);
-                      return;
-                    }
-                    onBatchEdit(eligible, kind);
-                    setMultiSelectedIds(new Set());
-                    lastMultiAnchorRef.current = null;
-                  }}
+                  onClick={() => runBatchAction(effectiveMultiSelected, kind)}
                 >
                   {text}
                 </button>
@@ -1268,9 +1331,7 @@ export function ScheduleBoard({
               type="button"
               className="btn btn-sm btn-quiet"
               onClick={(event) => {
-                setMultiSelectedIds(new Set());
-                lastMultiAnchorRef.current = null;
-                announce("Selection cleared.");
+                clearSelection(true);
                 if (event.detail === 0)
                   wrapRef.current
                     ?.querySelector<HTMLButtonElement>(
@@ -1550,7 +1611,7 @@ export function ScheduleBoard({
           disabled={disabled}
           selectedShifts={effectiveMultiSelected}
           onBatchEdit={!readOnly && onBatchEdit ? runBatchAction : undefined}
-          onClearSelection={clearSelection}
+          onClearSelection={() => clearSelection(true)}
           onToggleMultiSelect={
             !readOnly && onBatchEdit
               ? (shift) => toggleMultiSelected(shift, false)
@@ -1597,9 +1658,7 @@ export function ScheduleBoard({
           onConfirm={() => {
             const targets = pendingBatchOpen;
             setPendingBatchOpen(null);
-            onBatchEdit(targets, "open");
-            setMultiSelectedIds(new Set());
-            lastMultiAnchorRef.current = null;
+            commitBatchAction(targets, "open");
           }}
         >
           <div className="stack">

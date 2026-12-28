@@ -95,15 +95,34 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* Docked bottom action tray below the scrolling grid (never occludes rows). */
+  /* Non-reflowing overlay action tray above the bottom of the grid. */
+  .board {
+    position: relative;
+  }
   .board-floating-dock-anchor {
-    flex: none;
-    display: flex;
-    justify-content: center;
-    padding-top: 8px;
+    position: absolute;
+    left: 50%;
+    bottom: 10px;
+    transform: translateX(-50%);
+    max-width: calc(100% - 24px);
+    pointer-events: none;
     z-index: var(--z-dock);
   }
+  .page-workspace:has(.type-it) .board-floating-dock-anchor {
+    bottom: calc(var(--type-it-h, 76px) + 20px);
+  }
+  @media (max-height: 620px) {
+    .page-workspace:has(.type-it) .board-floating-dock-anchor {
+      bottom: calc(var(--type-it-h, 64px) + 14px);
+    }
+    .page-workspace:has(.type-it) .board-floating-dock {
+      padding: 4px 8px 4px 10px;
+      gap: 4px 6px;
+      font-size: var(--text-xs);
+    }
+  }
   .board-floating-dock {
+    pointer-events: auto;
     display: inline-flex;
     flex-wrap: wrap;
     align-items: center;
@@ -115,8 +134,8 @@
     border-radius: var(--radius-lg);
     background: var(--board-2);
     color: var(--ink);
-    font-size: 12.5px;
-    box-shadow: var(--shadow-sm);
+    font-size: var(--text-sm);
+    box-shadow: var(--shadow-pop);
     animation: dock-rise var(--dur-base) cubic-bezier(0.16, 1, 0.3, 1);
   }
   .board-floating-dock.is-batch {

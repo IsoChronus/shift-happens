@@ -65,6 +65,7 @@ import {
 import {
   isNoteEdit,
   useAssignmentEdits,
+  type BatchEditResult,
   type EditCommand,
   type EditFeedback,
 } from "./useAssignmentEdits";
@@ -1841,13 +1842,38 @@ export function PlanWorkspace({
     editFor(item, { kind: item.locked ? "unlock" : "lock" });
   });
   const batchFromBoard = useStableHandler(
-    (...[targets, kind]: Parameters<typeof batchEdit>) => {
-      batchEdit(targets, kind);
-      // The board's bar closes with the pressed button.
-      focusAfterRender(
-        () => firstCard(targets.map(({ id }) => id)) ?? title.current,
-        true,
-      );
+    (
+      targets: readonly Assignment[],
+      kind: "lock" | "unlock" | "open",
+      onComplete?: (result: BatchEditResult) => boolean,
+    ) => {
+      batchEdit(targets, kind, undefined, (outcome) => {
+        const accepted = onComplete ? onComplete(outcome) : true;
+        if (!accepted) return;
+        if (outcome.status === "completed") {
+          // The board's bar closes with the pressed button.
+          focusAfterRender(
+            () => firstCard(targets.map(({ id }) => id)) ?? title.current,
+            true,
+          );
+        } else if (outcome.status === "partial") {
+          const remaining = targets
+            .map(({ id }) => id)
+            .filter((id) => !outcome.committedIds.has(id));
+          focusAfterRender(() => firstCard(remaining) ?? title.current, true);
+        } else {
+          // Recover focus only if a closed confirmation dialog stranded it on body.
+          focusAfterRender(
+            () =>
+              document.querySelector<HTMLElement>(
+                ".board-floating-dock.is-batch button:enabled",
+              ) ??
+              firstCard(targets.map(({ id }) => id)) ??
+              title.current,
+            true,
+          );
+        }
+      });
     },
   );
   const swapFromBoard = useStableHandler(performSwap);

@@ -104,6 +104,11 @@ export interface EditFeedback extends Feedback {
   note?: boolean;
 }
 
+export interface BatchEditResult {
+  readonly status: "completed" | "partial" | "failed" | "blocked";
+  readonly committedIds: ReadonlySet<string>;
+}
+
 export function isNoteEdit(command: EditCommand) {
   return command.kind === "edit" && command.request.action.kind === "note";
 }
@@ -476,11 +481,14 @@ export function useAssignmentEdits({
     ) => RowEditCommand | string | null,
     describe: (saved: readonly SavedEdit[]) => EditFeedback,
     onFinished?: (saved: readonly SavedEdit[]) => void,
+    onComplete?: (result: BatchEditResult) => void,
   ) {
     void runOperation(async (_isSelectionCurrent, { isPlanCurrent }) => {
       setFeedback(null);
       cancelPending();
       const saved: SavedEdit[] = [];
+      const committedIds = new Set<string>();
+      let stoppedEarly = false;
       function stopped(reason: string, stale: boolean, note = false) {
         const made = `Made ${saved.length} of ${plural(total, "change")}, then stopped.`;
         setFeedback({
@@ -498,18 +506,29 @@ export function useAssignmentEdits({
         for (let i = 0; i < total; i++) {
           const command = next(i, last);
           if (typeof command === "string") {
+            stoppedEarly = true;
             stopped(command, false, true);
             return;
           }
           if (!command) break;
           const result = await saveNow(command);
-          if (result.status === "success")
+          if (result.status === "success") {
             saved.push({ command, outcome: result.data });
+            for (const id of changedIds(result.data)) committedIds.add(id);
+          } else if (result.status === "no_change" && command.kind === "edit") {
+            committedIds.add(command.request.assignment_id);
+            for (const id of Object.keys(
+              command.request.other_lock_revisions ?? {},
+            ))
+              committedIds.add(id);
+          }
           if (!isPlanCurrent()) {
+            stoppedEarly = true;
             if (saved.length > 0) onOutdated();
             return;
           }
           if (result.status !== "success" && result.status !== "no_change") {
+            stoppedEarly = true;
             if ("error" in result)
               stopped(
                 editError(result.error, command),
@@ -522,6 +541,7 @@ export function useAssignmentEdits({
         }
         setFeedback(describe(saved));
       } catch (e) {
+        stoppedEarly = true;
         if (saved.length > 0) onOutdated();
         if (isPlanCurrent()) {
           setFeedback({ message: errorText(e), stale: true, failed: true });
@@ -532,7 +552,17 @@ export function useAssignmentEdits({
           // Also when it failed. The saves before that are on the server.
           if (isPlanCurrent()) onChainSaved(saved);
         }
-        if (isPlanCurrent()) onFinished?.(saved);
+        if (isPlanCurrent()) {
+          onFinished?.(saved);
+          onComplete?.({
+            status: stoppedEarly
+              ? committedIds.size > 0
+                ? "partial"
+                : "failed"
+              : "completed",
+            committedIds,
+          });
+        }
       }
     });
   }
@@ -711,8 +741,13 @@ export function useAssignmentEdits({
     kind: "lock" | "unlock" | "open",
     /** Time off owns its own undo and needs the committed steps, even on failure. */
     onFinished?: (saved: readonly SavedEdit[]) => void,
+    /** Reports final batch outcome without altering ordinary undo ownership. */
+    onComplete?: (result: BatchEditResult) => void,
   ) {
-    if (!plan || !schedule || targets.length === 0) return;
+    if (!plan || !schedule || targets.length === 0) {
+      onComplete?.({ status: "blocked", committedIds: new Set() });
+      return;
+    }
     const eligible = targets.filter((row) => batchEditApplies(kind, row));
     if (
       kind === "lock" &&
@@ -720,6 +755,7 @@ export function useAssignmentEdits({
       blockedByNote(eligible.map((row) => row.id))
     ) {
       onFinished?.([]);
+      onComplete?.({ status: "blocked", committedIds: new Set() });
       return;
     }
     if (eligible.length === 0) {
@@ -729,6 +765,7 @@ export function useAssignmentEdits({
         stale: false,
         failed: false,
       });
+      onComplete?.({ status: "blocked", committedIds: new Set() });
       return;
     }
     // Opening shifts needs a separate rule decision for each person. Locks
@@ -784,6 +821,7 @@ export function useAssignmentEdits({
         };
       },
       onFinished,
+      onComplete,
     );
   }
 

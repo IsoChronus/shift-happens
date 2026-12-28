@@ -301,53 +301,50 @@ export function BoardContextMenu({
         aria-label="Board actions"
         style={{ left: menu.x, top: menu.y }}
       >
-        {menu.kind === "shift" && (
-          <>
-            {showBatchMenu && onBatchEdit && (
-              <>
-                <div className="board-ctx-head">
-                  {selectedShifts.length} selected shifts
-                </div>
-                {batchLockCount > 0 && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="board-ctx-item"
-                    disabled={disabled}
-                    onClick={() =>
-                      act(() => onBatchEdit(selectedShifts, "lock"))
-                    }
-                  >
-                    <span>Lock {batchLockCount} selected</span>
-                  </button>
-                )}
-                {batchUnlockCount > 0 && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="board-ctx-item"
-                    disabled={disabled}
-                    onClick={() =>
-                      act(() => onBatchEdit(selectedShifts, "unlock"))
-                    }
-                  >
-                    <span>Unlock {batchUnlockCount} selected</span>
-                  </button>
-                )}
-                {batchOpenCount > 0 && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="board-ctx-item is-danger"
-                    disabled={disabled}
-                    onClick={() =>
-                      act(() => onBatchEdit(selectedShifts, "open"))
-                    }
-                  >
-                    <span>Mark {batchOpenCount} open</span>
-                  </button>
-                )}
-                {onClearSelection && (
+        {menu.kind === "shift" &&
+          (showBatchMenu && onBatchEdit ? (
+            <>
+              <div className="board-ctx-head">
+                {selectedShifts.length} selected shifts
+              </div>
+              {batchLockCount > 0 && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="board-ctx-item"
+                  disabled={disabled}
+                  onClick={() => act(() => onBatchEdit(selectedShifts, "lock"))}
+                >
+                  <span>Lock {batchLockCount} selected</span>
+                </button>
+              )}
+              {batchUnlockCount > 0 && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="board-ctx-item"
+                  disabled={disabled}
+                  onClick={() =>
+                    act(() => onBatchEdit(selectedShifts, "unlock"))
+                  }
+                >
+                  <span>Unlock {batchUnlockCount} selected</span>
+                </button>
+              )}
+              {batchOpenCount > 0 && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="board-ctx-item is-danger"
+                  disabled={disabled}
+                  onClick={() => act(() => onBatchEdit(selectedShifts, "open"))}
+                >
+                  <span>Mark {batchOpenCount} open</span>
+                </button>
+              )}
+              {onClearSelection && (
+                <>
+                  <hr className="menu-sep" />
                   <button
                     type="button"
                     role="menuitem"
@@ -356,175 +353,178 @@ export function BoardContextMenu({
                   >
                     <span>Clear selection</span>
                   </button>
-                )}
-                <hr className="menu-sep" />
-              </>
-            )}
-            <div
-              className="board-ctx-head"
-              title={positionTitleWithSlot(menu.assignment)}
-            >
-              {positionWithSlot(menu.assignment)} ·{" "}
-              {isOpen(menu.assignment)
-                ? "Open shift"
-                : employeeLabel(menu.assignment)}{" "}
-              ({boardShiftClock(menu.assignment)})
-            </div>
-            <button
-              type="button"
-              role="menuitem"
-              className="board-ctx-item"
-              disabled={disabled}
-              onClick={() => act(() => onInspect(menu.assignment))}
-            >
-              <span>
-                {readOnly
-                  ? "View shift details"
-                  : isOpen(menu.assignment)
-                    ? "Fill open shift…"
-                    : "Reassign / inspect…"}
-              </span>
-              <kbd>R</kbd>
-            </button>
-            {onStartSwap && !menu.assignment.locked && (
-              <button
-                type="button"
-                role="menuitem"
-                className="board-ctx-item"
-                disabled={disabled}
-                onClick={() => act(() => onStartSwap(menu.assignment))}
+                </>
+              )}
+            </>
+          ) : (
+            <>
+              <div
+                className="board-ctx-head"
+                title={positionTitleWithSlot(menu.assignment)}
               >
-                <span>Swap with another shift…</span>
-                <kbd>S</kbd>
-              </button>
-            )}
-            {!readOnly && onQuickLockToggle && (
+                {positionWithSlot(menu.assignment)} ·{" "}
+                {isOpen(menu.assignment)
+                  ? "Open shift"
+                  : employeeLabel(menu.assignment)}{" "}
+                ({boardShiftClock(menu.assignment)})
+              </div>
               <button
                 type="button"
                 role="menuitem"
                 className="board-ctx-item"
                 disabled={disabled}
-                onClick={() => act(() => onQuickLockToggle(menu.assignment))}
+                onClick={() => act(() => onInspect(menu.assignment))}
               >
                 <span>
-                  {menu.assignment.locked ? "Unlock shift" : "Lock shift"}
+                  {readOnly
+                    ? "View shift details"
+                    : isOpen(menu.assignment)
+                      ? "Fill open shift…"
+                      : "Reassign / inspect…"}
                 </span>
-                <kbd>L</kbd>
+                <kbd>R</kbd>
               </button>
-            )}
-            {!readOnly && onToggleMultiSelect && (
-              <button
-                type="button"
-                role="menuitem"
-                className="board-ctx-item"
-                disabled={disabled}
-                onClick={() => act(() => onToggleMultiSelect(menu.assignment))}
-              >
-                <span>
-                  {inBatch ? "Remove from selection" : "Add to selection"}
-                </span>
-                <kbd>Ctrl+Click</kbd>
-              </button>
-            )}
-            {!readOnly &&
-              !menu.assignment.locked &&
-              !isOpen(menu.assignment) &&
-              onQuickOpen && (
+              {onStartSwap && !menu.assignment.locked && (
                 <button
                   type="button"
                   role="menuitem"
                   className="board-ctx-item"
                   disabled={disabled}
-                  onClick={() => act(() => onQuickOpen(menu.assignment))}
+                  onClick={() => act(() => onStartSwap(menu.assignment))}
                 >
-                  <span>Mark open</span>
-                  <span className="board-ctx-tail">
-                    {result(menu.assignment, -1)}
-                    <kbd>O</kbd>
-                  </span>
+                  <span>Swap with another shift…</span>
+                  <kbd>S</kbd>
                 </button>
               )}
-            {!isOpen(menu.assignment) &&
-              menu.assignment.assigned_employee_id &&
-              onCallOff && (
-                <>
-                  <hr className="menu-sep" />
+              {!readOnly && onQuickLockToggle && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="board-ctx-item"
+                  disabled={disabled}
+                  onClick={() => act(() => onQuickLockToggle(menu.assignment))}
+                >
+                  <span>
+                    {menu.assignment.locked ? "Unlock shift" : "Lock shift"}
+                  </span>
+                  <kbd>L</kbd>
+                </button>
+              )}
+              {!readOnly && onToggleMultiSelect && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="board-ctx-item"
+                  disabled={disabled}
+                  onClick={() =>
+                    act(() => onToggleMultiSelect(menu.assignment))
+                  }
+                >
+                  <span>
+                    {inBatch ? "Remove from selection" : "Add to selection"}
+                  </span>
+                  <kbd>Ctrl+Click</kbd>
+                </button>
+              )}
+              {!readOnly &&
+                !menu.assignment.locked &&
+                !isOpen(menu.assignment) &&
+                onQuickOpen && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="board-ctx-item"
+                    disabled={disabled}
+                    onClick={() => act(() => onQuickOpen(menu.assignment))}
+                  >
+                    <span>Mark open</span>
+                    <span className="board-ctx-tail">
+                      {result(menu.assignment, -1)}
+                      <kbd>O</kbd>
+                    </span>
+                  </button>
+                )}
+              {!isOpen(menu.assignment) &&
+                menu.assignment.assigned_employee_id &&
+                onCallOff && (
+                  <>
+                    <hr className="menu-sep" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="board-ctx-item is-danger"
+                      disabled={disabled}
+                      onClick={() =>
+                        act(() =>
+                          onCallOff(
+                            menu.assignment.assigned_employee_id!,
+                            menu.assignment.id,
+                          ),
+                        )
+                      }
+                    >
+                      <span>
+                        Cover call-off for {employeeLabel(menu.assignment)}…
+                      </span>
+                    </button>
+                  </>
+                )}
+              {!readOnly &&
+                !menu.assignment.locked &&
+                menu.assignment.coverage_item_id === null &&
+                onRemoveShift && (
                   <button
                     type="button"
                     role="menuitem"
                     className="board-ctx-item is-danger"
                     disabled={disabled}
-                    onClick={() =>
-                      act(() =>
-                        onCallOff(
-                          menu.assignment.assigned_employee_id!,
-                          menu.assignment.id,
-                        ),
-                      )
-                    }
+                    onClick={() => act(() => onRemoveShift(menu.assignment))}
                   >
-                    <span>
-                      Cover call-off for {employeeLabel(menu.assignment)}…
-                    </span>
+                    <span>Remove added shift…</span>
                   </button>
+                )}
+              {shiftMenuTarget && isOpen(menu.assignment) && onQuickAssign && (
+                <>
+                  <hr className="menu-sep" />
+                  <div className="board-ctx-subhead">
+                    {coversLoading
+                      ? "Checking clean covers…"
+                      : "Quick-assign (clean)"}
+                  </div>
+                  {quickCovers?.map((person) => (
+                    <button
+                      key={person.employeeId}
+                      type="button"
+                      role="menuitem"
+                      className="board-ctx-item is-accent"
+                      disabled={disabled}
+                      title={person.summary}
+                      onClick={() =>
+                        act(() =>
+                          onQuickAssign(menu.assignment, person.employeeId),
+                        )
+                      }
+                    >
+                      <span>
+                        Assign {person.name}{" "}
+                        <span className="board-ctx-result">
+                          ({hoursChange(person)})
+                        </span>
+                      </span>
+                    </button>
+                  ))}
+                  {coverError && (
+                    <div className="board-ctx-empty">{coverError}</div>
+                  )}
+                  {quickCovers?.length === 0 && (
+                    <div className="board-ctx-empty">
+                      No clean cover — inspect for trade-offs
+                    </div>
+                  )}
                 </>
               )}
-            {!readOnly &&
-              !menu.assignment.locked &&
-              menu.assignment.coverage_item_id === null &&
-              onRemoveShift && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="board-ctx-item is-danger"
-                  disabled={disabled}
-                  onClick={() => act(() => onRemoveShift(menu.assignment))}
-                >
-                  <span>Remove added shift…</span>
-                </button>
-              )}
-            {shiftMenuTarget && onQuickAssign && (
-              <>
-                <hr className="menu-sep" />
-                <div className="board-ctx-subhead">
-                  {coversLoading
-                    ? "Checking clean covers…"
-                    : "Quick-assign (clean)"}
-                </div>
-                {quickCovers?.map((person) => (
-                  <button
-                    key={person.employeeId}
-                    type="button"
-                    role="menuitem"
-                    className="board-ctx-item is-accent"
-                    disabled={disabled}
-                    title={person.summary}
-                    onClick={() =>
-                      act(() =>
-                        onQuickAssign(menu.assignment, person.employeeId),
-                      )
-                    }
-                  >
-                    <span>
-                      Assign {person.name}{" "}
-                      <span className="board-ctx-result">
-                        ({hoursChange(person)})
-                      </span>
-                    </span>
-                  </button>
-                ))}
-                {coverError && (
-                  <div className="board-ctx-empty">{coverError}</div>
-                )}
-                {quickCovers?.length === 0 && (
-                  <div className="board-ctx-empty">
-                    No clean cover — inspect for trade-offs
-                  </div>
-                )}
-              </>
-            )}
-          </>
-        )}
+            </>
+          ))}
 
         {menu.kind === "staff" && (
           <>
