@@ -1323,7 +1323,7 @@ function EmptyBoard({
           <div className="cluster draft-empty-actions">
             {missingShifts && (
               <Link className="btn btn-sm" to="/positions-coverage">
-                Open Weekly needs
+                Open Coverage &amp; positions
               </Link>
             )}
             {missingStaff && (

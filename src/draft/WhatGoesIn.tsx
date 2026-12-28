@@ -200,25 +200,20 @@ export function WhatGoesIn({
               className="btn btn-sm btn-quiet"
               align="left"
               panelLabel="How a draft is built"
+              panelRole="group"
               panelClassName="draft-how-popover"
               label="How it builds"
             >
-              <p>
-                Nobody gets two shifts on one schedule day, less rest than your
-                rules ask for, or more days in a row than they allow. A shift
-                that cannot be filled within the rules stays open for you.
-              </p>
-              <p>
-                Hours, minimums, limits and overtime count this schedule only,
-                not other schedules or your payroll system. The shifts hold{" "}
-                {formatHours(ready.capacity.paid_minutes)} in all, with{" "}
-                {ready.capacity.peak} people needed at the busiest time.
-              </p>
-              <p>
-                Days in a row count by schedule date, even when a shift starts
-                the next day. Overlap and rest use local clock times without
-                adjusting for daylight saving time.
-              </p>
+              <ul className="bullets">
+                <li>
+                  Never assigns two shifts on one day, breaks minimum rest, or
+                  exceeds consecutive-day limits; unfilled shifts stay open.
+                </li>
+                <li>Hours, minimums, and overtime count this schedule only.</li>
+                <li>
+                  Overlap and rest use local clock times without DST adjustment.
+                </li>
+              </ul>
             </Popover>
           )}
         </div>
@@ -240,7 +235,9 @@ export function WhatGoesIn({
                 <Item tone="needed" title="No shifts planned for these dates">
                   <span>
                     Add weekly coverage needs first.{" "}
-                    <Link to="/positions-coverage">Open Weekly needs</Link>
+                    <Link to="/positions-coverage">
+                      Open Coverage &amp; positions
+                    </Link>
                   </span>
                 </Item>
               )}
@@ -248,7 +245,7 @@ export function WhatGoesIn({
                 <Item tone="needed" title="Nobody to schedule">
                   <span>
                     Add at least one active person.{" "}
-                    <Link to="/employees">Add people</Link>
+                    <Link to="/employees">Open Staff</Link>
                   </span>
                 </Item>
               )}

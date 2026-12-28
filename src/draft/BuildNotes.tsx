@@ -84,12 +84,12 @@ export function FatalDetails({ error }: { error: AppError }) {
         </Link>
       ) : c.key && parseLocalDate(c.key).ok ? (
         <Link className="btn btn-sm" to={`/positions-coverage?date=${c.key}`}>
-          Open Weekly needs
+          Open Coverage &amp; positions
         </Link>
       ) : (
         <div className="cluster">
           <Link className="btn btn-sm" to="/positions-coverage">
-            Open Weekly needs
+            Open Coverage &amp; positions
           </Link>
           <Link className="btn btn-sm" to="/employees">
             Open Staff
