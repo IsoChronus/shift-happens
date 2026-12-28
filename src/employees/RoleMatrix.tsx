@@ -1,5 +1,12 @@
 import { groupBy } from "../lib/grouping";
-import { memo, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import { useMatrixKeys } from "../hooks/useMatrixKeys";
 import {
   positionRestrictions,
@@ -72,6 +79,8 @@ export function RoleMatrix({
   allEmployees,
   label,
   narrowed = false,
+  staffControls,
+  activeChips,
   onClearFilters,
   onAddPerson,
   onSelectEmployee,
@@ -84,6 +93,8 @@ export function RoleMatrix({
   allEmployees: readonly Employee[];
   label: (id: string, fallback: string) => string;
   narrowed?: boolean;
+  staffControls?: ReactNode;
+  activeChips?: ReactNode;
   onClearFilters?: () => void;
   onAddPerson?: () => void;
   onSelectEmployee: (employee: Employee) => void;
@@ -391,6 +402,7 @@ export function RoleMatrix({
     <div className="role-matrix-section">
       <div className="role-matrix-bar">
         <div className="cluster" style={{ gap: 8 }}>
+          {staffControls}
           {activePositions.length > 0 && (
             <input
               type="search"
@@ -416,10 +428,10 @@ export function RoleMatrix({
               type="button"
               className={`pill${spofOnly ? "" : " is-warn"}`}
               aria-pressed={spofOnly}
+              title="Show only positions with one or no eligible staff"
               onClick={() => setSpofOnly((v) => !v)}
             >
-              {plural(spofPositions.length, "position")} with one or no eligible
-              staff
+              Thin bench ({spofPositions.length})
             </button>
           )}
         </div>
@@ -435,13 +447,19 @@ export function RoleMatrix({
             <span className="rm-dot" aria-hidden="true">
               ✓
             </span>{" "}
-            Works this
+            Works
           </span>
           <span>
-            <span className="rm-dot hatch-off" aria-hidden="true" /> Does not
-            work this
+            <span className="rm-dot hatch-off" aria-hidden="true" /> Blocked
+          </span>
+          <span>
+            <span className="rm-dot" aria-hidden="true">
+              —
+            </span>{" "}
+            Needs ORTHO
           </span>
         </div>
+        {activeChips}
       </div>
 
       <RecordFeedback
@@ -517,6 +535,11 @@ export function RoleMatrix({
           regionLabel="Who can work what"
           tableLabel="Shifts and positions each person can work"
           wrapClassName="role-matrix-wrap"
+          wrapStyle={
+            {
+              "--rm-rows": Math.max(1, editableEmployees.length),
+            } as CSSProperties
+          }
           tableClassName="role-matrix-table"
           ignoreHoverSelector=".rm-group-row"
           tableProps={tableProps}

@@ -22,7 +22,6 @@ export function PeopleFilterMenu({
   counts,
   disabled,
   activeOnly = false,
-  showHolidayGroup = true,
   onChange,
 }: {
   filters: PeopleFilters;
@@ -31,8 +30,6 @@ export function PeopleFilterMenu({
   disabled: boolean;
   /** The role matrix shows active people only. */
   activeOnly?: boolean;
-  /** Hide when the main toolbar already displays holiday group pills. */
-  showHolidayGroup?: boolean;
   onChange: (filters: PeopleFilters) => void;
 }) {
   const of = (count: number | undefined) =>
@@ -61,9 +58,10 @@ export function PeopleFilterMenu({
   return (
     <Popover
       label={on ? `Filter (${count})` : "Filter"}
-      className={`btn${on ? " is-on" : ""}`}
+      className={`btn btn-sm${on ? " is-on" : ""}`}
       disabled={disabled}
       panelLabel="Filter people"
+      panelRole="dialog"
       panelClassName="people-filter"
     >
       {!activeOnly && (
@@ -97,7 +95,7 @@ export function PeopleFilterMenu({
             })
           }
         >
-          <option value="all">All types{of(counts?.total)}</option>
+          <option value="all">All types</option>
           {typeChoices.map(([value, text]) => (
             <option key={value} value={value}>
               {text}
@@ -106,34 +104,28 @@ export function PeopleFilterMenu({
           ))}
         </select>
       </label>
-      {showHolidayGroup && (
-        <label className="field-group">
-          <span className="field-label">Holiday group</span>
-          <select
-            value={filters.holidayGroup}
-            onChange={(event) =>
-              onChange({
-                ...filters,
-                holidayGroup: event.target.value as HolidayGroup | "all",
-              })
-            }
-          >
-            <option value="all">All groups{of(counts?.total)}</option>
-            <option value="a">Group A{of(counts?.groupA)}</option>
-            <option value="b">Group B{of(counts?.groupB)}</option>
-            <option value="none">No group{of(counts?.groupNone)}</option>
-          </select>
-        </label>
-      )}
+      <label className="field-group">
+        <span className="field-label">Holiday group</span>
+        <select
+          value={filters.holidayGroup}
+          onChange={(event) =>
+            onChange({
+              ...filters,
+              holidayGroup: event.target.value as HolidayGroup | "all",
+            })
+          }
+        >
+          <option value="all">All groups</option>
+          <option value="a">Group A{of(counts?.groupA)}</option>
+          <option value="b">Group B{of(counts?.groupB)}</option>
+          <option value="none">No group{of(counts?.groupNone)}</option>
+        </select>
+      </label>
       <fieldset className="person-checks">
         <legend className="field-label">Only people who</legend>
         {check("nights", "Work nights", counts?.nights)}
         {check("weekends", "Work weekends", counts?.weekends)}
-        {check(
-          "entered",
-          "Need availability entered for every shift",
-          counts?.entered,
-        )}
+        {check("entered", "Explicit availability only", counts?.entered)}
       </fieldset>
       {on && (
         <div className="people-filter-foot">

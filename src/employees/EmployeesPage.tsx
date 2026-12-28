@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
   useMemo,
   useRef,
   useState,
@@ -40,7 +41,7 @@ import { getSettings, readCommandResult } from "../lib/ipc";
 import { policyFromSettings, staffMinimums } from "../lib/schedulingPolicy";
 import { listPositions } from "../lib/positionsCoverage";
 import { errorText, mutationFeedback } from "../lib/recordFeedback";
-import { isActive, matchesFilter } from "../lib/records";
+import { isActive, matchesFilter, type RecordFilter } from "../lib/records";
 import { getScheduleDashboard } from "../lib/schedules";
 import { listShiftTemplates } from "../lib/shiftTemplates";
 import { staffLabels, staffSearchIndex } from "../lib/staffLabels";
@@ -78,6 +79,59 @@ const linkedFacts: Readonly<Record<string, Fact>> = {
   eligibility: "works",
 };
 
+function parseGroupParam(
+  value: string | null,
+): PeopleFilters["holidayGroup"] | null {
+  return value === "a" || value === "b" || value === "none" ? value : null;
+}
+
+function parseStatusParam(value: string | null): RecordFilter | null {
+  return value === "active" ||
+    value === "inactive" ||
+    value === "archived" ||
+    value === "all"
+    ? value
+    : null;
+}
+
+function compatibleStatus(
+  employee: Employee | null,
+  status: RecordFilter,
+): RecordFilter {
+  if (!employee || matchesFilter(employee, status)) return status;
+  return matchesFilter(employee, everyone.status) ? everyone.status : "all";
+}
+
+function compatibleFiltersFor(
+  employee: Employee,
+  current: PeopleFilters,
+): PeopleFilters {
+  const nextStatus = compatibleStatus(employee, current.status);
+  const nextGroup =
+    current.holidayGroup !== "all" &&
+    employee.holiday_group !== current.holidayGroup
+      ? "all"
+      : current.holidayGroup;
+  if (nextStatus === current.status && nextGroup === current.holidayGroup) {
+    return current;
+  }
+  return { ...current, status: nextStatus, holidayGroup: nextGroup };
+}
+
+function matchesUrlFilters(
+  employee: Employee,
+  targetFilters: PeopleFilters,
+  inMatrix: boolean,
+): boolean {
+  if (
+    targetFilters.holidayGroup !== "all" &&
+    employee.holiday_group !== targetFilters.holidayGroup
+  ) {
+    return false;
+  }
+  return inMatrix || matchesFilter(employee, targetFilters.status);
+}
+
 interface Selection {
   readonly employee: Employee;
   /** A narrow window shows the sheet only once a person was chosen. */
@@ -86,23 +140,73 @@ interface Selection {
   readonly showShifts: boolean;
 }
 
+interface UnresolvedRequest {
+  readonly query: string;
+  readonly pendingEpoch: boolean;
+  /** True when the user deliberately changed Show or Holiday group after this
+   * link arrived, so the newer filter takes precedence over an incompatible or
+   * missing linked employee once fresh directory data arrives. */
+  readonly statusOverridden: boolean;
+  readonly groupOverridden: boolean;
+}
+
+function isExcludedByOverriddenFilter(
+  employee: Employee,
+  targetFilters: PeopleFilters,
+  request: UnresolvedRequest,
+): boolean {
+  if (
+    request.statusOverridden &&
+    !matchesFilter(employee, targetFilters.status)
+  ) {
+    return true;
+  }
+  if (
+    request.groupOverridden &&
+    targetFilters.holidayGroup !== "all" &&
+    employee.holiday_group !== targetFilters.holidayGroup
+  ) {
+    return true;
+  }
+  return false;
+}
+
 type Question =
   | { kind: "archive"; employee: Employee }
   | { kind: "delete"; employee: Employee; preview: EmployeeDeletion }
   | { kind: "reset"; employee: Employee; preview: ResetPreview };
 
 export function Employees() {
-  const [params] = useSearchParams();
-  const { key } = useLocation();
-  return <People searchParams={params} locationKey={key} />;
+  const [params, setParams] = useSearchParams();
+  const location = useLocation();
+  const state: unknown = location.state;
+  const localSyncToken =
+    state &&
+    typeof state === "object" &&
+    "localUrlSync" in state &&
+    typeof (state as { localUrlSync?: unknown }).localUrlSync === "string"
+      ? (state as { localUrlSync: string }).localUrlSync
+      : null;
+  return (
+    <People
+      searchParams={params}
+      setSearchParams={setParams}
+      locationKey={location.key}
+      localSyncToken={localSyncToken}
+    />
+  );
 }
 
 function People({
   searchParams,
+  setSearchParams,
   locationKey,
+  localSyncToken,
 }: {
   searchParams: URLSearchParams;
+  setSearchParams: ReturnType<typeof useSearchParams>[1];
   locationKey: string;
+  localSyncToken: string | null;
 }) {
   const dashboard = useCommandQuery("schedule", () =>
     getScheduleDashboard("staff"),
@@ -123,21 +227,17 @@ function People({
     [settings.currentData],
   );
 
-  const [view, setView] = useState<"people" | "matrix">("people");
+  const [view, setView] = useState<"people" | "matrix">(() =>
+    searchParams.get("view") === "matrix" ? "matrix" : "people",
+  );
   const [search, setSearch] = useState("");
   const [sortBy, setSortBy] = useState<"name" | "shortfall" | "type">("name");
-  const [filters, setFilters] = useState<PeopleFilters>(() => {
-    const g = searchParams.get("group");
-    const status = searchParams.get("show");
-    const holidayGroup =
-      g === "a" || g === "b" || g === "none" ? g : everyone.holidayGroup;
-    return {
-      ...everyone,
-      holidayGroup,
-      status:
-        status === "active" || status === "archived" ? status : everyone.status,
-    };
-  });
+  const [filters, setFilters] = useState<PeopleFilters>(() => ({
+    ...everyone,
+    holidayGroup:
+      parseGroupParam(searchParams.get("group")) ?? everyone.holidayGroup,
+    status: parseStatusParam(searchParams.get("show")) ?? everyone.status,
+  }));
   const inMatrix = view === "matrix";
   const effectiveSortBy = inMatrix && sortBy === "shortfall" ? "name" : sortBy;
   const applied = inMatrix ? { ...filters, status: everyone.status } : filters;
@@ -172,6 +272,9 @@ function People({
   );
 
   const [selection, setSelection] = useState<Selection | null>(null);
+  const [missingEmployeeId, setMissingEmployeeId] = useState<string | null>(
+    null,
+  );
   const selected = selection?.employee;
   const selectedId = selected?.id ?? null;
   const latest = useMemo(
@@ -262,6 +365,9 @@ function People({
   const [factDirty, setFactDirty] = useState(false);
   const edits = useDraftSwitch();
   const dirty = factDirty || edits.dirty;
+  const { saving: pageWritePending } = useDraftSave();
+  const sheetProtected =
+    dirty || edits.saving || pageWritePending || hasPendingWrite();
   const selectedName = selection
     ? label(selection.employee.id, selection.employee.display_name)
     : "";
@@ -274,7 +380,21 @@ function People({
   /** What waits for an answer about unsaved edits. */
   const [held, setHeld] = useState<(() => void) | null>(null);
   const awaitingAnswer = useRef(false);
+  const allowingLocalUrlRef = useRef<string | null>(null);
   const blocker = useBlocker(({ currentLocation, nextLocation }) => {
+    const nextSync =
+      nextLocation.state &&
+      typeof nextLocation.state === "object" &&
+      "localUrlSync" in nextLocation.state
+        ? (nextLocation.state as { localUrlSync?: unknown }).localUrlSync
+        : undefined;
+    if (
+      currentLocation.pathname === nextLocation.pathname &&
+      allowingLocalUrlRef.current !== null &&
+      nextSync === allowingLocalUrlRef.current
+    ) {
+      return false;
+    }
     const block =
       !!pendingDrafts() &&
       (currentLocation.pathname !== nextLocation.pathname ||
@@ -311,82 +431,472 @@ function People({
     if (!(await sheet.current?.save())) stay();
   }
 
-  // Follow `?employee=<id>&tab=restrictions` and filter params whenever a new
-  // link arrives, without clobbering manual filter changes later.
-  const linkKey = `${searchParams.toString()}:${searchParams.has("employee") ? locationKey : ""}`;
-  const [handledLink, setHandledLink] = useState<string | null>(null);
-  const started = handledLink !== null;
-  if (handledLink !== linkKey && directory && list.currentData) {
-    const linkedId = searchParams.get("employee");
-    const tab = searchParams.get("tab");
-    const groupParam = searchParams.get("group");
-    const statusParam = searchParams.get("show");
-    const nextGroup =
-      groupParam === "a" || groupParam === "b" || groupParam === "none"
-        ? groupParam
-        : null;
-    const nextStatus =
-      statusParam === "active" || statusParam === "archived"
-        ? statusParam
-        : null;
-    const found = linkedId
-      ? directory.find((person) => person.id === linkedId)
-      : handledLink === null
-        ? (visible.find(isActive) ?? visible[0])
-        : undefined;
-    if (nextGroup || nextStatus) {
-      setFilters((now) => ({
-        ...now,
-        ...(nextGroup ? { holidayGroup: nextGroup } : {}),
-        ...(nextStatus ? { status: nextStatus } : {}),
-      }));
+  // Track navigation arrivals immediately (even while the directory is loading
+  // or after a refresh fails) and resolve the latest effective request once a
+  // fresh `list.currentData` response is ready. This keeps local replacements,
+  // external links, view switches, and retries on one coherent path.
+  const currentQuery = searchParams.toString();
+  const linkKey = `${currentQuery}:${searchParams.has("employee") ? locationKey : ""}`;
+  const [handledLocation, setHandledLocation] = useState<string | null>(null);
+  const [unresolved, setUnresolved] = useState<UnresolvedRequest | null>(null);
+  const [pendingRetireUrl, setPendingRetireUrl] = useState<{
+    readonly filters: PeopleFilters;
+    readonly keepMatrix: boolean;
+  } | null>(null);
+  const [sheetEpoch, setSheetEpoch] = useState(0);
+  const [pendingUrlSync, setPendingUrlSync] = useState<{
+    readonly token: string;
+    readonly fromKey: string;
+    readonly ignored: readonly string[];
+    readonly supersededTokens: readonly string[];
+    readonly to: string;
+  } | null>(null);
+  useEffect(() => {
+    if (allowingLocalUrlRef.current !== null && pendingUrlSync === null) {
+      allowingLocalUrlRef.current = null;
     }
-    // A link may not know that its person is now archived.
-    if (linkedId && (!found || !matchesFilter(found, filters.status)))
-      setFilters((now) => ({ ...now, status: "all" }));
-    if (linkedId && inMatrix) setView("people");
-    setHandledLink(linkKey);
-    if (found)
-      setSelection({
-        employee: found,
-        chosen: linkedId !== null,
-        opened: (linkedId && tab && linkedFacts[tab]) || null,
-        showShifts: linkedId !== null && tab === "schedule",
-      });
-    else if (linkedId)
-      setFeedback({
-        failed: true,
-        stale: false,
-        message:
-          "The linked person is no longer in the staff list. Choose someone else.",
-      });
+  }, [pendingUrlSync]);
+
+  let currentUnresolved = unresolved;
+  let externalArrived = false;
+  let selectionUpdated = false;
+  if (pendingUrlSync !== null) {
+    const isOwnCommit =
+      currentQuery === pendingUrlSync.to &&
+      localSyncToken === pendingUrlSync.token;
+    const isFromKeyRender =
+      locationKey === pendingUrlSync.fromKey &&
+      pendingUrlSync.ignored.includes(currentQuery);
+    const isSupersededCommit =
+      localSyncToken !== null &&
+      pendingUrlSync.supersededTokens.includes(localSyncToken) &&
+      pendingUrlSync.ignored.includes(currentQuery);
+    const isPendingIntermediate =
+      !isOwnCommit && (isFromKeyRender || isSupersededCommit);
+    if (isOwnCommit) {
+      setPendingUrlSync(null);
+      setHandledLocation(linkKey);
+    } else if (!isPendingIntermediate) {
+      // An unrelated external navigation arrived while our replacement was in flight.
+      setPendingUrlSync(null);
+      externalArrived = true;
+    }
+  } else if (handledLocation !== linkKey) {
+    externalArrived = true;
   }
+
+  let effectiveFilters = filters;
+  if (externalArrived) {
+    const isInitialMount = handledLocation === null;
+    const linkedId = searchParams.get("employee");
+    const wantsMatrix = searchParams.get("view") === "matrix";
+    const nextView: "people" | "matrix" = wantsMatrix ? "matrix" : "people";
+    const nextGroup =
+      parseGroupParam(searchParams.get("group")) ?? everyone.holidayGroup;
+    const nextStatus =
+      parseStatusParam(searchParams.get("show")) ?? everyone.status;
+    setHandledLocation(linkKey);
+    if (pendingRetireUrl !== null) setPendingRetireUrl(null);
+    if (nextView !== view) {
+      setView(nextView);
+    }
+    if (nextGroup !== filters.holidayGroup || nextStatus !== filters.status) {
+      effectiveFilters = {
+        ...filters,
+        holidayGroup: nextGroup,
+        status: nextStatus,
+      };
+      setFilters(effectiveFilters);
+    }
+    // Never keep displaying or acting on a previous employee while a different
+    // linked employee or external unlinked view is waiting for fresh directory data.
+    setMissingEmployeeId(null);
+    if (linkedId !== null) {
+      if (selection !== null && selection.employee.id !== linkedId) {
+        selectionUpdated = true;
+        setSelection(null);
+      }
+    } else if (selection !== null) {
+      selectionUpdated = true;
+      setSelection(null);
+    }
+    const nextRequest: UnresolvedRequest = {
+      query: currentQuery,
+      pendingEpoch: !isInitialMount && !wantsMatrix && linkedId !== null,
+      statusOverridden: false,
+      groupOverridden: false,
+    };
+    currentUnresolved = nextRequest;
+    setUnresolved(nextRequest);
+  }
+
+  function firstMatchingPerson(
+    pool: readonly Employee[] | null,
+    targetFilters: PeopleFilters,
+    targetMatrix: boolean,
+    targetSearch = search,
+  ): Employee | null {
+    if (!pool) return null;
+    const targetListFilter = targetMatrix ? "active" : targetFilters.status;
+    const byStatus =
+      targetListFilter === "all"
+        ? pool
+        : pool.filter((person) => matchesFilter(person, targetListFilter));
+    const filtered = staffSearchIndex(
+      byStatus,
+      label,
+    )(targetSearch).filter((person) => matchesPeople(person, targetFilters));
+    return filtered.find(isActive) ?? filtered[0] ?? null;
+  }
+
+  if (directory && list.currentData && currentUnresolved !== null) {
+    const targetParams = new URLSearchParams(currentUnresolved.query);
+    const linkedId = targetParams.get("employee");
+    const tab = targetParams.get("tab");
+    const wantsMatrix = targetParams.get("view") === "matrix";
+    selectionUpdated = true;
+    if (linkedId !== null) {
+      const found = directory.find((person) => person.id === linkedId);
+      const sameMountedProtected =
+        sheetProtected &&
+        selection !== null &&
+        selection.employee.id === linkedId &&
+        !wantsMatrix;
+      if (sameMountedProtected) {
+        // Protect edits or in-flight writes started on the still-mounted sheet
+        // while this same-employee link was waiting for fresh directory data.
+        if (found) {
+          const compatible = compatibleFiltersFor(found, effectiveFilters);
+          if (compatible !== effectiveFilters) {
+            effectiveFilters = compatible;
+            setFilters(compatible);
+          }
+          setMissingEmployeeId(null);
+          if (!selection.chosen) {
+            setSelection((now) => (now ? { ...now, chosen: true } : now));
+          }
+        } else {
+          if (effectiveFilters.status !== "all") {
+            effectiveFilters = { ...effectiveFilters, status: "all" };
+            setFilters(effectiveFilters);
+          }
+          setMissingEmployeeId(linkedId);
+        }
+      } else if (
+        found &&
+        !isExcludedByOverriddenFilter(
+          found,
+          effectiveFilters,
+          currentUnresolved,
+        )
+      ) {
+        if (!wantsMatrix) {
+          const compatible = compatibleFiltersFor(found, effectiveFilters);
+          if (compatible !== effectiveFilters) {
+            effectiveFilters = compatible;
+            setFilters(compatible);
+          }
+        }
+        setMissingEmployeeId(null);
+        setSelection({
+          employee: found,
+          chosen: true,
+          opened: (!wantsMatrix && tab && linkedFacts[tab]) || null,
+          showShifts: !wantsMatrix && tab === "schedule",
+        });
+        if (!wantsMatrix && currentUnresolved.pendingEpoch)
+          setSheetEpoch((n) => n + 1);
+      } else if (
+        found ||
+        currentUnresolved.statusOverridden ||
+        currentUnresolved.groupOverridden
+      ) {
+        // A newer deliberate filter takes precedence over an older incompatible
+        // or missing employee link: keep the filter and retire the link + tab.
+        setMissingEmployeeId(null);
+        const passive = firstMatchingPerson(
+          directory,
+          effectiveFilters,
+          wantsMatrix,
+        );
+        setSelection(
+          passive
+            ? {
+                employee: passive,
+                chosen: false,
+                opened: null,
+                showShifts: false,
+              }
+            : null,
+        );
+        setPendingRetireUrl({
+          filters: effectiveFilters,
+          keepMatrix: wantsMatrix,
+        });
+      } else {
+        if (!wantsMatrix && effectiveFilters.status !== "all") {
+          effectiveFilters = { ...effectiveFilters, status: "all" };
+          setFilters(effectiveFilters);
+        }
+        setSelection(null);
+        setMissingEmployeeId(linkedId);
+      }
+    } else {
+      setMissingEmployeeId(null);
+      if (!sheetProtected) {
+        const passive = firstMatchingPerson(
+          directory,
+          effectiveFilters,
+          wantsMatrix,
+        );
+        setSelection(
+          passive
+            ? {
+                employee: passive,
+                chosen: false,
+                opened: null,
+                showShifts: false,
+              }
+            : null,
+        );
+      }
+    }
+    currentUnresolved = null;
+    setUnresolved(null);
+  }
+  const started = handledLocation !== null && currentUnresolved === null;
   const linked = searchParams.has("employee");
   useEffect(() => {
     if (started && linked && document.activeElement === document.body)
       (heading.current ?? pageHeading.current)?.focus({ preventScroll: true });
-  }, [started, linked, handledLink]);
+  }, [started, linked, handledLocation]);
   // Role matrix saves land in the list. A sheet without edits follows them.
   if (
+    !externalArrived &&
+    !selectionUpdated &&
+    currentUnresolved === null &&
     selection &&
     !dirty &&
     latest &&
     latest.revision > selection.employee.revision
-  )
-    setSelection({ ...selection, employee: latest });
+  ) {
+    setSelection((now) =>
+      now &&
+      now.employee.id === latest.id &&
+      latest.revision > now.employee.revision
+        ? { ...now, employee: latest }
+        : now,
+    );
+  }
+
+  function replaceQuery(
+    next: URLSearchParams,
+    {
+      clearsUnresolved = false,
+      keepUnresolved = false,
+      statusOverridden = false,
+      groupOverridden = false,
+    }: {
+      clearsUnresolved?: boolean;
+      keepUnresolved?: boolean;
+      statusOverridden?: boolean;
+      groupOverridden?: boolean;
+    } = {},
+  ) {
+    const effectiveQuery = pendingUrlSync ? pendingUrlSync.to : currentQuery;
+    const nextQuery = next.toString();
+    if (pendingRetireUrl !== null) setPendingRetireUrl(null);
+    if (keepUnresolved) {
+      setUnresolved({
+        query: nextQuery,
+        pendingEpoch: false,
+        statusOverridden: false,
+        groupOverridden: false,
+      });
+    } else if (clearsUnresolved) {
+      setUnresolved(null);
+    } else if (unresolved !== null) {
+      const nextStatusOverridden =
+        unresolved.statusOverridden || statusOverridden;
+      const nextGroupOverridden = unresolved.groupOverridden || groupOverridden;
+      if (
+        nextQuery !== unresolved.query ||
+        nextStatusOverridden !== unresolved.statusOverridden ||
+        nextGroupOverridden !== unresolved.groupOverridden
+      ) {
+        setUnresolved({
+          ...unresolved,
+          query: nextQuery,
+          statusOverridden: nextStatusOverridden,
+          groupOverridden: nextGroupOverridden,
+        });
+      }
+    }
+    if (nextQuery === effectiveQuery) return;
+    const token = crypto.randomUUID();
+    allowingLocalUrlRef.current = token;
+    setPendingUrlSync((prev) => ({
+      token,
+      fromKey: prev ? prev.fromKey : locationKey,
+      ignored: prev
+        ? [...new Set([...prev.ignored, currentQuery, prev.to])]
+        : [currentQuery],
+      supersededTokens: prev ? [...prev.supersededTokens, prev.token] : [],
+      to: nextQuery,
+    }));
+    setSearchParams(next, { replace: true, state: { localUrlSync: token } });
+  }
+  function baseParams() {
+    return new URLSearchParams(
+      pendingUrlSync ? pendingUrlSync.to : currentQuery,
+    );
+  }
+  function retainedEmployee(base: URLSearchParams): Employee | null {
+    return unresolved === null &&
+      selected &&
+      (selection?.chosen || base.has("employee"))
+      ? selected
+      : null;
+  }
+  function applyFilterParams(
+    next: URLSearchParams,
+    targetFilters: PeopleFilters,
+  ) {
+    if (
+      targetFilters.holidayGroup === "a" ||
+      targetFilters.holidayGroup === "b" ||
+      targetFilters.holidayGroup === "none"
+    ) {
+      next.set("group", targetFilters.holidayGroup);
+    } else {
+      next.delete("group");
+    }
+    if (targetFilters.status !== everyone.status) {
+      next.set("show", targetFilters.status);
+    } else {
+      next.delete("show");
+    }
+  }
+  function syncFilterUrl(
+    targetFilters: PeopleFilters,
+    overrides?: { statusOverridden?: boolean; groupOverridden?: boolean },
+  ) {
+    const next = baseParams();
+    applyFilterParams(next, targetFilters);
+    replaceQuery(next, overrides);
+  }
+  function syncStaffFromMatrixUrl(targetFilters: PeopleFilters) {
+    const next = baseParams();
+    next.delete("view");
+    next.delete("tab");
+    const keepEmployee = retainedEmployee(next);
+    if (keepEmployee) next.set("employee", keepEmployee.id);
+    applyFilterParams(next, targetFilters);
+    replaceQuery(next);
+  }
+  function syncMatrixUrl(targetFilters: PeopleFilters) {
+    const next = baseParams();
+    next.set("view", "matrix");
+    next.delete("tab");
+    const keepEmployee = retainedEmployee(next);
+    if (keepEmployee) next.set("employee", keepEmployee.id);
+    applyFilterParams(next, targetFilters);
+    replaceQuery(next);
+  }
+  function clearChosenUrl(
+    targetFilters: PeopleFilters,
+    {
+      keepMatrix = false,
+      keepUnresolved = false,
+    }: { keepMatrix?: boolean; keepUnresolved?: boolean } = {},
+  ) {
+    const next = baseParams();
+    next.delete("employee");
+    next.delete("tab");
+    if (keepMatrix) next.set("view", "matrix");
+    else next.delete("view");
+    applyFilterParams(next, targetFilters);
+    replaceQuery(next, {
+      clearsUnresolved: !keepUnresolved,
+      keepUnresolved,
+    });
+  }
+  const appliedRetireRef = useRef<{
+    readonly filters: PeopleFilters;
+    readonly keepMatrix: boolean;
+  } | null>(null);
+  const commitRetireUrl = useEffectEvent(
+    (target: {
+      readonly filters: PeopleFilters;
+      readonly keepMatrix: boolean;
+    }) => {
+      if (appliedRetireRef.current === target) return;
+      appliedRetireRef.current = target;
+      clearChosenUrl(target.filters, { keepMatrix: target.keepMatrix });
+    },
+  );
+  useEffect(() => {
+    if (pendingRetireUrl) commitRetireUrl(pendingRetireUrl);
+  }, [pendingRetireUrl]);
+  function syncSelectionUrl(
+    employee: Employee,
+    targetFilters: PeopleFilters,
+    { preserveTab = false }: { preserveTab?: boolean } = {},
+  ) {
+    const next = baseParams();
+    next.delete("view");
+    if (!preserveTab) next.delete("tab");
+    next.set("employee", employee.id);
+    applyFilterParams(next, targetFilters);
+    replaceQuery(next, { clearsUnresolved: true });
+  }
+  function syncAddedUrl(
+    employee: Employee,
+    keepMatrix: boolean,
+    targetFilters: PeopleFilters,
+  ) {
+    const next = baseParams();
+    if (keepMatrix) next.set("view", "matrix");
+    else next.delete("view");
+    next.delete("tab");
+    next.set("employee", employee.id);
+    applyFilterParams(next, targetFilters);
+    replaceQuery(next, { clearsUnresolved: true });
+  }
+  function clearDeletedEmployeeUrl(
+    deletedId: string,
+    targetFilters: PeopleFilters,
+  ) {
+    const next = baseParams();
+    if (next.get("employee") === deletedId) next.delete("employee");
+    next.delete("tab");
+    applyFilterParams(next, targetFilters);
+    replaceQuery(next, { clearsUnresolved: true });
+  }
 
   function open(employee: Employee) {
     setSelection({ employee, chosen: true, opened: null, showShifts: false });
+    setMissingEmployeeId(null);
+    setUnresolved(null);
+    setPendingRetireUrl(null);
     setFeedback(null);
   }
   function choose(employee: Employee) {
-    if (employee.id === selectedId) {
+    const nextFilters = compatibleFiltersFor(employee, filters);
+    if (employee.id === selectedId && unresolved === null) {
+      if (nextFilters !== filters) setFilters(nextFilters);
       setSelection((now) => now && { ...now, chosen: true });
+      setMissingEmployeeId(null);
+      const base = baseParams();
+      const sameLinked = base.get("employee") === employee.id;
+      syncSelectionUrl(employee, nextFilters, { preserveTab: sameLinked });
       focusAfterRender(() => heading.current, true);
       return;
     }
     leave(() => {
+      if (nextFilters !== filters) setFilters(nextFilters);
       open(employee);
+      syncSelectionUrl(employee, nextFilters);
       // A narrow window swaps the list for the sheet.
       focusAfterRender(() => heading.current, true);
     });
@@ -412,17 +922,106 @@ function People({
       list.reload();
   }
   function back() {
-    setSelection((now) => now && { ...now, chosen: false });
+    setSelection(
+      (now) =>
+        now && { ...now, chosen: false, opened: null, showShifts: false },
+    );
+    setMissingEmployeeId(null);
+    clearChosenUrl(filters);
     focusAfterRender(
       () =>
         pane.current?.querySelector<HTMLElement>(".people-row[aria-current]") ??
         searchBox.current,
     );
   }
+  function canRestorePassive() {
+    return (
+      selection === null &&
+      unresolved === null &&
+      missingEmployeeId === null &&
+      !sheetProtected &&
+      Boolean(list.currentData)
+    );
+  }
+  function passiveSelectionFor(
+    targetFilters: PeopleFilters,
+    targetMatrix: boolean,
+    targetSearch: string,
+  ): Selection | null {
+    const nextPassive = firstMatchingPerson(
+      directory,
+      targetFilters,
+      targetMatrix,
+      targetSearch,
+    );
+    return nextPassive
+      ? {
+          employee: nextPassive,
+          chosen: false,
+          opened: null,
+          showShifts: false,
+        }
+      : null;
+  }
+  function updateSearch(nextSearch: string) {
+    setSearch(nextSearch);
+    if (!canRestorePassive()) return;
+    const nextPassive = passiveSelectionFor(filters, inMatrix, nextSearch);
+    if (nextPassive) setSelection(nextPassive);
+  }
+  function updateFilters(
+    nextFilters: PeopleFilters,
+    { clearSearch = false }: { clearSearch?: boolean } = {},
+  ) {
+    const statusChanged = nextFilters.status !== filters.status;
+    const groupChanged = nextFilters.holidayGroup !== filters.holidayGroup;
+    const urlFiltersChanged = statusChanged || groupChanged;
+    const retiresSelection =
+      urlFiltersChanged &&
+      ((selection !== null &&
+        !matchesUrlFilters(selection.employee, nextFilters, inMatrix)) ||
+        (unresolved === null && missingEmployeeId !== null));
+    const restoresPassive = !retiresSelection && canRestorePassive();
+    const apply = () => {
+      if (clearSearch) setSearch("");
+      setFilters(nextFilters);
+      if (retiresSelection) {
+        setSelection(
+          passiveSelectionFor(nextFilters, inMatrix, clearSearch ? "" : search),
+        );
+        setMissingEmployeeId(null);
+        setFeedback(null);
+        clearChosenUrl(nextFilters, {
+          keepMatrix: inMatrix,
+          keepUnresolved: !list.currentData,
+        });
+      } else {
+        if (restoresPassive) {
+          const nextPassive = passiveSelectionFor(
+            nextFilters,
+            inMatrix,
+            clearSearch ? "" : search,
+          );
+          if (nextPassive) setSelection(nextPassive);
+        }
+        syncFilterUrl(nextFilters, {
+          statusOverridden: statusChanged,
+          groupOverridden: groupChanged,
+        });
+      }
+    };
+    if (retiresSelection) {
+      leave(apply);
+    } else {
+      apply();
+    }
+  }
   function clearFilters() {
-    setSearch("");
     // Clearing matrix filters leaves the People status choice intact.
-    setFilters(inMatrix ? { ...everyone, status: filters.status } : everyone);
+    updateFilters(
+      inMatrix ? { ...everyone, status: filters.status } : everyone,
+      { clearSearch: true },
+    );
   }
   function openMatrix() {
     leave(() => {
@@ -431,6 +1030,33 @@ function People({
       setSelection((now) => now && { ...now, opened: null, showShifts: false });
       setSortBy((current) => (current === "shortfall" ? "name" : current));
       setView("matrix");
+      syncMatrixUrl(filters);
+      focusAfterRender(() => pageHeading.current);
+    });
+  }
+  function openStaffFromMatrix() {
+    leave(() => {
+      const base = baseParams();
+      const keepEmployee = retainedEmployee(base);
+      const nextFilters = keepEmployee
+        ? compatibleFiltersFor(keepEmployee, filters)
+        : missingEmployeeId !== null && filters.status !== "all"
+          ? { ...filters, status: "all" as const }
+          : filters;
+      if (nextFilters !== filters) setFilters(nextFilters);
+      if (unresolved === null && !keepEmployee && missingEmployeeId === null) {
+        if (
+          selection &&
+          !matchesUrlFilters(selection.employee, nextFilters, false)
+        ) {
+          setSelection(passiveSelectionFor(nextFilters, false, search));
+        } else if (!selection && !sheetProtected && Boolean(list.currentData)) {
+          const nextPassive = passiveSelectionFor(nextFilters, false, search);
+          if (nextPassive) setSelection(nextPassive);
+        }
+      }
+      setView("people");
+      syncStaffFromMatrixUrl(nextFilters);
       focusAfterRender(() => pageHeading.current);
     });
   }
@@ -520,8 +1146,11 @@ function People({
     void run(() => deleteEmployee(employee, true), {
       success: `${label(employee.id, employee.display_name)} deleted.`,
       onSuccess: () => {
+        sheet.current?.reset();
         setQuestion(null);
         setSelection(null);
+        setMissingEmployeeId(null);
+        clearDeletedEmployeeUrl(employee.id, filters);
         focusAfterRender(() => addButton.current);
         list.reload();
       },
@@ -529,14 +1158,46 @@ function People({
     });
   }
 
-  const notice = (
-    <RecordFeedback
-      feedback={feedback}
-      busy={busy}
-      onReload={reloadPerson}
-      reloadLabel="Load the latest version"
-    />
+  const missingNotice = missingEmployeeId && (
+    <p className="notice notice-error">
+      The linked person is no longer in the staff list. Choose someone else.
+    </p>
   );
+  const notice = (
+    <>
+      {missingNotice}
+      <RecordFeedback
+        feedback={feedback}
+        busy={busy}
+        onReload={reloadPerson}
+        reloadLabel="Load the latest version"
+      />
+    </>
+  );
+  const pendingLinkedId =
+    currentUnresolved !== null
+      ? new URLSearchParams(currentUnresolved.query).get("employee")
+      : null;
+  const pendingLinkExcluded =
+    pendingLinkedId !== null &&
+    currentUnresolved !== null &&
+    (currentUnresolved.statusOverridden || currentUnresolved.groupOverridden) &&
+    directory !== null &&
+    (() => {
+      const match = directory.find((person) => person.id === pendingLinkedId);
+      return (
+        !match ||
+        isExcludedByOverriddenFilter(match, effectiveFilters, currentUnresolved)
+      );
+    })();
+  const tabEmployeeId =
+    currentUnresolved !== null
+      ? pendingLinkExcluded
+        ? null
+        : pendingLinkedId
+      : selection?.chosen
+        ? selectedId
+        : null;
   const importNotice = importedNotice && (
     <div className="notice notice-success">
       <p>{importedNotice}</p>
@@ -553,7 +1214,7 @@ function People({
     </div>
   );
   const finder = (
-    <PeopleSearch box={searchBox} value={search} onChange={setSearch} />
+    <PeopleSearch box={searchBox} value={search} onChange={updateSearch} />
   );
   const filterMenu = (
     <PeopleFilterMenu
@@ -561,14 +1222,16 @@ function People({
       counts={counts}
       disabled={busy}
       activeOnly={inMatrix}
-      showHolidayGroup
       onChange={(next) =>
-        setFilters(inMatrix ? { ...next, status: filters.status } : next)
+        updateFilters(inMatrix ? { ...next, status: filters.status } : next)
       }
     />
   );
-  const activeFilterChips: { key: string; label: string; clear: () => void }[] =
-    [];
+  const activeFilterChips: {
+    key: string;
+    label: string;
+    next: PeopleFilters;
+  }[] = [];
   if (!inMatrix && filters.status !== everyone.status) {
     const statusLabels: Record<typeof filters.status, string> = {
       current: "Current",
@@ -580,14 +1243,14 @@ function People({
     activeFilterChips.push({
       key: "status",
       label: statusLabels[filters.status],
-      clear: () => setFilters((now) => ({ ...now, status: everyone.status })),
+      next: { ...filters, status: everyone.status },
     });
   }
   if (filters.type !== "all") {
     activeFilterChips.push({
       key: "type",
       label: typeWords[filters.type],
-      clear: () => setFilters((now) => ({ ...now, type: "all" })),
+      next: { ...filters, type: "all" },
     });
   }
   if (filters.holidayGroup !== "all") {
@@ -597,28 +1260,28 @@ function People({
         filters.holidayGroup === "none"
           ? "No holiday group"
           : `Group ${filters.holidayGroup.toUpperCase()}`,
-      clear: () => setFilters((now) => ({ ...now, holidayGroup: "all" })),
+      next: { ...filters, holidayGroup: "all" },
     });
   }
   if (filters.nights) {
     activeFilterChips.push({
       key: "nights",
       label: "Works nights",
-      clear: () => setFilters((now) => ({ ...now, nights: false })),
+      next: { ...filters, nights: false },
     });
   }
   if (filters.weekends) {
     activeFilterChips.push({
       key: "weekends",
       label: "Works weekends",
-      clear: () => setFilters((now) => ({ ...now, weekends: false })),
+      next: { ...filters, weekends: false },
     });
   }
   if (filters.entered) {
     activeFilterChips.push({
       key: "entered",
       label: "Explicit availability only",
-      clear: () => setFilters((now) => ({ ...now, entered: false })),
+      next: { ...filters, entered: false },
     });
   }
   const narrowed =
@@ -637,7 +1300,7 @@ function People({
           type="button"
           className="btn-link"
           onClick={() => {
-            clearFilters();
+            updateSearch("");
             focusAfterRender(() => searchBox.current);
           }}
         >
@@ -669,30 +1332,43 @@ function People({
       {view === "matrix" ? (
         <div className="people-shell">
           <header className="people-header">
-            <PeopleTabs employeeId={selectedId ?? null} />
-            <button
-              type="button"
-              className="btn btn-sm btn-quiet"
-              onClick={() =>
-                leave(() => {
-                  setView("people");
-                  focusAfterRender(() => pageHeading.current);
-                })
-              }
-            >
-              ← Staff list
-            </button>
             <h1
               id="page-title"
               ref={pageHeading}
               tabIndex={-1}
-              className="people-header-title"
+              className="visually-hidden"
             >
-              Who can work what
+              Role matrix
             </h1>
+            <PeopleTabs
+              employeeId={tabEmployeeId}
+              view="matrix"
+              onSelectView={(next) => {
+                if (next === "people") openStaffFromMatrix();
+              }}
+            />
             <span className="push" />
-            {finder}
-            {filterMenu}
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              disabled={busy}
+              onClick={() =>
+                leave(() => {
+                  setImported(0);
+                  setImporting(true);
+                })
+              }
+            >
+              Import…
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={busy}
+              onClick={() => leave(() => setAdding(true))}
+            >
+              Add person
+            </button>
           </header>
           <div className="people-matrix-body">
             {status}
@@ -703,6 +1379,44 @@ function People({
                 allEmployees={employees}
                 label={label}
                 narrowed={narrowed}
+                staffControls={
+                  <>
+                    {finder}
+                    {filterMenu}
+                  </>
+                }
+                activeChips={
+                  activeFilterChips.length > 0 ? (
+                    <div
+                      className="pill-row people-active-chips"
+                      aria-label="Active staff filters"
+                    >
+                      {activeFilterChips.map((chip) => (
+                        <button
+                          key={chip.key}
+                          type="button"
+                          className="pill is-active"
+                          disabled={busy}
+                          aria-label={`Remove filter: ${chip.label}`}
+                          onClick={() => updateFilters(chip.next)}
+                        >
+                          {chip.label} ×
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        className="btn-link people-clear-all"
+                        disabled={busy}
+                        onClick={() => {
+                          clearFilters();
+                          focusAfterRender(() => searchBox.current);
+                        }}
+                      >
+                        Clear all
+                      </button>
+                    </div>
+                  ) : null
+                }
                 onClearFilters={() => {
                   clearFilters();
                   focusAfterRender(() => searchBox.current);
@@ -710,15 +1424,13 @@ function People({
                 onAddPerson={() => leave(() => setAdding(true))}
                 onSelectEmployee={(employee) =>
                   leave(() => {
-                    setView("people");
                     // The table shows active people whatever the status filter
                     // says, and the list beside the sheet has to hold this one.
-                    setFilters((now) =>
-                      matchesFilter(employee, now.status)
-                        ? now
-                        : { ...now, status: everyone.status },
-                    );
+                    const nextFilters = compatibleFiltersFor(employee, filters);
+                    setView("people");
+                    if (nextFilters !== filters) setFilters(nextFilters);
                     open(employee);
+                    syncSelectionUrl(employee, nextFilters);
                     focusAfterRender(() => heading.current);
                   })
                 }
@@ -743,16 +1455,14 @@ function People({
             >
               People
             </h1>
-            <PeopleTabs employeeId={selectedId ?? null} />
+            <PeopleTabs
+              employeeId={tabEmployeeId}
+              view="people"
+              onSelectView={(next) => {
+                if (next === "matrix") openMatrix();
+              }}
+            />
             <span className="push" />
-            <button
-              type="button"
-              className="btn btn-sm btn-quiet"
-              disabled={busy}
-              onClick={openMatrix}
-            >
-              Who can work what
-            </button>
             <button
               type="button"
               className="btn btn-sm btn-quiet"
@@ -849,7 +1559,7 @@ function People({
                         className="pill is-active"
                         disabled={busy}
                         aria-label={`Remove filter: ${chip.label}`}
-                        onClick={chip.clear}
+                        onClick={() => updateFilters(chip.next)}
                       >
                         {chip.label} ×
                       </button>
@@ -917,11 +1627,7 @@ function People({
               >
                 {selection ? (
                   <PersonSheet
-                    key={
-                      linked
-                        ? `${selection.employee.id}:${locationKey}`
-                        : selection.employee.id
-                    }
+                    key={`${selection.employee.id}:${sheetEpoch}`}
                     ref={sheet}
                     employee={selection.employee}
                     label={selectedName}
@@ -978,11 +1684,18 @@ function People({
           directory={list.loading ? undefined : list.error ? null : directory}
           onClose={() => setAdding(false)}
           onAdded={(employee) => {
+            const nextFilters = inMatrix
+              ? { ...everyone, status: filters.status }
+              : everyone;
             setAdding(false);
-            clearFilters();
+            setSearch("");
+            setFilters(nextFilters);
             open(employee);
+            syncAddedUrl(employee, inMatrix, nextFilters);
             list.reload();
-            focusAfterRender(() => heading.current);
+            focusAfterRender(() =>
+              inMatrix ? pageHeading.current : heading.current,
+            );
           }}
         />
       )}

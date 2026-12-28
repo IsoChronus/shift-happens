@@ -1,4 +1,4 @@
-import type { ComponentPropsWithoutRef, ReactNode } from "react";
+import type { ComponentPropsWithoutRef, CSSProperties, ReactNode } from "react";
 import { useColumnHover } from "../hooks/useColumnHover";
 
 export type StaffMatrixCellState = "allowed" | "blocked" | "excluded";
@@ -11,6 +11,7 @@ export function StaffTargetMatrix({
   regionLabel,
   tableLabel,
   wrapClassName,
+  wrapStyle,
   tableClassName,
   ignoreHoverSelector,
   busy = false,
@@ -22,6 +23,7 @@ export function StaffTargetMatrix({
   regionLabel: string;
   tableLabel: string;
   wrapClassName?: string | undefined;
+  wrapStyle?: CSSProperties | undefined;
   tableClassName?: string | undefined;
   ignoreHoverSelector?: string | undefined;
   busy?: boolean | undefined;
@@ -34,6 +36,7 @@ export function StaffTargetMatrix({
   return (
     <div
       className={wrapClassName ?? "role-matrix-wrap"}
+      style={wrapStyle}
       role="region"
       aria-label={regionLabel}
     >

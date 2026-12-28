@@ -50,7 +50,7 @@ export function PeopleList({
         <span>Name</span>
         <span>Can work</span>
         <span title={span ? `Scheduled hours (${span})` : undefined}>
-          Hours
+          Hours{span ? ` · ${span}` : ""}
         </span>
       </div>
       <ul {...list} aria-label="People">
