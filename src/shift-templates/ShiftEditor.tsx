@@ -7,12 +7,9 @@ import {
   type RefObject,
 } from "react";
 import { Link } from "react-router";
-import { isSaveShortcut } from "../lib/dialogFocus";
-import {
-  RecordFeedback,
-  RecordNameField,
-  SaveStatusPill,
-} from "../RecordControls";
+import { CloseIcon } from "../components/icons";
+import { firstEscape, isSaveShortcut } from "../lib/dialogFocus";
+import { RecordFeedback, RecordNameField } from "../RecordControls";
 import {
   ActiveStatusField,
   DisplayLabelField,
@@ -166,7 +163,8 @@ export function ShiftEditor({
   onReload,
   onClose,
 }: {
-  row: ShiftTemplate;
+  /** Null when creating a new shift directly inside the inspector. */
+  row: ShiftTemplate | null;
   title: string;
   data: ShiftTemplateData;
   /** Includes any automatic name change when a shorthand time is saved. */
@@ -193,17 +191,21 @@ export function ShiftEditor({
   const moreRef = useRef<HTMLDivElement>(null);
   const nightSwitch = useRef<HTMLButtonElement>(null);
   const focusAfterRender = useFocusAfterRender();
-  const archived = row.archived_at !== null;
+  const isNew = row === null;
+  const archived = row !== null && row.archived_at !== null;
   const locked = busy || archived;
   // The weekly needs that use a shift count on the day it ends.
   const paid = usePaidTime(data);
-  const blocked = !!use && crossesMidnight(data) !== crossesMidnight(row);
-  const canSave = !locked && paid !== null && !blocked;
+  const blocked =
+    row !== null && !!use && crossesMidnight(data) !== crossesMidnight(row);
+  const canSave =
+    !locked && paid !== null && !blocked && (!isNew || data.name.trim() !== "");
   const nightMismatch = data.time_of_day === "night" && !data.is_night_shift;
   // Read aloud when an edit causes it, not each time a saved shift opens.
   useAnnouncement(
     nightMismatch &&
-      (data.time_of_day !== row.time_of_day ||
+      (isNew ||
+        data.time_of_day !== row.time_of_day ||
         data.is_night_shift !== row.is_night_shift)
       ? NIGHT_MISMATCH
       : "",
@@ -212,19 +214,27 @@ export function ShiftEditor({
     if (more) scrollIntoViewGently(moreRef.current);
   }, [more]);
 
-  const saveKey = useEffectEvent((event: KeyboardEvent) => {
+  const editorKey = useEffectEvent((event: KeyboardEvent) => {
+    if (!formRef.current?.checkVisibility()) return;
+    if (
+      firstEscape(event) &&
+      !document.querySelector("dialog[open], :popover-open")
+    ) {
+      event.preventDefault();
+      if (!busy) onClose();
+      return;
+    }
     if (
       !isSaveShortcut(event) ||
-      !dirty ||
-      document.querySelector("dialog[open]") ||
-      !formRef.current?.checkVisibility()
+      !(isNew ? canSave : dirty) ||
+      document.querySelector("dialog[open]")
     )
       return;
     event.preventDefault();
     if (!event.repeat && !busy) formRef.current.requestSubmit();
   });
   useEffect(() => {
-    const listener = (event: KeyboardEvent) => saveKey(event);
+    const listener = (event: KeyboardEvent) => editorKey(event);
     window.addEventListener("keydown", listener);
     return () => window.removeEventListener("keydown", listener);
   }, []);
@@ -233,11 +243,11 @@ export function ShiftEditor({
     <form
       ref={formRef}
       className={`shift-editor${more ? " is-open" : ""}`}
-      aria-label={`Change ${title}`}
+      aria-label={isNew ? "Add a shift" : `Change ${title}`}
       onSubmit={(event) => {
         event.preventDefault();
         onSettle();
-        if (dirty && canSave) onSave();
+        if ((isNew || dirty) && canSave) onSave();
       }}
       onInvalidCapture={(event) => {
         // The browser can't show a problem in a field that is put away.
@@ -260,24 +270,57 @@ export function ShiftEditor({
         />
         <div className="shift-dock-line">
           <div className="shift-says">
-            <ShiftSays
-              row={row}
-              title={title}
-              data={preview}
-              usable={paid !== null}
-              dirty={dirty}
-              blocked={blocked}
-              use={use}
-            />
+            <div className="cluster">
+              <h2 style={{ margin: 0, fontSize: "16px" }}>
+                {isNew ? "New shift" : title}
+              </h2>
+              {isNew ? (
+                <span className="tag tag-info">New</span>
+              ) : row.archived_at !== null ? (
+                <span className="tag tag-archived">Archived</span>
+              ) : row.active_status === "inactive" ? (
+                <span className="tag">Inactive</span>
+              ) : use === null ? (
+                <span className="tag">Unused</span>
+              ) : use && use.perWeek > 0 ? (
+                <span className="tag display">
+                  {plural(use.perWeek, "shift")}/wk
+                </span>
+              ) : null}
+            </div>
+            {isNew
+              ? paid === null && (
+                  <p>
+                    <b>Type a start and an end</b>, like 0900 and 1730. They
+                    can&rsquo;t be the same.
+                  </p>
+                )
+              : (blocked ||
+                  paid === null ||
+                  (paid !== null && timesText(preview) !== timesText(row)) ||
+                  row.archived_at !== null ||
+                  use === null ||
+                  Boolean(use?.outsideWeek)) && (
+                  <ShiftSays
+                    row={row}
+                    title={title}
+                    data={preview}
+                    usable={paid !== null}
+                    dirty={dirty}
+                    blocked={blocked}
+                    use={use}
+                  />
+                )}
           </div>
-          {!dirty && <SaveStatusPill dirty={false} feedback={feedback} />}
           <button
             type="button"
-            className="btn btn-sm btn-quiet"
+            className="btn btn-sm btn-quiet modal-close-btn"
+            aria-label="Close shift details (Esc)"
+            title="Close (Esc)"
             disabled={busy}
             onClick={onClose}
           >
-            Close
+            <CloseIcon />
           </button>
         </div>
         <div className="shift-dock-line">
@@ -309,11 +352,15 @@ export function ShiftEditor({
               }
             />
           </fieldset>
-          <span className="shift-paid">{paid && paidText(paid)}</span>
+          <span className="shift-paid">
+            {paid && <b>{paidText(paid)}. </b>}
+            {breakRule}
+          </span>
         </div>
         <fieldset disabled={locked} className="shift-core-fields">
           <legend className="visually-hidden">Core shift details</legend>
           <RecordNameField
+            autoFocus={isNew}
             value={data.name}
             onChange={(name) => onChange({ name })}
           />
@@ -347,7 +394,8 @@ export function ShiftEditor({
                 className="btn-link"
                 onClick={() => {
                   onChange({ is_night_shift: true });
-                  nightSwitch.current?.focus();
+                  if (!more) onMore(true);
+                  focusAfterRender(() => nightSwitch.current);
                 }}
               >
                 Turn it on
@@ -368,7 +416,6 @@ export function ShiftEditor({
         </div>
       </div>
       <div ref={moreRef} id={moreId} className="shift-more" hidden={!more}>
-        <p className="fine-print">{breakRule}</p>
         <fieldset disabled={locked}>
           <legend className="visually-hidden">Classification and rest</legend>
           <Row
@@ -414,33 +461,57 @@ export function ShiftEditor({
       </div>
       {!archived && (
         <div className="shift-editor-footer">
-          <button
-            type="button"
-            className="btn btn-sm btn-danger"
-            disabled={busy}
-            onClick={onArchive}
-          >
-            Archive
-          </button>
-          <span className="push" />
-          {dirty && (
+          {isNew ? (
             <>
               <button
                 type="button"
                 className="btn btn-sm"
                 disabled={busy}
-                onClick={onPutBack}
+                onClick={onClose}
               >
-                Discard
+                Cancel
               </button>
+              <span className="push" />
               <button
                 type="submit"
                 className="btn btn-sm btn-primary"
-                title="Save shift (Ctrl+S)"
-                aria-disabled={!canSave || undefined}
+                title="Add shift (Ctrl+S)"
+                disabled={!canSave}
               >
-                {busy ? "Saving…" : "Save"}
+                {busy ? "Adding…" : "Add shift"}
               </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                disabled={busy}
+                onClick={onArchive}
+              >
+                Archive
+              </button>
+              <span className="push" />
+              {dirty && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy}
+                    onClick={onPutBack}
+                  >
+                    Discard
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn btn-sm btn-primary"
+                    title="Save shift (Ctrl+S)"
+                    aria-disabled={!canSave || undefined}
+                  >
+                    {busy ? "Saving…" : "Save"}
+                  </button>
+                </>
+              )}
             </>
           )}
         </div>

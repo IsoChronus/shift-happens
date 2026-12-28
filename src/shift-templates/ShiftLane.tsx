@@ -58,8 +58,6 @@ export const ShiftLane = memo(function ShiftLane({
   onDragActiveChange?: ((active: boolean) => void) | undefined;
 }) {
   const lane = useRef<HTMLLIElement>(null);
-  // Its buttons can make the lane taller, and the bar at the bottom of the
-  // window must not cover them.
   useEffect(() => {
     if (selected) lane.current?.scrollIntoView({ block: "nearest" });
   }, [selected]);

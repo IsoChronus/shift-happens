@@ -20,7 +20,7 @@
     border: 1px solid var(--rule-alpha);
     border-radius: var(--radius-lg);
     background: var(--board-2);
-    font-size: 13.5px;
+    font-size: var(--text-sm);
   }
   .shift-summary-text {
     flex: 1 1 220px;
@@ -56,7 +56,7 @@
     height: 20px;
     margin-right: var(--shift-hours);
     color: var(--ink-3);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
     font-variant-numeric: tabular-nums;
   }
   .shift-axis > div span {
@@ -108,8 +108,7 @@
     align-items: stretch;
     min-height: clamp(42px, 4.9dvh, 58px);
     border-top: 1px solid var(--rule);
-    /* Room for the bar at the bottom when focus scrolls a lane into view. */
-    scroll-margin: 40px 0 120px;
+    scroll-margin: 32px 0 32px;
   }
   .shift-lane.is-selected {
     margin-inline: -10px;
@@ -128,13 +127,13 @@
     text-align: left;
     line-height: 1.25;
     cursor: pointer;
-    scroll-margin: 40px 0 120px;
+    scroll-margin: 32px 0 32px;
   }
   /* The whole lane is the button. */
   .shift-lane-name::after {
     content: "";
     position: absolute;
-    z-index: 1;
+    z-index: var(--z-raise);
     inset: 0;
   }
   .shift-lane-name:focus-visible {
@@ -155,13 +154,13 @@
     white-space: nowrap;
   }
   .shift-lane-name strong {
-    font-size: 14.5px;
+    font-size: var(--text-base);
     font-weight: 700;
   }
   .shift-lane-name span {
     min-height: 1.25em;
     color: var(--ink-2);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
   }
   .shift-lane-name span b {
     color: var(--warn);
@@ -218,7 +217,7 @@
     touch-action: none;
     user-select: none;
     position: absolute;
-    z-index: 2;
+    z-index: var(--z-cell);
     top: 6px;
     bottom: 6px;
     cursor: grab;
@@ -234,7 +233,7 @@
     touch-action: none;
     user-select: none;
     position: absolute;
-    z-index: 3;
+    z-index: var(--z-col);
     top: 4px;
     bottom: 4px;
     width: 14px;
@@ -274,7 +273,7 @@
     container-type: inline-size;
     background: var(--tod);
     color: var(--tod-ink);
-    font-size: 13.5px;
+    font-size: var(--text-sm);
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
@@ -294,13 +293,13 @@
   @container (max-width: 112px) {
     .shift-bar > span {
       position: absolute;
-      left: calc(100% + 8px);
+      left: calc(100% + 12px);
       overflow: visible;
       padding: 0 4px;
       color: var(--ink);
     }
     .shift-bar.is-late > span {
-      right: calc(100% + 8px);
+      right: calc(100% + 12px);
       left: auto;
     }
   }
@@ -324,6 +323,8 @@
   }
 
   .shift-clock {
+    container-type: inline-size;
+    container-name: shift-clock;
     padding-bottom: 8px;
   }
 
@@ -353,14 +354,14 @@
   .shift-says {
     flex: 1 1 220px;
     margin: 0;
-    font-size: 13.5px;
+    font-size: var(--text-sm);
   }
   .shift-says p {
     margin: 0;
   }
   .shift-says small {
     color: var(--ink-2);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
   }
   .shift-says .shift-warn {
     color: var(--warn);
@@ -386,7 +387,7 @@
   .shift-times label {
     display: grid;
     gap: 4px;
-    font-size: 12.5px;
+    font-size: var(--text-xs);
     font-weight: 600;
   }
   .shift-times input {
@@ -538,20 +539,20 @@
     font-size: var(--text-xs);
   }
   .restriction-matrix-wrap {
-    max-height: clamp(22rem, 100dvh - 22rem, 72dvh);
+    max-height: max(22rem, calc(100dvh - 280px));
     /* Keep keyboard focus clear of the pinned header and employee column. */
     scroll-padding: 60px 6px 6px 248px;
   }
   .restriction-matrix thead th {
     position: sticky;
     top: 0;
-    z-index: 3;
+    z-index: var(--z-col);
   }
   .restriction-matrix th.rm-staff-col,
   .restriction-matrix th.rm-staff-cell {
     position: sticky;
     left: 0;
-    z-index: 2;
+    z-index: var(--z-cell);
     min-width: 190px;
     max-width: 240px;
     background: var(--board);
@@ -562,7 +563,7 @@
     background: var(--board-2);
   }
   .restriction-matrix thead th.rm-staff-col {
-    z-index: 4;
+    z-index: var(--z-head);
     background: var(--board-2);
   }
   .restriction-matrix th.rm-target-col {
@@ -605,7 +606,7 @@
   }
   .rm-toggle {
     min-width: 44px;
-    min-height: var(--ctrl-sm);
+    min-height: clamp(30px, 3.6dvh, 44px);
     padding: 2px 8px;
     border: 1px solid var(--rule-alpha);
     border-radius: var(--radius-md);
@@ -658,6 +659,21 @@
     margin-top: 16px;
   }
 
+  @container shift-clock (max-width: 720px) {
+    .shift-clock {
+      --shift-name: 164px;
+      --shift-hours: 54px;
+    }
+    .shift-axis > div span:nth-child(even) {
+      display: none;
+    }
+  }
+  @container shift-clock (max-width: 540px) {
+    .shift-clock {
+      --shift-name: 124px;
+      --shift-hours: 48px;
+    }
+  }
   @container setup-pane (max-width: 1120px) {
     .shift-workspace.has-inspector {
       grid-template-columns: minmax(0, 1fr);
@@ -679,13 +695,6 @@
     }
     .page.shift-page {
       padding: 16px 18px 28px;
-    }
-    .shift-lane,
-    .shift-lane-name {
-      scroll-margin-bottom: 150px;
-    }
-    .shift-axis > div span:nth-child(even) {
-      display: none;
     }
     .shift-search-input {
       width: 100%;

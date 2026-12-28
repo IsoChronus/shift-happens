@@ -26,7 +26,7 @@ import { useNamedRecords } from "../hooks/useNamedRecords";
 import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
 import type { MutationOptions } from "../hooks/useRecordMutation";
 import { useRecordSwitch } from "../hooks/useRecordSwitch";
-import { announce, useAnnouncement } from "../lib/announce";
+import { useAnnouncement } from "../lib/announce";
 import { formatHours } from "../lib/duration";
 import { clockWithDay } from "../lib/localTime";
 import { isActive } from "../lib/records";
@@ -34,6 +34,7 @@ import { plural } from "../lib/text";
 import { formatShiftWithClock, previewShiftTime } from "../lib/shiftTime";
 import {
   archiveShiftTemplate,
+  createShiftTemplate,
   getShiftTemplate,
   listShiftTemplates,
   templateData,
@@ -43,13 +44,14 @@ import {
 } from "../lib/shiftTemplates";
 import { shiftGroup, TIMES_OF_DAY, timeOfDayTitle } from "../lib/timeOfDay";
 import { useStableHandler } from "../schedule/useStableHandler";
-import { AddShift } from "./AddShift";
 import { ShiftEditor } from "./ShiftEditor";
 import { ShiftLane } from "./ShiftLane";
 import {
   axisFor,
   axisPercent,
+  crossesMidnight,
   dayCoverage,
+  guessTimeOfDay,
   renameForTimes,
   shiftNames,
   shiftSpan,
@@ -59,21 +61,54 @@ import {
 } from "./shiftDraft";
 import { loadWeeklyUsage } from "./shiftUsage";
 
-interface OpenShift {
-  readonly row: ShiftTemplate;
-  readonly data: ShiftTemplateData;
-  /** The last whole times that could be used. The bar and the name follow
-   * these, so neither jumps while a time is being typed. */
-  readonly drawn: ShiftTimes;
-}
+type OpenShift =
+  | {
+      readonly isNew: false;
+      readonly row: ShiftTemplate;
+      readonly data: ShiftTemplateData;
+      /** The last whole times that could be used. The bar and the name follow
+       * these, so neither jumps while a time is being typed. */
+      readonly drawn: ShiftTimes;
+    }
+  | {
+      readonly isNew: true;
+      readonly row: null;
+      readonly data: ShiftTemplateData;
+      readonly drawn: ShiftTimes;
+      readonly todTouched: boolean;
+      readonly nightTouched: boolean;
+    };
+
+const BLANK_SHIFT_DATA: ShiftTemplateData = {
+  name: "",
+  display_label: null,
+  start_time: "0900",
+  end_time: "1730",
+  time_of_day: "day",
+  is_night_shift: false,
+  requires_recovery_after_shift: false,
+  color_hex: null,
+  active_status: "active",
+  notes: null,
+};
+
 const timesOf = ({ start_time, end_time }: ShiftTimes): ShiftTimes => ({
   start_time,
   end_time,
 });
 const openShift = (row: ShiftTemplate): OpenShift => ({
+  isNew: false,
   row,
   data: templateData(row),
   drawn: timesOf(row),
+});
+const newOpenShift = (): OpenShift => ({
+  isNew: true,
+  row: null,
+  data: { ...BLANK_SHIFT_DATA },
+  drawn: timesOf(BLANK_SHIFT_DATA),
+  todTouched: false,
+  nightTouched: false,
 });
 /** Lets the bar and the name follow the times as they are now. */
 function settled(open: OpenShift): OpenShift {
@@ -81,6 +116,22 @@ function settled(open: OpenShift): OpenShift {
   if (timesText(data) === timesText(open.drawn) || !shiftSpan(data))
     return open;
   const drawn = timesOf(data);
+  if (open.isNew) {
+    const nextTod = open.todTouched ? data.time_of_day : guessTimeOfDay(drawn);
+    const nextNight = open.nightTouched
+      ? data.is_night_shift
+      : nextTod === "night";
+    return {
+      ...open,
+      data: {
+        ...data,
+        name: renameForTimes(data.name, open.drawn, drawn),
+        time_of_day: nextTod,
+        is_night_shift: nextNight,
+      },
+      drawn,
+    };
+  }
   return {
     ...open,
     data: { ...data, name: renameForTimes(data.name, open.drawn, drawn) },
@@ -95,9 +146,25 @@ function withTimes(
   const next = { ...open, data: { ...open.data, ...times } };
   return whole ? settled(next) : next;
 }
-
-/** Marks every four hours from 0700 to 0700, matching the vertical gridlines. */
-const hours = Array.from({ length: 7 }, (_, index) => (7 + index * 4) * 60);
+function withPatch(
+  open: OpenShift,
+  patch: Partial<ShiftTemplateData>,
+): OpenShift {
+  if (!open.isNew) return { ...open, data: { ...open.data, ...patch } };
+  const todTouched = open.todTouched || "time_of_day" in patch;
+  const nightTouched = open.nightTouched || "is_night_shift" in patch;
+  const nextTod = patch.time_of_day ?? open.data.time_of_day;
+  const autoNight =
+    !nightTouched && "time_of_day" in patch
+      ? { is_night_shift: nextTod === "night" }
+      : {};
+  return {
+    ...open,
+    todTouched,
+    nightTouched,
+    data: { ...open.data, ...patch, ...autoNight },
+  };
+}
 
 function byClock(a: ShiftTemplate, b: ShiftTemplate) {
   const [one, two] = [shiftSpan(a), shiftSpan(b)];
@@ -122,7 +189,6 @@ export function ShiftTemplates() {
   const restrictions = useDraftSwitch();
   const [search, setSearch] = useState("");
   const [withArchived, setWithArchived] = useState(false);
-  const [adding, setAdding] = useState(false);
   const [more, setMore] = useState(false);
   const [open, setOpen] = useState<OpenShift | null>(null);
   const [frozenAxis, setFrozenAxis] = useState<{
@@ -165,7 +231,7 @@ export function ShiftTemplates() {
   const usage = useAsyncQuery(shiftsOpened ? "usage" : null, loadWeeklyUsage);
   function refreshSources() {
     // An outside change can move the selected shift into the archive.
-    if (open) setScope("all");
+    if (open && !open.isNew) setScope("all");
     list.reload();
     usage.reload();
   }
@@ -178,8 +244,10 @@ export function ShiftTemplates() {
 
   const dirty =
     open !== null &&
-    open.row.archived_at === null &&
-    JSON.stringify(open.data) !== JSON.stringify(templateData(open.row));
+    (open.isNew
+      ? JSON.stringify(open.data) !== JSON.stringify(BLANK_SHIFT_DATA)
+      : open.row.archived_at === null &&
+        JSON.stringify(open.data) !== JSON.stringify(templateData(open.row)));
   // The lane and dial stay on the last complete time while the editor
   // previews exactly what Save would submit, even for shorthand like "530".
   const drawn = open?.drawn;
@@ -217,17 +285,25 @@ export function ShiftTemplates() {
     archiveOptions,
   } = useRecordSwitch<ShiftTemplate>({
     subject: "this shift",
-    current: open?.row,
+    current: open?.row ?? null,
     dirty,
     open: (row) => {
-      if (!row) return;
-      if (row.id !== open?.row.id) setMore(false);
+      if (!row) {
+        setMore(false);
+        setOpen(newOpenShift());
+        return;
+      }
+      if (open?.isNew || row.id !== open?.row.id) setMore(false);
       setOpen(openShift(row));
       // Save and Put back go away with the changes.
       focusLane(row.id, true);
     },
     close: () => setOpen(null),
     refresh: list.reload,
+    added: (row) => {
+      setSearch("");
+      focusLane(row.id, false);
+    },
   });
   // The options of a save, with focus back on Save when it fails.
   const saving = (message: string): MutationOptions<ShiftTemplate> => ({
@@ -241,12 +317,20 @@ export function ShiftTemplates() {
 
   // The open shift may be newer than the list that is still loading, or older
   // than one that just arrived.
-  const openRow = open?.row;
+  const openRow = open?.row ?? null;
   const inList = useMemo(
-    () => openRow && list.data?.find((row) => row.id === openRow.id),
+    () =>
+      openRow ? list.data?.find((row) => row.id === openRow.id) : undefined,
     [list.data, openRow],
   );
-  if (open && inList && inList.revision > open.row.revision && !dirty && !busy)
+  if (
+    open &&
+    !open.isNew &&
+    inList &&
+    inList.revision > open.row.revision &&
+    !dirty &&
+    !busy
+  )
     setOpen(openShift(inList));
   // Bridge a just-added row until the read finishes. A current-only result
   // can legitimately omit a shift that has since been archived.
@@ -368,9 +452,26 @@ export function ShiftTemplates() {
     [wanted.start, wanted.end],
   );
   const axis = frozenAxis ?? computedAxis;
+  const tickHours = useMemo(() => {
+    const step = 4 * 60;
+    const first =
+      axis.start <= 7 * 60 && axis.end >= 31 * 60
+        ? 7 * 60
+        : Math.ceil(axis.start / step) * step;
+    const out: number[] = [];
+    for (let m = first; m <= axis.end; m += step) {
+      if (m >= axis.start) out.push(m);
+    }
+    if (out.length === 0 || out[0]! - axis.start >= step) {
+      out.unshift(axis.start);
+    }
+    return out;
+  }, [axis.start, axis.end]);
+  const firstTick = tickHours[0] ?? 7 * 60;
+  const secondTick = tickHours[1] ?? firstTick + 4 * 60;
   const lines = {
-    "--first-line": `${axisPercent(7 * 60, axis)}%`,
-    "--next-line": `${axisPercent(11 * 60, axis)}%`,
+    "--first-line": `${axisPercent(firstTick, axis)}%`,
+    "--next-line": `${axisPercent(secondTick, axis)}%`,
   } as CSSProperties;
 
   // Stable handlers let memo(ShiftLane) skip the lanes that didn't change.
@@ -380,6 +481,7 @@ export function ShiftTemplates() {
   const adjustTimes = useCallback((times: ShiftTimes) => {
     setOpen((now) =>
       now &&
+      !now.isNew &&
       !now.row.archived_at &&
       (now.data.start_time !== times.start_time ||
         now.data.end_time !== times.end_time)
@@ -398,7 +500,12 @@ export function ShiftTemplates() {
 
   function save() {
     if (!open) return;
-    const { row, data } = settled(open);
+    const next = settled(open);
+    if (next.isNew) {
+      void run(() => createShiftTemplate(next.data), saving("Shift added"));
+      return;
+    }
+    const { row, data } = next;
     if (row.active_status === "active" && data.active_status === "inactive")
       setConfirmation({
         kind: "inactive",
@@ -424,7 +531,7 @@ export function ShiftTemplates() {
     setConfirmation(null);
   }
   function reloadSelected() {
-    if (!open) return;
+    if (!open || open.isNew) return;
     usage.reload();
     void run(
       () => getShiftTemplate(open.row.id),
@@ -433,8 +540,8 @@ export function ShiftTemplates() {
   }
 
   function lane(row: ShiftTemplate) {
-    const selected = open?.row.id === row.id;
-    const moved = selected && timesText(open.drawn) !== timesText(row);
+    const selected = Boolean(open && !open.isNew && open.row.id === row.id);
+    const moved = selected && open && timesText(open.drawn) !== timesText(row);
     return (
       <ShiftLane
         key={row.id}
@@ -484,6 +591,9 @@ export function ShiftTemplates() {
           )}
         </div>
         <div className="push cluster">
+          {!restricting && feedback && (
+            <SaveStatusPill dirty={dirty} feedback={feedback} />
+          )}
           <div className="segmented" role="group" aria-label="Shifts view">
             <button
               type="button"
@@ -493,7 +603,7 @@ export function ShiftTemplates() {
                 if (restricting) restrictions.change(() => setView("shifts"));
               }}
             >
-              Shifts
+              Shift times
               {dirty && restricting && <UnsavedIndicator />}
             </button>
             <button
@@ -505,15 +615,15 @@ export function ShiftTemplates() {
                   restrictions.change(() => setView("restrictions"));
               }}
             >
-              Who can&rsquo;t work a shift
+              Staff restrictions
             </button>
           </div>
           {!restricting && (
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busy || !list.data}
-              onClick={() => setAdding(true)}
+              disabled={busy || !list.data || Boolean(open?.isNew)}
+              onClick={() => requestSwitch({ kind: "new" })}
             >
               Add a shift
             </button>
@@ -554,9 +664,6 @@ export function ShiftTemplates() {
             )}
             {list.data && (
               <div className="shift-summary-controls">
-                {!open && feedback && (
-                  <SaveStatusPill dirty={false} feedback={feedback} />
-                )}
                 {(day.total > 0 || withArchived || search !== "") && (
                   <input
                     type="search"
@@ -588,7 +695,12 @@ export function ShiftTemplates() {
             onReload={reloadSelected}
           />
         )}
-        {day && day.total === 0 && !withArchived && !loading && !list.error ? (
+        {day &&
+        day.total === 0 &&
+        !withArchived &&
+        !loading &&
+        !list.error &&
+        !open ? (
           <div className="empty">
             <p>
               No shift templates yet. Add your first shift to start building the
@@ -598,7 +710,7 @@ export function ShiftTemplates() {
               type="button"
               className="btn btn-primary"
               disabled={busy}
-              onClick={() => setAdding(true)}
+              onClick={() => requestSwitch({ kind: "new" })}
             >
               Add a shift
             </button>
@@ -610,7 +722,7 @@ export function ShiftTemplates() {
                 <div className="shift-axis" aria-hidden="true">
                   <span className="shift-axis-spacer" />
                   <div>
-                    {hours.map((minute) => (
+                    {tickHours.map((minute) => (
                       <span
                         key={minute}
                         style={{ left: `${axisPercent(minute, axis)}%` }}
@@ -663,15 +775,18 @@ export function ShiftTemplates() {
             {open && (
               <aside className="shift-inspector" aria-label="Shift inspector">
                 <ShiftEditor
-                  key={open.row.id}
+                  key={open.isNew ? "new-shift" : open.row.id}
                   row={open.row}
                   title={
-                    saved.titles.get(open.row.id) ?? shiftNames(open.row).title
+                    open.isNew
+                      ? open.data.name.trim() || "New shift"
+                      : (saved.titles.get(open.row.id) ??
+                        shiftNames(open.row).title)
                   }
                   data={open.data}
                   preview={settled(open).data}
                   dirty={dirty}
-                  use={neededBy(open.row)}
+                  use={open.isNew ? null : neededBy(open.row)}
                   busy={busy}
                   feedback={feedback}
                   formRef={formRef}
@@ -681,17 +796,20 @@ export function ShiftTemplates() {
                     setOpen(withTimes(open, times, whole))
                   }
                   onSettle={() => setOpen((now) => now && settled(now))}
-                  onChange={(patch) =>
-                    setOpen({ ...open, data: { ...open.data, ...patch } })
-                  }
+                  onChange={(patch) => setOpen(withPatch(open, patch))}
                   onPutBack={() => {
-                    setOpen(openShift(open.row));
-                    focusLane(open.row.id, true);
+                    if (open.isNew) {
+                      setOpen(newOpenShift());
+                    } else {
+                      setOpen(openShift(open.row));
+                      focusLane(open.row.id, true);
+                    }
                   }}
                   onSave={save}
-                  onArchive={() =>
-                    setConfirmation({ kind: "archive", row: open.row })
-                  }
+                  onArchive={() => {
+                    if (!open.isNew)
+                      setConfirmation({ kind: "archive", row: open.row });
+                  }}
                   onReload={reloadSelected}
                   onClose={() => requestSwitch({ kind: "close" })}
                 />
@@ -709,18 +827,6 @@ export function ShiftTemplates() {
             currentData: list.currentData ? targets : null,
             error: list.error,
             reload: refreshSources,
-          }}
-        />
-      )}
-      {adding && (
-        <AddShift
-          onClose={() => setAdding(false)}
-          onAdded={(row) => {
-            setAdding(false);
-            list.reload();
-            announce("Shift added.");
-            requestSwitch({ kind: "row", row });
-            focusLane(row.id, false);
           }}
         />
       )}
@@ -748,13 +854,56 @@ export function ShiftTemplates() {
           </p>
         </RecordStatusConfirmation>
       )}
-      {switchDialog && (
-        <DirtySwitchDialog
-          subject={open ? savedTitle(open.row) : "this shift"}
-          busy={busy}
-          {...switchDialog}
-        />
-      )}
+      {switchDialog &&
+        (() => {
+          const subject = open
+            ? open.isNew
+              ? open.data.name.trim() || "this new shift"
+              : savedTitle(open.row)
+            : "this shift";
+          const openArchived =
+            open !== null && !open.isNew && open.row.archived_at !== null;
+          const openPaidOk =
+            open !== null &&
+            previewShiftTime(open.data.start_time, open.data.end_time).ok;
+          const openUse = open && !open.isNew ? neededBy(open.row) : null;
+          const openBlocked =
+            open !== null &&
+            !open.isNew &&
+            Boolean(openUse) &&
+            crossesMidnight(open.data) !== crossesMidnight(open.row);
+          const openBlankName =
+            open !== null && open.isNew && open.data.name.trim() === "";
+          const canSaveOpen =
+            open !== null &&
+            !openArchived &&
+            !openBlankName &&
+            openPaidOk &&
+            !openBlocked;
+          let saveBlocker: string | undefined;
+          if (!canSaveOpen && open !== null && !openArchived) {
+            if (openBlankName) {
+              saveBlocker = "Enter a name before saving.";
+            } else if (!openPaidOk) {
+              saveBlocker =
+                "Type a start and an end, like 0900 and 1730. They can’t be the same.";
+            } else if (openBlocked) {
+              const overnight = crossesMidnight(open.data);
+              saveBlocker = `${subject} would now end ${overnight ? "the next day" : "the same day"}. Weekly needs expects it to end ${overnight ? "the same day" : "the next day"}, so this can’t be saved.`;
+            }
+          }
+          return (
+            <DirtySwitchDialog
+              subject={subject}
+              busy={busy}
+              {...switchDialog}
+              onSaveAndContinue={
+                canSaveOpen ? switchDialog.onSaveAndContinue : undefined
+              }
+              {...(saveBlocker ? { error: saveBlocker } : {})}
+            />
+          );
+        })()}
     </section>
   );
 }
