@@ -31,7 +31,7 @@ import {
   type Run,
 } from "./effects";
 import { EffectList, EffectPanel, type EffectItem } from "./EffectPanel";
-import { LimitChart } from "./LimitChart";
+import { LimitChart, RunsChart } from "./LimitChart";
 import type { Roster } from "./useCurrentRoster";
 
 /** With nothing over the limit, the few that come closest. */
@@ -174,58 +174,6 @@ const runItem =
     detail: runText(run),
     to: personHref(scheduleId, run.person.id, run.start),
   });
-
-function RunsChart({
-  runs,
-  limit,
-  onPick,
-}: {
-  runs: readonly Run[];
-  limit: number;
-  onPick: (days: number) => void;
-}) {
-  const first =
-    limit >= 3 && limit <= 9 ? 3 : Math.min(25, Math.max(1, limit - 3));
-  const countCols = 7;
-  const columns = Array.from({ length: countCols }, (_, i) => {
-    const days = first + i;
-    return { days, count: longRunCount(runs, days) };
-  });
-  const most = Math.max(0, ...columns.map(({ count }) => count));
-  if (most === 0) return null;
-  return (
-    <figure className="rules-chart">
-      <figcaption>
-        Click a day limit to test how many stretches exceed it
-      </figcaption>
-      <div
-        className="rules-chart-strip"
-        role="group"
-        aria-label="Test consecutive day limits"
-      >
-        {columns.map(({ days, count }) => (
-          <button
-            key={days}
-            type="button"
-            className="rules-chart-pill"
-            aria-pressed={days === limit}
-            aria-label={`Set limit to ${plural(days, "day")}. ${count === 1 ? "1 stretch is" : `${count} stretches are`} longer.`}
-            onClick={() => onPick(days)}
-          >
-            <span className="rules-chart-count">{count}</span>
-            <span className="rules-chart-meter" aria-hidden="true">
-              <span
-                className="rules-chart-bar"
-                style={{ height: `${Math.max(8, (count / most) * 100)}%` }}
-              />
-            </span>
-            <span className="rules-chart-label">{days}d</span>
-          </button>
-        ))}
-      </div>
-    </figure>
-  );
-}
 
 export function RunsEffect({
   roster,

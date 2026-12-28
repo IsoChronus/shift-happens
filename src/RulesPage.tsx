@@ -176,20 +176,14 @@ function RuleRow({
       className="rules-row"
       aria-label={label}
       data-selected={selected || undefined}
+      onClick={onSelect}
       onFocus={onSelect}
     >
       <div className="rules-row-head">
         <span className="rules-row-title">{label}</span>
         <div className="cluster">
           {wasText && <span className="tag tag-warn">was {wasText}</span>}
-          <button
-            type="button"
-            className="btn btn-sm btn-quiet rules-preview-btn"
-            aria-pressed={selected}
-            onClick={onSelect}
-          >
-            {selected ? "Previewing" : "Preview impact"}
-          </button>
+          {selected && <span className="tag">Previewing</span>}
         </div>
       </div>
       {children}
@@ -793,6 +787,12 @@ export function RulesPage({
           </select>
           .
         </p>
+        <p className="fine-print" style={{ marginTop: 4 }}>
+          Weekly overtime starts after{" "}
+          {hoursWords(policy.weeklyOvertimeThresholdMinutes)}. Holiday turns
+          count from {policy.holidayRotationStartYear} (
+          <Link to="/holidays">Holidays</Link>).
+        </p>
         {note(WEEK)}
       </>,
     ],
@@ -959,19 +959,24 @@ export function RulesPage({
         </div>
         <div className="push cluster">
           <SaveStatusPill
-            dirty={open.length > 0}
+            dirty={false}
             feedback={
-              outcome
+              outcome && !outcome.failed
                 ? {
                     message: outcome.text,
                     stale: false,
-                    failed: outcome.failed,
+                    failed: false,
                   }
                 : null
             }
           />
         </div>
       </header>
+      {outcome?.failed && (
+        <p className="notice notice-error" role="alert">
+          {outcome.text}
+        </p>
+      )}
       {policy.twoWeekAnchorDate === null && (
         <div className="notice notice-warn rules-top-anchor-warn">
           <p style={{ margin: 0 }}>
@@ -1010,17 +1015,6 @@ export function RulesPage({
             ? [row, <Fragment key={`${key}-effect`}>{effect()}</Fragment>]
             : [row];
         })}
-        <div className="rules-fixed">
-          <h2>Set by the app</h2>
-          <p>
-            Overtime starts after{" "}
-            {hoursWords(policy.weeklyOvertimeThresholdMinutes)} in a work week.
-          </p>
-          <p>
-            Holiday turns are counted from {policy.holidayRotationStartYear}.{" "}
-            <Link to="/holidays">Open Holidays</Link>
-          </p>
-        </div>
       </div>
       <DirtyBar
         dirty={open.length > 0}
