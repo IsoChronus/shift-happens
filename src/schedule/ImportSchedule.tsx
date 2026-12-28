@@ -1,20 +1,26 @@
 import { appendToGroup } from "../lib/grouping";
+import { BackIcon, CloseIcon } from "../components/icons";
 import { ImportFilePicker } from "../components/ImportFilePicker";
+import { ModalDialog } from "../components/ModalDialog";
 import {
+  useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
   type MouseEvent,
+  type ReactNode,
   type RefObject,
 } from "react";
-import { useNavigate } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
-import { useDialogDraft, useWriteGuard } from "../hooks/useWindowDraft";
+import { panelProps, tabProps, useTablistKeys } from "../hooks/useTablistKeys";
+import { useWriteGuard } from "../hooks/useWindowDraft";
 import { useAnnouncement } from "../lib/announce";
 import { DirtyPageGuard, DirtySwitchDialog } from "../RecordControls";
 import { desktopInvoke, readCommandResult } from "../lib/ipc";
 import { errorText } from "../lib/recordFeedback";
-import { readWorkbook } from "../lib/fileDetails";
+import { IMPORT_BYTE_LIMIT, readWorkbook } from "../lib/fileDetails";
 import { exclusionLabels } from "../lib/generation";
 import { editorFindingLabel } from "../lib/editorText";
 import { employmentLabels, type EmploymentType } from "../lib/employees";
@@ -34,7 +40,7 @@ import {
 } from "../lib/staffLabels";
 import { nameError, plural } from "../lib/text";
 import { OpenCreated } from "./OpenCreated";
-import { ReviewDialog, ReviewTable } from "./ReviewDialog";
+import { ReviewTable } from "./ReviewDialog";
 
 type DayKind = "shift" | "day_off" | "unavailable" | "off" | "unknown";
 type Reason = "saved" | "same_name" | "initials" | "prefix" | "similar";
@@ -232,19 +238,15 @@ const importing = "Importing…";
 
 export function ImportSchedulePage() {
   const navigate = useNavigate();
-  return (
-    <ImportSchedule pageMode onClose={() => void navigate("/schedules")} />
-  );
+  return <ImportSchedule onClose={() => void navigate("/schedules")} />;
 }
 
 export function ImportSchedule({
   onCreated,
   onClose,
-  pageMode = false,
 }: {
   onCreated?: (() => void) | undefined;
   onClose: () => void;
-  pageMode?: boolean;
 }) {
   const [bytes, setBytes] = useState<number[] | null>(null);
   const [book, setBook] = useState<Workbook | null>(null);
@@ -257,6 +259,7 @@ export function ImportSchedule({
   // Active row index in the optional right-side Split Dates / New Employee drawer.
   const [splitIndex, setSplitIndex] = useState<number | null>(null);
   const [addingRow, setAddingRow] = useState<number | null>(null);
+  const [editingRow, setEditingRow] = useState<number | null>(null);
   const [showMatched, setShowMatched] = useState(false);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const anchor = useRef<string | null>(null);
@@ -271,13 +274,15 @@ export function ImportSchedule({
     count: number;
   } | null>(null);
   const inFlight = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const hasUnsavedImport = !!book && !createdId;
   useWriteGuard(busy === importing, "the schedule import", !!error);
-  const { requestClose, confirmation } = useDialogDraft(
-    pageMode ? false : hasUnsavedImport,
-    "the schedule import",
-    onClose,
-  );
   const [switching, setSwitching] = useState<{ sheet: string | null } | null>(
     null,
   );
@@ -288,12 +293,7 @@ export function ImportSchedule({
   const selectAllButton = useRef<HTMLButtonElement>(null);
   const reviewButton = useRef<HTMLButtonElement>(null);
   const focusAfterRender = useFocusAfterRender();
-  const focusDialog = () =>
-    focusAfterRender(
-      () =>
-        pageMode ? pageHeading.current : stepStrip.current?.closest("dialog"),
-      true,
-    );
+  const focusDialog = () => focusAfterRender(() => pageHeading.current, true);
 
   const employees = book?.employees;
   const staff = useMemo(() => indexStaff(employees ?? []), [employees]);
@@ -333,6 +333,9 @@ export function ImportSchedule({
   );
   const waiting = statuses.filter((s) => s.open > 0).length;
   const connected = statuses.filter((s) => s.chosen.length > 0).length;
+  const skippedRows = statuses.filter(
+    (s) => s.open === 0 && s.chosen.length === 0,
+  ).length;
 
   async function load(file: File | null, sheet: string | null) {
     if (inFlight.current) return;
@@ -363,6 +366,7 @@ export function ImportSchedule({
       setShowMatched(!anyUnmatched);
       setSplitIndex(null);
       setAddingRow(null);
+      setEditingRow(null);
       setTargets(first);
       setPreSkip(null);
       setNewPeople({});
@@ -405,6 +409,7 @@ export function ImportSchedule({
     setDrafts(new Map());
     setSplitIndex(null);
     setAddingRow(null);
+    setEditingRow(null);
     setPreview(null);
     setRequest(null);
     setError("");
@@ -420,6 +425,7 @@ export function ImportSchedule({
     const person = book?.people[index];
     setSplitIndex(index);
     setAddingRow(null);
+    setEditingRow(null);
     if (!person) return selectDays();
     const open = undecided(person, targets[index] ?? {});
     selectDays(open.length ? open : person.days.filter(importable));
@@ -447,14 +453,8 @@ export function ImportSchedule({
     setTargets(next);
     setPreSkip(null);
     if (addingRow === index) setAddingRow(null);
+    if (editingRow === index) setEditingRow(null);
     if (splitIndex === index) setSplitIndex(null);
-  }
-
-  function clearRow(index: number) {
-    const next = targets.map((t, i) => (i === index ? {} : t));
-    pruneUnusedNewPeople(next);
-    setTargets(next);
-    setPreSkip(null);
   }
 
   function skipAllUnmatched() {
@@ -473,6 +473,7 @@ export function ImportSchedule({
     setPreSkip({ targets, count });
     setTargets(next);
     setSplitIndex(null);
+    setEditingRow(null);
     selectDays();
     focusAfterRender(() => reviewButton.current);
   }
@@ -481,6 +482,7 @@ export function ImportSchedule({
     if (!book || !preSkip) return;
     const restored = preSkip;
     setPreSkip(null);
+    setEditingRow(null);
     setTargets(restored.targets);
   }
 
@@ -625,6 +627,26 @@ export function ImportSchedule({
     setRequest(null);
   }
 
+  function retireCompletedImport() {
+    setBytes(null);
+    setBook(null);
+    setTargets([]);
+    setNewPeople({});
+    setDrafts(new Map());
+    setSplitIndex(null);
+    setAddingRow(null);
+    setEditingRow(null);
+    setShowMatched(false);
+    setSelected(new Set());
+    anchor.current = null;
+    setName("");
+    setRequest(null);
+    setPreview(null);
+    setPreSkip(null);
+    setSwitching(null);
+    setError("");
+  }
+
   async function create() {
     if (inFlight.current || busy || !request || !preview) return;
     inFlight.current = true;
@@ -636,14 +658,17 @@ export function ImportSchedule({
           request: { request, token: preview.token },
         }),
       );
+      if (!mounted.current) return;
+      retireCompletedImport();
       setCreatedId(plan.id);
     } catch (e) {
+      if (!mounted.current) return;
       setError(errorText(e));
       backToNames();
       focusAfterRender(() => reviewButton.current, true);
     } finally {
       inFlight.current = false;
-      setBusy("");
+      if (mounted.current) setBusy("");
     }
   }
 
@@ -683,15 +708,6 @@ export function ImportSchedule({
   useAnnouncement(book && !preview ? null : busy || null);
   useAnnouncement(error || null, "assertive");
 
-  if (createdId)
-    return (
-      <OpenCreated
-        id={createdId}
-        onCreated={onCreated}
-        onClose={pageMode ? () => {} : onClose}
-      />
-    );
-
   const splitPerson =
     splitIndex !== null ? book?.people[splitIndex] : undefined;
   const resolvedCount = book ? book.people.length - waiting : 0;
@@ -706,9 +722,11 @@ export function ImportSchedule({
             {busy ||
               (waiting
                 ? `${plural(waiting, "name")} still need${waiting === 1 ? "s" : ""} a match.`
-                : connected
-                  ? `Matched ${connected} of ${plural(resolvedCount, "name")}.`
-                  : "Match at least one name to continue.")}
+                : connected === 0
+                  ? `All ${plural(resolvedCount, "name")} skipped. Match at least one name to continue.`
+                  : skippedRows > 0
+                    ? `${connected} matched · ${skippedRows} skipped · ready to review.`
+                    : `All ${plural(connected, "name")} matched · ready to review.`)}
           </span>
           <div className="cluster">
             <button
@@ -773,7 +791,20 @@ export function ImportSchedule({
         className={step === 2 ? "is-current" : step > 2 ? "is-done" : undefined}
         aria-current={step === 2 ? "step" : undefined}
       >
-        2. Match staff
+        {step === 3 && !busy ? (
+          <button
+            type="button"
+            className="btn-link"
+            onClick={() => {
+              backToNames();
+              focusDialog();
+            }}
+          >
+            2. Match staff
+          </button>
+        ) : (
+          "2. Match staff"
+        )}
       </li>
       <li
         className={step === 3 ? "is-current" : undefined}
@@ -786,7 +817,6 @@ export function ImportSchedule({
 
   const importContent = (
     <>
-      {confirmation && <DirtySwitchDialog {...confirmation} />}
       {switching && (
         <DirtySwitchDialog
           subject={
@@ -800,7 +830,6 @@ export function ImportSchedule({
           onDiscard={() => switchTo(switching.sheet)}
         />
       )}
-      {!pageMode && stepStripEl}
       {!book ? (
         <div className="import-file-step">
           <ul className="import-checklist">
@@ -814,12 +843,13 @@ export function ImportSchedule({
             </li>
             <li>
               <strong>Reusing an existing week?</strong> Use{" "}
-              <strong>Copy a week</strong> instead of importing a Shift Happens
-              export.
+              <Link to="/schedules?tool=copy">Copy a week</Link> instead of
+              importing a Shift Happens export.
             </li>
           </ul>
           <ImportFilePicker
             accept=".xlsx"
+            maxBytes={IMPORT_BYTE_LIMIT}
             label="Drop an Excel schedule here, or click to browse"
             help="Accepts .xlsx workbooks up to 2 MB · Files stay on this computer"
             busy={!!busy}
@@ -883,21 +913,6 @@ export function ImportSchedule({
                 {displayLocalDate(book.end_date)} ·{" "}
                 {plural(book.people.length, "name")}
               </span>
-              {waiting > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-quiet"
-                  disabled={!!busy || connected === 0}
-                  title={
-                    connected === 0
-                      ? "Match at least one staff member before skipping the rest."
-                      : undefined
-                  }
-                  onClick={skipAllUnmatched}
-                >
-                  Skip remaining ({waiting})
-                </button>
-              )}
             </div>
           </div>
 
@@ -934,34 +949,28 @@ export function ImportSchedule({
             inert={!!busy}
           >
             <div className="import-mapping-pane">
-              {waiting === 0 && (
-                <div className="import-done-card" role="status">
-                  <div>
-                    <strong>
-                      All {plural(book.people.length, "name")} matched
-                    </strong>
-                    <p className="fine-print">
-                      {connected > 0
-                        ? `${plural(connected, "staff member")} ready for review.`
-                        : "All rows are currently skipped. Match at least one person below to import."}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={!!busy || !connected}
-                    onClick={() => void review()}
-                  >
-                    Review import →
-                  </button>
-                </div>
-              )}
-
               {needsReview.length > 0 && (
                 <section className="import-group">
-                  <h3 className="import-group-title">
-                    Needs review ({needsReview.length})
-                  </h3>
+                  <div className="cluster-between" style={{ marginBottom: 6 }}>
+                    <h3 className="import-group-title" style={{ margin: 0 }}>
+                      Needs review ({needsReview.length})
+                    </h3>
+                    {waiting > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-quiet"
+                        disabled={!!busy || connected === 0}
+                        title={
+                          connected === 0
+                            ? "Match at least one staff member before skipping the rest."
+                            : undefined
+                        }
+                        onClick={skipAllUnmatched}
+                      >
+                        Skip remaining ({waiting})
+                      </button>
+                    )}
+                  </div>
                   <div className="import-row-list">
                     {needsReview.map(({ person, index, status }) => (
                       <MappingRow
@@ -999,116 +1008,157 @@ export function ImportSchedule({
                     Matched &amp; skipped ({matchedRows.length})
                   </summary>
                   <div className="import-row-list">
-                    {matchedRows.map(({ person, index, status }) => (
-                      <div key={index} className="import-map-row is-done">
-                        <div className="import-map-name">
-                          <strong>{person.label}</strong>
-                          <span className="fine-print">
-                            {plural(status.days, "day")}
-                          </span>
-                        </div>
-                        <div className="import-map-status">
-                          <PersonStatus status={status} name={targetName} />
-                        </div>
-                        <div className="import-map-actions">
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-quiet"
-                            onClick={() => clearRow(index)}
-                          >
-                            Change
-                          </button>
-                          {status.days > 1 && (
+                    {matchedRows.map(({ person, index, status }) =>
+                      editingRow === index ? (
+                        <MappingRow
+                          key={index}
+                          person={person}
+                          index={index}
+                          status={status}
+                          staff={staff}
+                          additions={additions}
+                          targetName={targetName}
+                          isSplitting={splitIndex === index}
+                          isAdding={addingRow === index}
+                          draft={drafts.get(index)}
+                          onMatch={(key) => matchWholeRow(index, key)}
+                          onSkip={() => matchWholeRow(index, SKIP)}
+                          onToggleAdd={() =>
+                            setAddingRow((cur) =>
+                              cur === index ? null : index,
+                            )
+                          }
+                          onEditDraft={(d) => editPerson(index, d)}
+                          onAddPerson={(p) => addPersonForRow(index, p, true)}
+                          onSplit={() => openSplit(index)}
+                          onCancelEdit={() => {
+                            setEditingRow(null);
+                            if (addingRow === index) setAddingRow(null);
+                          }}
+                        />
+                      ) : (
+                        <div key={index} className="import-map-row is-done">
+                          <div className="import-map-name">
+                            <strong>{person.label}</strong>
+                            <span className="fine-print">
+                              {plural(status.days, "day")}
+                            </span>
+                          </div>
+                          <div className="import-map-status">
+                            <PersonStatus status={status} name={targetName} />
+                          </div>
+                          <div className="import-map-actions">
                             <button
                               type="button"
                               className="btn btn-sm btn-quiet"
-                              aria-pressed={splitIndex === index}
-                              onClick={() => openSplit(index)}
+                              onClick={() => {
+                                setEditingRow(index);
+                                setAddingRow(null);
+                              }}
                             >
-                              Split dates…
+                              Change
                             </button>
-                          )}
+                            {status.days > 1 && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-quiet"
+                                aria-pressed={splitIndex === index}
+                                onClick={() => openSplit(index)}
+                              >
+                                Split dates…
+                              </button>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      ),
+                    )}
                   </div>
                 </details>
               )}
             </div>
 
             {splitPerson && splitIndex !== null && (
-              <aside
-                className="import-split-drawer"
-                aria-label={`Split dates for ${splitPerson.label}`}
+              <ModalDialog
+                portal
+                busy={!!busy}
+                className="sheet import-split-sheet"
+                aria-labelledby="import-split-title"
+                onClose={() => setSplitIndex(null)}
               >
-                <div className="import-split-head">
+                <div className="sheet-header">
                   <div>
-                    <h3>Split dates · {splitPerson.label}</h3>
+                    <h2 id="import-split-title">
+                      Split dates · {splitPerson.label}
+                    </h2>
                     <p className="fine-print">
                       Assign subsets of dates to different staff members.
                     </p>
                   </div>
                   <button
                     type="button"
-                    className="btn btn-sm btn-quiet"
+                    className="btn btn-sm btn-quiet modal-close-btn"
+                    aria-label="Close split dates (Esc)"
+                    title="Close (Esc)"
                     onClick={() => setSplitIndex(null)}
                   >
-                    Done
+                    <CloseIcon />
                   </button>
                 </div>
-                <Calendar
-                  book={book}
-                  person={splitPerson}
-                  targets={targets[splitIndex] ?? {}}
-                  selected={selected}
-                  targetName={targetName}
-                  onClick={clickDay}
-                />
-                <div className="cluster">
-                  <span className="fine-print">
-                    {plural(selected.size, "day")} selected
-                  </span>
-                  <button
-                    ref={selectAllButton}
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={!splitPerson.days.some(importable)}
-                    onClick={() =>
-                      selectDays(splitPerson.days.filter(importable))
-                    }
-                  >
-                    Select all
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-quiet"
-                    disabled={!selected.size}
-                    onClick={() => {
-                      selectDays();
-                      focusAfterRender(() => selectAllButton.current);
-                    }}
-                  >
-                    Clear
-                  </button>
-                </div>
-                {selected.size > 0 ? (
-                  <Connect
-                    key={`${splitIndex}:${book.sheet}`}
+                <div className="sheet-body import-split-body">
+                  <Calendar
+                    book={book}
                     person={splitPerson}
-                    edited={drafts.get(splitIndex)}
-                    onEdit={(d) => editPerson(splitIndex, d)}
-                    staff={staff}
-                    additions={additions}
-                    picker={staffPicker}
-                    onConnect={connectSelected}
-                    onAdd={(p) => addPersonForRow(splitIndex, p, false)}
+                    targets={targets[splitIndex] ?? {}}
+                    selected={selected}
+                    targetName={targetName}
+                    onClick={clickDay}
                   />
-                ) : (
-                  <p className="fine-print">
-                    Select one or more days above to match or skip them.
-                  </p>
-                )}
-              </aside>
+                  <div className="cluster">
+                    <span className="fine-print">
+                      {plural(selected.size, "day")} selected
+                    </span>
+                    <button
+                      ref={selectAllButton}
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={!splitPerson.days.some(importable)}
+                      onClick={() =>
+                        selectDays(splitPerson.days.filter(importable))
+                      }
+                    >
+                      Select all
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-quiet"
+                      disabled={!selected.size}
+                      onClick={() => {
+                        selectDays();
+                        focusAfterRender(() => selectAllButton.current);
+                      }}
+                    >
+                      Clear
+                    </button>
+                  </div>
+                  {selected.size > 0 ? (
+                    <Connect
+                      key={`${splitIndex}:${book.sheet}`}
+                      person={splitPerson}
+                      edited={drafts.get(splitIndex)}
+                      onEdit={(d) => editPerson(splitIndex, d)}
+                      staff={staff}
+                      additions={additions}
+                      picker={staffPicker}
+                      onConnect={connectSelected}
+                      onAdd={(p) => addPersonForRow(splitIndex, p, false)}
+                    />
+                  ) : (
+                    <p className="fine-print">
+                      Select one or more days above to match or skip them.
+                    </p>
+                  )}
+                </div>
+              </ModalDialog>
             )}
           </div>
         </div>
@@ -1117,60 +1167,297 @@ export function ImportSchedule({
     </>
   );
 
-  if (pageMode) {
-    return (
-      <section
-        className="page schedule-import-page"
-        aria-labelledby="page-title"
-      >
-        <DirtyPageGuard
-          dirty={hasUnsavedImport}
-          subject="the schedule import"
+  return (
+    <section className="page schedule-import-page" aria-labelledby="page-title">
+      <DirtyPageGuard dirty={hasUnsavedImport} subject="the schedule import" />
+      {createdId && (
+        <OpenCreated
+          id={createdId}
+          onCreated={onCreated}
+          closeOnNavigate={false}
+          onClose={() => setCreatedId("")}
         />
-        <header className="import-page-header">
-          <div className="import-page-header-left">
-            <button
-              type="button"
-              className="btn btn-sm btn-quiet"
-              disabled={!!busy}
-              onClick={onClose}
-            >
-              <span aria-hidden="true">‹</span> All schedules
-            </button>
-            <h1 id="page-title" ref={pageHeading} tabIndex={-1}>
-              Import schedule
-            </h1>
-          </div>
-          {stepStripEl}
-        </header>
-        <div className="import-page-body">{importContent}</div>
-        {(book || busy) && (
-          <footer className="import-page-footer">
-            {book && errorNotice}
-            {footer}
-          </footer>
+      )}
+      <header className="import-page-header">
+        <div className="import-page-header-left">
+          <button
+            type="button"
+            className="btn btn-sm btn-quiet"
+            disabled={!!busy || !!createdId}
+            onClick={onClose}
+          >
+            <BackIcon /> All schedules
+          </button>
+          <h1 id="page-title" ref={pageHeading} tabIndex={-1}>
+            Import schedule
+          </h1>
+        </div>
+        {stepStripEl}
+      </header>
+      <div className="import-page-body">
+        {createdId ? (
+          <p className="status-line">Opening imported schedule…</p>
+        ) : (
+          importContent
         )}
-      </section>
-    );
+      </div>
+      {!createdId && (book || busy) && (
+        <footer className="import-page-footer">
+          {book && errorNotice}
+          {footer}
+        </footer>
+      )}
+    </section>
+  );
+}
+
+function NewEmployeeInlineForm({
+  legend,
+  draft,
+  problem,
+  taken,
+  takenNote,
+  className,
+  onChange,
+  onAdd,
+  onCancel,
+}: {
+  legend: string;
+  draft: NewPerson;
+  problem: string;
+  taken: boolean;
+  takenNote: string;
+  className?: string | undefined;
+  onChange: (patch: Partial<NewPerson>) => void;
+  onAdd: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <fieldset className={className ? `import-new ${className}` : "import-new"}>
+      <legend>{legend}</legend>
+      <div className="import-new-fields">
+        <label>
+          First name
+          <input
+            value={draft.first_name}
+            maxLength={240}
+            onChange={(e) => onChange({ first_name: e.target.value })}
+          />
+        </label>
+        <label>
+          Last name
+          <input
+            value={draft.last_name}
+            maxLength={240}
+            onChange={(e) => onChange({ last_name: e.target.value })}
+          />
+        </label>
+        <label>
+          Employment type
+          <select
+            value={draft.employment_type}
+            onChange={(e) =>
+              onChange({
+                employment_type: e.target.value as EmploymentType,
+              })
+            }
+          >
+            {Object.entries(employmentLabels).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={!!problem || taken}
+          onClick={onAdd}
+        >
+          Add &amp; match
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm btn-quiet"
+          onClick={onCancel}
+        >
+          Cancel
+        </button>
+      </div>
+      {problem && <p className="field-help">{problem}</p>}
+      {!problem && taken && <p className="field-help">{takenNote}</p>}
+    </fieldset>
+  );
+}
+
+/** Shared staff matching controls (suggestions, filter, picker, New, Skip)
+ * used by both MappingRow and Split Dates Connect. */
+function StaffMatchControls({
+  personLabel,
+  suggestions,
+  staff,
+  additions,
+  autoCommit,
+  pickerRef,
+  isAdding,
+  onSelect,
+  onToggleAdd,
+  onSkip,
+  extraActions,
+}: {
+  personLabel: string;
+  suggestions: readonly Person["matched"]["suggestions"][number][];
+  staff: ReturnType<typeof indexStaff>;
+  additions: readonly { key: string; name: string; normalized: string }[];
+  autoCommit: boolean;
+  pickerRef?: RefObject<HTMLSelectElement | null> | undefined;
+  isAdding: boolean;
+  onSelect: (key: string) => void;
+  onToggleAdd: () => void;
+  onSkip: () => void;
+  extraActions?: ReactNode;
+}) {
+  const [filter, setFilter] = useState("");
+  const [choice, setChoice] = useState<string | null>(null);
+  const needle = staffNameKey(filter);
+  const filteredStaff = staff.find(filter);
+  const filteredNew = needle
+    ? additions.filter((p) => p.normalized.includes(needle))
+    : additions;
+  const firstMatch =
+    filteredNew[0]?.key ?? (filteredStaff[0] ? "e:" + filteredStaff[0].id : "");
+  const effectiveChoice = autoCommit
+    ? ""
+    : (choice ?? (needle ? firstMatch : ""));
+  const showFilter = staff.names.size + additions.length >= 8;
+  function commitSelection(key: string) {
+    setFilter("");
+    setChoice(null);
+    onSelect(key);
+  }
+  function commitSkip() {
+    setFilter("");
+    setChoice(null);
+    onSkip();
   }
 
   return (
-    <ReviewDialog
-      title="Import schedule"
-      className="schedule-import"
-      busy={!!busy}
-      footer={
-        book || busy ? (
-          <>
-            {book && errorNotice}
-            {footer}
-          </>
-        ) : undefined
-      }
-      onClose={requestClose}
-    >
-      {importContent}
-    </ReviewDialog>
+    <>
+      {suggestions.length > 0 && (
+        <div
+          className={
+            autoCommit ? "import-row-suggestions" : "import-suggestions"
+          }
+        >
+          {!autoCommit && <span className="fine-print">Suggestions:</span>}
+          {suggestions
+            .slice(0, autoCommit ? 2 : suggestions.length)
+            .map((s) => (
+              <button
+                key={s.employee_id}
+                type="button"
+                className="pill"
+                title={`${reasons[s.reason]}${autoCommit ? " — click to match all days" : ""}`}
+                onClick={() => commitSelection("e:" + s.employee_id)}
+              >
+                Match {staff.names.get(s.employee_id)}
+              </button>
+            ))}
+        </div>
+      )}
+      <div
+        className={
+          autoCommit ? "import-row-picker" : "cluster import-connect-row"
+        }
+      >
+        {showFilter && (
+          <input
+            type="search"
+            className="import-inline-search"
+            aria-label={`Search staff for ${personLabel}`}
+            placeholder="Filter…"
+            value={filter}
+            onChange={(e) => {
+              if (!autoCommit) setChoice(null);
+              setFilter(e.target.value);
+            }}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+              const target = autoCommit ? firstMatch : effectiveChoice;
+              if (target && !e.repeat) {
+                e.preventDefault();
+                commitSelection(target);
+              }
+            }}
+          />
+        )}
+        <select
+          ref={pickerRef}
+          aria-label={`Match ${personLabel} to staff member`}
+          value={effectiveChoice}
+          onChange={(e) => {
+            if (autoCommit) {
+              if (e.target.value) commitSelection(e.target.value);
+            } else {
+              setChoice(e.target.value);
+            }
+          }}
+        >
+          <option value="">
+            {needle && filteredNew.length === 0 && filteredStaff.length === 0
+              ? "No staff match"
+              : "Match to staff…"}
+          </option>
+          {filteredNew.length > 0 && (
+            <optgroup label="New in this import">
+              {filteredNew.map(({ key, name }) => (
+                <option key={key} value={key}>
+                  {name}
+                </option>
+              ))}
+            </optgroup>
+          )}
+          {filteredStaff.length > 0 && (
+            <optgroup label="Staff list">
+              {filteredStaff.map(({ id }) => (
+                <option key={id} value={"e:" + id}>
+                  {staff.names.get(id)}
+                </option>
+              ))}
+            </optgroup>
+          )}
+        </select>
+        {!autoCommit && (
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={!effectiveChoice}
+            onClick={() => commitSelection(effectiveChoice)}
+          >
+            Match
+          </button>
+        )}
+        <div className="import-map-actions">
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-expanded={isAdding}
+            onClick={onToggleAdd}
+          >
+            New…
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-quiet"
+            onClick={commitSkip}
+          >
+            Skip
+          </button>
+          {extraActions}
+        </div>
+      </div>
+    </>
   );
 }
 
@@ -1190,6 +1477,7 @@ function MappingRow({
   onEditDraft,
   onAddPerson,
   onSplit,
+  onCancelEdit,
 }: {
   person: Person;
   index: number;
@@ -1206,18 +1494,11 @@ function MappingRow({
   onEditDraft: (person: NewPerson | null) => void;
   onAddPerson: (person: NewPerson) => void;
   onSplit: () => void;
+  onCancelEdit?: (() => void) | undefined;
 }) {
-  const [filter, setFilter] = useState("");
   const suggestions = person.matched.suggestions.filter((s) =>
     staff.names.has(s.employee_id),
   );
-  const needle = staffNameKey(filter);
-  const filteredStaff = staff.find(filter);
-  const filteredNew = needle
-    ? additions.filter((p) => p.normalized.includes(needle))
-    : additions;
-  const firstMatch =
-    filteredNew[0]?.key ?? (filteredStaff[0] ? "e:" + filteredStaff[0].id : "");
 
   const initial = suggestedPerson(person.label);
   const draft = edited ?? initial;
@@ -1250,176 +1531,61 @@ function MappingRow({
       <div className="import-map-main">
         <div className="import-map-name">
           <strong>{person.label}</strong>
-          <span className="fine-print">
-            {plural(status.days, "day")}
-            {status.open < status.days ? ` · ${status.open} left` : ""}
-          </span>
+          <span className="fine-print">{plural(status.days, "day")}</span>
           {status.chosen.length > 0 && (
             <PersonStatus status={status} name={targetName} />
           )}
         </div>
         <div className="import-map-controls">
-          {suggestions.length > 0 && (
-            <div className="import-row-suggestions">
-              {suggestions.slice(0, 2).map((s) => (
-                <button
-                  key={s.employee_id}
-                  type="button"
-                  className="pill"
-                  title={`${reasons[s.reason]} — click to match all days`}
-                  onClick={() => onMatch("e:" + s.employee_id)}
-                >
-                  Match {staff.names.get(s.employee_id)}
-                </button>
-              ))}
-            </div>
-          )}
-          <div className="import-row-picker">
-            {staff.names.size + additions.length >= 10 && (
-              <input
-                type="search"
-                className="import-inline-search"
-                aria-label={`Search staff for ${person.label}`}
-                placeholder="Filter…"
-                value={filter}
-                onChange={(e) => setFilter(e.target.value)}
-                onKeyDown={(e) => {
-                  if (
-                    e.key === "Enter" &&
-                    !e.nativeEvent.isComposing &&
-                    firstMatch
-                  ) {
-                    e.preventDefault();
-                    onMatch(firstMatch);
-                  }
-                }}
-              />
-            )}
-            <select
-              aria-label={`Match ${person.label} to staff member`}
-              value=""
-              onChange={(e) => {
-                if (e.target.value) onMatch(e.target.value);
-              }}
-            >
-              <option value="">
-                {needle &&
-                filteredNew.length === 0 &&
-                filteredStaff.length === 0
-                  ? "No staff match"
-                  : "Match to staff…"}
-              </option>
-              {filteredNew.length > 0 && (
-                <optgroup label="New in this import">
-                  {filteredNew.map(({ key, name }) => (
-                    <option key={key} value={key}>
-                      {name}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-              {filteredStaff.length > 0 && (
-                <optgroup label="Staff list">
-                  {filteredStaff.map(({ id }) => (
-                    <option key={id} value={"e:" + id}>
-                      {staff.names.get(id)}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-            </select>
-          </div>
-          <div className="import-map-actions">
-            <button
-              type="button"
-              className="btn btn-sm"
-              aria-expanded={isAdding}
-              onClick={onToggleAdd}
-            >
-              New…
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-quiet"
-              onClick={onSkip}
-            >
-              Skip
-            </button>
-            {status.days > 1 && (
-              <button
-                type="button"
-                className="btn btn-sm btn-quiet"
-                aria-pressed={isSplitting}
-                onClick={onSplit}
-              >
-                Split dates…
-              </button>
-            )}
-          </div>
+          <StaffMatchControls
+            personLabel={person.label}
+            suggestions={suggestions}
+            staff={staff}
+            additions={additions}
+            autoCommit
+            isAdding={isAdding}
+            onSelect={onMatch}
+            onToggleAdd={onToggleAdd}
+            onSkip={onSkip}
+            extraActions={
+              <>
+                {status.days > 1 && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-quiet"
+                    aria-pressed={isSplitting}
+                    onClick={onSplit}
+                  >
+                    Split dates…
+                  </button>
+                )}
+                {onCancelEdit && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-quiet"
+                    onClick={onCancelEdit}
+                  >
+                    Cancel
+                  </button>
+                )}
+              </>
+            }
+          />
         </div>
       </div>
 
       {isAdding && (
-        <fieldset className="import-new import-inline-new">
-          <legend>New employee for {person.label}</legend>
-          <div className="import-new-fields">
-            <label>
-              First name
-              <input
-                value={draft.first_name}
-                maxLength={240}
-                onChange={(e) => changeDraft({ first_name: e.target.value })}
-              />
-            </label>
-            <label>
-              Last name
-              <input
-                value={draft.last_name}
-                maxLength={240}
-                onChange={(e) => changeDraft({ last_name: e.target.value })}
-              />
-            </label>
-            <label>
-              Employment type
-              <select
-                value={draft.employment_type}
-                onChange={(e) =>
-                  changeDraft({
-                    employment_type: e.target.value as EmploymentType,
-                  })
-                }
-              >
-                {Object.entries(employmentLabels).map(([value, label]) => (
-                  <option key={value} value={value}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={!!problem || taken}
-              onClick={() => onAddPerson(draft)}
-            >
-              Add &amp; match
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-quiet"
-              onClick={onToggleAdd}
-            >
-              Cancel
-            </button>
-          </div>
-          {problem && <p className="field-help">{problem}</p>}
-          {!problem && taken && (
-            <p className="field-help">
-              Someone with this name is already on the staff list. Match to them
-              instead (row {index + 1}).
-            </p>
-          )}
-        </fieldset>
+        <NewEmployeeInlineForm
+          legend={`New employee for ${person.label}`}
+          className="import-inline-new"
+          draft={draft}
+          problem={problem}
+          taken={taken}
+          takenNote={`Someone with this name is already on the staff list. Match to them instead (row ${index + 1}).`}
+          onChange={changeDraft}
+          onAdd={() => onAddPerson(draft)}
+          onCancel={onToggleAdd}
+        />
       )}
     </div>
   );
@@ -1582,11 +1748,8 @@ function Connect({
   onConnect: (key: string) => void;
   onAdd: (person: NewPerson) => void;
 }) {
-  const [choice, setChoice] = useState<string | null>(null);
   const [adding, setAdding] = useState(!!edited);
   const done = (act: () => void) => {
-    setChoice(null);
-    setStaffFilter("");
     setAdding(false);
     act();
   };
@@ -1617,176 +1780,37 @@ function Connect({
     ) ||
     staff.shown.has(display) ||
     additions.some((p) => p.normalized === display);
-  const [staffFilter, setStaffFilter] = useState("");
-  const needle = staffNameKey(staffFilter);
-  const filteredStaff = staff.find(staffFilter);
-  const filteredNew = needle
-    ? additions.filter((p) => p.normalized.includes(needle))
-    : additions;
-  const first =
-    filteredNew[0]?.key ?? (filteredStaff[0] ? "e:" + filteredStaff[0].id : "");
-  const effectiveChoice = choice ?? (needle ? first : "");
   return (
     <section
       className="import-connect"
       aria-label={`Match the selected days for ${person.label}`}
     >
-      {suggestions.length > 0 && (
-        <div className="import-suggestions">
-          <span className="fine-print">Suggestions:</span>
-          {suggestions.map((s) => {
-            const key = "e:" + s.employee_id;
-            return (
-              <button
-                key={s.employee_id}
-                type="button"
-                className="pill"
-                title={reasons[s.reason]}
-                onClick={() => done(() => onConnect(key))}
-              >
-                Match {staff.names.get(s.employee_id)}
-              </button>
-            );
-          })}
-        </div>
-      )}
-      <div className="cluster import-connect-row">
-        {staff.names.size + additions.length >= 8 && (
-          <label className="import-staff-filter">
-            Filter
-            <input
-              type="search"
-              placeholder="Name (Enter)…"
-              value={staffFilter}
-              onChange={(e) => {
-                setChoice(null);
-                setStaffFilter(e.target.value);
-              }}
-              onKeyDown={(e) => {
-                if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
-                e.preventDefault();
-                if (!e.repeat && effectiveChoice)
-                  done(() => onConnect(effectiveChoice));
-              }}
-            />
-          </label>
-        )}
-        <label>
-          Staff member
-          <select
-            ref={picker}
-            value={effectiveChoice}
-            onChange={(e) => setChoice(e.target.value)}
-          >
-            <option value="">
-              {needle && filteredNew.length === 0 && filteredStaff.length === 0
-                ? "No staff match"
-                : "Choose staff…"}
-            </option>
-            {filteredNew.length > 0 && (
-              <optgroup label="New in this import">
-                {filteredNew.map(({ key, name }) => (
-                  <option key={key} value={key}>
-                    {name}
-                  </option>
-                ))}
-              </optgroup>
-            )}
-            {filteredStaff.length > 0 && (
-              <optgroup label="Staff list">
-                {filteredStaff.map(({ id }) => (
-                  <option key={id} value={"e:" + id}>
-                    {staff.names.get(id)}
-                  </option>
-                ))}
-              </optgroup>
-            )}
-          </select>
-        </label>
-        <button
-          type="button"
-          className="btn btn-sm"
-          disabled={!effectiveChoice}
-          onClick={() => done(() => onConnect(effectiveChoice))}
-        >
-          Match
-        </button>
-        <button
-          type="button"
-          className="btn btn-sm"
-          aria-expanded={adding}
-          onClick={() => setAdding((a) => !a)}
-        >
-          New…
-        </button>
-        <button
-          type="button"
-          className="btn btn-sm btn-quiet"
-          onClick={() => done(() => onConnect(SKIP))}
-        >
-          Skip
-        </button>
-      </div>
+      <StaffMatchControls
+        personLabel={person.label}
+        suggestions={suggestions}
+        staff={staff}
+        additions={additions}
+        autoCommit={false}
+        pickerRef={picker}
+        isAdding={adding}
+        onSelect={(key) => done(() => onConnect(key))}
+        onToggleAdd={() => setAdding((a) => !a)}
+        onSkip={() => done(() => onConnect(SKIP))}
+      />
       {adding && (
-        <fieldset className="import-new">
-          <legend>New employee</legend>
-          <div className="import-new-fields">
-            <label>
-              First name
-              <input
-                value={draft.first_name}
-                maxLength={240}
-                onChange={(e) => change({ first_name: e.target.value })}
-              />
-            </label>
-            <label>
-              Last name
-              <input
-                value={draft.last_name}
-                maxLength={240}
-                onChange={(e) => change({ last_name: e.target.value })}
-              />
-            </label>
-            <label>
-              Employment type
-              <select
-                value={draft.employment_type}
-                onChange={(e) =>
-                  change({ employment_type: e.target.value as EmploymentType })
-                }
-              >
-                {Object.entries(employmentLabels).map(([value, label]) => (
-                  <option key={value} value={value}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={!!problem || taken}
-              onClick={() => done(() => onAdd(draft))}
-            >
-              Add &amp; match
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-quiet"
-              aria-disabled={!edited}
-              onClick={edited ? () => onEdit(null) : undefined}
-            >
-              Reset
-            </button>
-          </div>
-          {problem && <p className="field-help">{problem}</p>}
-          {!problem && taken && (
-            <p className="field-help">
-              Someone with this name is already on the list. Match to them
-              instead.
-            </p>
-          )}
-        </fieldset>
+        <NewEmployeeInlineForm
+          legend="New employee"
+          draft={draft}
+          problem={problem}
+          taken={taken}
+          takenNote="Someone with this name is already on the list. Match to them instead."
+          onChange={change}
+          onAdd={() => done(() => onAdd(draft))}
+          onCancel={() => {
+            onEdit(null);
+            setAdding(false);
+          }}
+        />
       )}
     </section>
   );
@@ -1823,7 +1847,14 @@ function ReviewStep({
   statuses: RowStatus[];
   personName: (key: string) => string;
 }) {
+  const tabsId = useId();
+  const hasIssues = preview.issues.length > 0;
   const [tab, setTab] = useState<"people" | "issues">("people");
+  const activeTab = hasIssues ? tab : "people";
+  const tabIds: readonly ("people" | "issues")[] = hasIssues
+    ? ["people", "issues"]
+    : ["people"];
+  const onTabsKeyDown = useTablistKeys(tabIds, activeTab, setTab);
   const importedAs = (row: number) =>
     (statuses[row]?.chosen ?? []).map(personName).join(", ");
   const issueName = (issue: Issue) => {
@@ -1879,72 +1910,79 @@ function ReviewStep({
           </span>
         </p>
       )}
-      <div
-        className="segmented"
-        role="tablist"
-        aria-label="Import review tables"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "people"}
-          onClick={() => setTab("people")}
+      {hasIssues && (
+        <div
+          className="segmented"
+          role="tablist"
+          aria-label="Import review tables"
+          onKeyDown={onTabsKeyDown}
         >
-          People ({preview.people.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "issues"}
-          disabled={preview.issues.length === 0}
-          onClick={() => setTab("issues")}
-        >
-          Issues ({preview.issues.length})
-        </button>
-      </div>
-      {tab === "people" ? (
-        <ReviewTable
-          headers={[
-            "Sheet name",
-            "Imported as",
-            "Shifts",
-            "Days off",
-            "Unavailable",
-          ]}
-          rows={preview.people}
-          render={(p) => (
-            <>
-              <td>{p.label}</td>
-              <td>{importedAs(p.person)}</td>
-              <td className="num display">{p.shifts}</td>
-              <td className="num display">{p.days_off}</td>
-              <td className="num display">{p.unavailable}</td>
-            </>
-          )}
-        />
-      ) : (
-        <ReviewTable
-          headers={["Sheet name", "Date", "Cell", "Status", "Detail"]}
-          rows={preview.issues}
-          render={(i) => (
-            <>
-              <td>{issueName(i)}</td>
-              <td>{dayTitle(i.date)}</td>
-              <td>{i.text}</td>
-              <td>
-                <span
-                  className={
-                    i.kind === "warning" ? "tag tag-warn" : "tag tag-danger"
-                  }
-                >
-                  {i.kind === "warning" ? "Warning" : "Not imported"}
-                </span>
-              </td>
-              <td>{issueReason(i)}</td>
-            </>
-          )}
-        />
+          <button
+            type="button"
+            {...tabProps(activeTab === "people", `${tabsId}-people`)}
+            aria-controls={`${tabsId}-panel`}
+            onClick={() => setTab("people")}
+          >
+            People ({preview.people.length})
+          </button>
+          <button
+            type="button"
+            {...tabProps(activeTab === "issues", `${tabsId}-issues`)}
+            aria-controls={`${tabsId}-panel`}
+            onClick={() => setTab("issues")}
+          >
+            Issues ({preview.issues.length})
+          </button>
+        </div>
       )}
+      <div
+        id={`${tabsId}-panel`}
+        {...(hasIssues ? panelProps(`${tabsId}-${activeTab}`) : {})}
+      >
+        {activeTab === "people" ? (
+          <ReviewTable
+            headers={[
+              "Sheet name",
+              "Imported as",
+              "Shifts",
+              "Days off",
+              "Unavailable",
+            ]}
+            rows={preview.people}
+            render={(p) => (
+              <>
+                <td>{p.label}</td>
+                <td>{importedAs(p.person)}</td>
+                <td className="num display">{p.shifts}</td>
+                <td className="num display">{p.days_off}</td>
+                <td className="num display">{p.unavailable}</td>
+              </>
+            )}
+          />
+        ) : (
+          <ReviewTable
+            headers={["Sheet name", "Date", "Cell", "Status", "Detail"]}
+            rows={preview.issues}
+            render={(i) => (
+              <>
+                <td>{issueName(i)}</td>
+                <td>{dayTitle(i.date)}</td>
+                <td>{i.text}</td>
+                <td>
+                  <span
+                    className={
+                      i.kind === "warning" ? "tag tag-warn" : "tag tag-danger"
+                    }
+                  >
+                    {i.kind === "warning" ? "Warning" : "Not imported"}
+                  </span>
+                </td>
+                <td>{issueReason(i)}</td>
+              </>
+            )}
+          />
+        )}
+      </div>
       {preview.remembered.length > 0 && (
         <p className="fine-print">
           Saved for future imports:{" "}
