@@ -246,13 +246,6 @@
   .hist-share-bar.is-high {
     background: var(--warn);
   }
-  .hist-hard {
-    display: inline-flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 8px;
-    white-space: nowrap;
-  }
   .hist-heatmap-table .hist-heat-td {
     padding: 3px 4px;
   }
@@ -298,10 +291,6 @@
   .hist-heat-cell.is-dimmed {
     opacity: 0.28;
     cursor: default;
-  }
-  .hist-table-toggle {
-    display: flex;
-    justify-content: flex-start;
   }
   .hist-drilldown {
     display: grid;
@@ -413,14 +402,9 @@
     font-weight: 800;
     flex: none;
   }
-  .publication-history {
-    display: grid;
-    gap: 6px;
-    container-type: inline-size;
-  }
   .publication-row {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto auto;
     gap: 8px 12px;
     align-items: center;
     padding-block: 10px;
