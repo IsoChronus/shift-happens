@@ -81,8 +81,13 @@ export const SupplyBar = memo(function SupplyBar({
         cls: "tag-danger",
         text: `${formatHours(minutes - capacity)} over straight-time cap`,
       };
-    } else if (needed > 0) {
-      statusTag = { cls: "tag-ok", text: "Within staff capacity" };
+    } else if (uncounted > 0) {
+      statusTag = {
+        cls: "tag-muted",
+        text: "Includes shift-count mins",
+      };
+    } else if (capacity !== null && needed > 0) {
+      statusTag = { cls: "tag-ok", text: "Within est. capacity" };
     }
   }
 
@@ -112,8 +117,11 @@ export const SupplyBar = memo(function SupplyBar({
         )}
       </div>
       {capacity !== null && !noActiveStaff && (
-        <div className="wn-supply-item">
-          <span className="wn-supply-label">Straight-time cap</span>
+        <div
+          className="wn-supply-item"
+          title="Upper bound before availability, time off, and restrictions"
+        >
+          <span className="wn-supply-label">Max straight-time (est.)</span>
           <strong className="display">{formatHours(capacity)}</strong>
         </div>
       )}
