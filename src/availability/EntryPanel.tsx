@@ -28,7 +28,8 @@ import type { Employee } from "../lib/employees";
 import { displayFriendlyDate } from "../lib/localDate";
 import { isActive } from "../lib/records";
 import { useAnnouncement } from "../lib/announce";
-import { HowItWorks, LoadError, RecordFeedback } from "../RecordControls";
+import { Popover } from "../Popover";
+import { LoadError, RecordFeedback } from "../RecordControls";
 import { AnswerBar } from "./AnswerBar";
 import { EntryEditor } from "./EntryEditor";
 import { draftOf, type EntryKind } from "./entryKinds";
@@ -36,26 +37,12 @@ import { entryPeriod } from "./intervalPreview";
 import { newEntry, useEntryEditor, usePtoDecision } from "./useEntryEditor";
 import { usePtoApprovalGuard } from "./usePtoApprovalGuard";
 
-const availabilityFilterItems: readonly {
-  value: AvailabilityType | "";
-  label: string;
-}[] = [
-  { value: "", label: "All" },
-  ...(Object.entries(availabilityLabels) as [AvailabilityType, string][]).map(
-    ([value, label]) => ({ value, label }),
-  ),
-];
-
-const ptoFilterItems: readonly { value: PtoStatus | ""; label: string }[] = [
-  { value: "", label: "All" },
-  ...(Object.entries(ptoLabels) as [PtoStatus, string][]).map(
-    ([value, label]) => ({ value, label }),
-  ),
-];
 const pageSize = 50;
 
 export const EntryPanel = memo(function EntryPanel({
   kind,
+  type,
+  status,
   todayDate,
   activeOnly = false,
   newType,
@@ -70,6 +57,8 @@ export const EntryPanel = memo(function EntryPanel({
   onBusyChange,
 }: {
   kind: "availability" | "pto";
+  type: AvailabilityType | "";
+  status: PtoStatus | "";
   todayDate: string;
   activeOnly?: boolean;
   newType: AvailabilityType;
@@ -83,8 +72,6 @@ export const EntryPanel = memo(function EntryPanel({
   onSwitchKind?: ((nextKind: "availability" | "pto") => void) | undefined;
   onBusyChange?: ((busy: boolean) => void) | undefined;
 }) {
-  const [type, setType] = useState<AvailabilityType | "">("");
-  const [status, setStatus] = useState<PtoStatus | "">("");
   const showEmployee = filters.employee_id === null;
   const query = {
     ...filters,
@@ -261,8 +248,9 @@ export const EntryPanel = memo(function EntryPanel({
       entries.data?.findIndex((row) => row.id === press.entryId) ?? -1;
     const index =
       found < 0 ? Math.min(press.index, (shown?.length ?? 0) - 1) : found;
-    const edit =
-      shown?.[index]?.querySelector<HTMLElement>("[data-edit-entry]");
+    const edit = shown?.[index]?.querySelector<HTMLElement>(
+      "[data-edit-entry], .avail-row-menu > button",
+    );
     (edit ?? heading.current)?.focus();
   }, [dialogOpen, busy, entries.loading, entries.data, lastDecision, feedback]);
   /** `index` is the row's position, or -1 from the Undo bar. */
@@ -329,81 +317,6 @@ export const EntryPanel = memo(function EntryPanel({
       <h2 ref={heading} tabIndex={-1} id={titleId} className="visually-hidden">
         {title}
       </h2>
-      <HowItWorks
-        label={
-          kind === "availability"
-            ? "What each availability type means"
-            : "What Requested, Approved, Denied and Canceled mean"
-        }
-      >
-        {kind === "availability" ? (
-          <>
-            <p>
-              <strong>Available</strong> marks times the employee can work.{" "}
-              <strong>Preferred</strong> marks times they&rsquo;d rather work.{" "}
-              <strong>Unavailable</strong> and <strong>Hard block</strong> both
-              prevent overlapping shifts. For employees who require entered
-              availability, back-to-back available windows combine to cover a
-              whole shift.
-            </p>
-            <p>
-              Unavailable, hard blocks, and approved time off always override
-              available and preferred times.
-            </p>
-          </>
-        ) : (
-          <p>
-            <strong>Requested</strong> warns when assigning a shift.{" "}
-            <strong>Approved</strong> blocks overlapping shifts.{" "}
-            <strong>Denied</strong> and <strong>Canceled</strong> don&rsquo;t
-            affect scheduling. Entry status (Active/Inactive) is separate from
-            approval.
-          </p>
-        )}
-        <p>
-          Date filters include overnight entries that continue into the first
-          morning. Entries ending exactly at midnight belong to the prior day.
-        </p>
-      </HowItWorks>
-      <div className="toolbar avail-filter-toolbar">
-        {kind === "availability" ? (
-          <div
-            className="segmented"
-            role="group"
-            aria-label="Filter by availability type"
-          >
-            {availabilityFilterItems.map((item) => (
-              <button
-                key={item.value || "all"}
-                type="button"
-                aria-pressed={type === item.value}
-                disabled={busy}
-                onClick={() => setType(item.value)}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
-        ) : (
-          <div
-            className="segmented"
-            role="group"
-            aria-label="Filter by approval"
-          >
-            {ptoFilterItems.map((item) => (
-              <button
-                key={item.value || "all"}
-                type="button"
-                aria-pressed={status === item.value}
-                disabled={busy}
-                onClick={() => setStatus(item.value)}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
       {!draft && (
         <RecordFeedback
           feedback={feedback}
@@ -433,7 +346,6 @@ export const EntryPanel = memo(function EntryPanel({
           {entryPeriod(lastDecision.entry)}).
         </AnswerBar>
       )}
-      {paginationBar}
       {dateRangeInvalid ? null : entries.error ? (
         <LoadError message={entries.error} onRetry={entries.reload} />
       ) : rows === null || entries.stale ? (
@@ -452,7 +364,9 @@ export const EntryPanel = memo(function EntryPanel({
           inert={entries.loading}
           aria-busy={entries.loading}
         >
-          <table className="data-table avail-table">
+          <table
+            className={`data-table avail-table${showEmployee ? " has-employee-col" : ""}`}
+          >
             <caption className="visually-hidden">{title} entries</caption>
             <thead>
               <tr>
@@ -462,6 +376,7 @@ export const EntryPanel = memo(function EntryPanel({
                 </th>
                 <th scope="col">Dates</th>
                 <th scope="col">Time</th>
+                <th scope="col">Notes</th>
                 <th scope="col" className="actions">
                   <span className="visually-hidden">Actions</span>
                 </th>
@@ -498,7 +413,9 @@ export const EntryPanel = memo(function EntryPanel({
                       if (
                         busy ||
                         (e.target instanceof Element &&
-                          e.target.closest("button, a, input, select"))
+                          e.target.closest(
+                            "button, a, input, select, [popover]",
+                          ))
                       )
                         return;
                       choose(row);
@@ -548,6 +465,28 @@ export const EntryPanel = memo(function EntryPanel({
                         </span>
                       )}
                     </td>
+                    <td className="avail-notes-cell">
+                      <span className="avail-notes-line">
+                        {"series_id" in row && row.series_id && (
+                          <span
+                            className="tag"
+                            title="Part of a repeating series"
+                          >
+                            Repeats
+                          </span>
+                        )}
+                        {row.notes?.trim() ? (
+                          <span
+                            className="avail-notes-text"
+                            title={row.notes.trim()}
+                          >
+                            {row.notes.trim()}
+                          </span>
+                        ) : !("series_id" in row && row.series_id) ? (
+                          <span className="fine-print">—</span>
+                        ) : null}
+                      </span>
+                    </td>
                     <td className="actions">
                       {canQuickTriage && (
                         <>
@@ -593,33 +532,38 @@ export const EntryPanel = memo(function EntryPanel({
                           </button>
                         </>
                       )}
-                      <button
-                        className="btn btn-sm"
-                        type="button"
-                        data-edit-entry
-                        disabled={busy}
-                        onClick={() => choose(row)}
-                      >
-                        {row.archived_at ? "View" : "Edit"}
-                        <span className="visually-hidden">
-                          {" "}
-                          {label} entry for {about}
-                        </span>
-                      </button>
-                      {!row.archived_at && (
-                        <button
-                          className="btn btn-sm btn-danger"
-                          type="button"
+                      <span className="avail-row-menu">
+                        <Popover
+                          label="⋯"
+                          ariaLabel={`Actions for ${label} entry for ${about}`}
+                          title="Edit or archive"
+                          className="btn btn-sm btn-quiet"
+                          align="right"
                           disabled={busy}
-                          onClick={() => setConfirmation(row)}
+                          panelLabel={`Actions for ${about}`}
                         >
-                          Archive
-                          <span className="visually-hidden">
-                            {" "}
-                            {label} entry for {about}
-                          </span>
-                        </button>
-                      )}
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="menu-item"
+                            disabled={busy}
+                            onClick={() => choose(row)}
+                          >
+                            {row.archived_at ? "View details" : "Edit entry"}
+                          </button>
+                          {!row.archived_at && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="menu-item is-danger"
+                              disabled={busy}
+                              onClick={() => setConfirmation(row)}
+                            >
+                              Archive entry
+                            </button>
+                          )}
+                        </Popover>
+                      </span>
                     </td>
                   </tr>
                 );

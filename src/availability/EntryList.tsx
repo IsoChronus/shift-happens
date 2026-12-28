@@ -10,14 +10,38 @@ import { RecordStatusTag } from "../components/RecordStatusTag";
 import { panelProps, tabProps, useTablistKeys } from "../hooks/useTablistKeys";
 import { pendingDrafts } from "../hooks/useWindowDraft";
 import { useAnnouncement } from "../lib/announce";
-import type { AvailabilityType, EntryFilters } from "../lib/availabilityPto";
+import {
+  availabilityLabels,
+  ptoLabels,
+  type AvailabilityType,
+  type EntryFilters,
+  type PtoStatus,
+} from "../lib/availabilityPto";
 import type { Employee } from "../lib/employees";
 import { calendarMonthRange, moveDate } from "../lib/localDate";
+import { MenuChevron, Popover } from "../Popover";
 import { DirtySwitchDialog, RecordFilterSelect } from "../RecordControls";
 import type { EntryKind } from "./entryKinds";
 import { EntryPanel } from "./EntryPanel";
 
 const RANGE_ERROR = "“From” date must be on or before “To” date.";
+
+const availabilityFilterItems: readonly {
+  value: AvailabilityType | "";
+  label: string;
+}[] = [
+  { value: "", label: "All" },
+  ...(Object.entries(availabilityLabels) as [AvailabilityType, string][]).map(
+    ([value, label]) => ({ value, label }),
+  ),
+];
+
+const ptoFilterItems: readonly { value: PtoStatus | ""; label: string }[] = [
+  { value: "", label: "All" },
+  ...(Object.entries(ptoLabels) as [PtoStatus, string][]).map(
+    ([value, label]) => ({ value, label }),
+  ),
+];
 
 /** What the list shows. The page keeps it while the calendar is open. */
 export interface ListChoices {
@@ -63,6 +87,8 @@ export function EntryList({
   const [pendingKind, setPendingKind] = useState<ListChoices["kind"] | null>(
     null,
   );
+  const [availType, setAvailType] = useState<AvailabilityType | "">("");
+  const [ptoStatus, setPtoStatus] = useState<PtoStatus | "">("");
   const setFilters = (
     change: (criteria: ListChoices["criteria"]) => ListChoices["criteria"],
   ) =>
@@ -96,12 +122,25 @@ export function EntryList({
   const allSelected = employeeId === null;
   const thisMonthRange = calendarMonthRange(todayDate.slice(0, 7));
   const next30End = moveDate(todayDate, 29) || "9999-12-31";
+  const isUpcoming =
+    filters.start_date === todayDate && filters.end_date === null;
   const isThisMonth =
     thisMonthRange.ok &&
     filters.start_date === thisMonthRange.value.start_date &&
     filters.end_date === thisMonthRange.value.end_date;
   const isNext30 =
     filters.start_date === todayDate && filters.end_date === next30End;
+  const datesLabel = isUpcoming
+    ? "Dates: Upcoming"
+    : isThisMonth
+      ? "Dates: This month"
+      : isNext30
+        ? "Dates: Next 30d"
+        : filters.start_date || filters.end_date
+          ? "Dates: Custom"
+          : "Dates";
+  const moreCount =
+    (filters.filter !== "current" ? 1 : 0) + (!activeOnly ? 1 : 0);
 
   return (
     <div className="avail-list-flat">
@@ -145,138 +184,209 @@ export function EntryList({
             Availability
           </button>
         </div>
-        <label>
-          Staff
-          <select
-            value={employeeId ?? ""}
-            onChange={(e) => chooseEmployee(e.target.value || null)}
+
+        {newKind === "availability" ? (
+          <div
+            className="segmented"
+            role="group"
+            aria-label="Filter by availability type"
           >
-            <option value="">All staff ({visibleStaff.length})</option>
-            {visibleStaff.map((e) => (
-              <option key={e.id} value={e.id}>
-                {e.display_name}
-              </option>
+            {availabilityFilterItems.map((item) => (
+              <button
+                key={item.value || "all"}
+                type="button"
+                aria-pressed={availType === item.value}
+                disabled={saving}
+                onClick={() => setAvailType(item.value)}
+              >
+                {item.label}
+              </button>
             ))}
-          </select>
-        </label>
-        <RecordFilterSelect
-          label="Status"
-          value={filters.filter}
-          onChange={(filter) => setFilters((f) => ({ ...f, filter }))}
-        />
-        <label>
-          From
-          <input
-            type="date"
-            min="0001-01-01"
-            max="9999-12-31"
-            value={filters.start_date ?? ""}
-            onChange={(e) => {
-              const nextStart = e.target.value || null;
-              setFilters((f) => ({
-                ...f,
-                start_date: nextStart,
-                end_date:
-                  nextStart && f.end_date && f.end_date < nextStart
-                    ? nextStart
-                    : f.end_date,
-              }));
-            }}
-          />
-        </label>
-        <label>
-          To
-          <input
-            type="date"
-            min={filters.start_date ?? "0001-01-01"}
-            max="9999-12-31"
-            value={filters.end_date ?? ""}
-            onChange={(e) =>
-              setFilters((f) => ({
-                ...f,
-                end_date: e.target.value || null,
-              }))
-            }
-          />
-        </label>
-        <div
-          className="pill-row avail-date-presets"
-          role="group"
-          aria-label="Quick date filters"
+          </div>
+        ) : (
+          <div
+            className="segmented"
+            role="group"
+            aria-label="Filter by approval"
+          >
+            {ptoFilterItems.map((item) => (
+              <button
+                key={item.value || "all"}
+                type="button"
+                aria-pressed={ptoStatus === item.value}
+                disabled={saving}
+                onClick={() => setPtoStatus(item.value)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <select
+          className="avail-list-staff"
+          aria-label="Filter by staff"
+          value={employeeId ?? ""}
+          onChange={(e) => chooseEmployee(e.target.value || null)}
         >
-          <button
-            type="button"
-            className="pill"
-            aria-pressed={
-              filters.start_date === todayDate && filters.end_date === null
-            }
-            onClick={() =>
-              setFilters((f) => ({
-                ...f,
-                start_date: todayDate,
-                end_date: null,
-              }))
-            }
+          <option value="">All staff ({visibleStaff.length})</option>
+          {visibleStaff.map((e) => (
+            <option key={e.id} value={e.id}>
+              {e.display_name}
+            </option>
+          ))}
+        </select>
+
+        <Popover
+          className={`btn btn-sm${filters.start_date || filters.end_date ? " is-on" : ""}`}
+          align="left"
+          panelRole="dialog"
+          panelLabel="Date range filter"
+          panelClassName="avail-filter-popover"
+          label={
+            <>
+              {datesLabel}
+              <MenuChevron />
+            </>
+          }
+        >
+          <div
+            className="pill-row"
+            role="group"
+            aria-label="Quick date filters"
           >
-            Upcoming
-          </button>
-          <button
-            type="button"
-            className="pill"
-            aria-pressed={isThisMonth}
-            onClick={() => {
-              if (thisMonthRange.ok) {
-                setFilters((f) => ({
-                  ...f,
-                  start_date: thisMonthRange.value.start_date,
-                  end_date: thisMonthRange.value.end_date,
-                }));
-              }
-            }}
-          >
-            This month
-          </button>
-          <button
-            type="button"
-            className="pill"
-            aria-pressed={isNext30}
-            onClick={() => {
-              setFilters((f) => ({
-                ...f,
-                start_date: todayDate,
-                end_date: next30End,
-              }));
-            }}
-          >
-            Next 30d
-          </button>
-          {(filters.start_date || filters.end_date) && (
             <button
               type="button"
-              className="btn btn-sm btn-quiet"
-              onClick={(event) => {
-                event.currentTarget.parentElement
-                  ?.querySelector("button")
-                  ?.focus();
+              className="pill"
+              aria-pressed={isUpcoming}
+              onClick={() =>
                 setFilters((f) => ({
                   ...f,
-                  start_date: null,
+                  start_date: todayDate,
                   end_date: null,
-                }));
+                }))
+              }
+            >
+              Upcoming
+            </button>
+            <button
+              type="button"
+              className="pill"
+              aria-pressed={isThisMonth}
+              onClick={() => {
+                if (thisMonthRange.ok) {
+                  setFilters((f) => ({
+                    ...f,
+                    start_date: thisMonthRange.value.start_date,
+                    end_date: thisMonthRange.value.end_date,
+                  }));
+                }
               }}
             >
-              All dates
+              This month
             </button>
-          )}
-        </div>
-        <label className="choice-line">
-          <input
-            type="checkbox"
-            checked={activeOnly}
-            onChange={(e) => setActiveOnly(e.target.checked)}
+            <button
+              type="button"
+              className="pill"
+              aria-pressed={isNext30}
+              onClick={() =>
+                setFilters((f) => ({
+                  ...f,
+                  start_date: todayDate,
+                  end_date: next30End,
+                }))
+              }
+            >
+              Next 30d
+            </button>
+            {(filters.start_date || filters.end_date) && (
+              <button
+                type="button"
+                className="btn btn-sm btn-quiet"
+                onClick={() =>
+                  setFilters((f) => ({
+                    ...f,
+                    start_date: null,
+                    end_date: null,
+                  }))
+                }
+              >
+                All dates
+              </button>
+            )}
+          </div>
+          <div className="avail-filter-dates">
+            <label>
+              From
+              <input
+                type="date"
+                min="0001-01-01"
+                max="9999-12-31"
+                value={filters.start_date ?? ""}
+                onChange={(e) => {
+                  const nextStart = e.target.value || null;
+                  setFilters((f) => ({
+                    ...f,
+                    start_date: nextStart,
+                    end_date:
+                      nextStart && f.end_date && f.end_date < nextStart
+                        ? nextStart
+                        : f.end_date,
+                  }));
+                }}
+              />
+            </label>
+            <label>
+              To
+              <input
+                type="date"
+                min={filters.start_date ?? "0001-01-01"}
+                max="9999-12-31"
+                value={filters.end_date ?? ""}
+                onChange={(e) =>
+                  setFilters((f) => ({
+                    ...f,
+                    end_date: e.target.value || null,
+                  }))
+                }
+              />
+            </label>
+          </div>
+        </Popover>
+
+        <Popover
+          className={`btn btn-sm${moreCount > 0 ? " is-on" : ""}`}
+          align="right"
+          panelRole="dialog"
+          panelLabel="More list filters"
+          panelClassName="avail-filter-popover"
+          label={
+            <>
+              More{moreCount > 0 ? ` (${moreCount})` : ""}
+              <MenuChevron />
+            </>
+          }
+        >
+          <RecordFilterSelect
+            label="Record status"
+            value={filters.filter}
+            onChange={(filter) => setFilters((f) => ({ ...f, filter }))}
           />
-          Active staff only
-        </label>
+          <label className="choice-line">
+            <input
+              type="checkbox"
+              checked={activeOnly}
+              onChange={(e) => setActiveOnly(e.target.checked)}
+            />
+            Active staff only
+          </label>
+          <p className="fine-print">
+            {newKind === "availability"
+              ? "Unavailable and Hard block prevent shifts and override Available or Preferred windows."
+              : "Requested warns on assignment; Approved blocks shifts; Denied and Canceled have no scheduling effect."}
+          </p>
+        </Popover>
+
         {chosen && (
           <span className="cluster">
             <RecordStatusTag record={chosen} />
@@ -294,6 +404,8 @@ export function EntryList({
       <div className="tab-panel" {...panelProps(`${tabsId}-${newKind}`)}>
         <EntryPanel
           kind={newKind}
+          type={availType}
+          status={ptoStatus}
           todayDate={todayDate}
           activeOnly={activeOnly}
           newType={newType}

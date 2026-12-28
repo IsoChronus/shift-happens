@@ -21,7 +21,7 @@ import { EntryList, type ListChoices } from "./EntryList";
 import { entryKinds, type EntryKind } from "./entryKinds";
 import type { CalendarTarget } from "./TimeOffCalendar";
 import { TimeOffView } from "./TimeOffView";
-import { calendarOrder, daysFrom, introText, weekWindow } from "./timeOffWeeks";
+import { calendarOrder, daysFrom, weekWindow } from "./timeOffWeeks";
 import { useHome } from "./useTimeOffData";
 
 type RowFilter = "all" | "night" | "weekend";
@@ -188,6 +188,14 @@ export function AvailabilityPto() {
         : visibleStaff,
     [chosen, visibleStaff],
   );
+  // List view does not render Calendar's search or shift-capability filters,
+  // so derive its staff options from activeOnly and explicit selection alone.
+  const listStaff = useMemo(() => {
+    const base = (list ?? []).filter(
+      (e) => e === chosen || !activeOnly || isActive(e),
+    );
+    return chosen && !base.includes(chosen) ? [chosen, ...base] : base;
+  }, [list, chosen, activeOnly]);
 
   const view = useMemo(
     () => home && weekWindow(home, date ?? home.opensOn, weeks ?? home.weeks),
@@ -200,11 +208,6 @@ export function AvailabilityPto() {
   const ordered = useMemo(
     () => (home ? calendarOrder(schedules, home.schedule?.id) : schedules),
     [home, schedules],
-  );
-  const intro = useMemo(
-    () =>
-      home ? introText(home, days, schedulesKnown ? ordered : null, today) : "",
-    [home, days, ordered, schedulesKnown, today],
   );
   const first = days[0]?.date ?? "";
   const last = days.at(-1)?.date ?? "";
@@ -274,9 +277,6 @@ export function AvailabilityPto() {
             </button>
           </div>
         )}
-        {!nobody && mode === "calendar" && intro && (
-          <span className="off-header-intro fine-print">{intro}</span>
-        )}
         {!nobody && mode === "calendar" && !atHome && (
           <button
             type="button"
@@ -312,6 +312,7 @@ export function AvailabilityPto() {
                 label={filtered ? `Filter (${filterCount})` : "Filter"}
                 className={`btn btn-sm${filtered ? " is-on" : ""}`}
                 panelLabel="Which people to show"
+                panelRole="dialog"
                 panelClassName="off-filter"
               >
                 <fieldset>
@@ -417,7 +418,7 @@ export function AvailabilityPto() {
               chosen={chosen}
               employeeId={employeeId}
               chooseEmployee={chooseEmployee}
-              visibleStaff={rows}
+              visibleStaff={listStaff}
               staffSearch={staffSearch}
               setStaffSearch={setStaffSearch}
               activeOnly={activeOnly}
