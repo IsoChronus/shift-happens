@@ -25,6 +25,7 @@ import { useLocalToday } from "./hooks/useLocalToday";
 import { useOtherScreenChanges } from "./hooks/useOtherScreenChanges";
 import { pendingDrafts } from "./hooks/useWindowDraft";
 import { holidayLabels } from "./holidays/labels";
+import { importScheduleRoute } from "./lib/appManifest";
 import { dayTitle } from "./lib/handoffWeeks";
 import { listHolidays } from "./lib/holidays";
 import { getSettings, readCommandResult } from "./lib/ipc";
@@ -100,7 +101,7 @@ export function AllSchedules() {
   const legacyId = params.get("id");
   if (legacyId) return <Navigate replace to={scheduleHref(legacyId)} />;
   if (params.get("tool") === "import")
-    return <Navigate replace to="/schedules/import" />;
+    return <Navigate replace to={importScheduleRoute.path} />;
   return <SchedulesPage />;
 }
 
@@ -480,26 +481,10 @@ function SchedulesPage() {
               Table
             </button>
           </div>
-          <Link className="btn" to="/schedules/import">
-            Import…
-          </Link>
-          <button
-            type="button"
-            className="btn"
-            disabled={!hasAnySchedules}
-            title={
-              hasAnySchedules
-                ? undefined
-                : "No schedules available for analytics yet."
-            }
-            onClick={() => setTool("history")}
-          >
-            Analytics…
-          </button>
           <Popover
             label={
               <>
-                Tools
+                More
                 <MenuChevron />
               </>
             }
@@ -508,6 +493,27 @@ function SchedulesPage() {
             panelLabel="More schedule tools"
             panelClassName="menu"
           >
+            <Link
+              role="menuitem"
+              className="menu-item"
+              to={importScheduleRoute.path}
+            >
+              Import schedule…
+            </Link>
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              disabled={!hasAnySchedules}
+              title={
+                hasAnySchedules
+                  ? undefined
+                  : "Create a schedule first to copy a week."
+              }
+              onClick={() => setTool("copy")}
+            >
+              Copy a week…
+            </button>
             <button
               type="button"
               role="menuitem"
@@ -522,6 +528,7 @@ function SchedulesPage() {
             >
               Compare drafts…
             </button>
+            <hr className="menu-sep" />
             <button
               type="button"
               role="menuitem"
@@ -530,11 +537,11 @@ function SchedulesPage() {
               title={
                 hasAnySchedules
                   ? undefined
-                  : "Create a schedule first to copy a week."
+                  : "No schedules available for analytics yet."
               }
-              onClick={() => setTool("copy")}
+              onClick={() => setTool("history")}
             >
-              Copy a week…
+              History &amp; analytics…
             </button>
           </Popover>
           <Link className="btn btn-primary" to="/?open=generate">
