@@ -72,7 +72,7 @@ import {
   type NeedLine,
   type PlanMatrixCell,
   type SaveStep,
-} from "./weeklyNeeds";
+} from "./weeklyNeedsData";
 
 interface PlanLoad {
   readonly template: CoverageTemplate;

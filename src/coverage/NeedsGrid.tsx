@@ -26,7 +26,7 @@ import {
   type NeedLine,
   type PlanMatrixCell,
   type ShiftsById,
-} from "./weeklyNeeds";
+} from "./weeklyNeedsData";
 
 export interface DayTotals {
   readonly day: Weekday;

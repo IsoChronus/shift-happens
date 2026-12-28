@@ -4,7 +4,7 @@ import { LoadError } from "../RecordControls";
 import { useCommandQuery } from "../hooks/useCommandQuery";
 import { formatHours } from "../lib/duration";
 import { listEmployees, type Employee } from "../lib/employees";
-import { minimumsTotal } from "./weeklyNeeds";
+import { minimumsTotal } from "./weeklyNeedsData";
 
 /** A weekly upper bound before availability and assignment rules.
  * Two-week maxima contribute their weekly average. */

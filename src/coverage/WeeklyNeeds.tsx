@@ -34,7 +34,7 @@ import {
   type Cell,
   type NeedLine,
   type SaveStep,
-} from "./weeklyNeeds";
+} from "./weeklyNeedsData";
 import {
   computeMatrixNumberChange,
   findUnavailableMatrixKeys,

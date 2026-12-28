@@ -53,7 +53,7 @@ import {
 import { useStableHandler } from "../schedule/useStableHandler";
 import { TimeLegend, WeekGrid, type BoardActions } from "../schedule/WeekGrid";
 import { WeekStrip } from "../schedule/WeekStrip";
-import { KEEP_DRAFT } from "./unkeptDrafts";
+import { KEEP_DRAFT } from "./unkeptDraftList";
 
 const noMoves: ComponentProps<typeof WeekGrid>["moves"] = [];
 const noIds: ReadonlySet<string> = new Set();

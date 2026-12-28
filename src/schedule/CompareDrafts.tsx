@@ -14,7 +14,7 @@ import {
   useDraftSubject,
   usePendingDrafts,
 } from "../hooks/useWindowDraft";
-import { forgetUnkept, keepDraftState } from "../draft/unkeptDrafts";
+import { forgetUnkept, keepDraftState } from "../draft/unkeptDraftList";
 import { describeError, describeWarnings } from "../lib/errors";
 import { editorFindingLabel } from "../lib/editorText";
 import { getSettings, readCommandResult } from "../lib/ipc";

@@ -11,7 +11,7 @@ import {
   type CoveragePosition,
   type NeedLine,
   type ShiftsById,
-} from "./weeklyNeeds";
+} from "./weeklyNeedsData";
 
 export interface MatrixOutcome {
   readonly saved: number;

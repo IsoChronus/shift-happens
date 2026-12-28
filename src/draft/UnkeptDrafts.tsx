@@ -13,7 +13,7 @@ import {
 import { plural } from "../lib/text";
 import { Confirmation } from "../RecordControls";
 import { planLabel } from "../year/yearPlan";
-import { forgetUnkept, useUnkeptDrafts } from "./unkeptDrafts";
+import { forgetUnkept, useUnkeptDrafts } from "./unkeptDraftList";
 
 /** Drafts that were built and then left without keeping or discarding them. */
 export function UnkeptDrafts({

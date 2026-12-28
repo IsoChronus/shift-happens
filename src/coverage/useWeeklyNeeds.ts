@@ -30,7 +30,7 @@ import {
   type NeedLine,
   type SaveStep,
   type WeekPlans,
-} from "./weeklyNeeds";
+} from "./weeklyNeedsData";
 
 const noEdits: Edits = new Map();
 const noLines: readonly NeedLine[] = [];

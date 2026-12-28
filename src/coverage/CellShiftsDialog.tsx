@@ -17,7 +17,7 @@ import {
   withShiftDay,
   type CoverageShift,
   type NeedLine,
-} from "./weeklyNeeds";
+} from "./weeklyNeedsData";
 
 interface Row {
   readonly id: number;

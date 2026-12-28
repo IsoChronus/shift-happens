@@ -74,7 +74,7 @@ import {
   rememberUnkept,
   useIsUnkept,
   useUnkeptDrafts,
-} from "./unkeptDrafts";
+} from "./unkeptDraftList";
 import { useDraftPlan } from "./useDraftPlan";
 import { WhatGoesIn } from "./WhatGoesIn";
 
@@ -146,8 +146,8 @@ function showOpenedLists(side: HTMLElement) {
  *
  * `/?open=generate` starts with the first open dates, `start` and `end` name
  * others, and `id` shows a saved draft. A built draft is saved at once. Until
- * it is kept or discarded it is listed as undecided (see unkeptDrafts), so it
- * can be left and found again.
+ * it is kept or discarded it is listed as undecided (see unkeptDraftList), so
+ * it can be left and found again.
  */
 export function DraftPage({
   params,

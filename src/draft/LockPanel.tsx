@@ -28,7 +28,7 @@ import { plural } from "../lib/text";
 import { MenuChevron, Popover } from "../Popover";
 import { LockIcon } from "../schedule/Magnet";
 import { dayNumber } from "../year/yearPlan";
-import { KEEP_DRAFT } from "./unkeptDrafts";
+import { KEEP_DRAFT } from "./unkeptDraftList";
 import type { DraftPlan } from "./useDraftPlan";
 
 const MOST_LINES = 100;

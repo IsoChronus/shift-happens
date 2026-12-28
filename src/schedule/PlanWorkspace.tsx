@@ -25,7 +25,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { Link, useNavigate, useSearchParams } from "react-router";
-import type { ArchivedDraftOutcome } from "../draft/unkeptDrafts";
+import type { ArchivedDraftOutcome } from "../draft/unkeptDraftList";
 import { CloseIcon } from "../components/icons";
 import { ModalDialog } from "../components/ModalDialog";
 import { Finalization } from "../Finalization";

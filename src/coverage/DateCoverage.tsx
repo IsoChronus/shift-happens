@@ -35,7 +35,7 @@ import {
   MAX_NEEDED,
   type CoveragePosition,
   type CoverageShift,
-} from "./weeklyNeeds";
+} from "./weeklyNeedsData";
 
 interface Day {
   date: string;
