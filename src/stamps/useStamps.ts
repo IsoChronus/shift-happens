@@ -235,7 +235,7 @@ export function useStamps({
 
   const picked = isOn && session.picked ? roster?.get(session.picked) : null;
   const at = picked ? list.indexOf(picked) : -1;
-  const { visible: visibleList, top: pager } = useReviewPages(
+  const { visible: visibleList, bottom: pager } = useReviewPages(
     list,
     Math.floor(Math.max(0, at) / REVIEW_PAGE_SIZE),
     (page) => {

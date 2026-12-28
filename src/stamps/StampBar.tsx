@@ -59,24 +59,15 @@ export function StampBar({
     });
   }, [pickedButton, shift?.id, bandFilter]);
 
+  const distinctBands = new Set(roster.openRows.map(timeOfDayOf)).size;
+  const showBandFilter = distinctBands > 1 || bandFilter !== "all";
+
   return (
     <section ref={bar} className="ask-bar stamp-bar" aria-label="Stamp shifts">
       <div className="stamp-tray-head">
-        {shift ? (
-          <div className="stamp-active-badge">
-            <span
-              className={`tod-swatch ${timeOfDayClass[timeOfDayOf(shift)]}`}
-              aria-hidden="true"
-            />
-            <span className="stamp-active-label">
-              Stamping: <strong>{positionLabel(shift)}</strong> ·{" "}
-              {dayTitle(shift.schedule_date)}, {boardShiftClock(shift)}
-            </span>
-            <span className="fine-print">({openCount} left)</span>
-          </div>
-        ) : (
-          <b aria-hidden="true">Stamp ({openCount} to fill)</b>
-        )}
+        <span className="stamp-active-label">
+          <strong>Stamp</strong> · {openCount} left
+        </span>
         {(prev || skip) && (
           <div
             className="stamp-steppers"
@@ -103,29 +94,25 @@ export function StampBar({
             </button>
           </div>
         )}
-        {(roster.openRows.length > 0 ||
-          visibleList.length > 0 ||
-          bandFilter !== "all") && (
-          <>
-            <div
-              className="segmented stamp-band-filter"
-              role="group"
-              aria-label="Filter stamp brushes by time of day"
-            >
-              {BAND_FILTERS.map(([val, label]) => (
-                <button
-                  key={val}
-                  type="button"
-                  aria-pressed={bandFilter === val}
-                  onClick={() => setBandFilter(val)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            {pager}
-          </>
+        {showBandFilter && (
+          <div
+            className="segmented stamp-band-filter"
+            role="group"
+            aria-label="Filter stamp brushes by time of day"
+          >
+            {BAND_FILTERS.map(([val, label]) => (
+              <button
+                key={val}
+                type="button"
+                aria-pressed={bandFilter === val}
+                onClick={() => setBandFilter(val)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         )}
+        {pager}
       </div>
       {visibleList.length > 0 && (
         <div
