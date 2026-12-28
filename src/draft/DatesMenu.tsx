@@ -40,6 +40,7 @@ export function DatesMenu({
       align="left"
       disabled={disabled}
       panelLabel="Dates of the schedule"
+      panelRole="dialog"
       panelClassName="draft-dates"
       label={
         <>
@@ -87,6 +88,7 @@ export function DatesMenu({
                 key={weeks}
                 type="button"
                 className="btn btn-sm"
+                aria-pressed={Boolean(end && typed.end === end)}
                 disabled={!end}
                 onClick={() => type({ ...typed, end })}
               >
@@ -98,6 +100,10 @@ export function DatesMenu({
             <button
               type="button"
               className="btn btn-sm"
+              aria-pressed={
+                typed.start === nextMonth.value.start_date &&
+                typed.end === nextMonth.value.end_date
+              }
               onClick={() =>
                 type({
                   start: nextMonth.value.start_date,
