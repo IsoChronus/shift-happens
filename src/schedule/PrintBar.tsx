@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { BackIcon } from "../components/icons";
 import type { Schedule } from "../lib/schedules";
 import { ScheduleStatusTag } from "./PlanTags";
 
@@ -27,11 +28,11 @@ export function PrintBar({
       <div className="wp-bar-top">
         <button
           type="button"
-          className="btn btn-sm"
+          className="btn btn-sm btn-quiet"
           disabled={busy}
           onClick={onBack}
         >
-          <span aria-hidden="true">‹</span> {back}
+          <BackIcon /> {back}
         </button>
         <div className="wp-bar-title">
           <h1 id="print-title" tabIndex={-1}>
