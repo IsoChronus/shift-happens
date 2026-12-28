@@ -17,7 +17,7 @@ import {
   LoadError,
   RecordFeedback,
 } from "../RecordControls";
-import { Check, Choices } from "./FactEditors";
+import { Choices } from "./FactEditors";
 import { blankEmployee, employeeError } from "./personRules";
 import { hoursSentence, typeChoices } from "./sentences";
 
@@ -39,8 +39,9 @@ export function AddPersonDialog({
   const titleId = useId();
   const [first, setFirst] = useState("");
   const [last, setLast] = useState("");
-  /** Null until it is typed: the first and last name together. */
-  const [typedDisplay, setDisplay] = useState<string | null>(null);
+  /** Tracks whether the user explicitly edited the display name field. */
+  const [displayValue, setDisplayValue] = useState("");
+  const [displayEdited, setDisplayEdited] = useState(false);
   const [type, setType] = useState<EmploymentType>(
     blankEmployee.employment_type,
   );
@@ -60,9 +61,10 @@ export function AddPersonDialog({
   const people = directory ?? fallback.currentData;
   const { busy, feedback, setFeedback, run } = useRecordMutation();
 
-  const display = typedDisplay ?? `${first.trim()} ${last.trim()}`.trim();
+  const autoDisplay = `${first.trim()} ${last.trim()}`.trim();
+  const display = displayEdited ? displayValue : autoDisplay;
   const dirty =
-    !!(first.trim() || last.trim() || typedDisplay?.trim()) ||
+    !!(first.trim() || last.trim() || (displayEdited && displayValue.trim())) ||
     type !== blankEmployee.employment_type ||
     days !== blankEmployee.can_work_day_shift ||
     evenings !== blankEmployee.can_work_evening_shift ||
@@ -168,12 +170,11 @@ export function AddPersonDialog({
               required
               maxLength={240}
               value={display}
-              placeholder={
-                `${first.trim()} ${last.trim()}`.trim() || "Shown on schedule"
-              }
-              onChange={(event) =>
-                setDisplay(event.target.value ? event.target.value : null)
-              }
+              placeholder={autoDisplay || "Shown on schedule"}
+              onChange={(event) => {
+                setDisplayEdited(true);
+                setDisplayValue(event.target.value);
+              }}
             />
           </label>
         </fieldset>
@@ -203,39 +204,59 @@ export function AddPersonDialog({
         )}
         <fieldset className="person-checks" disabled={busy}>
           <legend>Can work</legend>
-          <Check
-            label="Days"
-            checked={days}
-            disabled={busy}
-            onChange={setDays}
-          />
-          <Check
-            label="Evenings"
-            checked={evenings}
-            disabled={busy}
-            onChange={setEvenings}
-          />
-          <Check
-            label="Nights"
-            checked={nights}
-            disabled={busy}
-            onChange={setNights}
-          />
-          <Check
-            label="Weekdays"
-            checked={weekdays}
-            disabled={busy}
-            onChange={(checked) => {
-              setWeekdaysEdited(true);
-              setWeekdays(checked);
-            }}
-          />
-          <Check
-            label="Weekends"
-            checked={weekends}
-            disabled={busy}
-            onChange={setWeekends}
-          />
+          <div className="person-cap-groups">
+            <div
+              className="pill-row person-cap-pills"
+              role="group"
+              aria-label="Shifts"
+            >
+              {(
+                [
+                  ["Days", days, setDays],
+                  ["Evenings", evenings, setEvenings],
+                  ["Nights", nights, setNights],
+                ] as const
+              ).map(([label, pressed, toggle]) => (
+                <button
+                  key={label}
+                  type="button"
+                  className="pill"
+                  disabled={busy}
+                  aria-pressed={pressed}
+                  onClick={() => toggle(!pressed)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div
+              className="pill-row person-cap-pills"
+              role="group"
+              aria-label="Days"
+            >
+              <button
+                type="button"
+                className="pill"
+                disabled={busy}
+                aria-pressed={weekdays}
+                onClick={() => {
+                  setWeekdaysEdited(true);
+                  setWeekdays(!weekdays);
+                }}
+              >
+                Weekdays
+              </button>
+              <button
+                type="button"
+                className="pill"
+                disabled={busy}
+                aria-pressed={weekends}
+                onClick={() => setWeekends(!weekends)}
+              >
+                Weekends
+              </button>
+            </div>
+          </div>
         </fieldset>
         <div className="dialog-actions">
           <button
