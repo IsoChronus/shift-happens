@@ -24,6 +24,7 @@ export function PlanMenu({
   onDetails,
   onChanges,
   onAddShift,
+  onReopen,
   onArchive,
   onDelete,
 }: {
@@ -41,6 +42,7 @@ export function PlanMenu({
   onDetails: () => void;
   onChanges: (source: "final" | "published" | "record") => void;
   onAddShift: () => void;
+  onReopen?: (() => void) | undefined;
   onArchive: () => void;
   onDelete: () => void;
 }) {
@@ -129,6 +131,10 @@ export function PlanMenu({
         <>
           <hr className="menu-sep" />
           <span className="menu-group-label">Lifecycle</span>
+          {schedule.status === "final" &&
+            !archived &&
+            onReopen &&
+            item("Reopen as draft…", onReopen, { dialog: true })}
           {!archived &&
             item("Archive…", onArchive, { danger: true, dialog: true })}
           {canDelete &&

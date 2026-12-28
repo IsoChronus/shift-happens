@@ -1584,19 +1584,14 @@ export function PlanWorkspace({
           setFeedback(null);
           setLifecycle({ kind: "details", schedule: plan });
         }}
+        onReopen={
+          final
+            ? () => setLifecycle({ kind: "reopen", schedule: plan })
+            : undefined
+        }
         onArchive={() => setLifecycle({ kind: "archive", schedule: plan })}
         onDelete={() => void previewDelete(plan)}
       />
-    );
-    const reopenButton = final && (
-      <button
-        type="button"
-        className="btn btn-sm"
-        disabled={barDisabled || !detail}
-        onClick={() => setLifecycle({ kind: "reopen", schedule: plan })}
-      >
-        Reopen as draft…
-      </button>
     );
     const recordPublicationButton = final && !plan.published_on && (
       <button
@@ -1659,7 +1654,6 @@ export function PlanWorkspace({
         }}
         onClickCapture={holdForNote}
       >
-        {reopenButton}
         {recordPublicationButton}
         {final && (
           <button
