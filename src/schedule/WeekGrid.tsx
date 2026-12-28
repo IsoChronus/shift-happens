@@ -51,6 +51,347 @@ import type { BoardDay } from "./useBoardNavigation";
 import type { BoardHorizon, BoardLens, BoardView } from "./useBoardPreferences";
 import type { useBoardRows } from "./useBoardRows";
 
+const OPEN_INNER_PAD = 2; // .sb-cell padding-block: 1px top + 1px bottom
+const OPEN_GAP = 3; // .sb-cell gap: 3px
+const OPEN_MORE_FALLBACK_H = 20; // 12px * 1.3 + 2px pad + 2px border
+const OPEN_PILL_FALLBACK_H = 20;
+
+/** Fallback vertical chrome matching effective board-new.css selectors before
+ * live getComputedStyle measurement of the mounted open-row cells. */
+function openTdChromeFor(
+  openCollapsed: boolean,
+  isFocusedDay: boolean,
+  isContextDay: boolean,
+  compact: boolean,
+  hasSections: boolean,
+  weeks: PeriodWeeks,
+  narrowBoard: boolean,
+) {
+  const padY = openCollapsed
+    ? 4
+    : isFocusedDay
+      ? 6
+      : isContextDay
+        ? 4
+        : compact
+          ? 2
+          : hasSections || weeks >= 4 || (weeks === 2 && narrowBoard)
+            ? 4
+            : 6;
+  return padY + 2;
+}
+
+/** Fallback open-shift card minimum height matching board-new.css rules
+ * (wide 1W uses min-height: 26px in both comfortable and compact density).
+ * Live DOM measurements replace these fallbacks once mounted. */
+function openCardFallbackH(
+  isFocusedDay: boolean,
+  isContextDay: boolean,
+  weeks: PeriodWeeks,
+  narrowBoard: boolean,
+  hasSections: boolean,
+) {
+  if (isFocusedDay) return 34;
+  if (isContextDay) return 24;
+  if (weeks === 1) return narrowBoard ? 34 : hasSections ? 28 : 26;
+  if (weeks === 2) return hasSections ? 28 : 32;
+  return 28;
+}
+
+function openStackInnerH(
+  cardsCount: number,
+  cardH: number,
+  extraH: number,
+  cellPadY = OPEN_INNER_PAD,
+  cellGap = OPEN_GAP,
+) {
+  const items = cardsCount + (extraH > 0 ? 1 : 0);
+  return (
+    cellPadY + cardsCount * cardH + extraH + Math.max(0, items - 1) * cellGap
+  );
+}
+
+const roundPx = (value: number) => Math.round(value * 100) / 100;
+
+interface OpenRowMetrics {
+  readonly signature: string;
+  readonly tdChromeByDate: ReadonlyMap<string, number>;
+  readonly cellPadYByDate: ReadonlyMap<string, number>;
+  readonly cellGapByDate: ReadonlyMap<string, number>;
+  readonly colWidthByDate: ReadonlyMap<string, number>;
+  readonly cardHByKey: ReadonlyMap<string, number>;
+  readonly previewHByKey: ReadonlyMap<string, number>;
+  readonly dateCardH: ReadonlyMap<string, number>;
+  readonly classCardH: ReadonlyMap<string, number>;
+  readonly moreHByDate: ReadonlyMap<string, number>;
+  readonly pillHByDate: ReadonlyMap<string, number>;
+  readonly moreHByWidth: ReadonlyMap<number, number>;
+  readonly pillHByWidth: ReadonlyMap<number, number>;
+}
+
+const emptyOpenMetrics: OpenRowMetrics = {
+  signature: "",
+  tdChromeByDate: new Map(),
+  cellPadYByDate: new Map(),
+  cellGapByDate: new Map(),
+  colWidthByDate: new Map(),
+  cardHByKey: new Map(),
+  previewHByKey: new Map(),
+  dateCardH: new Map(),
+  classCardH: new Map(),
+  moreHByDate: new Map(),
+  pillHByDate: new Map(),
+  moreHByWidth: new Map(),
+  pillHByWidth: new Map(),
+};
+
+function sameNumberMap<K>(
+  a: ReadonlyMap<K, number>,
+  b: ReadonlyMap<K, number>,
+): boolean {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) {
+    if (b.get(k) !== v) return false;
+  }
+  return true;
+}
+
+function sameOpenMetrics(a: OpenRowMetrics, b: OpenRowMetrics): boolean {
+  return (
+    a.signature === b.signature &&
+    sameNumberMap(a.tdChromeByDate, b.tdChromeByDate) &&
+    sameNumberMap(a.cellPadYByDate, b.cellPadYByDate) &&
+    sameNumberMap(a.cellGapByDate, b.cellGapByDate) &&
+    sameNumberMap(a.colWidthByDate, b.colWidthByDate) &&
+    sameNumberMap(a.cardHByKey, b.cardHByKey) &&
+    sameNumberMap(a.previewHByKey, b.previewHByKey) &&
+    sameNumberMap(a.dateCardH, b.dateCardH) &&
+    sameNumberMap(a.classCardH, b.classCardH) &&
+    sameNumberMap(a.moreHByDate, b.moreHByDate) &&
+    sameNumberMap(a.pillHByDate, b.pillHByDate) &&
+    sameNumberMap(a.moreHByWidth, b.moreHByWidth) &&
+    sameNumberMap(a.pillHByWidth, b.pillHByWidth)
+  );
+}
+
+function openPreviewKey(move: Move): string {
+  return `${move.assignment.id}:${move.assignment.revision}:${move.caution ? "warning" : ""}`;
+}
+
+function medianHeight(values: readonly number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)]!;
+}
+
+function lookupWidthHeight(
+  map: ReadonlyMap<number, number>,
+  colWidth: number,
+  fallback: number,
+): number {
+  if (colWidth > 0) {
+    const exact = map.get(colWidth);
+    if (exact !== undefined) return exact;
+    for (const [w, h] of map) {
+      if (Math.abs(w - colWidth) <= 2) return h;
+    }
+  }
+  return fallback;
+}
+
+interface OpenDayPlan {
+  readonly visibleOwn: readonly Assignment[];
+  readonly hiddenCount: number;
+  readonly firstHiddenId: string | undefined;
+  readonly hasCollapsedPill: boolean;
+  readonly outerH: number;
+}
+
+const noOpenPlans: ReadonlyMap<string, OpenDayPlan> = new Map();
+const noOpenCaps: ReadonlyMap<string, number> = new Map();
+const noOpenMoves: readonly Move[] = [];
+
+function sameOpenCaps(
+  a: ReadonlyMap<string, number>,
+  b: ReadonlyMap<string, number>,
+): boolean {
+  return sameNumberMap(a, b);
+}
+
+/** Single per-date open-shift layout decision used by both WeekRow rendering
+ * and sticky-row height estimation. Uses live intrinsic card, disclosure, and
+ * pill dimensions (with CSS-exact pre-mount fallbacks), accounts for distinct
+ * selected/dragged pins before choosing ordinary cards, and honors frozen
+ * pre-drag counts while dragging. */
+function planOpenDay({
+  own,
+  near,
+  openMoves,
+  canMeasure,
+  dayInnerBudget,
+  frozenCap,
+  openCollapsed,
+  isExpanded,
+  selectedId,
+  draggingId,
+  cardHeightOf,
+  previewHeightOf,
+  fallbackCardH,
+  moreH,
+  pillH,
+  cellPadY,
+  cellGap,
+  tdChrome,
+}: {
+  own: readonly Assignment[];
+  near: readonly Assignment[];
+  openMoves: readonly Move[];
+  canMeasure: boolean;
+  dayInnerBudget: number;
+  frozenCap: number | null;
+  openCollapsed: boolean;
+  isExpanded: boolean;
+  selectedId: string;
+  draggingId: string | null;
+  cardHeightOf: (a: Assignment) => number;
+  previewHeightOf: (move: Move) => number;
+  fallbackCardH: number;
+  moreH: number;
+  pillH: number;
+  cellPadY: number;
+  cellGap: number;
+  tdChrome: number;
+}): OpenDayPlan {
+  const pinnedIds = new Set<string>();
+  if (selectedId && own.some((a) => a.id === selectedId)) {
+    pinnedIds.add(selectedId);
+  }
+  if (draggingId && own.some((a) => a.id === draggingId)) {
+    pinnedIds.add(draggingId);
+  }
+
+  if (openCollapsed) {
+    const visibleOwn =
+      pinnedIds.size > 0 ? own.filter((a) => pinnedIds.has(a.id)) : none;
+    const count = own.length + near.length;
+    const hasCollapsedPill = count > visibleOwn.length;
+    let cardsSum = 0;
+    for (const a of visibleOwn) cardsSum += cardHeightOf(a);
+    const items = visibleOwn.length + (hasCollapsedPill ? 1 : 0);
+    const innerH =
+      visibleOwn.length > 0
+        ? cellPadY +
+          cardsSum +
+          (hasCollapsedPill ? pillH : 0) +
+          Math.max(0, items - 1) * cellGap
+        : hasCollapsedPill
+          ? Math.max(28, cellPadY + pillH)
+          : 28;
+    return {
+      visibleOwn,
+      hiddenCount: 0,
+      firstHiddenId: undefined,
+      hasCollapsedPill,
+      outerH: Math.ceil(innerH + tdChrome),
+    };
+  }
+
+  let movesSum = 0;
+  for (const move of openMoves) movesSum += previewHeightOf(move);
+  let nearSum = 0;
+  for (const a of near) nearSum += cardHeightOf(a);
+  let ownAllSum = 0;
+  for (const a of own) ownAllSum += cardHeightOf(a);
+  const moveLen = openMoves.length;
+  const uncappedItems = moveLen + own.length + near.length;
+  const uncappedInnerH =
+    uncappedItems > 0
+      ? cellPadY +
+        movesSum +
+        ownAllSum +
+        nearSum +
+        Math.max(0, uncappedItems - 1) * cellGap
+      : fallbackCardH + cellPadY;
+
+  const capLimit = frozenCap !== null ? frozenCap : canMeasure ? null : 2;
+  const isUncapped =
+    isExpanded ||
+    moveLen > 0 ||
+    own.length <= 2 ||
+    (capLimit !== null
+      ? own.length <= capLimit
+      : uncappedInnerH <= dayInnerBudget + 0.01);
+
+  let visibleOwn: readonly Assignment[];
+  if (isUncapped) {
+    visibleOwn = own;
+  } else if (capLimit !== null) {
+    const ordinaryLimit = Math.max(0, Math.max(2, capLimit) - pinnedIds.size);
+    let ordinaryTaken = 0;
+    const chosen: Assignment[] = [];
+    for (const a of own) {
+      if (pinnedIds.has(a.id)) {
+        chosen.push(a);
+      } else if (ordinaryTaken < ordinaryLimit) {
+        chosen.push(a);
+        ordinaryTaken += 1;
+      }
+    }
+    visibleOwn = chosen;
+  } else {
+    const chosenIds = new Set<string>(pinnedIds);
+    let pinnedSum = 0;
+    for (const a of own) {
+      if (pinnedIds.has(a.id)) pinnedSum += cardHeightOf(a);
+    }
+    let usedH =
+      cellPadY +
+      moreH +
+      nearSum +
+      near.length * cellGap +
+      pinnedSum +
+      pinnedIds.size * cellGap;
+    for (const a of own) {
+      if (chosenIds.has(a.id)) continue;
+      if (chosenIds.size + 1 >= own.length) break;
+      const step = cardHeightOf(a) + cellGap;
+      if (chosenIds.size < 2 || usedH + step <= dayInnerBudget + 0.01) {
+        chosenIds.add(a.id);
+        usedH += step;
+      } else {
+        break;
+      }
+    }
+    visibleOwn = own.filter((a) => chosenIds.has(a.id));
+  }
+
+  const hiddenCount = own.length - visibleOwn.length;
+  let firstHiddenId: string | undefined;
+  if (hiddenCount > 0) {
+    const visibleIds = new Set(visibleOwn.map((a) => a.id));
+    firstHiddenId = own.find((a) => !visibleIds.has(a.id))?.id;
+  }
+  let shownOwnSum = 0;
+  for (const a of visibleOwn) shownOwnSum += cardHeightOf(a);
+  const totalCards = moveLen + visibleOwn.length + near.length;
+  const totalItems = totalCards + (hiddenCount > 0 ? 1 : 0);
+  const innerH =
+    totalCards > 0
+      ? cellPadY +
+        movesSum +
+        shownOwnSum +
+        nearSum +
+        (hiddenCount > 0 ? moreH : 0) +
+        Math.max(0, totalItems - 1) * cellGap
+      : fallbackCardH + cellPadY;
+  return {
+    visibleOwn,
+    hiddenCount,
+    firstHiddenId,
+    hasCollapsedPill: false,
+    outerH: Math.ceil(innerH + tdChrome),
+  };
+}
+
 export type BoardRow = ReturnType<typeof useBoardRows>["rows"][number];
 type ByDate = ReadonlyMap<string, readonly Assignment[]>;
 type CardHandlers = Pick<
@@ -127,8 +468,8 @@ interface Shared {
   readonly lighterIds: ReadonlySet<string>;
   readonly openCollapsed: boolean;
   readonly onToggleOpenCollapsed: (() => void) | undefined;
-  readonly expandedOpenDates: ReadonlySet<string>;
-  readonly onExpandOpenDate: (date: string) => void;
+  readonly openRowRef: (el: HTMLTableRowElement | null) => void;
+  readonly onExpandOpenDate: (date: string, firstHiddenId?: string) => void;
   readonly ghosts: ReadonlyMap<string, CellGhost>;
   readonly showAvailable: boolean;
   readonly dragging: Assignment | null;
@@ -253,6 +594,7 @@ const WeekRow = memo(function WeekRow({
   tone,
   dropStatus,
   openInWindow,
+  openDayPlans,
   shared,
 }: {
   row: BoardRow;
@@ -275,6 +617,8 @@ const WeekRow = memo(function WeekRow({
   dropStatus: "eligible" | "requires_confirmation" | "blocked" | undefined;
   /** Null when only days of the schedules beside this one are in view. */
   openInWindow: number | null;
+  /** Per-date open-shift visibility plan (supplied only to the open row). */
+  openDayPlans: ReadonlyMap<string, OpenDayPlan> | undefined;
   shared: Shared;
 }) {
   const {
@@ -544,6 +888,7 @@ const WeekRow = memo(function WeekRow({
 
   return (
     <tr
+      ref={row.open ? shared.openRowRef : undefined}
       className={classes(
         row.open && "is-open-row",
         row.open && shared.openCollapsed && "is-open-collapsed",
@@ -635,43 +980,73 @@ const WeekRow = memo(function WeekRow({
           : ghost && startsRun
             ? ghostTagText(ghost, short)
             : null;
-        const isOpenCapped =
-          row.open &&
-          !shared.openCollapsed &&
-          !shared.expandedOpenDates.has(date) &&
-          !moves?.length &&
-          own.length > 2;
-        const visibleOwn = isOpenCapped ? own.slice(0, 2) : own;
-        const hiddenOpenCount = own.length - visibleOwn.length;
+        const openPlan = row.open ? openDayPlans?.get(date) : undefined;
+        const visibleOwn = openPlan ? openPlan.visibleOwn : own;
+        const collapsedPinned = openPlan ? openPlan.visibleOwn : none;
+        const hasCollapsedPill = openPlan
+          ? openPlan.hasCollapsedPill
+          : count > 0;
+        const hiddenOpenCount = openPlan ? openPlan.hiddenCount : 0;
+        const firstHiddenOpenId = openPlan?.firstHiddenId;
+        const renderShiftCard = (a: Assignment) => {
+          const issue = issues?.get(a.id);
+          const bridge = circadianProfile?.bridgesByShift.get(a.id);
+          return (
+            <Magnet
+              key={a.id}
+              assignment={a}
+              rowLabel={row.label}
+              compactLabel={compactLabel?.(a)}
+              view={view}
+              horizon={cellHorizon}
+              selected={a.id === selectedId}
+              multiSelected={multiSelected?.has(a.id) ?? false}
+              isMoving={leaving?.has(a.id) ?? false}
+              draggable={shared.canDrag}
+              isDragging={dragging?.id === a.id}
+              isSwapSource={shared.swapSourceId === a.id}
+              issueSeverity={
+                isOpen(a) && issue?.openOnly ? undefined : issue?.severity
+              }
+              issueMessages={issue?.messages}
+              fatigueHighlight={fatigue?.get(a.id)}
+              circadianBridge={bridge}
+              ring={
+                focus.changed?.has(a.id)
+                  ? "changed"
+                  : focus.flagged?.has(a.id)
+                    ? "flag"
+                    : undefined
+              }
+              stamping={shared.stamping}
+              onDropBenchEmployee={
+                !a.locked && isOpen(a) ? benchDrop : undefined
+              }
+              {...cards}
+            />
+          );
+        };
         const cards_ =
           row.open && shared.openCollapsed ? (
-            count > 0 && (
-              <button
-                type="button"
-                className="sb-open-day-pill"
-                data-board-key={`open-pill-${date}`}
-                tabIndex={-1}
-                aria-label={`Show ${count} open ${count === 1 ? "shift" : "shifts"} on ${dayNames[index]}`}
-                title="Expand open shifts"
-                onClick={shared.onToggleOpenCollapsed}
-                onDragOver={(event) => {
-                  if (
-                    event.dataTransfer.types.includes(
-                      "application/x-shifthappens-bench-employee",
-                    ) ||
-                    event.dataTransfer.types.includes(
-                      "application/x-shifthappens-shift",
-                    )
-                  ) {
-                    event.preventDefault();
-                    shared.onToggleOpenCollapsed?.();
-                  }
-                }}
-              >
-                {count}
-                <span>&nbsp;open</span>
-              </button>
-            )
+            <>
+              {collapsedPinned.map(renderShiftCard)}
+              {hasCollapsedPill && (
+                <button
+                  type="button"
+                  className="sb-open-day-pill"
+                  data-board-key={`open-pill-${date}`}
+                  tabIndex={-1}
+                  aria-label={`Show ${count} open ${count === 1 ? "shift" : "shifts"} on ${dayNames[index]}`}
+                  title="Expand open shifts"
+                  onClick={shared.onToggleOpenCollapsed}
+                >
+                  {collapsedPinned.length > 0
+                    ? `+${count - collapsedPinned.length}`
+                    : count}
+                  <span> open</span>
+                </button>
+              )}
+            </>
           ) : (
             <>
               {moves?.map((move) => (
@@ -687,53 +1062,21 @@ const WeekRow = memo(function WeekRow({
                   issueSeverity={move.caution ? "warning" : undefined}
                 />
               ))}
-              {visibleOwn.map((a) => {
-                const issue = issues?.get(a.id);
-                const bridge = circadianProfile?.bridgesByShift.get(a.id);
-                return (
-                  <Magnet
-                    key={a.id}
-                    assignment={a}
-                    rowLabel={row.label}
-                    compactLabel={compactLabel?.(a)}
-                    view={view}
-                    horizon={cellHorizon}
-                    selected={a.id === selectedId}
-                    multiSelected={multiSelected?.has(a.id) ?? false}
-                    isMoving={leaving?.has(a.id) ?? false}
-                    draggable={shared.canDrag}
-                    isDragging={dragging?.id === a.id}
-                    isSwapSource={shared.swapSourceId === a.id}
-                    issueSeverity={
-                      isOpen(a) && issue?.openOnly ? undefined : issue?.severity
-                    }
-                    issueMessages={issue?.messages}
-                    fatigueHighlight={fatigue?.get(a.id)}
-                    circadianBridge={bridge}
-                    ring={
-                      focus.changed?.has(a.id)
-                        ? "changed"
-                        : focus.flagged?.has(a.id)
-                          ? "flag"
-                          : undefined
-                    }
-                    stamping={shared.stamping}
-                    onDropBenchEmployee={
-                      !a.locked && isOpen(a) ? benchDrop : undefined
-                    }
-                    {...cards}
-                  />
-                );
-              })}
+              {visibleOwn.map(renderShiftCard)}
               {hiddenOpenCount > 0 && (
                 <button
                   type="button"
                   className="sb-open-more-btn"
                   data-board-key={`open-more-${date}`}
                   tabIndex={-1}
-                  onClick={() => shared.onExpandOpenDate(date)}
+                  aria-label={`Show ${hiddenOpenCount} more open ${hiddenOpenCount === 1 ? "shift" : "shifts"} on ${dayNames[index]}`}
+                  title={`Show ${hiddenOpenCount} more open ${hiddenOpenCount === 1 ? "shift" : "shifts"}`}
+                  onClick={() =>
+                    shared.onExpandOpenDate(date, firstHiddenOpenId)
+                  }
                 >
-                  +{hiddenOpenCount} more
+                  +{hiddenOpenCount}
+                  <span> more</span>
                 </button>
               )}
               {near.map((a) => (
@@ -763,6 +1106,7 @@ const WeekRow = memo(function WeekRow({
         return (
           <td
             key={date}
+            data-open-date={row.open ? date : undefined}
             className={classes(
               dayClasses(days, index, date === markedDate),
               isContextDay && "is-context-day",
@@ -1262,6 +1606,7 @@ export function WeekGrid({
   onOpenGap,
   onOpenShift,
   onDragStartCapture,
+  onCardsVersionChange,
 }: {
   wrapRef: RefObject<HTMLDivElement | null>;
   keyboard: HTMLAttributes<HTMLDivElement>;
@@ -1332,6 +1677,7 @@ export function WeekGrid({
   onOpenGap: ((date: string, period: TimeOfDay) => void) | undefined;
   onOpenShift: ((shift: Assignment) => void) | undefined;
   onDragStartCapture: (event: DragEvent<HTMLElement>) => void;
+  onCardsVersionChange?: ((version: string) => void) | undefined;
 }) {
   const staff = view === "employees";
   const horizon: BoardHorizon = `${weeks}w`;
@@ -1345,19 +1691,31 @@ export function WeekGrid({
   );
   const tableRef = useRef<HTMLTableElement>(null);
   const theadRef = useRef<HTMLTableSectionElement>(null);
+  const tfootRef = useRef<HTMLTableSectionElement>(null);
   const columnHover = useColumnHover(".sb-schedules, .sb-section", days.length);
   const [headHeight, setHeadHeight] = useState<number | null>(null);
+  const [footerHeight, setFooterHeight] = useState<number | null>(null);
+  const [openRowEl, setOpenRowEl] = useState<HTMLTableRowElement | null>(null);
   const [openRowHeight, setOpenRowHeight] = useState(0);
+  const [openNameHeight, setOpenNameHeight] = useState(0);
+  const [wrapHeight, setWrapHeight] = useState(0);
+  const [wrapWidth, setWrapWidth] = useState(0);
+  const [openMetrics, setOpenMetrics] =
+    useState<OpenRowMetrics>(emptyOpenMetrics);
   const [expandedOpenDates, setExpandedOpenDates] = useState<
     ReadonlySet<string>
   >(() => new Set());
+  const pendingRevealFocusRef = useRef<string | null>(null);
   const onExpandOpenDate = useMemo(
-    () => (date: string) =>
+    () => (date: string, firstHiddenId?: string) => {
+      pendingRevealFocusRef.current = firstHiddenId ?? null;
       setExpandedOpenDates((prev) => {
+        if (prev.has(date)) return prev;
         const next = new Set(prev);
         next.add(date);
         return next;
-      }),
+      });
+    },
     [],
   );
   const lighterIds = useLighterLoadIds();
@@ -1380,26 +1738,655 @@ export function WeekGrid({
   }, [metrics, projected, weeks]);
   const hasOpenRow = rows.some((r) => r.open);
   useLayoutEffect(() => {
+    const wrap = wrapRef.current;
     const thead = theadRef.current;
-    const table = tableRef.current;
-    if (!thead || !table) return;
-    const openRow = table.querySelector<HTMLTableRowElement>(
-      "tbody > tr.is-open-row",
-    );
+    const tfoot = tfootRef.current;
+    if (!thead) return;
+    const openNameBox =
+      openRowEl?.querySelector<HTMLElement>(
+        ":scope > .sb-name > .sb-name-box",
+      ) ?? null;
     const sync = () => {
       const h = Math.round(thead.getBoundingClientRect().height);
-      if (h > 0) setHeadHeight(h);
-      const oh = openRow
-        ? Math.round(openRow.getBoundingClientRect().height)
-        : 0;
-      setOpenRowHeight(oh);
+      if (h > 0) setHeadHeight((cur) => (cur === h ? cur : h));
+      const fh = tfoot ? Math.round(tfoot.getBoundingClientRect().height) : 0;
+      if (fh > 0) setFooterHeight((cur) => (cur === fh ? cur : fh));
+      const oh =
+        openRowEl && openRowEl.isConnected
+          ? Math.round(openRowEl.getBoundingClientRect().height)
+          : 0;
+      setOpenRowHeight((cur) => (cur === oh ? cur : oh));
+      // Measure the open-row header's intrinsic content box (independent of
+      // day-cell heights and --sb-row-h) so wrapped labels/buttons are budgeted
+      // without creating a resize feedback loop.
+      const onh =
+        openNameBox && openNameBox.isConnected
+          ? Math.ceil(openNameBox.getBoundingClientRect().height) + 2
+          : 0;
+      setOpenNameHeight((cur) => (cur === onh ? cur : onh));
+      if (wrap) {
+        const wh = Math.round(wrap.clientHeight);
+        if (wh > 0) setWrapHeight((cur) => (cur === wh ? cur : wh));
+        const ww = Math.round(wrap.clientWidth);
+        if (ww > 0) setWrapWidth((cur) => (cur === ww ? cur : ww));
+      }
     };
     sync();
     const ro = new ResizeObserver(sync);
+    if (wrap) ro.observe(wrap);
     ro.observe(thead);
-    if (openRow) ro.observe(openRow);
+    if (tfoot) ro.observe(tfoot);
+    if (openRowEl) ro.observe(openRowEl);
+    if (openNameBox) ro.observe(openNameBox);
     return () => ro.disconnect();
-  }, [weeks, compact, days.length, openCollapsed, hasOpenRow]);
+  }, [
+    wrapRef,
+    openRowEl,
+    weeks,
+    compact,
+    days.length,
+    openCollapsed,
+    bands,
+    boardLens,
+    focusedWeekIdx,
+  ]);
+
+  const openRowData = useMemo(
+    () => (hasOpenRow ? rows.find((r) => r.open) : undefined),
+    [hasOpenRow, rows],
+  );
+
+  const sections = staff ? focus?.sections : undefined;
+  const asksWho = staff && focus?.source === "gap";
+  const stamps = staff && focus?.source === "stamps";
+  const groups = useMemo(() => {
+    type Group = {
+      id: string;
+      title: string | null;
+      tone: BoardTone | undefined;
+      rows: readonly BoardRow[];
+    };
+    // While the board asks who can take a shift, the bar above it names the
+    // open ones, so the people come first.
+    if (!sections?.length) {
+      const shown = stamps ? rows.filter((row) => !row.open) : rows;
+      return [
+        { id: "all", title: null, tone: undefined, rows: shown },
+      ] as Group[];
+    }
+    const byKey = new Map(rows.map((row) => [row.key, row]));
+    const open = asksWho ? undefined : byKey.get("open");
+    byKey.delete("open");
+    const list: Group[] = open
+      ? [{ id: "open", title: null, tone: undefined, rows: [open] }]
+      : [];
+    for (const section of sections) {
+      const members: BoardRow[] = [];
+      for (const id of section.employeeIds) {
+        const row = byKey.get(id);
+        // A person can only stand in one place.
+        if (!row) continue;
+        byKey.delete(id);
+        members.push(row);
+      }
+      if (members.length) list.push({ ...section, rows: members });
+    }
+    if (byKey.size)
+      list.push({
+        id: "rest",
+        title: list.length > (open ? 1 : 0) ? "Everyone else" : null,
+        tone: list.length > (open ? 1 : 0) ? "off" : undefined,
+        rows: [...byKey.values()],
+      });
+    return list;
+  }, [rows, sections, asksWho, stamps]);
+
+  const openMovesByDate = useMemo(() => {
+    const map = new Map<string, Move[]>();
+    for (const move of moves) {
+      if (move.to !== "open") continue;
+      const date = move.assignment.schedule_date;
+      const list = map.get(date);
+      if (list) list.push(move);
+      else map.set(date, [move]);
+    }
+    return map;
+  }, [moves]);
+
+  const besideOthers = days.some((day) => day.side !== null);
+  const shownOpenRow = groups.some((g) => g.rows.some((r) => r.open));
+  const staffRowCount = groups.reduce(
+    (sum, g) => sum + g.rows.filter((r) => !r.open).length,
+    0,
+  );
+  const sectionHeaderCount = groups.filter((g) => g.title).length;
+  const effectiveHeadH = headHeight ?? (besideOthers ? 66 : 42);
+  const effectiveFooterH = footerHeight ?? 30;
+  const bodyH =
+    wrapHeight > 0
+      ? Math.max(
+          0,
+          wrapHeight -
+            effectiveHeadH -
+            effectiveFooterH -
+            sectionHeaderCount * 28,
+        )
+      : 0;
+  const hasSections = Boolean(sections?.length);
+  const narrowBoard = wrapWidth > 0 && wrapWidth <= 1230;
+  const hasFocusedWeek = focusedWeekIdx >= 0;
+  const openScheduleId =
+    openRowData?.items[0]?.schedule_id ??
+    rows.find((row) => row.items.length > 0)?.items[0]?.schedule_id ??
+    "";
+  const openMetricsSignature = `${openScheduleId}|${view}|${boardLens}|${totals}|${besideOthers ? 1 : 0}|${weeks}|${compact ? 1 : 0}|${hasSections ? 1 : 0}|${focusedWeekIdx}|${wrapWidth}|${openCollapsed ? 1 : 0}|${days[0]?.date ?? ""}|${days.length}`;
+  const activeOpenMetrics =
+    openMetrics.signature === openMetricsSignature
+      ? openMetrics
+      : emptyOpenMetrics;
+  // Worst-case vertical chrome on the open-row <td> outside .sb-cell across the
+  // rendered days (measured from getComputedStyle once mounted).
+  const fallbackOpenRowTdChrome = openCollapsed
+    ? 6
+    : hasFocusedWeek
+      ? 8
+      : openTdChromeFor(
+          false,
+          false,
+          false,
+          compact,
+          hasSections,
+          weeks,
+          narrowBoard,
+        );
+  let measuredMaxTdChrome = 0;
+  for (const chrome of activeOpenMetrics.tdChromeByDate.values()) {
+    if (chrome > measuredMaxTdChrome) measuredMaxTdChrome = chrome;
+  }
+  const openRowTdChrome =
+    measuredMaxTdChrome > 0
+      ? Math.ceil(measuredMaxTdChrome)
+      : fallbackOpenRowTdChrome;
+  const fallbackMaxOpenCardH =
+    hasFocusedWeek || (weeks === 1 && narrowBoard)
+      ? 34
+      : weeks === 2 && !hasSections
+        ? 32
+        : weeks >= 4 || hasSections
+          ? 28
+          : 26;
+  let maxOpenCardH = fallbackMaxOpenCardH;
+  for (const h of activeOpenMetrics.classCardH.values()) {
+    if (Math.ceil(h) > maxOpenCardH) maxOpenCardH = Math.ceil(h);
+  }
+  for (const h of activeOpenMetrics.previewHByKey.values()) {
+    if (Math.ceil(h) > maxOpenCardH) maxOpenCardH = Math.ceil(h);
+  }
+  const fallbackOpenNameMinOuterH =
+    (openCollapsed ? 28 : hasSections ? 32 : 34) + 2;
+  const openNameMinOuterH =
+    openNameHeight > 0 ? openNameHeight : fallbackOpenNameMinOuterH;
+  // Effective staff row minimum height matching real CSS rules (including 1px
+  // row border, 38px 2W <= 1230px .sb-person, 34px narrow 1W / focused cards).
+  const minRowH = hasSections
+    ? 33
+    : hasFocusedWeek
+      ? 43
+      : weeks === 2 && narrowBoard
+        ? 39
+        : weeks === 1 && narrowBoard
+          ? compact
+            ? 39
+            : 43
+          : compact
+            ? weeks === 2
+              ? 37
+              : weeks >= 4
+                ? 36
+                : 35
+            : weeks >= 4
+              ? 36
+              : 42;
+  const maxRowH = compact ? Math.max(44, minRowH) : weeks >= 4 ? 64 : 84;
+  const openShareLimit = compact ? 0.38 : 0.45;
+  // Unified outer-row budget from which the inner .sb-cell cap (--sb-open-max-h)
+  // is derived by subtracting openRowTdChrome. Uses full body height when no staff
+  // rows are shown (Open only), and keeps at least two staff rows visible when
+  // body space allows.
+  const minStaffFloor = Math.min(staffRowCount, 2) * minRowH;
+  const minReadableOuterH = Math.max(
+    openNameMinOuterH,
+    maxOpenCardH + OPEN_INNER_PAD + openRowTdChrome,
+  );
+  const openOuterMaxHeight =
+    bodyH > 0
+      ? staffRowCount === 0
+        ? Math.max(0, bodyH - 2)
+        : Math.max(
+            Math.min(bodyH, minReadableOuterH),
+            Math.min(
+              Math.floor(bodyH * openShareLimit),
+              Math.max(0, bodyH - minStaffFloor),
+            ),
+          )
+      : undefined;
+  const openInnerMaxHeight =
+    openOuterMaxHeight !== undefined
+      ? Math.max(maxOpenCardH, openOuterMaxHeight - openRowTdChrome)
+      : undefined;
+
+  // Compute idle per-date plans and capacities from live measured card,
+  // disclosure, pill, and cell dimensions. Retain pre-drag counts while
+  // dragging so revealing drop-target staff rows never shrinks visible cards.
+  const canMeasureOpen =
+    !openCollapsed &&
+    bodyH > 0 &&
+    openOuterMaxHeight !== undefined &&
+    openInnerMaxHeight !== undefined;
+  const reservedForStaff = Math.min(staffRowCount, 10) * minRowH;
+  const availableOpenOuterBudget =
+    openOuterMaxHeight === undefined
+      ? 0
+      : staffRowCount === 0
+        ? openOuterMaxHeight
+        : Math.min(openOuterMaxHeight, Math.max(0, bodyH - reservedForStaff));
+
+  const [idleOpenCapsByDate, setIdleOpenCapsByDate] =
+    useState<ReadonlyMap<string, number>>(noOpenCaps);
+  const isDragging = dragging !== null;
+  const frozenCaps = isDragging ? idleOpenCapsByDate : null;
+
+  const { openDayPlans, liveOpenCapsByDate } = useMemo(() => {
+    if (!shownOpenRow || !openRowData) {
+      return { openDayPlans: noOpenPlans, liveOpenCapsByDate: noOpenCaps };
+    }
+    const plans = new Map<string, OpenDayPlan>();
+    const caps = new Map<string, number>();
+    const openBeside = beside.get("open");
+    const draggingId = dragging?.id ?? null;
+    for (let index = 0; index < days.length; index++) {
+      const day = days[index]!;
+      const own = openRowData.byDate.get(day.date) ?? none;
+      const near = openBeside?.get(day.date) ?? none;
+      const openMoves = openMovesByDate.get(day.date) ?? noOpenMoves;
+      const weekIdx = Math.floor(index / 7);
+      const isFocusedDay = hasFocusedWeek && weekIdx === focusedWeekIdx;
+      const isContextDay = hasFocusedWeek && weekIdx !== focusedWeekIdx;
+      const dayClass = isFocusedDay
+        ? "focused"
+        : isContextDay
+          ? "context"
+          : "normal";
+      const fallbackCardH =
+        activeOpenMetrics.dateCardH.get(day.date) ??
+        activeOpenMetrics.classCardH.get(dayClass) ??
+        openCardFallbackH(
+          isFocusedDay,
+          isContextDay,
+          weeks,
+          narrowBoard,
+          hasSections,
+        );
+      const tdChrome =
+        activeOpenMetrics.tdChromeByDate.get(day.date) ??
+        openTdChromeFor(
+          openCollapsed,
+          isFocusedDay,
+          isContextDay,
+          compact,
+          hasSections,
+          weeks,
+          narrowBoard,
+        );
+      const cellPadY =
+        activeOpenMetrics.cellPadYByDate.get(day.date) ?? OPEN_INNER_PAD;
+      const cellGap = activeOpenMetrics.cellGapByDate.get(day.date) ?? OPEN_GAP;
+      const colWidth = activeOpenMetrics.colWidthByDate.get(day.date) ?? 0;
+      const narrowCtrlFallback =
+        colWidth > 0 && colWidth <= 44 ? 19 : OPEN_MORE_FALLBACK_H;
+      const moreH =
+        activeOpenMetrics.moreHByDate.get(day.date) ??
+        lookupWidthHeight(
+          activeOpenMetrics.moreHByWidth,
+          colWidth,
+          narrowCtrlFallback,
+        );
+      const pillH =
+        activeOpenMetrics.pillHByDate.get(day.date) ??
+        lookupWidthHeight(
+          activeOpenMetrics.pillHByWidth,
+          colWidth,
+          colWidth > 0 && colWidth <= 44 ? 19 : OPEN_PILL_FALLBACK_H,
+        );
+      const dayInnerBudget =
+        canMeasureOpen && openInnerMaxHeight !== undefined
+          ? Math.max(
+              Math.min(
+                openInnerMaxHeight,
+                openStackInnerH(2, fallbackCardH, 0, cellPadY, cellGap),
+              ),
+              Math.min(
+                openInnerMaxHeight,
+                Math.max(0, availableOpenOuterBudget - Math.ceil(tdChrome)),
+              ),
+            )
+          : 0;
+      const frozenCap = frozenCaps ? (frozenCaps.get(day.date) ?? 2) : null;
+      const plan = planOpenDay({
+        own,
+        near,
+        openMoves,
+        canMeasure: canMeasureOpen,
+        dayInnerBudget,
+        frozenCap,
+        openCollapsed,
+        isExpanded: expandedOpenDates.has(day.date),
+        selectedId,
+        draggingId,
+        cardHeightOf: (a) =>
+          activeOpenMetrics.cardHByKey.get(
+            `${day.date}|${a.id}:${a.revision}`,
+          ) ?? fallbackCardH,
+        previewHeightOf: (move) =>
+          activeOpenMetrics.previewHByKey.get(
+            `${day.date}|${openPreviewKey(move)}`,
+          ) ?? fallbackCardH,
+        fallbackCardH,
+        moreH,
+        pillH,
+        cellPadY,
+        cellGap,
+        tdChrome,
+      });
+      plans.set(day.date, plan);
+      if (!isDragging && !openCollapsed) {
+        caps.set(day.date, plan.visibleOwn.length);
+      }
+    }
+    return { openDayPlans: plans, liveOpenCapsByDate: caps };
+  }, [
+    shownOpenRow,
+    openRowData,
+    beside,
+    days,
+    openMovesByDate,
+    hasFocusedWeek,
+    focusedWeekIdx,
+    activeOpenMetrics,
+    weeks,
+    narrowBoard,
+    hasSections,
+    compact,
+    openCollapsed,
+    canMeasureOpen,
+    openInnerMaxHeight,
+    availableOpenOuterBudget,
+    isDragging,
+    dragging,
+    frozenCaps,
+    expandedOpenDates,
+    selectedId,
+  ]);
+  if (
+    !isDragging &&
+    !openCollapsed &&
+    !sameOpenCaps(idleOpenCapsByDate, liveOpenCapsByDate)
+  ) {
+    setIdleOpenCapsByDate(liveOpenCapsByDate);
+  }
+
+  // Measure actual rendered intrinsic card, disclosure, pill, and cell chrome
+  // heights directly from the open row so capacity, rendering, and row height
+  // estimation agree across widths, fonts, DPIs, and wrapping without loops.
+  useLayoutEffect(() => {
+    if (!openRowEl || !openRowEl.isConnected || dragging !== null) return;
+    const sync = () => {
+      if (!openRowEl.isConnected) return;
+      const cells = openRowEl.querySelectorAll<HTMLTableCellElement>(
+        ":scope > td[data-open-date]",
+      );
+      if (cells.length === 0) return;
+      setOpenMetrics((cur) => {
+        const sameSig = cur.signature === openMetricsSignature;
+        const tdChromeByDate = new Map<string, number>(
+          sameSig ? cur.tdChromeByDate : undefined,
+        );
+        const cellPadYByDate = new Map<string, number>(
+          sameSig ? cur.cellPadYByDate : undefined,
+        );
+        const cellGapByDate = new Map<string, number>(
+          sameSig ? cur.cellGapByDate : undefined,
+        );
+        const colWidthByDate = new Map<string, number>(
+          sameSig ? cur.colWidthByDate : undefined,
+        );
+        const cardHByKey = new Map<string, number>(
+          sameSig ? cur.cardHByKey : undefined,
+        );
+        // Always rebuild preview heights from live mounted preview wraps so
+        // preview replacement (even at equal count), cancellation, or commit
+        // immediately invalidates stale preview measurements.
+        const previewHByKey = new Map<string, number>();
+        const dateCardH = new Map<string, number>(
+          sameSig ? cur.dateCardH : undefined,
+        );
+        const classCardH = new Map<string, number>(
+          sameSig ? cur.classCardH : undefined,
+        );
+        const moreHByDate = new Map<string, number>(
+          sameSig ? cur.moreHByDate : undefined,
+        );
+        const pillHByDate = new Map<string, number>(
+          sameSig ? cur.pillHByDate : undefined,
+        );
+        const moreHByWidth = new Map<number, number>(
+          sameSig ? cur.moreHByWidth : undefined,
+        );
+        const pillHByWidth = new Map<number, number>(
+          sameSig ? cur.pillHByWidth : undefined,
+        );
+        const classSamples = new Map<string, number[]>();
+
+        for (const td of cells) {
+          const date = td.dataset.openDate;
+          if (!date) continue;
+          const dayClass = td.classList.contains("is-focused-week-day")
+            ? "focused"
+            : td.classList.contains("is-context-day")
+              ? "context"
+              : "normal";
+          const tdStyle = getComputedStyle(td);
+          const tdChrome = roundPx(
+            (parseFloat(tdStyle.paddingTop) || 0) +
+              (parseFloat(tdStyle.paddingBottom) || 0) +
+              (parseFloat(tdStyle.borderTopWidth) || 0) +
+              (parseFloat(tdStyle.borderBottomWidth) || 0),
+          );
+          if (tdChrome > 0) tdChromeByDate.set(date, tdChrome);
+
+          const cell = td.querySelector<HTMLElement>(":scope > .sb-cell");
+          if (!cell) continue;
+          const cellStyle = getComputedStyle(cell);
+          const padY = roundPx(
+            (parseFloat(cellStyle.paddingTop) || 0) +
+              (parseFloat(cellStyle.paddingBottom) || 0),
+          );
+          const gap = roundPx(parseFloat(cellStyle.rowGap) || 0);
+          const colW = Math.round(cell.clientWidth);
+          cellPadYByDate.set(date, padY);
+          cellGapByDate.set(date, gap);
+          if (colW > 0) colWidthByDate.set(date, colW);
+
+          const dateHeights: number[] = [];
+          const wraps = cell.querySelectorAll<HTMLElement>(
+            ":scope > .sb-card-wrap",
+          );
+          for (const wrapEl of wraps) {
+            const h = roundPx(wrapEl.getBoundingClientRect().height);
+            if (h <= 0) continue;
+            const previewKey = wrapEl.dataset.previewKey;
+            if (previewKey) {
+              previewHByKey.set(`${date}|${previewKey}`, h);
+              continue;
+            }
+            const cardId = wrapEl.dataset.cardId;
+            const cardRev = wrapEl.dataset.cardRev;
+            if (cardId) {
+              cardHByKey.set(`${date}|${cardId}:${cardRev ?? ""}`, h);
+            }
+            dateHeights.push(h);
+            let bucket = classSamples.get(dayClass);
+            if (!bucket) {
+              bucket = [];
+              classSamples.set(dayClass, bucket);
+            }
+            bucket.push(h);
+          }
+          if (dateHeights.length > 0) {
+            dateCardH.set(date, medianHeight(dateHeights));
+          }
+
+          const moreBtn = cell.querySelector<HTMLElement>(
+            ":scope > .sb-open-more-btn",
+          );
+          if (moreBtn) {
+            const h = roundPx(moreBtn.getBoundingClientRect().height);
+            if (h > 0) {
+              moreHByDate.set(date, h);
+              if (colW > 0) moreHByWidth.set(colW, h);
+            }
+          } else {
+            moreHByDate.delete(date);
+          }
+          const pillBtn = cell.querySelector<HTMLElement>(
+            ":scope > .sb-open-day-pill",
+          );
+          if (pillBtn) {
+            const h = roundPx(pillBtn.getBoundingClientRect().height);
+            if (h > 0) {
+              pillHByDate.set(date, h);
+              if (colW > 0) pillHByWidth.set(colW, h);
+            }
+          } else {
+            pillHByDate.delete(date);
+          }
+        }
+
+        for (const [dayClass, heights] of classSamples) {
+          if (heights.length > 0) {
+            classCardH.set(dayClass, medianHeight(heights));
+          }
+        }
+
+        const next: OpenRowMetrics = {
+          signature: openMetricsSignature,
+          tdChromeByDate,
+          cellPadYByDate,
+          cellGapByDate,
+          colWidthByDate,
+          cardHByKey,
+          previewHByKey,
+          dateCardH,
+          classCardH,
+          moreHByDate,
+          pillHByDate,
+          moreHByWidth,
+          pillHByWidth,
+        };
+        return sameOpenMetrics(cur, next) ? cur : next;
+      });
+    };
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(openRowEl);
+    for (const td of openRowEl.querySelectorAll<HTMLTableCellElement>(
+      ":scope > td[data-open-date]",
+    )) {
+      ro.observe(td);
+      const cell = td.querySelector<HTMLElement>(":scope > .sb-cell");
+      if (cell) {
+        ro.observe(cell);
+        const moreBtn = cell.querySelector<HTMLElement>(
+          ":scope > .sb-open-more-btn",
+        );
+        if (moreBtn) ro.observe(moreBtn);
+        const pillBtn = cell.querySelector<HTMLElement>(
+          ":scope > .sb-open-day-pill",
+        );
+        if (pillBtn) ro.observe(pillBtn);
+      }
+    }
+    return () => ro.disconnect();
+  }, [
+    openRowEl,
+    openMetricsSignature,
+    openDayPlans,
+    dragging,
+    issues,
+    circadian,
+  ]);
+
+  const estimatedOpenOuterH = useMemo(() => {
+    if (!shownOpenRow || !openRowData) return 0;
+    let maxOuterH = openNameMinOuterH;
+    for (const plan of openDayPlans.values()) {
+      if (plan.outerH > maxOuterH) maxOuterH = plan.outerH;
+    }
+    return maxOuterH;
+  }, [shownOpenRow, openRowData, openNameMinOuterH, openDayPlans]);
+  const estimatedOpenH = !shownOpenRow
+    ? 0
+    : Math.min(openOuterMaxHeight ?? 9999, estimatedOpenOuterH);
+  const remainingForRows = Math.max(0, bodyH - estimatedOpenH);
+  const rowHeight =
+    staffRowCount > 0 && remainingForRows > 0
+      ? Math.max(
+          minRowH,
+          Math.min(maxRowH, Math.floor(remainingForRows / staffRowCount)),
+        )
+      : minRowH;
+  const effectiveCardMinH =
+    hasFocusedWeek || (weeks === 1 && narrowBoard)
+      ? 34
+      : weeks === 2 && !hasSections
+        ? 32
+        : 30;
+  const cardMaxHeight = compact
+    ? Math.max(effectiveCardMinH, Math.min(36, rowHeight - 6))
+    : Math.max(34, Math.min(weeks >= 4 ? 46 : 56, rowHeight - 10));
+
+  // Signature of every rendered open-shift ID and disclosure control so
+  // useBoardKeys invalidates its Home/End order cache and roving tab stop even
+  // when total counts stay unchanged (e.g. switching expanded week or pinning).
+  const cardsVersion = useMemo(() => {
+    if (!shownOpenRow || !openRowData) return "";
+    const parts: string[] = [openCollapsed ? "c" : "e"];
+    for (const day of days) {
+      const plan = openDayPlans.get(day.date);
+      if (!plan) continue;
+      const ids = plan.visibleOwn.map((a) => a.id).join(",");
+      if (ids || plan.hiddenCount > 0 || plan.hasCollapsedPill) {
+        parts.push(
+          `${day.date}:${ids}:${plan.hiddenCount}:${plan.hasCollapsedPill ? 1 : 0}`,
+        );
+      }
+    }
+    return parts.join("|");
+  }, [shownOpenRow, openRowData, openCollapsed, days, openDayPlans]);
+  useLayoutEffect(() => {
+    onCardsVersionChange?.(cardsVersion);
+  }, [cardsVersion, onCardsVersionChange]);
+  useLayoutEffect(() => {
+    const targetId = pendingRevealFocusRef.current;
+    if (!targetId) return;
+    pendingRevealFocusRef.current = null;
+    const root = wrapRef.current;
+    if (!root) return;
+    const card = root.querySelector<HTMLButtonElement>(
+      `button[data-board-key="shift-${CSS.escape(targetId)}"]:enabled`,
+    );
+    card?.focus();
+  }, [expandedOpenDates, wrapRef]);
 
   const dayNames = useMemo(
     () => days.map((day) => displayFriendlyDate(day.date)),
@@ -1490,7 +2477,7 @@ export function WeekGrid({
       lighterIds,
       openCollapsed,
       onToggleOpenCollapsed: toggleOpenCollapsed,
-      expandedOpenDates,
+      openRowRef: setOpenRowEl,
       onExpandOpenDate,
       ghosts,
       showAvailable,
@@ -1540,7 +2527,6 @@ export function WeekGrid({
       lighterIds,
       openCollapsed,
       toggleOpenCollapsed,
-      expandedOpenDates,
       onExpandOpenDate,
       ghosts,
       showAvailable,
@@ -1563,51 +2549,6 @@ export function WeekGrid({
       actions,
     ],
   );
-
-  const sections = staff ? focus?.sections : undefined;
-  const asksWho = staff && focus?.source === "gap";
-  const stamps = staff && focus?.source === "stamps";
-  const groups = useMemo(() => {
-    type Group = {
-      id: string;
-      title: string | null;
-      tone: BoardTone | undefined;
-      rows: readonly BoardRow[];
-    };
-    // While the board asks who can take a shift, the bar above it names the
-    // open ones, so the people come first.
-    if (!sections?.length) {
-      const shown = stamps ? rows.filter((row) => !row.open) : rows;
-      return [
-        { id: "all", title: null, tone: undefined, rows: shown },
-      ] as Group[];
-    }
-    const byKey = new Map(rows.map((row) => [row.key, row]));
-    const open = asksWho ? undefined : byKey.get("open");
-    byKey.delete("open");
-    const list: Group[] = open
-      ? [{ id: "open", title: null, tone: undefined, rows: [open] }]
-      : [];
-    for (const section of sections) {
-      const members: BoardRow[] = [];
-      for (const id of section.employeeIds) {
-        const row = byKey.get(id);
-        // A person can only stand in one place.
-        if (!row) continue;
-        byKey.delete(id);
-        members.push(row);
-      }
-      if (members.length) list.push({ ...section, rows: members });
-    }
-    if (byKey.size)
-      list.push({
-        id: "rest",
-        title: list.length > (open ? 1 : 0) ? "Everyone else" : null,
-        tone: list.length > (open ? 1 : 0) ? "off" : undefined,
-        rows: [...byKey.values()],
-      });
-    return list;
-  }, [rows, sections, asksWho, stamps]);
 
   // On a narrow board the longest view starts at this schedule, or at the day
   // a tool asks about, and not in the weeks before it.
@@ -1640,10 +2581,9 @@ export function WeekGrid({
     ? ownDays.reduce((sum, d) => sum + (coverage.get(d.date)?.open ?? 0), 0)
     : null;
   const columns = 1 + days.length + totals;
-  const besideOthers = days.some((day) => day.side !== null);
   return (
     <div
-      className={`sb-wrap${rows.length < 11 ? " is-few" : ""}`}
+      className="sb-wrap"
       ref={wrapRef}
       {...keyboard}
       tabIndex={-1}
@@ -1654,6 +2594,12 @@ export function WeekGrid({
         {
           ...(headHeight !== null ? { "--sb-head-h": `${headHeight}px` } : {}),
           "--sb-open-h": `${openRowHeight}px`,
+          "--sb-foot-h": `${effectiveFooterH}px`,
+          ...(openInnerMaxHeight !== undefined
+            ? { "--sb-open-max-h": `${openInnerMaxHeight}px` }
+            : {}),
+          "--sb-row-h": `${rowHeight}px`,
+          "--sb-card-max-h": `${cardMaxHeight}px`,
           "--sb-total-count": totals,
           "--sb-context-days": days.length - focusedDays,
           "--sb-focused-days": focusedDays,
@@ -1663,7 +2609,7 @@ export function WeekGrid({
     >
       <table
         ref={tableRef}
-        className={`sb-table is-w${weeks}${compact ? " is-compact" : ""}${besideOthers ? " has-schedules" : ""}${sections?.length ? " has-sections" : ""}${asksWho ? " is-asking" : stamps ? " is-stamping" : ""}${rows.length < 11 ? " is-few" : ""}${focusedWeekIdx >= 0 ? " is-focus-context" : ""}`}
+        className={`sb-table is-w${weeks}${compact ? " is-compact" : ""}${besideOthers ? " has-schedules" : ""}${sections?.length ? " has-sections" : ""}${asksWho ? " is-asking" : stamps ? " is-stamping" : ""}${focusedWeekIdx >= 0 ? " is-focus-context" : ""}`}
         data-lens={boardLens}
         aria-label={caption}
         {...columnHover}
@@ -1845,6 +2791,7 @@ export function WeekGrid({
                         : undefined
                     }
                     openInWindow={row.open ? openInWindow : null}
+                    openDayPlans={row.open ? openDayPlans : undefined}
                     shared={shared}
                   />
                 );
@@ -1852,7 +2799,7 @@ export function WeekGrid({
             </Fragment>
           ))}
         </tbody>
-        <tfoot>
+        <tfoot ref={tfootRef}>
           <FilledRows
             days={days}
             weeks={weeks}

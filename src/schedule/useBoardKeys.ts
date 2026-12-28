@@ -25,6 +25,8 @@ export function useBoardKeys(
   /** What a tool draws over the cells: it adds and removes buttons. */
   marks?: unknown,
   moves?: unknown,
+  /** Changes when cards inside existing cells appear or hide (e.g. open-shift expand/resize). */
+  cardsVersion?: string | number,
 ) {
   const last = useRef("");
   /** Row and column of the cell that last held focus. */
@@ -98,7 +100,18 @@ export function useBoardKeys(
       if (!kept && !emptied && place?.querySelector(".is-preview")) return;
       (kept ?? emptied ?? next ?? root).focus();
     }
-  }, [wrap, rows, coverage, disabled, interactive, page, layout, marks, moves]);
+  }, [
+    wrap,
+    rows,
+    coverage,
+    disabled,
+    interactive,
+    page,
+    layout,
+    marks,
+    moves,
+    cardsVersion,
+  ]);
 
   function onFocusCapture(event: FocusEvent<HTMLDivElement>) {
     inside.current = true;
@@ -151,6 +164,7 @@ export function useBoardKeys(
     if (!td || !tr || !table) return;
     if (key === "Home" || key === "End") {
       event.preventDefault();
+      if (order.current?.some((b) => !b.isConnected)) order.current = null;
       const buttons = (order.current ??= [
         ...table.querySelectorAll<HTMLButtonElement>(enabled),
       ]);

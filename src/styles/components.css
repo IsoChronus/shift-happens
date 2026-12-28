@@ -465,11 +465,6 @@
     .dirty-dot {
     background: var(--ink-inverse);
   }
-  .sb-weeks-zoom {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
   .table-sort-btn {
     display: inline-flex;
     align-items: center;

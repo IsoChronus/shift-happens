@@ -513,21 +513,12 @@ export function ScheduleBoard({
     () => days.filter((d) => d.inRange).map((d) => d.date),
     [days],
   );
-  const manyOpenOnADay = useMemo(() => {
-    const visibleSet = new Set(visibleDateStrings);
-    const counts = new Map<string, number>();
-    for (const a of roster.openRows) {
-      if (!visibleSet.has(a.schedule_date)) continue;
-      const next = (counts.get(a.schedule_date) ?? 0) + 1;
-      if (next > 2) return true;
-      counts.set(a.schedule_date, next);
-    }
-    return false;
-  }, [roster.openRows, visibleDateStrings]);
-  const collapseOpen = openCollapsedPref ?? manyOpenOnADay;
+  // Keep Open shifts expanded by default (using 2-card per-day cap + "+N more"
+  // as the single disclosure pattern) while allowing explicit manual collapse.
+  const collapseOpen = openCollapsedPref ?? false;
   const toggleOpenCollapsed = useCallback(
-    () => setOpenCollapsedPref((v) => !(v ?? manyOpenOnADay)),
-    [manyOpenOnADay],
+    () => setOpenCollapsedPref((v) => !(v ?? false)),
+    [],
   );
   const overlayDates = useMemo(
     () => days.filter((d) => d.inRange || d.side !== null).map((d) => d.date),
@@ -986,6 +977,7 @@ export function ScheduleBoard({
     [focus?.sections],
   );
   const effectiveBands = asksWho || effectiveLens === "coverage";
+  const [cardsVersion, setCardsVersion] = useState("");
   const keyboard = useBoardKeys(
     wrapRef,
     rows,
@@ -997,6 +989,7 @@ export function ScheduleBoard({
     movePage,
     focus?.marks,
     moves,
+    cardsVersion,
   );
   useAnnouncement(
     range ? null : "This schedule’s date range could not be read.",
@@ -1586,6 +1579,7 @@ export function ScheduleBoard({
             onOpenGap={view === "employees" ? onOpenGap : undefined}
             onOpenShift={onSelect ? openFromSummary : undefined}
             onDragStartCapture={blockCardDrag}
+            onCardsVersionChange={setCardsVersion}
           />
           {dock}
           {showLegend && assignments.length > 0 && (

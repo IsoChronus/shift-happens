@@ -322,9 +322,17 @@ export const Magnet = memo(function Magnet({
   ]
     .filter(Boolean)
     .join(" ");
+  const previewKey = isPreview
+    ? `${assignment.id}:${assignment.revision}:${issueSeverity ?? ""}`
+    : undefined;
   if (!onSelect && !outside)
     return (
-      <div className="sb-card-wrap">
+      <div
+        className="sb-card-wrap"
+        data-card-id={isPreview ? undefined : assignment.id}
+        data-card-rev={isPreview ? undefined : assignment.revision}
+        data-preview-key={previewKey}
+      >
         <span
           className={className}
           title={isPreview ? `Proposed: ${description}` : description}
@@ -333,6 +341,13 @@ export const Magnet = memo(function Magnet({
         </span>
       </div>
     );
+  const hasExtraTooltip = Boolean(
+    hasNote ||
+    (issueSeverity && issueMessages && issueMessages.length > 0) ||
+    circadianBridge ||
+    fatigueHighlight ||
+    outside,
+  );
   const buttonEl = (
     <button
       type="button"
@@ -352,7 +367,7 @@ export const Magnet = memo(function Magnet({
       aria-expanded={inspectsOpen ? selected : undefined}
       aria-disabled={outside ? true : undefined}
       aria-label={description}
-      aria-describedby={showDetails ? tooltipId : undefined}
+      aria-describedby={showDetails && hasExtraTooltip ? tooltipId : undefined}
       onFocus={(event) => {
         if (event.currentTarget.matches(":focus-visible")) {
           clearHoverTimer();
@@ -453,13 +468,16 @@ export const Magnet = memo(function Magnet({
     <div
       ref={wrap}
       className="sb-card-wrap"
+      data-card-id={isPreview ? undefined : assignment.id}
+      data-card-rev={isPreview ? undefined : assignment.revision}
+      data-preview-key={previewKey}
       onMouseEnter={(event) => {
         if (event.buttons || (stamping && ring === "changed")) return;
         clearHoverTimer();
         hoverTimerRef.current = window.setTimeout(() => {
           hoverTimerRef.current = null;
           setShowDetails(true);
-        }, 250);
+        }, 450);
       }}
       onMouseLeave={closeDetails}
     >
