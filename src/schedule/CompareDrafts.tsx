@@ -2,12 +2,7 @@ import { appendToGroup } from "../lib/grouping";
 import { useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { useAsyncQuery, useCommandQuery } from "../hooks/useCommandQuery";
-import {
-  Confirmation,
-  DirtySwitchDialog,
-  HowItWorks,
-  LoadError,
-} from "../RecordControls";
+import { DirtySwitchDialog, HowItWorks, LoadError } from "../RecordControls";
 import { useAnnouncement } from "../lib/announce";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
@@ -26,7 +21,7 @@ import { getSettings, readCommandResult } from "../lib/ipc";
 import { errorText } from "../lib/recordFeedback";
 import type { Finding as EditorFinding } from "../lib/scheduleEditor";
 import { formatHours } from "../lib/duration";
-import { displayFriendlyDate, displayLocalDate } from "../lib/localDate";
+import { displayFriendlyDate } from "../lib/localDate";
 import { comparisonAccent } from "../lib/magnetColor";
 import { staffLabels } from "../lib/staffLabels";
 import { textSearchKey } from "../lib/text";
@@ -65,7 +60,6 @@ import {
   type ValidationResult,
 } from "../lib/validation";
 import { draftGroups, planLabel } from "../year/yearPlan";
-import { PlanTags } from "./PlanTags";
 import { ReviewDialog } from "./ReviewDialog";
 import {
   blockedMessage,
@@ -413,6 +407,63 @@ function CompareLeavePrompt({
   ) : null;
 }
 
+function TransferGutter({
+  mergeTarget,
+  leftRow,
+  rightRow,
+  applying,
+  staleDraft,
+  cherryBusyKey,
+  onApply,
+}: {
+  mergeTarget: "none" | "a" | "b";
+  leftRow?: Assignment | undefined;
+  rightRow?: Assignment | undefined;
+  applying: boolean;
+  staleDraft: boolean;
+  cherryBusyKey: string | null;
+  onApply: (
+    direction: PendingCherryPick["direction"],
+    target: Assignment,
+    source: Assignment,
+  ) => void;
+}) {
+  if (
+    mergeTarget === "none" ||
+    !leftRow ||
+    !rightRow ||
+    leftRow.assigned_employee_id === rightRow.assigned_employee_id
+  )
+    return null;
+  const direction: PendingCherryPick["direction"] =
+    mergeTarget === "a" ? "b-to-a" : "a-to-b";
+  const target = mergeTarget === "a" ? leftRow : rightRow;
+  const source = mergeTarget === "a" ? rightRow : leftRow;
+  const toA = direction === "b-to-a";
+  const fromName = toA ? "Draft B" : "Draft A";
+  const toName = toA ? "Draft A" : "Draft B";
+  const rowDesc = `${positionWithSlot(target)} (${assignmentName(source)}) on ${displayFriendlyDate(target.schedule_date)}`;
+  const isBusy = cherryBusyKey === `${direction}:${target.id}`;
+  return (
+    <div className="diff-transfer-gutter">
+      <button
+        type="button"
+        className="btn btn-sm diff-transfer-btn"
+        disabled={applying || staleDraft || target.locked}
+        title={
+          target.locked
+            ? `Locked in ${toName}`
+            : `Copy ${assignmentName(source)} into ${toName}`
+        }
+        aria-label={`Apply ${rowDesc} from ${fromName} to ${toName}`}
+        onClick={() => onApply(direction, target, source)}
+      >
+        {isBusy ? "…" : toA ? "Use B ←" : "→ Use A"}
+      </button>
+    </div>
+  );
+}
+
 export function CompareDrafts({
   plans,
   source,
@@ -456,6 +507,7 @@ export function CompareDrafts({
     [plans, groups],
   );
   const [pair, setPair] = useState({ first: openId, second: "" });
+  const [mergeTarget, setMergeTarget] = useState<"none" | "a" | "b">("none");
   const [liveSchedules, setLiveSchedules] = useState<
     Readonly<Record<string, Schedule>>
   >({});
@@ -504,6 +556,23 @@ export function CompareDrafts({
   }
   const a = latest(baseA);
   const b = latest(baseB);
+  const effectivePairKey = `${a?.id ?? ""}|${b?.id ?? ""}`;
+  const [seenPairKey, setSeenPairKey] = useState(effectivePairKey);
+  if (effectivePairKey !== seenPairKey) {
+    setSeenPairKey(effectivePairKey);
+    if (a && b && (pair.first !== a.id || pair.second !== b.id)) {
+      setPair({ first: a.id, second: b.id });
+    }
+    setMergeTarget("none");
+    setPendingCherry(null);
+    setArchiveIntent(null);
+    setPendingArchiveKeep(null);
+    setPendingLeaveResolve(null);
+    setCherryMsg("");
+    setCherryError("");
+    setOutdated(undefined);
+    setLimit(DIFF_PAGE_SIZE);
+  }
   const isOutdated = (plan: Schedule | undefined) =>
     Boolean(
       outdated &&
@@ -645,6 +714,37 @@ export function CompareDrafts({
       ? pendingArchiveKeep
       : null;
   if (pendingArchiveKeep && !validPendingKeep) setPendingArchiveKeep(null);
+  const matchesPendingCherry = (pending: PendingCherryPick) => {
+    if (!bothLoaded || !a || !b || !left.data || !right.data) return false;
+    const expectedMode = pending.direction === "b-to-a" ? "a" : "b";
+    if (mergeTarget !== expectedMode) return false;
+    const targetSchedule = pending.direction === "b-to-a" ? a : b;
+    const sourceSchedule = pending.direction === "b-to-a" ? b : a;
+    if (
+      pending.targetSchedule.id !== targetSchedule.id ||
+      pending.targetSchedule.revision !== targetSchedule.revision ||
+      pending.sourceSchedule.id !== sourceSchedule.id ||
+      pending.sourceSchedule.revision !== sourceSchedule.revision
+    )
+      return false;
+    const targetRows =
+      pending.direction === "b-to-a" ? left.data.rows : right.data.rows;
+    const sourceRows =
+      pending.direction === "b-to-a" ? right.data.rows : left.data.rows;
+    const liveTarget = targetRows.find((r) => r.id === pending.targetRow.id);
+    const liveSource = sourceRows.find((r) => r.id === pending.sourceRow.id);
+    return Boolean(
+      liveTarget &&
+      liveSource &&
+      !liveTarget.locked &&
+      liveTarget.revision === pending.targetRow.revision &&
+      liveSource.revision === pending.sourceRow.revision &&
+      liveTarget.assigned_employee_id !== liveSource.assigned_employee_id,
+    );
+  };
+  const validPendingCherry =
+    pendingCherry && matchesPendingCherry(pendingCherry) ? pendingCherry : null;
+  if (pendingCherry && !validPendingCherry) setPendingCherry(null);
   useAnnouncement(checking ? "Checking both drafts…" : null);
 
   function showApplyError(message: string) {
@@ -809,25 +909,34 @@ export function CompareDrafts({
     confirmation?: PendingCherryPick,
   ) {
     if (applyingRef.current || applying || staleDraft) return;
+    const expectedMode = direction === "b-to-a" ? "a" : "b";
     const targetSchedule = direction === "b-to-a" ? a : b;
     const sourceSchedule = direction === "b-to-a" ? b : a;
     if (
+      !bothLoaded ||
       !a ||
       !b ||
       !targetSchedule ||
       !sourceSchedule ||
+      mergeTarget !== expectedMode ||
       targetSchedule.id !== targetRow.schedule_id ||
       sourceSchedule.id !== sourceRow.schedule_id ||
-      (confirmation &&
-        (confirmation.targetSchedule.revision !== targetSchedule.revision ||
-          confirmation.sourceSchedule.revision !== sourceSchedule.revision))
+      (confirmation && !matchesPendingCherry(confirmation))
     ) {
       showApplyError(
         "The drafts changed. Review the differences again before applying a change.",
       );
       return;
     }
-    selectPair(a.id, b.id);
+    setPair((cur) =>
+      cur.first === a.id && cur.second === b.id
+        ? cur
+        : { first: a.id, second: b.id },
+    );
+    setCherryMsg("");
+    setCherryError("");
+    setPendingArchiveKeep(null);
+    if (!confirmation) setPendingCherry(null);
     const busyKey = `${direction}:${targetRow.id}`;
     applyingRef.current = true;
     setCherryBusyKey(busyKey);
@@ -937,54 +1046,19 @@ export function CompareDrafts({
     }
   }
 
-  function transferButtons(leftRow?: Assignment, rightRow?: Assignment) {
-    if (
-      !leftRow ||
-      !rightRow ||
-      leftRow.assigned_employee_id === rightRow.assigned_employee_id
-    )
-      return null;
-    const makeBtn = (
-      direction: PendingCherryPick["direction"],
-      target: Assignment,
-      source: Assignment,
-    ) => {
-      const toA = direction === "b-to-a";
-      const fromName = toA ? "Draft B" : "Draft A";
-      const toName = toA ? "Draft A" : "Draft B";
-      const rowDesc = `${positionWithSlot(target)} (${assignmentName(source)}) on ${displayFriendlyDate(target.schedule_date)}`;
-      const isBusy = cherryBusyKey === `${direction}:${target.id}`;
-      return (
-        <button
-          type="button"
-          className="btn btn-sm diff-transfer-btn"
-          disabled={applying || Boolean(staleDraft) || target.locked}
-          title={
-            target.locked
-              ? `Locked in ${toName}`
-              : `Copy ${assignmentName(source)} into ${toName}`
-          }
-          aria-label={`Apply ${rowDesc} from ${fromName} to ${toName}`}
-          onClick={() => void applyCherryPick(direction, target, source)}
-        >
-          {isBusy ? "…" : toA ? "← A" : "B →"}
-        </button>
-      );
-    };
-    return (
-      <div className="diff-transfer-gutter">
-        {makeBtn("b-to-a", leftRow, rightRow)}
-        {makeBtn("a-to-b", rightRow, leftRow)}
-      </div>
-    );
-  }
-
   function selectPair(first: string, second: string) {
+    if (a && b && first === a.id && second === b.id) return;
     setPair({ first, second });
+    setSeenPairKey(`${first}|${second}`);
+    setMergeTarget("none");
+    setPendingCherry(null);
     setArchiveIntent(null);
     setPendingArchiveKeep(null);
+    setPendingLeaveResolve(null);
     setCherryMsg("");
     setCherryError("");
+    setOutdated(undefined);
+    setLimit(DIFF_PAGE_SIZE);
   }
 
   const choice = (
@@ -1036,14 +1110,6 @@ export function CompareDrafts({
           <button
             type="button"
             className="btn"
-            disabled={applying}
-            onClick={onClose}
-          >
-            Close
-          </button>
-          <button
-            type="button"
-            className="btn"
             disabled={applying || !bothLoaded}
             onClick={() => requestKeepDraft(a, b)}
           >
@@ -1051,7 +1117,7 @@ export function CompareDrafts({
           </button>
           <button
             type="button"
-            className="btn btn-primary"
+            className="btn"
             disabled={applying || !bothLoaded}
             onClick={() => requestKeepDraft(b, a)}
           >
@@ -1059,19 +1125,12 @@ export function CompareDrafts({
           </button>
         </div>
       </div>
-    ) : (
-      <div className="review-footer-bar">
-        <span />
-        <button type="button" className="btn" onClick={onClose}>
-          Close
-        </button>
-      </div>
-    );
+    ) : undefined;
 
   return (
     <ReviewDialog
       title="Compare drafts"
-      subtitle="Only active drafts with matching dates appear. Copy individual assignments left or right, then keep one."
+      subtitle="Compare active drafts with matching dates side by side, optionally copy shifts into one target draft, then keep a winner."
       busy={applying}
       footer={footer}
       onClose={onClose}
@@ -1210,6 +1269,32 @@ export function CompareDrafts({
                       <div
                         className="segmented"
                         role="group"
+                        aria-label="Merge mode"
+                      >
+                        {(
+                          [
+                            ["none", "Compare only"],
+                            ["a", "Copy into Draft A"],
+                            ["b", "Copy into Draft B"],
+                          ] as const
+                        ).map(([mode, label]) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            disabled={applying}
+                            aria-pressed={mergeTarget === mode}
+                            onClick={() => {
+                              setMergeTarget(mode);
+                              setPendingCherry(null);
+                            }}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                      <div
+                        className="segmented"
+                        role="group"
                         aria-label="Filter staffing differences"
                       >
                         {(
@@ -1342,7 +1427,21 @@ export function CompareDrafts({
                                     {shiftCell(r.left, applying)}
                                   </div>
                                   <div className="diff-gutter-col">
-                                    {transferButtons(r.left, r.right)}
+                                    <TransferGutter
+                                      mergeTarget={mergeTarget}
+                                      leftRow={r.left}
+                                      rightRow={r.right}
+                                      applying={applying}
+                                      staleDraft={Boolean(staleDraft)}
+                                      cherryBusyKey={cherryBusyKey}
+                                      onApply={(direction, target, source) =>
+                                        void applyCherryPick(
+                                          direction,
+                                          target,
+                                          source,
+                                        )
+                                      }
+                                    />
                                   </div>
                                   <div className="diff-side-col">
                                     <span className="diff-mobile-badge">
@@ -1416,78 +1515,89 @@ export function CompareDrafts({
         />
       )}
       {validPendingKeep && (
-        <Confirmation
-          title={`Archive ${validPendingKeep.other.name}?`}
-          confirmLabel="Archive & open winner"
-          busyLabel="Archiving…"
-          danger
-          busy={applying}
-          onConfirm={() => void confirmArchiveAndKeep(validPendingKeep)}
-          onCancel={() => setPendingArchiveKeep(null)}
+        <div
+          className="notice notice-warn"
+          role="region"
+          aria-label={`Confirm archiving ${validPendingKeep.other.name}`}
         >
-          <div className="lifecycle-subtitle">
-            <span className="display">
-              {displayLocalDate(validPendingKeep.other.start_date)} –{" "}
-              {displayLocalDate(validPendingKeep.other.end_date)}
-            </span>
-            {details.get(validPendingKeep.other.id) && (
-              <span>· {details.get(validPendingKeep.other.id)}</span>
-            )}
-            <PlanTags
-              schedule={validPendingKeep.other}
-              current={currentScheduleId === validPendingKeep.other.id}
-            />
-          </div>
           <p>
-            Keeping and opening <strong>{validPendingKeep.winner.name}</strong>.{" "}
-            <strong>{validPendingKeep.other.name}</strong> stays read-only under{" "}
-            <strong>Archived</strong> in All schedules.
+            <strong>Archive {validPendingKeep.other.name}?</strong> Keeping and
+            opening <strong>{validPendingKeep.winner.name}</strong>.{" "}
+            <strong>{validPendingKeep.other.name}</strong> moves to read-only{" "}
+            <strong>Archived</strong> in All schedules (cannot be undone).
+            {currentScheduleId === validPendingKeep.other.id &&
+              " It also stops being the current schedule."}
+            {validPendingKeep.winner.id !== openId &&
+              (validPendingKeep.confirmedUnsaved || unsavedDrafts) &&
+              ` Unsaved changes will be discarded (${validPendingKeep.confirmedUnsaved || unsavedDrafts}).`}
           </p>
-          <div className="notice notice-warn">
-            <p>
-              Archiving cannot be undone.
-              {currentScheduleId === validPendingKeep.other.id &&
-                " It also stops being the current schedule."}
-              {validPendingKeep.winner.id !== openId &&
-                (validPendingKeep.confirmedUnsaved || unsavedDrafts) &&
-                ` Unsaved changes will be discarded (${validPendingKeep.confirmedUnsaved || unsavedDrafts}).`}
-            </p>
+          <div className="cluster">
+            <button
+              type="button"
+              className="btn btn-sm btn-danger"
+              disabled={applying}
+              onClick={() => void confirmArchiveAndKeep(validPendingKeep)}
+            >
+              {applying ? "Archiving…" : "Archive & open winner"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              disabled={applying}
+              onClick={() => setPendingArchiveKeep(null)}
+            >
+              Cancel
+            </button>
           </div>
-        </Confirmation>
+        </div>
       )}
-      {pendingCherry && (
-        <Confirmation
-          title={`Apply change to ${pendingCherry.direction === "b-to-a" ? "Draft A" : "Draft B"} with warnings?`}
-          confirmLabel="Apply anyway"
-          busy={applying}
-          onConfirm={() =>
-            void applyCherryPick(
-              pendingCherry.direction,
-              pendingCherry.targetRow,
-              pendingCherry.sourceRow,
-              pendingCherry,
-            )
-          }
-          onCancel={() => setPendingCherry(null)}
+      {validPendingCherry && (
+        <div
+          className="notice notice-warn"
+          role="region"
+          aria-label="Confirm change with warnings"
         >
           <p>
-            Applying{" "}
             <strong>
-              {positionWithSlot(pendingCherry.targetRow)} (
-              {assignmentName(pendingCherry.sourceRow)})
+              Apply {positionWithSlot(validPendingCherry.targetRow)} (
+              {assignmentName(validPendingCherry.sourceRow)}) to{" "}
+              {validPendingCherry.direction === "b-to-a"
+                ? "Draft A"
+                : "Draft B"}
+              ?
             </strong>{" "}
-            triggers{" "}
-            {pendingCherry.warnings.length === 1
-              ? "this warning"
-              : "these warnings"}
-            :
+            Triggers:{" "}
+            {validPendingCherry.warnings
+              .map((w) => editorFindingLabel(w.code))
+              .join(", ")}
+            .
           </p>
-          <ul>
-            {pendingCherry.warnings.map((w) => (
-              <li key={w.warning_id}>{editorFindingLabel(w.code)}</li>
-            ))}
-          </ul>
-        </Confirmation>
+          <div className="cluster">
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={applying}
+              onClick={() =>
+                void applyCherryPick(
+                  validPendingCherry.direction,
+                  validPendingCherry.targetRow,
+                  validPendingCherry.sourceRow,
+                  validPendingCherry,
+                )
+              }
+            >
+              Apply anyway
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              disabled={applying}
+              onClick={() => setPendingCherry(null)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
       )}
     </ReviewDialog>
   );
