@@ -67,7 +67,7 @@ export function ConfirmAdd({
         ) : (
           <p className="muted">The warnings no longer apply.</p>
         )}
-        <p className="notice notice-warn">
+        <p className="fine-print">
           {hasUndo
             ? "Added shifts cannot be undone with Ctrl+Z, and adding clears earlier undo history."
             : "Added shifts cannot be undone with Ctrl+Z (use Remove instead)."}
@@ -270,7 +270,7 @@ export function ConfirmRemove({
           <p className="muted">The warnings no longer apply.</p>
         ) : null}
         {!check.error && (
-          <p className="notice notice-warn">
+          <p className="fine-print">
             {hasUndo
               ? "Removed shifts cannot be undone with Ctrl+Z, and removing clears earlier undo history."
               : "Removed shifts cannot be undone with Ctrl+Z."}
