@@ -312,7 +312,8 @@ export function PositionsSection({
                 const { label, qualified, title, detail } = describe(row);
                 const name = titles.get(row.id)!;
                 const selected = draft?.row?.id === row.id;
-                const activeIdx = canReorder ? (ranks.get(row.id) ?? -1) : -1;
+                const rankIdx = ranks.get(row.id) ?? -1;
+                const activeIdx = canReorder ? rankIdx : -1;
                 return (
                   <li key={row.id} className="pc-pos-li">
                     <button
@@ -323,8 +324,8 @@ export function PositionsSection({
                       onClick={() => requestSwitch({ kind: "row", row })}
                     >
                       <span className="record-title">
-                        {activeIdx >= 0 && (
-                          <span className="pc-pos-rank">{activeIdx + 1}</span>
+                        {rankIdx >= 0 && (
+                          <span className="pc-pos-rank">{rankIdx + 1}</span>
                         )}
                         <span className="display" title={title}>
                           {label}
@@ -334,7 +335,7 @@ export function PositionsSection({
                       </span>
                       {detail && <span className="record-meta">{detail}</span>}
                     </button>
-                    {activeIdx >= 0 && activeOrdered.length > 1 && (
+                    {rankIdx >= 0 && activeOrdered.length > 1 && (
                       <span className="pc-pos-arrows">
                         <button
                           type="button"
@@ -342,11 +343,20 @@ export function PositionsSection({
                           // Stays focusable while it waits and at the top, so
                           // focus is not lost between moves.
                           aria-disabled={
-                            busy || positionsPending || activeIdx === 0
+                            !canReorder ||
+                            busy ||
+                            positionsPending ||
+                            activeIdx === 0
                           }
                           aria-label={`Move ${name} up`}
-                          title={`Move ${name} up in board order`}
-                          onClick={() => void movePosition(row, -1)}
+                          title={
+                            !canReorder
+                              ? "Clear search or status filter to reorder"
+                              : `Move ${name} up in board order`
+                          }
+                          onClick={() => {
+                            if (canReorder) void movePosition(row, -1);
+                          }}
                         >
                           ▲
                         </button>
@@ -354,13 +364,20 @@ export function PositionsSection({
                           type="button"
                           className="btn btn-sm btn-quiet pc-order-btn"
                           aria-disabled={
+                            !canReorder ||
                             busy ||
                             positionsPending ||
                             activeIdx === activeOrdered.length - 1
                           }
                           aria-label={`Move ${name} down`}
-                          title={`Move ${name} down in board order`}
-                          onClick={() => void movePosition(row, 1)}
+                          title={
+                            !canReorder
+                              ? "Clear search or status filter to reorder"
+                              : `Move ${name} down in board order`
+                          }
+                          onClick={() => {
+                            if (canReorder) void movePosition(row, 1);
+                          }}
                         >
                           ▼
                         </button>
@@ -545,35 +562,25 @@ function PositionForm({
           </label>
         </div>
       </fieldset>
-      <div className="form-actions">
-        {!archived && !row && (
+      {row && !archived && (
+        <div className="form-actions">
+          <span className="spacer" />
           <button
-            type="submit"
-            className="btn btn-primary"
-            disabled={busy || !data.name.trim()}
+            type="button"
+            className="btn btn-danger"
+            disabled={busy}
+            onClick={onArchive}
           >
-            {busy ? "Saving…" : "Save position"}
+            Archive position
           </button>
-        )}
-        {row && !archived && (
-          <>
-            <span className="spacer" />
-            <button
-              type="button"
-              className="btn btn-danger"
-              disabled={busy}
-              onClick={onArchive}
-            >
-              Archive position
-            </button>
-          </>
-        )}
-      </div>
-      {row && (
+        </div>
+      )}
+      {!archived && (
         <DirtyBar
           dirty={dirty}
           busy={busy}
           saveLabel="Save position"
+          saveDisabled={!data.name.trim()}
           onDiscard={() => setData(initial)}
         />
       )}
