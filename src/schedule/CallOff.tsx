@@ -139,7 +139,7 @@ export function CallOff({
   );
   const [rescueTab, setRescueTab] = useState<"direct" | "domino">("direct");
   const [recordSickPto, setRecordSickPto] = useState(false);
-  const [showClock, setShowClock] = useState(true);
+  const [showClock, setShowClock] = useState(false);
   // A shift that someone has taken, in whatever way, loses its record.
   const calls = callsStillNeeded(savedCalls, roster);
   if (calls !== savedCalls) setCalls(calls);
@@ -310,6 +310,7 @@ export function CallOff({
 
   function pick(shift: Assignment) {
     setNotice(null);
+    setRecordSickPto(false);
     setAbsence(absenceFrom(shift, shift.assigned_employee_id!));
   }
   function startOver() {
@@ -367,11 +368,20 @@ export function CallOff({
       }
       label={roster.label}
       onChange={(next) => {
-        setRecordSickPto(false);
+        // Preserve sick-time approval only when the employee and exact absence
+        // interval are unchanged; require a fresh choice on any interval change.
+        const prevWindow = absenceWindow(absence);
+        const nextWindow = absenceWindow(next);
+        const sameInterval =
+          next.person === absence.person &&
+          prevWindow !== null &&
+          nextWindow !== null &&
+          prevWindow.start === nextWindow.start &&
+          prevWindow.end === nextWindow.end;
+        if (!sameInterval) setRecordSickPto(false);
         setAbsence(next);
       }}
       onSelect={select}
-      onSomeoneElse={startOver}
     />
   );
   function select(shift: Assignment) {
@@ -420,18 +430,27 @@ export function CallOff({
       <div className="call-off">
         <section className="co-view is-bare" aria-labelledby={headlineId}>
           <header className="co-head">
-            <button
-              type="button"
-              className="btn btn-sm btn-quiet co-back-btn"
-              onClick={onClose}
-            >
-              <BackIcon />
-              Back to schedule
-            </button>
-            <h2 id={headlineId} ref={headline} tabIndex={-1}>
-              {name} is out.
-            </h2>
-            <p>
+            <div className="co-head-nav">
+              <button
+                type="button"
+                className="btn btn-sm btn-quiet co-back-btn"
+                onClick={onClose}
+              >
+                <BackIcon />
+                Schedule
+              </button>
+              <h2 id={headlineId} ref={headline} tabIndex={-1}>
+                {name} is out.
+              </h2>
+              <button
+                type="button"
+                className="btn btn-sm btn-quiet"
+                onClick={startOver}
+              >
+                Change person
+              </button>
+            </div>
+            <p className="fine-print">
               {absenceWindow(absence)
                 ? "None of their shifts are in these times."
                 : "Enter both times, with the end after the start."}
@@ -633,6 +652,11 @@ export function CallOff({
                     moves={dominoMoves}
                     busy={busy}
                     recordsSickLeave={!!sickLeave}
+                    sickLeaveKey={
+                      sickLeave
+                        ? `${sickLeave.employee_id}|${sickLeave.start}|${sickLeave.end}`
+                        : ""
+                    }
                     contacts={contacts.currentData}
                     names={short}
                     shiftWhen={`${dayTitle(target.schedule_date)}, ${boardShiftClock(target)}`}
@@ -685,6 +709,9 @@ export function CallOff({
               >
                 View shift / swap…
               </button>
+              {timeOffLink && (
+                <span className="co-foot-link">{timeOffLink}</span>
+              )}
             </div>
           </footer>
         </>
@@ -693,9 +720,50 @@ export function CallOff({
   }
   const { title, line, body } = panel(target);
 
+  const zeroOtBanner =
+    canCall &&
+    rescueTab === "direct" &&
+    query.data &&
+    target &&
+    ranked &&
+    !ranked.some(
+      (c) =>
+        c.tone === "ready" &&
+        c.assignable &&
+        !calls.get(target.id)?.replies.has(c.employeeId),
+    ) &&
+    !dominoMoves.isOld &&
+    dominoMoves.list.length > 0 ? (
+      <div
+        className="co-quick-banner"
+        role="region"
+        aria-label="Zero-overtime option"
+      >
+        <span className="tag tag-warn">Zero-OT option</span>
+        <span>
+          No clean direct cover, but{" "}
+          <strong>
+            {dominoMoves.list.length} 2-person{" "}
+            {dominoMoves.list.length === 1 ? "swap" : "swaps"}
+          </strong>{" "}
+          available.
+        </span>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => setRescueTab("domino")}
+        >
+          View 2-person swaps →
+        </button>
+      </div>
+    ) : null;
+
   return (
     <div className="call-off">
-      <section className="co-view" aria-labelledby={headlineId}>
+      <section
+        className={`co-view${showClock ? "" : " is-ladder-only"}`}
+        aria-labelledby={headlineId}
+      >
         <header className="co-head">
           <div className="co-head-nav">
             <button
@@ -704,17 +772,33 @@ export function CallOff({
               onClick={onClose}
             >
               <BackIcon />
-              Back to schedule
+              Schedule
             </button>
-            <span className="co-step-cue">Step 2 of 2 · Cover shift</span>
-            {timeOffLink && <span className="co-foot-link">{timeOffLink}</span>}
+            <h2 id={headlineId} ref={headline} tabIndex={-1}>
+              {assigned
+                ? `${taker} is assigned to ${positionWithSlot(target)}`
+                : `${name} is out · ${position}`}
+            </h2>
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              onClick={startOver}
+            >
+              Change person
+            </button>
+            <span className="push" />
+            {gap && (
+              <button
+                type="button"
+                className="btn btn-sm btn-quiet"
+                aria-expanded={showClock}
+                onClick={() => setShowClock((v) => !v)}
+              >
+                {showClock ? "Hide day impact" : "Show day impact"}
+              </button>
+            )}
           </div>
-          <h2 id={headlineId} ref={headline} tabIndex={-1}>
-            {assigned
-              ? `${taker} is assigned to ${positionWithSlot(target)}`
-              : `${name} is out. ${position} needs someone.`}
-          </h2>
-          <p>
+          <p className="fine-print">
             {when} {gap && meaning(gap)}
           </p>
           {controls}
@@ -746,66 +830,31 @@ export function CallOff({
               <p>{line}</p>
             </div>
           </header>
+          {zeroOtBanner}
           {body}
         </aside>
-        <div className="co-stage">
-          {canCall &&
-            rescueTab === "direct" &&
-            query.data &&
-            target &&
-            ranked &&
-            !ranked.some(
-              (c) =>
-                c.tone === "ready" &&
-                c.assignable &&
-                !calls.get(target.id)?.replies.has(c.employeeId),
-            ) &&
-            !dominoMoves.isOld &&
-            dominoMoves.list.length > 0 && (
-              <div
-                className="co-quick-banner"
-                role="region"
-                aria-label="Zero-overtime option"
-              >
-                <span className="tag tag-warn">Zero-OT option</span>
-                <span>
-                  No clean direct cover, but{" "}
-                  <strong>
-                    {dominoMoves.list.length} 2-person{" "}
-                    {dominoMoves.list.length === 1 ? "swap" : "swaps"}
-                  </strong>{" "}
-                  available.
-                </span>
+        {showClock && (
+          <div className="co-stage">
+            {beside.error && !besideFailed && (
+              <LoadError
+                message={`Nearby shifts could not be loaded. ${beside.error}`}
+                {...neighborRetry(beside, onReloadNeighbors)}
+              />
+            )}
+            <div className="co-impact-head">
+              <h3>Day impact</h3>
+              {gap && (
                 <button
                   type="button"
-                  className="btn btn-sm"
-                  onClick={() => setRescueTab("domino")}
+                  className="btn btn-sm btn-quiet"
+                  aria-expanded={showClock}
+                  onClick={() => setShowClock(false)}
                 >
-                  View 2-person swaps →
+                  Hide timeline
                 </button>
-              </div>
-            )}
-          {beside.error && !besideFailed && (
-            <LoadError
-              message={`Nearby shifts could not be loaded. ${beside.error}`}
-              {...neighborRetry(beside, onReloadNeighbors)}
-            />
-          )}
-          <div className="co-impact-head">
-            <h3>Day impact</h3>
-            {gap && (
-              <button
-                type="button"
-                className="btn btn-sm btn-quiet"
-                aria-expanded={showClock}
-                onClick={() => setShowClock((v) => !v)}
-              >
-                {showClock ? "Hide timeline" : "Show hourly timeline"}
-              </button>
-            )}
-          </div>
-          {gap ? (
-            showClock ? (
+              )}
+            </div>
+            {gap ? (
               <DayClock
                 gap={gap}
                 targetId={target.id}
@@ -815,14 +864,12 @@ export function CallOff({
                 onSelectShift={onReview}
               />
             ) : (
-              <p className="co-impact-summary muted">{meaning(gap)}</p>
-            )
-          ) : (
-            <p className="co-impact-summary muted">
-              The times of this shift cannot be read, so there is no clock.
-            </p>
-          )}
-        </div>
+              <p className="co-impact-summary muted">
+                The times of this shift cannot be read, so there is no clock.
+              </p>
+            )}
+          </div>
+        )}
       </section>
     </div>
   );

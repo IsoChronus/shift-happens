@@ -704,45 +704,6 @@
     min-width: 3px;
   }
 
-  /* Two-person moves */
-  .domino-canvas {
-    margin-bottom: 12px;
-  }
-  .domino-arc-card {
-    display: grid;
-    gap: 8px;
-    padding: 10px 12px;
-    border: 1px solid
-      color-mix(in oklab, var(--highlight-border) 50%, var(--rule));
-    border-radius: var(--radius-lg);
-    background: var(--board);
-  }
-  .domino-arc-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .domino-arc-head h3,
-  .domino-arc-head h4 {
-    margin: 0;
-    font-size: 13.5px;
-    font-weight: 700;
-  }
-  .domino-arc-head p {
-    margin: 2px 0 0;
-  }
-  .domino-arc-foot {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding-top: 6px;
-    border-top: 1px solid var(--rule);
-  }
-
   @media (max-width: 720px) {
     .setup-subnav {
       padding: 6px 12px;

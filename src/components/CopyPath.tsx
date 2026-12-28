@@ -1,8 +1,27 @@
 import { useEffect, useState } from "react";
-import { CloseIcon } from "./icons";
+import { CheckIcon, CloseIcon } from "./icons";
 import { useAnnouncement } from "../lib/announce";
 
 const COPY_FAILED = "Couldn’t copy. Select the text and press Ctrl+C.";
+
+function CopyIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+      <path d="M10.5 5.5V3.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2" />
+    </svg>
+  );
+}
 
 export function CopyPath({
   path,
@@ -23,6 +42,8 @@ export function CopyButton({
   announcement = copied,
   className = "btn btn-sm",
   title,
+  iconOnly = false,
+  ariaLabel,
 }: {
   text: string;
   label: string;
@@ -30,6 +51,8 @@ export function CopyButton({
   announcement?: string;
   className?: string;
   title?: string;
+  iconOnly?: boolean;
+  ariaLabel?: string;
 }) {
   const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
   const [attempt, setAttempt] = useState(0);
@@ -70,14 +93,25 @@ export function CopyButton({
       <button
         type="button"
         className={className}
-        title={title}
+        title={status === "copied" ? copied : (title ?? label)}
+        aria-label={iconOnly ? (ariaLabel ?? title ?? label) : ariaLabel}
         onMouseEnter={() => setHeld(true)}
         onMouseLeave={() => setHeld(false)}
         onFocus={() => setHeld(true)}
         onBlur={() => setHeld(false)}
         onClick={() => void copy()}
       >
-        {status === "copied" ? copied : label}
+        {iconOnly ? (
+          status === "copied" ? (
+            <CheckIcon />
+          ) : (
+            <CopyIcon />
+          )
+        ) : status === "copied" ? (
+          copied
+        ) : (
+          label
+        )}
       </button>
       {status === "failed" && (
         <div className="copy-fallback">

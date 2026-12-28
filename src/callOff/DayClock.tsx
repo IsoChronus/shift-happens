@@ -174,7 +174,7 @@ export function DayClock({
         {
           "--co-label": `${Math.min(longest, 13)}ch`,
           "--co-lanes": lanes.length,
-          "--co-unit": `${Math.min(14, 48 / most)}px`,
+          "--co-max": most,
         } as CSSProperties
       }
     >
@@ -252,8 +252,10 @@ export function DayClock({
               {(step.end - step.start) / length > 0.045 && (
                 <span>{stepText(step)}</span>
               )}
-              {step.missing > 0 && <u />}
-              <s />
+              {step.missing > 0 && (
+                <span className="co-bar-missing" aria-hidden="true" />
+              )}
+              <span className="co-bar-working" aria-hidden="true" />
             </div>
           ))}
         </div>

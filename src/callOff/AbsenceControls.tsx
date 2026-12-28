@@ -31,7 +31,6 @@ export function AbsenceControls({
   label,
   onChange,
   onSelect,
-  onSomeoneElse,
 }: {
   absence: Absence;
   affected: readonly Assignment[];
@@ -41,7 +40,6 @@ export function AbsenceControls({
   label: AssignmentIndex["label"];
   onChange: (absence: Absence) => void;
   onSelect: (shift: Assignment) => void;
-  onSomeoneElse: () => void;
 }) {
   function status(shift: Assignment) {
     if (!needsCover(shift, absence.person))
@@ -76,13 +74,6 @@ export function AbsenceControls({
             </button>
           ))}
         </div>
-        <button
-          type="button"
-          className="btn btn-sm btn-quiet"
-          onClick={onSomeoneElse}
-        >
-          Someone else…
-        </button>
       </div>
       {absence.preset === "custom" && (
         <div className="co-times">

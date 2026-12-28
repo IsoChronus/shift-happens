@@ -205,7 +205,21 @@ export function WhoIsOut({
           </div>
           {pickedDate ? (
             <section>
-              <h3>{dayTitle(pickedDate)}</h3>
+              <div className="cluster-between">
+                <h3>
+                  {dayTitle(pickedDate)}
+                  {search.trim() ? ` · matching “${search.trim()}”` : ""}
+                </h3>
+                {search.trim() && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-quiet"
+                    onClick={() => setPickedDate("")}
+                  >
+                    Show all shifts for “{search.trim()}”
+                  </button>
+                )}
+              </div>
               {pickedShifts.length > 0 ? (
                 <div className="co-cards">
                   {pickedShifts.map((shift) => (
@@ -215,7 +229,7 @@ export function WhoIsOut({
               ) : (
                 <p className="muted">
                   {found
-                    ? "No matching shifts on this date."
+                    ? `No matching shifts for “${search.trim()}” on ${dayTitle(pickedDate)}.`
                     : "No assigned shifts on this date."}
                 </p>
               )}

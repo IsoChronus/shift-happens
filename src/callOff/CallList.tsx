@@ -234,8 +234,10 @@ export function CallList({
                           )}
                           <CopyButton
                             className="btn btn-sm btn-quiet co-contact-copy"
+                            iconOnly
                             label="Copy"
                             copied="Copied"
+                            ariaLabel={`Copy contact for ${name}: ${trimmed}`}
                             title={`Copy contact for ${name}: ${trimmed}`}
                             announcement={`Copied contact for ${name}.`}
                             text={trimmed}
@@ -257,7 +259,7 @@ export function CallList({
                     </span>
                   ) : null}
                 </div>
-                {r.tone !== "caution" && <small>{capitalize(r.summary)}</small>}
+                <small>{capitalize(r.summary)}</small>
               </div>
               <span
                 className="co-hours"
