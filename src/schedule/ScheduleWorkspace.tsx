@@ -124,7 +124,25 @@ function ScheduleScreen() {
   });
   const dashboard = loaded?.dashboard;
   const current = dashboard?.current ?? null;
-  const resolvedId = requestedId ?? dashboard?.shown?.schedule.id ?? null;
+  // On plain `/`, hold the active implicit schedule across background dashboard
+  // refreshes (such as Copy Week creating a later-end-date draft during a held
+  // leave) so the keyed workspace never swaps out from under the user.
+  const [implicitId, setImplicitId] = useState<string | null>(null);
+  const shownId = dashboard?.shown?.schedule.id ?? null;
+  const implicitAlive =
+    requestedId === null &&
+    !drafting &&
+    implicitId !== null &&
+    implicitId !== lastDeleted &&
+    (loaded
+      ? loaded.schedules.some((s) => s.id === implicitId && !s.archived_at)
+      : true);
+  if (requestedId !== null || drafting) {
+    if (implicitId !== null) setImplicitId(null);
+  } else if (!implicitAlive && shownId !== implicitId) {
+    setImplicitId(shownId);
+  }
+  const resolvedId = requestedId ?? (implicitAlive ? implicitId : shownId);
   const [openedScheduleId, setOpenedScheduleId] = useState<string | null>(null);
   const [loadedScheduleId, setLoadedScheduleId] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
@@ -179,7 +197,10 @@ function ScheduleScreen() {
       (to.has("open") || to.has("assignment"))
     )
       return true;
-    return (to.get("id") ?? dashboard?.shown?.schedule.id) !== resolvedId;
+    const nextId =
+      to.get("id") ??
+      (requestedId === null ? resolvedId : dashboard?.shown?.schedule.id);
+    return nextId !== resolvedId;
   }
   async function leaveAfterConfirmation(path: string, replace = false) {
     confirmedExit.current = true;
@@ -468,7 +489,9 @@ function ScheduleScreen() {
           kind={
             isCurrent
               ? "current"
-              : requestedId === null && current?.kind !== "current"
+              : requestedId === null &&
+                  current?.kind !== "current" &&
+                  shownId === resolvedId
                 ? "most_recent"
                 : null
           }
