@@ -202,6 +202,7 @@ export function TimeInput({
   const [raw, setRaw] = useState(value ?? "");
   const [prevValue, setPrevValue] = useState(value);
   const [touched, setTouched] = useState(false);
+  const [focused, setFocused] = useState(false);
 
   // Adjust the text during render when the value prop changes. A value
   // that matches what the typed text parses to is the echo of our own
@@ -258,7 +259,7 @@ export function TimeInput({
     />
   );
 
-  const presets = showPresets && (
+  const presets = showPresets && focused && (
     <span className="time-presets" role="group" aria-label="Quick times">
       {QUICK_TIMES.map((preset) => (
         <button
@@ -268,6 +269,7 @@ export function TimeInput({
           className={
             parsed === preset ? "time-preset is-active" : "time-preset"
           }
+          onMouseDown={(event) => event.preventDefault()}
           onClick={() => {
             setRaw(preset);
             setTouched(true);
@@ -286,9 +288,19 @@ export function TimeInput({
     </span>
   );
 
+  const focusHandlers = showPresets
+    ? {
+        onFocus: () => setFocused(true),
+        onBlur: (event: React.FocusEvent<HTMLDivElement>) => {
+          if (!event.currentTarget.contains(event.relatedTarget))
+            setFocused(false);
+        },
+      }
+    : undefined;
+
   if (label) {
     return (
-      <div className="field-group time-input-wrap">
+      <div className="field-group time-input-wrap" {...focusHandlers}>
         <label htmlFor={inputId}>{label}</label>
         {input}
         {presets}
@@ -298,7 +310,7 @@ export function TimeInput({
   }
 
   return (
-    <div className="time-input-wrap">
+    <div className="time-input-wrap" {...focusHandlers}>
       {input}
       {presets}
       {errorNode}
