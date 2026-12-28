@@ -14,6 +14,7 @@
     min-width: 0;
     min-height: 0;
     padding-top: 10px;
+    padding-bottom: 12px;
     container: fairness / inline-size;
   }
   .fairness-view[data-weeks="2"] {
@@ -30,29 +31,26 @@
     --fair-cell: 8px;
     --fair-track: 76px;
   }
+  @container fairness (min-width: 1600px) {
+    .fairness-table-wrap {
+      --fair-cell: 26px;
+    }
+    .fairness-view[data-weeks="2"] .fairness-table-wrap {
+      --fair-cell: 19px;
+    }
+    .fairness-view[data-weeks="3"] .fairness-table-wrap {
+      --fair-cell: 14px;
+    }
+    .fairness-view[data-weeks="4"] .fairness-table-wrap {
+      --fair-cell: 12px;
+    }
+    .fairness-view:is([data-weeks="5"], [data-weeks="6"]) .fairness-table-wrap {
+      --fair-cell: 11px;
+    }
+  }
   .board:not(.has-grid) > .fairness-view {
     flex: 1 1 0;
     min-height: 0;
-  }
-  .fairness-summary-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px 14px;
-  }
-  .fairness-head-left {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 4px 10px;
-  }
-  .fairness-heading {
-    margin: 0;
-    font-family: var(--font-display);
-    font-size: 18px;
-    font-weight: 700;
-    line-height: 1.25;
   }
   .fairness-metrics-inline {
     display: inline-flex;
@@ -88,7 +86,7 @@
     align-items: center;
     gap: 4px 10px;
     color: var(--ink-2);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
   }
   .fairness-legend > span {
     display: inline-flex;
@@ -110,16 +108,31 @@
 
   /* Positioned, so hidden text inside it cannot widen the page. */
   .fairness-table-wrap {
+    --fair-track: clamp(92px, 9cqi, 180px);
     position: relative;
     flex: 1;
     min-height: 0;
     overflow: auto;
     overscroll-behavior-x: none;
-    container-type: inline-size;
+    container: fairness-wrap / size;
     scroll-padding-top: 56px;
+    scroll-padding-bottom: calc(var(--sb-overlay-h, 0px) + 8px);
     scroll-padding-left: 190px;
   }
+  .fairness-table-wrap::after {
+    content: "";
+    display: block;
+    height: var(--sb-overlay-h, 0px);
+  }
+  .fairness-view:is([data-weeks="5"], [data-weeks="6"]) .fairness-table-wrap {
+    --fair-track: clamp(76px, 8cqi, 150px);
+  }
   .fairness-table {
+    --fair-row: clamp(
+      44px,
+      calc((100cqh - 48px) / max(var(--fair-rows, 8), 6)),
+      68px
+    );
     width: 100%;
     border-collapse: separate;
     border-spacing: 0;
@@ -134,18 +147,18 @@
   .fairness-table small {
     display: block;
     color: var(--ink-2);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
     font-weight: 400;
     line-height: 1.25;
   }
   .fairness-table thead th {
     position: sticky;
     top: 0;
-    z-index: 2;
+    z-index: var(--z-cell);
     padding-block: 0 4px;
     border-bottom: 1px solid var(--rule);
     background: var(--board);
-    font-size: 13.5px;
+    font-size: var(--text-sm);
     font-weight: 700;
     line-height: 1.25;
     vertical-align: bottom;
@@ -203,14 +216,14 @@
   .fairness-table tr > th:first-child {
     position: sticky;
     left: 0;
-    z-index: 1;
+    z-index: var(--z-raise);
     padding-left: 4px;
     border-right: 1px solid var(--rule);
     background: var(--board);
     cursor: pointer;
   }
   .fairness-table thead tr > th:first-child {
-    z-index: 3;
+    z-index: var(--z-col);
     cursor: default;
   }
   .fairness-table tbody th button {
@@ -219,7 +232,7 @@
     border: 0;
     background: none;
     color: var(--ink);
-    font-size: 14.5px;
+    font-size: var(--text-base);
     font-weight: 600;
     line-height: 1.25;
     text-align: left;
@@ -247,7 +260,7 @@
     flex: none;
     box-sizing: border-box;
     width: var(--fair-cell);
-    height: 22px;
+    height: clamp(22px, calc(var(--fair-row, 44px) * 0.52), 34px);
     border-radius: var(--radius-xs);
     background-color: var(--fair-empty);
   }
@@ -294,9 +307,18 @@
   }
 
   .fairness-hours {
+    display: grid;
+    gap: 2px;
+  }
+  .fairness-hours-top {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
+  }
+  .fairness-hours-sub {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 8px;
   }
   .fairness-track {
     position: relative;
@@ -338,7 +360,7 @@
   .fairness-goal-num {
     color: var(--ink-3);
     font-weight: 500;
-    font-size: 12.5px;
+    font-size: var(--text-xs);
   }
   .fairness-table .is-low {
     color: var(--warn);
@@ -350,7 +372,7 @@
   .fairness-shift-btn {
     cursor: pointer;
     font: inherit;
-    font-size: 12.5px;
+    font-size: var(--text-xs);
   }
   .fairness-shift-btn:hover {
     outline: 1.5px solid var(--highlight);
@@ -408,18 +430,6 @@
     padding: 0;
     list-style: none;
   }
-  .hist-heat-btn {
-    cursor: pointer;
-    border: 1px solid transparent;
-    font: inherit;
-  }
-  .hist-heat-btn:hover {
-    border-color: var(--ink-2);
-  }
-  .hist-heat-btn.is-selected {
-    border-color: var(--highlight);
-    box-shadow: 0 0 0 1.5px var(--highlight);
-  }
   .fairness-count > b.is-zero,
   .fairness-none {
     color: var(--ink-3);
@@ -464,5 +474,10 @@
     .fairness-table th.is-on button {
       outline: 2px solid Highlight;
     }
+  }
+}
+@media print {
+  .fairness-table-wrap::after {
+    display: none;
   }
 }

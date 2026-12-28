@@ -1,4 +1,11 @@
-import { useCallback, useMemo, useRef, useState, type RefObject } from "react";
+import {
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type RefObject,
+} from "react";
 import type { AssignmentIndex } from "../lib/board";
 import { firstEscape } from "../lib/dialogFocus";
 import { employmentLabels, type EmploymentType } from "../lib/employees";
@@ -265,66 +272,9 @@ export function FairnessView({
 
   return (
     <div className="fairness-view" data-weeks={Math.min(strip.length, 6)}>
-      <div className="fairness-summary-bar">
-        <div className="fairness-head-left">
-          <h2 ref={headingRef} tabIndex={-1} className="fairness-heading">
-            Workload &amp; fairness
-          </h2>
-          <span className="fine-print">
-            {plural(people.length, "person", "people")} shown
-            {group !== "all" ? ` · ${employmentLabels[group]}` : ""}
-          </span>
-        </div>
-        <div
-          className="fairness-metrics-inline"
-          role="region"
-          aria-label="Cohort summary"
-        >
-          <span>
-            Weekends <b>{cohortInfo.weekendsText}</b>
-          </span>
-          <span>
-            Nights <b>{cohortInfo.nightsText}</b>
-          </span>
-          <button
-            type="button"
-            className={`pill${loadFilter === "under_min" ? " is-selected" : ""}${cohortInfo.underMinCount > 0 ? " is-warn" : ""}`}
-            aria-pressed={loadFilter === "under_min"}
-            onClick={() =>
-              setLoadFilter((cur) =>
-                cur === "under_min" ? "all" : "under_min",
-              )
-            }
-          >
-            Under min <b>{cohortInfo.underMinCount}</b>
-          </button>
-          <button
-            type="button"
-            className={`pill${loadFilter === "overtime" ? " is-selected" : ""}${cohortInfo.inOtCount > 0 ? " is-danger" : ""}`}
-            aria-pressed={loadFilter === "overtime"}
-            onClick={() =>
-              setLoadFilter((cur) => (cur === "overtime" ? "all" : "overtime"))
-            }
-          >
-            In OT <b>{cohortInfo.inOtCount}</b>
-          </button>
-          {(loadFilter === "top_load" || cohortInfo.topLoadCount > 0) && (
-            <button
-              type="button"
-              className={`pill${loadFilter === "top_load" ? " is-selected" : ""}`}
-              aria-pressed={loadFilter === "top_load"}
-              title="Staff at the top of weekend or night load where the group spread is at least 2"
-              onClick={() =>
-                setLoadFilter((cur) =>
-                  cur === "top_load" ? "all" : "top_load",
-                )
-              }
-            >
-              Top nights/wknds <b>{cohortInfo.topLoadCount}</b>
-            </button>
-          )}
-        </div>
-      </div>
+      <h2 ref={headingRef} tabIndex={-1} className="visually-hidden">
+        Workload &amp; fairness
+      </h2>
       <div className="fairness-tools">
         {onFilterChange && (
           <input
@@ -371,6 +321,53 @@ export function FairnessView({
             ))}
           </div>
         )}
+        <div
+          className="fairness-metrics-inline"
+          role="region"
+          aria-label="Cohort summary"
+        >
+          <span className="fine-print">
+            Wknds <b>{cohortInfo.weekendsText}</b> · Nights{" "}
+            <b>{cohortInfo.nightsText}</b>
+          </span>
+          <button
+            type="button"
+            className={`pill${loadFilter === "under_min" ? " is-selected" : ""}${cohortInfo.underMinCount > 0 ? " is-warn" : ""}`}
+            aria-pressed={loadFilter === "under_min"}
+            onClick={() =>
+              setLoadFilter((cur) =>
+                cur === "under_min" ? "all" : "under_min",
+              )
+            }
+          >
+            Under min <b>{cohortInfo.underMinCount}</b>
+          </button>
+          <button
+            type="button"
+            className={`pill${loadFilter === "overtime" ? " is-selected" : ""}${cohortInfo.inOtCount > 0 ? " is-danger" : ""}`}
+            aria-pressed={loadFilter === "overtime"}
+            onClick={() =>
+              setLoadFilter((cur) => (cur === "overtime" ? "all" : "overtime"))
+            }
+          >
+            In OT <b>{cohortInfo.inOtCount}</b>
+          </button>
+          {(loadFilter === "top_load" || cohortInfo.topLoadCount > 0) && (
+            <button
+              type="button"
+              className={`pill${loadFilter === "top_load" ? " is-selected" : ""}`}
+              aria-pressed={loadFilter === "top_load"}
+              title="Staff at the top of weekend or night load where the group spread is at least 2"
+              onClick={() =>
+                setLoadFilter((cur) =>
+                  cur === "top_load" ? "all" : "top_load",
+                )
+              }
+            >
+              Top load <b>{cohortInfo.topLoadCount}</b>
+            </button>
+          )}
+        </div>
         {strip.length > 2 && (
           <button
             type="button"
@@ -378,7 +375,7 @@ export function FairnessView({
             aria-pressed={showStrip}
             onClick={() => setShowMosaicOverride(!showStrip)}
           >
-            {showStrip ? "Hide daily strip" : "Show daily strip"}
+            {showStrip ? "Hide daily strip" : "Daily strip"}
           </button>
         )}
         {showStrip && (
@@ -419,7 +416,10 @@ export function FairnessView({
           </button>
         </p>
       )}
-      <div className="fairness-table-wrap">
+      <div
+        className="fairness-table-wrap"
+        style={{ "--fair-rows": Math.max(1, people.length) } as CSSProperties}
+      >
         <table className="fairness-table">
           <caption className="visually-hidden">
             Shifts, hours, weekends, evenings, nights and preferred time of day

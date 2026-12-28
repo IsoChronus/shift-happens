@@ -199,19 +199,12 @@ export const FairnessTableRow = memo(function FairnessTableRow({
         data-fairness-person={person.employeeId}
         className={expanded ? "is-expanded" : undefined}
       >
-        <th
-          scope="row"
-          className={on("name")}
-          onClick={() => onToggleExpand(person.employeeId)}
-        >
+        <th scope="row" className={on("name")}>
           <button
             type="button"
             aria-expanded={expanded}
             title={`Inspect ${person.displayName}’s shifts in this window`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleExpand(person.employeeId);
-            }}
+            onClick={() => onToggleExpand(person.employeeId)}
           >
             <span className="fairness-chevron" aria-hidden="true">
               {expanded ? "▾" : "▸"}
@@ -248,49 +241,53 @@ export const FairnessTableRow = memo(function FairnessTableRow({
         )}
         <td className={on("hours")}>
           <div className="fairness-hours" title={minimumTitle(person)}>
-            <span
-              className={`fairness-track${!minimum && person.minutes === 0 ? " is-none" : ""}`}
-              aria-hidden="true"
-            >
-              <s
-                className={low ? "is-low" : undefined}
-                style={{
-                  width: `${Math.min(100, (regularMinutes / scaleMax) * 100)}%`,
-                }}
-              />
-              {overMinutes > 0 && (
-                <u
-                  className="fairness-track-ot"
+            <div className="fairness-hours-top">
+              <span
+                className={`fairness-track${!minimum && person.minutes === 0 ? " is-none" : ""}`}
+                aria-hidden="true"
+              >
+                <s
+                  className={low ? "is-low" : undefined}
                   style={{
-                    left: `${Math.min(100, (regularMinutes / scaleMax) * 100)}%`,
-                    width: `${Math.min(100, (overMinutes / scaleMax) * 100)}%`,
+                    width: `${Math.min(100, (regularMinutes / scaleMax) * 100)}%`,
                   }}
                 />
-              )}
-              {goalMinutes > 0 && (
-                <i
-                  className="fairness-track-goal"
-                  style={{
-                    left: `${Math.min(100, (goalMinutes / scaleMax) * 100)}%`,
-                  }}
-                />
-              )}
-            </span>
-            <b
-              className={overMinutes > 0 ? "is-ot" : low ? "is-low" : undefined}
-              aria-hidden="true"
-            >
-              {goalMinutes > 0 ? (
-                <>
-                  {hoursText(person.minutes)}
-                  <span className="fairness-goal-num">
-                    /{formatHours(goalMinutes)}
-                  </span>
-                </>
-              ) : (
-                formatHours(person.minutes)
-              )}
-            </b>
+                {overMinutes > 0 && (
+                  <u
+                    className="fairness-track-ot"
+                    style={{
+                      left: `${Math.min(100, (regularMinutes / scaleMax) * 100)}%`,
+                      width: `${Math.min(100, (overMinutes / scaleMax) * 100)}%`,
+                    }}
+                  />
+                )}
+                {goalMinutes > 0 && (
+                  <i
+                    className="fairness-track-goal"
+                    style={{
+                      left: `${Math.min(100, (goalMinutes / scaleMax) * 100)}%`,
+                    }}
+                  />
+                )}
+              </span>
+              <b
+                className={
+                  overMinutes > 0 ? "is-ot" : low ? "is-low" : undefined
+                }
+                aria-hidden="true"
+              >
+                {goalMinutes > 0 ? (
+                  <>
+                    {hoursText(person.minutes)}
+                    <span className="fairness-goal-num">
+                      /{formatHours(goalMinutes)}
+                    </span>
+                  </>
+                ) : (
+                  formatHours(person.minutes)
+                )}
+              </b>
+            </div>
             <span className="visually-hidden">
               {minimumTitle(person)}
               {overMinutes > 0
@@ -298,7 +295,7 @@ export const FairnessTableRow = memo(function FairnessTableRow({
                 : ""}
             </span>
             {(overMinutes > 0 || (minimum && (low || !minimum.hours))) && (
-              <span aria-hidden="true">
+              <span className="fairness-hours-sub" aria-hidden="true">
                 {overMinutes > 0 && (
                   <small className="is-ot">
                     +{formatHours(overMinutes)} OT
@@ -365,11 +362,8 @@ export const FairnessTableRow = memo(function FairnessTableRow({
                 </strong>
                 <button
                   type="button"
-                  className="btn btn-sm btn-primary"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelect(person);
-                  }}
+                  className="btn btn-sm"
+                  onClick={() => onSelect(person)}
                 >
                   Show on board →
                 </button>
