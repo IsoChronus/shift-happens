@@ -43,7 +43,7 @@ export function StaleCurrentNotice({
             onClear();
           }}
         >
-          Dismiss
+          Clear current
         </button>
       </div>
     </div>
