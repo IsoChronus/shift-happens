@@ -191,7 +191,7 @@ function HoursBalance({
                       </button>
                       <button
                         type="button"
-                        className="btn btn-sm btn-primary"
+                        className={`btn btn-sm${isSelected && !readOnly && !shiftForCard.locked ? " btn-primary" : ""}`}
                         onClick={() => onSelectShift(shiftForCard)}
                       >
                         {readOnly
@@ -241,20 +241,21 @@ function HoursBalance({
           )}
         </section>
         <section>
-          <p className="fine-print ws-hours-heading">
-            <strong>
-              Straight time left for {analysis.weekLabel} (
-              {analysis.slackStaff.length})
-            </strong>
+          <div className="ws-hours-heading">
+            <p className="fine-print" style={{ margin: 0 }}>
+              <strong>
+                Straight time left · {analysis.weekLabel} (
+                {analysis.slackStaff.length})
+              </strong>
+            </p>
             {handoff && (
-              <>
-                {" "}
-                · preview taking {handoff.driver.name}&rsquo;s{" "}
+              <p className="fine-print" style={{ margin: "2px 0 0" }}>
+                Preview taking {handoff.driver.name}&rsquo;s{" "}
                 {positionWithSlot(handoff.shift)} (
                 {displayLocalDate(handoff.shift.schedule_date)})
-              </>
+              </p>
             )}
-          </p>
+          </div>
           {lockedDriver && selectedDriver && (
             <p className="notice notice-info ws-hours-notice">
               This shift is locked. Pick another unlocked shift from{" "}

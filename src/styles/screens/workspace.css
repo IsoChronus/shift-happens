@@ -920,34 +920,31 @@
   }
   .ws-hours-list {
     display: grid;
-    gap: 6px;
+    gap: 0;
+    border-top: 1px solid var(--rule);
   }
   .ws-hours-card-wrap {
     display: grid;
-    gap: 6px;
-    border-radius: var(--radius-md);
-    border: 1px solid var(--rule-alpha);
-    background: var(--board-2);
-    overflow: hidden;
+    gap: 4px;
+    border-bottom: 1px solid var(--rule);
+    background: transparent;
   }
   .ws-hours-card-wrap.is-selected {
-    border-color: var(--highlight-border);
     background: var(--highlight-soft);
+    box-shadow: inset 3px 0 0 var(--highlight);
   }
   .ws-hours-card-wrap > .ws-hours-card {
-    border: 0;
-    background: transparent;
+    border-bottom: 0;
   }
   .ws-hours-card {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 7px 9px;
-    border-radius: var(--radius-md);
-    border: 1px solid var(--rule-alpha);
-    background: var(--board-2);
-    font-size: 12px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--rule);
+    background: transparent;
+    font-size: var(--text-xs);
   }
   .ws-hours-pick {
     flex: 1 1 auto;
