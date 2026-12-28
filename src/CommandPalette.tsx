@@ -133,16 +133,16 @@ export function CommandPalette({ onClose, actions }: CommandPaletteProps) {
           {query && (
             <button
               type="button"
-              className="btn btn-quiet btn-sm modal-close-btn"
+              className="btn btn-quiet btn-sm"
               aria-label="Clear search"
-              title="Clear search"
+              title="Clear search (Esc)"
               onClick={() => {
                 setQuery("");
                 setSelectedId(null);
                 inputRef.current?.focus();
               }}
             >
-              <CloseIcon />
+              Clear
             </button>
           )}
           <button

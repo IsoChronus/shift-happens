@@ -53,8 +53,4 @@
     max-width: 68ch;
     font-size: 14px;
   }
-  .set-limitations {
-    color: var(--ink-2);
-    font-size: 13.5px;
-  }
 }

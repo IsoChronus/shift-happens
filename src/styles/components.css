@@ -1334,7 +1334,7 @@
     color: var(--ink);
   }
 
-  /* ---------- Theme Swatch Cards (Preferences & ThemeDialog) ---------- */
+  /* ---------- Theme Swatch Cards (Preferences) ---------- */
   .theme-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 208px), 1fr));
@@ -1712,7 +1712,6 @@
     .bk-bar-track {
       border: 1px solid CanvasText;
     }
-    .welcome-progress-fill,
     .setup-progress-fill,
     .sb-cap-fill,
     .wn-bar-fill,

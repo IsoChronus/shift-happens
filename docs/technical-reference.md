@@ -117,11 +117,10 @@ change.
   template with the same name. Find also looks up screens,
   actions and all 19 color themes. On other screens, it opens the searchable
   list. `src/typeIt/` reads the text, checks it and draws it.
-- **Welcome Guide (`WelcomeModal`):** Automatically opens for first-time users
-  (`welcome_completed = false`, as in a newly created database) with a curated
-  starter theme picker, an auto-synced workspace tour, a live setup checklist,
-  and keyboard shortcuts. Managers can reopen it anytime from **Help**, the
-  bottom of **Appearance**, or `Ctrl+K`.
+- **Setup & Preferences:** First-time users land on the Workspace/Inbox with
+  inline setup guidance (`SetupChecklist` / `SetupCard`), and can adjust
+  appearance and workspace preferences anytime from **Preferences** (`/preferences`),
+  **Help** (`F1`), or `Ctrl+K`.
 - **Inbox (`/inbox`):** The app opens here. Lists due drafts, finals awaiting publication, time off
   requests and an overdue backup from `lib/attentionSignals.ts`, which also
   gives the rail its count. **Other date** opens the publication form for

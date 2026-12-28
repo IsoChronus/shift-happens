@@ -24,7 +24,7 @@ const SETUP_ENTRIES: readonly SetupEntry[] = [
   },
   {
     to: routeByKey.positions_coverage.path,
-    label: "Weekly needs",
+    label: "Coverage & positions",
     icon: "positions_coverage",
     line: "needs",
   },

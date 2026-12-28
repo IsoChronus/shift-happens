@@ -85,7 +85,6 @@ export function ThemeCard({
             </span>
           )}
         </span>
-        {theme.badge && <span className="tag">{theme.badge}</span>}
       </span>
       <span className="theme-card-desc">{theme.description}</span>
     </button>

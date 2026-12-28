@@ -1,24 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { useSearchParams } from "react-router";
 import { ThemeCard } from "./components/ThemeCard";
 import { useCommandQuery } from "./hooks/useCommandQuery";
-import { useOtherScreenChanges } from "./hooks/useOtherScreenChanges";
-import { hasPendingWrite } from "./hooks/useWindowDraft";
-import { useAnnouncement } from "./lib/announce";
 import { getSettings, type SettingView, type ThemePreference } from "./lib/ipc";
 import { applyRailMode, useRailMode, type RailMode } from "./lib/layout";
 import { setKeepUndoBarsOpen, useKeepUndoBarsOpen } from "./lib/theme";
 import { themeGroups } from "./lib/themes";
-import { DirtyPageGuard, LoadError } from "./RecordControls";
-import {
-  openRules,
-  ruleRows,
-  type RuleDrafts,
-  type RuleRows,
-} from "./rules/ruleDrafts";
-import { useCurrentRoster } from "./rules/useCurrentRoster";
-import { usePeriodCheck } from "./rules/usePeriodCheck";
-import { RulesPage } from "./RulesPage";
+import { LoadError } from "./RecordControls";
+
+export type ThemeSaveStatus = "idle" | "saving" | "saved" | "error";
 
 const RAIL_CHOICES: readonly {
   value: RailMode;
@@ -28,15 +18,25 @@ const RAIL_CHOICES: readonly {
   { value: "expanded", label: "Expanded" },
 ];
 
+const FORMAT_LABELS: Partial<Record<SettingView["key"], string>> = {
+  local_workplace_time_policy: "Clock times",
+  local_date_format: "Date format",
+  local_time_format: "Time format",
+  local_datetime_format: "Date and time format",
+};
+
+function formatSettingValue({ key, value }: SettingView): string {
+  if (value === null) return "Not set";
+  if (key === "local_workplace_time_policy" && value.value === "wall_clock")
+    return "As scheduled, with no daylight-saving shift";
+  return String(value.value);
+}
+
 function WorkspacePreferences({
   welcomeHeadingRef,
-  welcomeCompleted,
-  onToggleWelcomeOnStartup,
   onOpenWelcome,
 }: {
   welcomeHeadingRef?: React.Ref<HTMLHeadingElement> | undefined;
-  welcomeCompleted: boolean | null;
-  onToggleWelcomeOnStartup: (showOnStartup: boolean) => void;
   onOpenWelcome: () => void;
 }) {
   const railMode = useRailMode();
@@ -102,33 +102,56 @@ function WorkspacePreferences({
               tabIndex={-1}
               className="set-pref-heading"
             >
-              Welcome guide
+              Getting started guide
             </h3>
             <p className="field-help">
-              Show the welcome guide the next time Shift Happens opens.
+              Review setup steps, workflow tips, and keyboard shortcuts in Help.
             </p>
           </div>
-          <div className="cluster">
-            <button
-              type="button"
-              role="switch"
-              className="fluent-switch"
-              disabled={welcomeCompleted === null}
-              aria-checked={welcomeCompleted === false}
-              aria-labelledby="welcome-settings-title"
-              onClick={() =>
-                onToggleWelcomeOnStartup(!(welcomeCompleted === false))
-              }
-            />
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={onOpenWelcome}
-            >
-              Open guide
-            </button>
-          </div>
+          <button type="button" className="btn btn-sm" onClick={onOpenWelcome}>
+            Open guide
+          </button>
         </div>
+      </div>
+    </section>
+  );
+}
+
+function WorkplaceFormatCard({
+  settings,
+  error,
+  onRetry,
+}: {
+  settings: readonly SettingView[] | null;
+  error: string;
+  onRetry: () => void;
+}) {
+  const formatFacts = (settings ?? []).filter(
+    ({ key }) => key in FORMAT_LABELS,
+  );
+  if (!error && formatFacts.length === 0) return null;
+  return (
+    <section className="fluent-card" aria-labelledby="workplace-formats-title">
+      <div className="fluent-card-head">
+        <h2 id="workplace-formats-title">Clock &amp; date formats</h2>
+        <span className="tag tag-muted">Read-only</span>
+      </div>
+      <div className="fluent-card-body">
+        {error ? (
+          <LoadError message={error} onRetry={onRetry} />
+        ) : (
+          <dl className="facts set-readonly">
+            {formatFacts.map((setting) => (
+              <div key={setting.key}>
+                <dt>{FORMAT_LABELS[setting.key]}</dt>
+                <dd>
+                  {formatSettingValue(setting)}
+                  <span className="field-help">{setting.description}</span>
+                </dd>
+              </div>
+            ))}
+          </dl>
+        )}
       </div>
     </section>
   );
@@ -136,15 +159,27 @@ function WorkspacePreferences({
 
 function ThemeChoice({
   theme,
+  saveStatus = "idle",
   onSelectTheme,
 }: {
   theme: ThemePreference;
+  saveStatus?: ThemeSaveStatus | undefined;
   onSelectTheme: (theme: ThemePreference) => void;
 }) {
   return (
     <section className="fluent-card" aria-labelledby="themes-title">
       <div className="fluent-card-head">
         <h2 id="themes-title">Color theme</h2>
+        {saveStatus === "saving" && (
+          <span className="tag tag-muted" role="status">
+            Saving…
+          </span>
+        )}
+        {saveStatus === "saved" && (
+          <span className="tag tag-ok" role="status">
+            Saved
+          </span>
+        )}
       </div>
       <div className="fluent-card-body set-theme-body">
         <p className="field-help">
@@ -172,94 +207,29 @@ function ThemeChoice({
   );
 }
 
-export function RulesScreen() {
-  const [drafts, setDrafts] = useState<RuleDrafts>(new Map());
-  const [savedRows, setSavedRows] = useState<RuleRows>(new Map());
-
-  const settings = useCommandQuery("settings", getSettings);
-  useOtherScreenChanges(settings.reload);
-
-  const data = settings.data;
-  const rows = ruleRows(data ?? [], savedRows);
-  const open = openRules(rows, drafts);
-  const current = useCurrentRoster(data !== null);
-  const hours = usePeriodCheck(
-    settings.loading ? null : (current.currentData?.roster?.schedule ?? null),
-    rows,
-    drafts,
-    open,
-  );
-  useAnnouncement(
-    data === null && !settings.error ? "Loading the rules…" : null,
-  );
-
-  return (
-    <section className="page" aria-labelledby="page-title">
-      <DirtyPageGuard
-        dirty={open.length > 0}
-        subject="scheduling rules"
-        guardSearch={hasPendingWrite}
-      />
-      {settings.error && (
-        <LoadError message={settings.error} onRetry={settings.reload} />
-      )}
-      {data ? (
-        <RulesPage
-          loaded={data}
-          rows={rows}
-          drafts={drafts}
-          open={open}
-          current={current}
-          hours={hours}
-          onDrafts={setDrafts}
-          onSaved={(changes) =>
-            setSavedRows((previous) => new Map([...previous, ...changes]))
-          }
-          onReload={settings.reload}
-          heading="h1"
-          headingId="page-title"
-        />
-      ) : (
-        <>
-          <header className="view-head">
-            <h1 id="page-title">Rules</h1>
-          </header>
-          {!settings.error && <p className="status-line">Loading the rules…</p>}
-        </>
-      )}
-    </section>
-  );
-}
-
 export function PreferencesScreen({
   theme,
+  themeSaveStatus = "idle",
   recoverPreferences,
   onSelectTheme,
-  welcomeCompleted,
-  onToggleWelcomeOnStartup,
   onOpenWelcome,
 }: {
   theme: ThemePreference;
+  themeSaveStatus?: ThemeSaveStatus | undefined;
   recoverPreferences: ((settings: readonly SettingView[]) => void) | null;
   onSelectTheme: (theme: ThemePreference) => void;
-  welcomeCompleted: boolean | null;
-  onToggleWelcomeOnStartup: (showOnStartup: boolean) => void;
   onOpenWelcome: () => void;
 }) {
   const [searchParams] = useSearchParams();
   const welcomeHeading = useRef<HTMLHeadingElement>(null);
   const welcomeSection = searchParams.get("section") === "welcome";
 
-  // Only fetch settings here when startup failed to load preferences.
-  const recovery = useCommandQuery(
-    recoverPreferences ? "settings-recovery" : null,
-    getSettings,
-  );
+  const settings = useCommandQuery("preferences-settings", getSettings);
   useEffect(() => {
-    if (recoverPreferences && recovery.currentData) {
-      recoverPreferences(recovery.currentData);
+    if (recoverPreferences && settings.currentData) {
+      recoverPreferences(settings.currentData);
     }
-  }, [recoverPreferences, recovery.currentData]);
+  }, [recoverPreferences, settings.currentData]);
 
   useEffect(() => {
     if (!welcomeSection) return;
@@ -279,15 +249,22 @@ export function PreferencesScreen({
           </div>
         </header>
 
-        {recoverPreferences && recovery.error && (
-          <LoadError message={recovery.error} onRetry={recovery.reload} />
+        {recoverPreferences && settings.error && (
+          <LoadError message={settings.error} onRetry={settings.reload} />
         )}
-        <ThemeChoice theme={theme} onSelectTheme={onSelectTheme} />
         <WorkspacePreferences
           welcomeHeadingRef={welcomeHeading}
-          welcomeCompleted={welcomeCompleted}
-          onToggleWelcomeOnStartup={onToggleWelcomeOnStartup}
           onOpenWelcome={onOpenWelcome}
+        />
+        <ThemeChoice
+          theme={theme}
+          saveStatus={themeSaveStatus}
+          onSelectTheme={onSelectTheme}
+        />
+        <WorkplaceFormatCard
+          settings={settings.data}
+          error={recoverPreferences ? "" : settings.error}
+          onRetry={settings.reload}
         />
       </div>
     </section>

@@ -6,12 +6,7 @@ import {
   type ReactNode,
 } from "react";
 import { Link, useLocation } from "react-router";
-import {
-  CloseIcon,
-  PrintIcon,
-  SearchIcon,
-  WelcomeIcon,
-} from "./components/icons";
+import { CloseIcon, PrintIcon, SearchIcon } from "./components/icons";
 import {
   howTo,
   limitations,
@@ -23,7 +18,6 @@ import {
   shortcuts,
 } from "./lib/appManifest";
 import { plural } from "./lib/text";
-import { SetupChecklist, type GuideSetup } from "./schedule/SetupChecklist";
 import { displayedDraftId } from "./typeIt/opener";
 
 function highlightText(text: string, query: string): ReactNode {
@@ -278,17 +272,13 @@ export function HelpContent({
   initialTopic,
   initialSection: requestedSection,
   request,
-  setup,
   onNavigate,
-  onOpenWelcome,
   onPrint,
 }: {
   initialTopic: string | null;
   initialSection?: Section | undefined;
   request: number;
-  setup: GuideSetup;
   onNavigate: () => void;
-  onOpenWelcome: () => void;
   onPrint: () => void;
 }) {
   const initialSection: Section =
@@ -415,14 +405,6 @@ export function HelpContent({
           ))}
         </ul>
         <div className="help-nav-foot">
-          <button
-            type="button"
-            className="help-nav-action"
-            onClick={onOpenWelcome}
-          >
-            <WelcomeIcon />
-            <span>Welcome guide</span>
-          </button>
           <button type="button" className="help-nav-action" onClick={onPrint}>
             <PrintIcon />
             <span>Print quick reference</span>
@@ -577,14 +559,6 @@ export function HelpContent({
             )}
           </>
         )}
-        <SetupChecklist
-          visible={gettingStarted}
-          setup={setup}
-          refresh={0}
-          heading="Live setup status"
-          level={4}
-          onNavigate={onNavigate}
-        />
         {gettingStarted && (
           <>
             <h4>Initial setup steps</h4>

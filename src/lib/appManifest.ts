@@ -60,10 +60,10 @@ export const managerRoutes = [
   {
     path: "/positions-coverage",
     key: "positions_coverage",
-    label: "Weekly needs",
+    label: "Coverage & positions",
     group: "setup",
     detail:
-      "How many people each position needs each day, one date at a time, and coverage plans for holidays",
+      "How many people each position needs each day, single-date overrides, holiday plans, and positions",
   },
   {
     path: "/rules",
@@ -106,6 +106,12 @@ export const managerRoutes = [
 
 export type ManagerRoute = (typeof managerRoutes)[number];
 export type ManagerRouteKey = ManagerRoute["key"];
+
+/** Valid standalone sub-screen route linked from All schedules, Schedule, and Search. */
+export const importScheduleRoute = {
+  path: "/schedules/import",
+  label: "Import schedule",
+} as const;
 
 /** Addresses of screens merged into Schedule, kept so old links still work. */
 export const legacyRoutes = [
@@ -268,127 +274,116 @@ export const howTo = [
   {
     title: "Import a roster",
     text: [
-      "In People → Staff, open Import… and choose Download CSV template or Copy headers. Enter one person per row, using Full-time, Part-time or PRN. Display name and holiday group can be blank.",
-      "Choose an XLSX file, CSV or TSV, or paste cells with the header. Preview the rows and decide each name match. Invalid rows are skipped. Import adds active people with standard defaults. Check their hours and what they never work before you build a draft.",
+      "1. Open People → Staff → Import… and pick an XLSX, CSV, or TSV file (or paste cells with headers).",
+      "2. Review name matches and edit or skip invalid rows, then import. New staff start active with standard defaults; check hours and restrictions before drafting.",
     ],
   },
   {
     title: "Import a schedule from Excel",
     text: [
-      "To reuse a week already in Shift Happens, choose Copy a week. The Excel export lists one shift per row. Import needs a grid of people and dates.",
-      "In All schedules, choose Tools → Import schedule and pick an XLSX file with one row per person and one column per date. Codes such as T1, B, P, M and OR become shifts. A cell with two codes, such as T1/T4, T2/T5, T3/T4 or T3/T5, is a double shift: each shift goes in at its own time, hours the shifts share count once, and each shift keeps its own lunch. Blue cells become approved days off and grey cells become unavailable days. Comments in the file are never read.",
-      "Connect each name on the sheet to someone on the staff list, add a new person, or skip the row. Click individual days to split a row between people. If the usual person still has days on that row, the saved match stays. Review shows which saved matches the import will remove. You can also forget a match on the person's sheet in People.",
-      "Review the shifts and issues before importing as a new draft. Project days, and shifts beyond what the weekly needs ask for, are added as extra shifts. A shift that can't be assigned, such as one during approved time off, stays open or is left out. Shifts with warnings are still imported.",
+      "1. Open All schedules → More → Import schedule (or use Copy a week to reuse an existing Shift Happens schedule).",
+      "2. Pick an XLSX grid with one row per person and one column per date (double codes like T1/T4 become split shifts; blue cells become approved time off; grey cells become unavailable).",
+      "3. Match each name to staff, add new people, split dates between people, or skip rows, then review shifts and issues before saving as a draft.",
     ],
   },
   {
     title: "Enter time off and answer requests",
     text: [
-      "In People, open Time off. On the calendar, drag across the days in someone's row and choose what they are: approved time off, a request, or days they can't, can or would like to work. With the keyboard, hold Shift, press Left or Right, then press Enter. For the same weekday every week, choose Repeat on selected weekdays and untick the exceptions. Each date is saved on its own, so you can change one later.",
-      "Waiting requests are listed beside the calendar and in the Inbox. Each one names the shifts it affects. Approve or deny it there, and choose Undo if you change your mind. Approving never moves a shift: the person stays on it until you give it to someone else, and the schedule can't be made final before then.",
+      "1. Open People → Time off. Drag across days in a person's row (or Shift+Arrow then Enter) to add approved time off, a request, or availability.",
+      "2. Review pending requests in the calendar rail or Inbox. Approve, deny, or undo; approving flags affected shifts without moving them automatically.",
     ],
   },
   {
     title: "Give someone a set schedule",
     text: [
-      "In People, choose the person, then choose Change beside Set schedule. Choose whether it repeats every week or every two weeks, then pick a shift for each day they normally work. To remove it, choose Clear all, or choose Off for every day, then save.",
-      "A new draft offers each person their set shifts first and keeps them for those shifts. Time off, restrictions and work rules still apply, so a set shift can go to someone else or stay open. Two-week set schedules count week 1 from the pay period start in Rules.",
+      "1. Open People, select a person, switch to Availability & rules, and click Change beside Set schedule.",
+      "2. Choose weekly or two-week rotation (anchored from Rules → Pay period start) and assign each day's shift, then save.",
     ],
   },
   {
     title: "Build a draft schedule",
     text: [
-      "In All schedules, choose Start or Plan beside the dates, or choose Tools → New schedule, other dates. Shift Happens suggests a name and fills each shift using your rules, availability and rotations.",
-      "Automatic drafting never schedules two shifts for the same person on one day, breaks your minimum rest or recovery settings, or exceeds your consecutive-day limit. If nobody fits within those rules, the shift stays open for you to decide.",
-      "To plan part of a draft again, choose More schedule actions → Lock and rebuild. Lock the shifts you want to keep, then choose Rebuild. It changes as little as it can, and Undo takes the whole rebuild back.",
-      "To reuse a week, open All schedules and choose Tools → Copy a week. Review changes to staffing and coverage before creating a separate draft. The current schedule stays selected.",
-      "To add a one-off shift, such as a Project day, choose More schedule actions → Add extra shift on a draft. For an early-morning shift that belongs to the night before, set Timing to Starts next day. Only added shifts can be removed; mark a coverage shift open instead.",
+      "1. Open All schedules and click New schedule (or Start beside a gap). Auto-drafting respects rules, availability, rest, and rotations.",
+      "2. To refine a draft, open More schedule actions → Lock & rebuild, lock shifts to keep, and click Rebuild (Ctrl+Z undoes the whole rebuild).",
+      "3. Use More → Copy a week on All schedules to clone an existing week, or More schedule actions → Add extra shift on a draft for one-off shifts.",
     ],
   },
   {
     title: "Fill open shifts",
     text: [
-      "Shifts filled, along the bottom of the schedule, gives the filled and needed shifts of each day. 5/6 means one shift is still open. Choose an open day to see who can take its open shift.",
-      "Choose an open shift to open the Shift inspector beside the board. Candidates are grouped into ready, possible with a trade-off, and not possible, along with two-person swap moves when available. Choose a person to assign the shift.",
-      "To fill several in a row, press B or choose Stamp beside Open shifts. Only people who could take the shift stay lit. Select one to give it to them, and the next open shift is picked up for you. Press Escape to stop. Each one is saved at once, and Undo takes it back.",
+      "1. Click an open shift to open the Shift inspector with ranked candidates (ready, trade-off, blocked) and two-person no-OT swap options.",
+      "2. Press B or click Stamp beside Open shifts to fill openings in sequence: click any lit person on the board to assign and advance automatically, or press Esc to stop.",
     ],
   },
   {
-    title: "Type a change",
+    title: "Search and quick-edit the board",
     text: [
-      "Press Ctrl+K or choose Command in the left rail on any screen to open the Command palette and jump to a person, schedule, screen, action, or help guide (prefix with ? to search Help).",
-      "On an open schedule, press Ctrl+Shift+K (or choose Quick edit shifts on this board in the Command palette) to open the Quick edit bar. Type a name, a day and a shift, such as “maria fri t1”, to preview changes live on the board before pressing Enter, or press Shift+Enter to stage multiple changes in a row. You can also type time off, a call-off, a swap or taking someone off a shift. If something could mean two things, you are asked which one.",
+      "1. Press Ctrl+K or click Search in the left rail to jump to any person, schedule, screen, theme, action, or help topic (prefix with ? to search Help).",
+      "2. On an open schedule, press Ctrl+Shift+K to open the Quick edit bar and type shift edits, swaps, time off, or call-offs (for example, “maria fri t1”). Press Shift+Enter to stage multiple edits.",
     ],
   },
   {
-    title: "Compare schedules and review fairness",
+    title: "Compare drafts and review history",
     text: [
-      "In All schedules, choose Tools → Compare drafts for two active drafts covering the same dates. Review shortfalls, weekly overtime and rule findings. Open any changed shift to inspect it.",
-      "In Rules, set how many days before the start to publish. The Inbox shows drafts due in the next 7 days and late drafts through their last day. Clear Remind me to turn off reminders.",
-      "In All schedules, choose Tools → History & analytics → Coverage history. Compare open shifts by position and weekday. Expand a count to see dates. Record when staff received each final schedule to see its lead time.",
-      "Choose Fairness history in the same window. You can also open History & analytics from the Fairness view. Choose an end date and select final schedules. Resolve overlapping dates before comparing hours, nights and weekends. Sort by night or weekend share to compare percentages. Expand a count to see dates.",
+      "1. Open All schedules → More → Compare drafts to inspect shortfalls, overtime, and shift differences between two drafts for the same dates.",
+      "2. Open All schedules → More → History & analytics (or History… from Fairness view) for Fairness and Coverage history across finalized schedules.",
+      "3. Set your publish lead-time reminder in Setup → Rules to surface upcoming and overdue drafts in Inbox.",
     ],
   },
   {
     title: "Review and fix issues",
     text: [
-      "Choose the number to check at the top of the schedule. Problems and warnings are grouped by cause, so one cause can cover many shifts. Problems, such as a shift during approved time off, must be fixed before you can finalize. Warnings, such as overtime or an unmet preference, can be accepted there or in the review, with a note if you like. An accepted warning comes back when its facts change.",
-      "Choose a cause to highlight it on the board and see what you can do. Checks refresh as you edit schedules with up to 5,000 shifts. For larger schedules, choose Recheck after editing.",
+      "1. Click the issue count at the top of the schedule to open Issues beside the board. Findings group by cause so you can fix blockers or accept warnings with optional notes.",
+      "2. Schedules up to 5,000 shifts recheck automatically; larger schedules update when you click Recheck.",
     ],
   },
   {
-    title: "Finalize or reopen a schedule",
+    title: "Finalize, publish, or reopen a schedule",
     text: [
-      "Choose Review and finalize when the schedule is ready. Fix what must be fixed, accept the rest with a note if you like, then finalize.",
-      "Under Schedules before and after, choose the previous and next final rosters where available. Review rest, overlaps and split workweeks separately from the draft checks.",
-      "More schedule actions → Changes since publication compares the schedule with the last roster staff received. Reopening clears the date but keeps that roster. Print changes before recording a new publication. Clearing the date by hand also removes the comparison.",
-      "Reopen as draft saves the previous final assignments. After editing, choose More schedule actions and Changes since last final to print a list of affected people and newly open shifts.",
+      "1. Click Review & finalize to confirm zero blockers, review cross-schedule boundary alerts, and finalize the draft.",
+      "2. Record when staff receive the final schedule to track lead time. After reopening a final draft to make edits, open More schedule actions → Roster changes… to notify affected staff or print a change sheet.",
     ],
   },
   {
     title: "Cover a last-minute call-off",
     text: [
-      "Choose Call-off above the schedule, or right-click the shift, and pick who is out. In Time off, Details on a request offers Cover… on each affected shift. You see the day without them and who to call, in order. Press Yes, No answer or No for each person. Yes gives them the shift. Reopen a final schedule first.",
-      "Yes accepts the warnings shown beside the name. A new warning needs your confirmation. Approved time off and staff restrictions still block assignments.",
-      "For active staff, select Also record approved sick time off to save the absence with the shift change. Undo leaves the approval in place. To put the person back on the shift, change the approval in Time off first.",
+      "1. Click Call-off in the schedule header (or right-click a shift) and select who is out and for how long.",
+      "2. Call down the ranked ladder (or check 2-person swaps for zero-OT cover). Optionally check Also record approved sick time off to save the absence alongside the shift update.",
     ],
   },
   {
     title: "Print or export",
     text: [
-      "Print & PDF opens on Wall calendar. Choose 1, 2, 4 or 6 weeks on landscape Letter or A4. Long rosters and shift keys can span several pages. Choose Each person to print calendars for everyone or just the people you select. The preview, printer and saved PDF use the same pages.",
-      "In Weekly grid, choose Standard, Larger or Fit week under Text & fit. Check wrapped names and the page estimate; Save PDF writes that same weekly grid, paper and text size. In Shift log, choose Summary for a compact table without notes or Full log for manager records with notes and IDs.",
-      "In Excel workbook, choose Staff copy to leave out notes and internal IDs or Manager detail for internal records. Check the preview before sharing. Use Excel for names the PDF font cannot print.",
-      "Phone calendar saves a calendar file for one person or the full roster. Staff can scan a QR code to add a single shift.",
+      "1. Print & PDF offers Wall poster (1–6 weeks), Each person (individual calendars), Weekly table (Standard, Larger, or Fit week), and Shift log (Summary or Full log).",
+      "2. Excel workbook exports either a Staff copy (no notes/IDs) or Manager detail. Phone calendar exports .ics files and scannable single-shift QR slips.",
     ],
   },
   {
     title: "Back up and restore",
     text: [
-      "After finalizing each period, use Backup to save a verified copy of your staff, rules, and schedules. Keep a copy on an approved device or network drive away from this computer. If the drive can’t lock files, save to an approved local folder first, then copy the finished backup to the drive.",
-      "Restoring from a backup replaces your current data after automatically saving a safety copy first, then restarts Shift Happens.",
+      "1. Open Backup in the sidebar footer to save a verified copy of your staff, rules, and schedules to an approved local or network location.",
+      "2. Restoring automatically saves a safety copy before replacing data and restarting Shift Happens.",
     ],
   },
   {
     title: "Archive or delete a schedule",
     text: [
-      "Archiving removes an older schedule from your everyday switcher while keeping it available to view, print, or export under All schedules.",
-      "Deleting permanently removes a draft that was never finalized, such as a test run. Once a schedule has been finalized, it is retained as a workplace record and can only be archived.",
+      "1. Archiving hides older schedules from the everyday picker while keeping them viewable and exportable under All schedules.",
+      "2. Only drafts that were never finalized can be permanently deleted; finalized schedules remain workplace records and can only be archived.",
     ],
   },
   {
     title: "Archive or delete a person",
     text: [
-      "In People, choose the person and open the More menu. Archiving keeps a former staff member on past schedules but leaves them out of new ones.",
-      "Deleting permanently removes someone who isn't on any schedule, such as a duplicate or someone added by mistake, along with their availability, time off, and restrictions. Archive anyone listed on a schedule that was ever finalized, including its saved final and published rosters. For other drafts, take the person off the draft or delete the draft first.",
+      "1. Open a person in People → Staff and use the ⋯ menu to archive (keeps them on historical schedules, excludes them from new drafts).",
+      "2. Permanent deletion is available only when the person has no shifts on any finalized, published, or draft schedule.",
     ],
   },
   {
-    title: "Change the look, the sidebar or the welcome guide",
+    title: "Change the look, sidebar, or getting started",
     text: [
-      `Shift Happens includes ${THEMES.length} themes: Follow Windows, Slate Dark, Crisp Light, Warm Paper, High Contrast Dark, High Contrast Light, and Colorblind Safe. Switch anytime in Preferences in the sidebar footer or via Ctrl+K.`,
-      "Press Ctrl+B or use the sidebar button in the top-left header to toggle between compact and expanded sidebar width.",
-      "To see the workspace tour or your setup progress again, open Help and choose Welcome guide.",
+      `1. Switch between all ${THEMES.length} themes anytime in Preferences (sidebar footer) or via Ctrl+K.`,
+      "2. Press Ctrl+B to toggle compact vs expanded sidebar width. Track live setup progress in Inbox or on an empty Schedule, or revisit Help → Getting started anytime.",
     ],
   },
 ] as const;

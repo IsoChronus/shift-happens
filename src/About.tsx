@@ -4,55 +4,31 @@ import { Link } from "react-router";
 import { useAsyncQuery, useCommandQuery } from "./hooks/useCommandQuery";
 import { useAnnouncement } from "./lib/announce";
 import { describeError } from "./lib/errors";
-import {
-  getDatabaseHealth,
-  getSettings,
-  type DatabaseHealth,
-  type SettingView,
-} from "./lib/ipc";
-import { limitations } from "./lib/appManifest";
+import { getDatabaseHealth, type DatabaseHealth } from "./lib/ipc";
 import { classificationLabels, type StartupReport } from "./lib/startup";
 import { textSearchKey } from "./lib/text";
 import { LoadError } from "./RecordControls";
 import noticesUrl from "./generated/third-party-notices.txt?url";
 
-const systemFacts: Partial<Record<SettingView["key"], string>> = {
-  local_workplace_time_policy: "Clock times",
-  local_date_format: "Date format",
-  local_time_format: "Time format",
-  local_datetime_format: "Date and time format",
-};
-
-function factValue({ key, value }: SettingView): string {
-  if (value === null) return "Not set";
-  if (key === "local_workplace_time_policy" && value.value === "wall_clock")
-    return "As scheduled, with no daylight-saving shift";
-  return String(value.value);
-}
-
 function HealthPanel({
   health,
   error,
   startup,
-  settings,
-  onOpenDiagnostics,
   onRetry,
 }: {
   health: DatabaseHealth | null;
   error: string;
   startup: StartupReport;
-  settings: readonly SettingView[] | null;
-  onOpenDiagnostics: () => void;
   onRetry: () => void;
 }) {
-  const formatFacts = (settings ?? []).filter(({ key }) => key in systemFacts);
   const summary = health
     ? [
         `Shift Happens v${__APP_VERSION__}`,
         `Health: ${health.health}`,
         `Schema current: ${health.migrations.current ? "yes" : "no"}`,
         `Database path: ${health.path}`,
-        `SQLite: ${health.engine.version} (${health.journal_mode}, ${health.synchronous})`,
+        `SQLite: ${health.engine.version} (${health.journal_mode}, ${health.synchronous}, foreign keys ${health.foreign_keys ? "on" : "off"}, timeout ${health.busy_timeout_ms}ms, pool ${health.max_pool_connections})`,
+        `SQLite source ID: ${health.engine.source_id}`,
       ].join("\n")
     : [
         `Shift Happens v${__APP_VERSION__}`,
@@ -63,6 +39,7 @@ function HealthPanel({
   const diagnostics = (
     <CopyButton
       key={summary}
+      className="btn btn-sm btn-primary"
       text={summary}
       label="Copy support info"
       copied="Support info copied"
@@ -103,17 +80,12 @@ function HealthPanel({
           </div>
         )}
       <div className="cluster set-note">
-        <Link className="btn btn-sm btn-primary" to="/backup">
+        {diagnostics}
+        <Link className="btn btn-sm btn-quiet" to="/backup">
           Open Backup →
         </Link>
-        {diagnostics}
       </div>
-      <details
-        className="set-technical"
-        onToggle={(event) => {
-          if (event.currentTarget.open) onOpenDiagnostics();
-        }}
-      >
+      <details className="set-technical">
         <summary>Diagnostics &amp; storage</summary>
         <dl className="facts set-note">
           {startup.version !== __APP_VERSION__ && (
@@ -140,34 +112,10 @@ function HealthPanel({
                 {health.migrations.current ? "Up to date" : "Needs attention"}
               </dd>
               <dt>SQLite engine</dt>
-              <dd className="display">
-                {health.engine.version} ({health.journal_mode},{" "}
-                {health.synchronous}, foreign keys{" "}
-                {health.foreign_keys ? "on" : "off"})
-              </dd>
-              <dt>Busy timeout / pool</dt>
-              <dd className="display">
-                {health.busy_timeout_ms} ms / {health.max_pool_connections}{" "}
-                connections
-              </dd>
-              <dt>SQLite source ID</dt>
-              <dd className="literal">{health.engine.source_id}</dd>
+              <dd className="display">{health.engine.version}</dd>
             </>
           )}
         </dl>
-        {formatFacts.length > 0 && (
-          <dl className="facts set-readonly set-note">
-            {formatFacts.map((setting) => (
-              <div key={setting.key}>
-                <dt>{systemFacts[setting.key]}</dt>
-                <dd>
-                  {factValue(setting)}
-                  <span className="field-help">{setting.description}</span>
-                </dd>
-              </div>
-            ))}
-          </dl>
-        )}
       </details>
     </>
   );
@@ -181,13 +129,6 @@ export function About({
   showWarnings: boolean;
 }) {
   const health = useCommandQuery("database-health", getDatabaseHealth);
-  const [diagRequested, setDiagRequested] = useState(false);
-  const settings = useCommandQuery(
-    diagRequested ? "about-settings" : null,
-    getSettings,
-  );
-  // Omit the final item since the lead sentence states the hospital system-of-record boundary.
-  const scopeBullets = limitations.slice(0, -1);
   return (
     <section className="page page-narrow" aria-labelledby="page-title">
       <header className="view-head">
@@ -216,8 +157,6 @@ export function About({
               health={health.data}
               error={health.error}
               startup={startup}
-              settings={settings.data}
-              onOpenDiagnostics={() => setDiagRequested(true)}
               onRetry={health.reload}
             />
           </div>
@@ -229,15 +168,11 @@ export function About({
           </div>
           <div className="fluent-card-body">
             <p className="set-intended-use">
-              Shift Happens is an administrative staff-scheduling tool for one
-              department manager. Your hospital&rsquo;s official scheduling,
-              timekeeping, and payroll systems remain the system of record.
+              Shift Happens is a local administrative staff-scheduling tool for
+              one department manager. Your hospital&rsquo;s official scheduling,
+              timekeeping, and payroll systems remain the system of record, and
+              no patient information should be stored here.
             </p>
-            <ul className="bullets set-limitations">
-              {scopeBullets.map((limit) => (
-                <li key={limit}>{limit}</li>
-              ))}
-            </ul>
             <ThirdPartyNotices />
           </div>
         </section>
@@ -315,54 +250,53 @@ function ThirdPartyNotices() {
       ) : (
         <>
           {currentData.entries.length > 0 && (
-            <div className="fields code-disclosure-controls">
-              <label>
-                Filter packages ({matching.length} of{" "}
-                {currentData.entries.length})
-                <input
-                  type="search"
-                  placeholder="Search package name…"
-                  value={query}
-                  onChange={(e) => {
+            <div className="cluster code-disclosure-controls">
+              <input
+                type="search"
+                aria-label="Filter open-source packages"
+                placeholder={`Filter ${currentData.entries.length} packages…`}
+                value={query}
+                onChange={(e) => {
+                  setShowFullText(false);
+                  setQuery(e.target.value);
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn-sm btn-quiet"
+                aria-pressed={showFullText}
+                onClick={() => setShowFullText((v) => !v)}
+              >
+                {showFullText ? "Show by package" : "Full text"}
+              </button>
+            </div>
+          )}
+          {!showFullText && matching.length > 0 && (
+            <div
+              className="pill-row set-note"
+              style={{ maxHeight: 120, overflow: "auto", marginBottom: 8 }}
+              role="group"
+              aria-label="Matching packages"
+            >
+              {matching.slice(0, 80).map(({ entry, idx }) => (
+                <button
+                  key={idx}
+                  type="button"
+                  className="pill"
+                  aria-pressed={selected?.label === entry.label}
+                  onClick={() => {
                     setShowFullText(false);
-                    setQuery(e.target.value);
-                  }}
-                />
-              </label>
-              <label>
-                Package
-                <select
-                  disabled={matching.length === 0}
-                  value={
-                    showFullText
-                      ? -1
-                      : (matching.find(({ idx }) => idx === selection)?.idx ??
-                        matching[0]?.idx ??
-                        -1)
-                  }
-                  onChange={(event) => {
-                    const next = Number(event.target.value);
-                    if (next === -1) setShowFullText(true);
-                    else {
-                      setShowFullText(false);
-                      setSelection(next);
-                    }
+                    setSelection(idx);
                   }}
                 >
-                  {matching.length === 0 ? (
-                    <option value={-1}>No matching packages</option>
-                  ) : (
-                    <>
-                      {matching.map(({ entry, idx }) => (
-                        <option key={idx} value={idx}>
-                          {entry.label}
-                        </option>
-                      ))}
-                      <option value={-1}>All packages (full text)</option>
-                    </>
-                  )}
-                </select>
-              </label>
+                  {entry.label}
+                </button>
+              ))}
+              {matching.length > 80 && (
+                <span className="fine-print">
+                  +{matching.length - 80} more — filter to narrow
+                </span>
+              )}
             </div>
           )}
           {needle && matching.length === 0 ? (
