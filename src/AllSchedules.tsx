@@ -77,6 +77,11 @@ const RosterChanges = lazy(() =>
     default: m.RosterChanges,
   })),
 );
+const PublicationDialog = lazy(() =>
+  import("./schedule/PublicationDialog").then((m) => ({
+    default: m.PublicationDialog,
+  })),
+);
 const FairnessHistory = lazy(() =>
   import("./schedule/FairnessHistory").then((m) => ({
     default: m.FairnessHistory,
@@ -271,7 +276,7 @@ function SchedulesPage() {
   const [lifecycle, setLifecycle] = useState<Lifecycle | null>(null);
   const [changes, setChanges] = useState<{
     schedule: Schedule;
-    source: "published" | "final";
+    source: "published" | "final" | "record";
   } | null>(null);
   const publishId = params.get("publish");
   const fromInbox =
@@ -288,7 +293,7 @@ function SchedulesPage() {
     setOpenedPublication(requested);
     if (fromInbox) {
       setStalePublishNotice(false);
-      setChanges({ schedule: fromInbox, source: "published" });
+      setChanges({ schedule: fromInbox, source: "record" });
     }
   }
   const stalePublishLink = Boolean(loaded && publishId && !fromInbox);
@@ -403,12 +408,9 @@ function SchedulesPage() {
     changes: (schedule, source) => setChanges({ schedule, source }),
     compare: setComparing,
   };
-  // An active final with no publish date gets one recorded from its dialog.
-  const recording =
-    changes?.source === "published" &&
-    changes.schedule.status === "final" &&
-    !changes.schedule.archived_at &&
-    !changes.schedule.published_on;
+  // Keep publication recording explicit so requesting "published" comparison
+  // always opens RosterChanges even on an active final with no current date.
+  const recording = changes?.source === "record";
 
   const partialErrors = [
     settings.error && {
@@ -711,28 +713,45 @@ function SchedulesPage() {
           }}
         />
       )}
-      {changes && (
+      {changes && recording && (
         <Suspense fallback={<LoadingLine text="Loading publication…" />}>
-          <RosterChanges
+          <PublicationDialog
             key={changes.schedule.id}
-            source={changes.source}
             schedule={changes.schedule}
             detail={loaded?.details.get(changes.schedule.id)}
-            onClose={(publicationChanged) => {
-              if (publicationChanged) reload();
+            onSaved={(date) => {
+              const name = changes.schedule.name;
               setChanges(null);
+              setFeedback({
+                message: date
+                  ? `Recorded publication for ${name}.`
+                  : `Cleared publication date for ${name}.`,
+                failed: false,
+                stale: false,
+              });
+              reloadFromHeading();
             }}
-            {...(recording && {
-              onRecorded: () => {
-                setChanges(null);
-                setFeedback({
-                  message: `Recorded publication for ${changes.schedule.name}.`,
-                  failed: false,
-                  stale: false,
-                });
-                reloadFromHeading();
-              },
-            })}
+            onReviewChanges={() =>
+              setChanges({ schedule: changes.schedule, source: "published" })
+            }
+            onReload={() => {
+              setChanges(null);
+              reloadFromHeading();
+            }}
+            onClose={() => setChanges(null)}
+          />
+        </Suspense>
+      )}
+      {changes && !recording && (
+        <Suspense fallback={<LoadingLine text="Loading changes…" />}>
+          <RosterChanges
+            key={changes.schedule.id}
+            source={changes.source === "final" ? "final" : "published"}
+            schedule={changes.schedule}
+            onManagePublication={() =>
+              setChanges({ schedule: changes.schedule, source: "record" })
+            }
+            onClose={() => setChanges(null)}
           />
         </Suspense>
       )}

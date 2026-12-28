@@ -94,23 +94,14 @@ export function PlanMenu({
             })}
           {schedule.status === "final" &&
             !archived &&
-            item("Record publication…", () => onChanges("record"), {
+            schedule.published_on &&
+            item("Edit publication date…", () => onChanges("record"), {
               dialog: true,
             })}
-          {schedule.finalized_once && (
-            <>
-              {item(
-                "Changes since publication…",
-                () => onChanges("published"),
-                {
-                  dialog: true,
-                },
-              )}
-              {item("Changes since last final…", () => onChanges("final"), {
-                dialog: true,
-              })}
-            </>
-          )}
+          {schedule.finalized_once &&
+            item("Roster changes…", () => onChanges("published"), {
+              dialog: true,
+            })}
           <hr className="menu-sep" />
         </>
       )}

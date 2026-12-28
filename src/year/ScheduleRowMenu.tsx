@@ -51,11 +51,11 @@ export function ScheduleRowMenu({
     <Popover
       label={<span aria-hidden="true">⋯</span>}
       ariaLabel={`More actions for ${label}`}
-      className="btn btn-quiet yr-more"
+      className="btn btn-sm btn-quiet yr-more"
       panelLabel={`Actions for ${label}`}
       panelClassName="menu"
     >
-      <p className="menu-group-label">Share</p>
+      <p className="menu-group-label">Schedule</p>
       <Link
         role="menuitem"
         className="menu-item"
@@ -65,30 +65,21 @@ export function ScheduleRowMenu({
       </Link>
       {unpublished &&
         !inlineRecord &&
-        item(
-          "Record publication…",
-          () => actions.changes(schedule, "published"),
-          { dialog: true },
-        )}
+        item("Record publication…", () => actions.changes(schedule, "record"), {
+          dialog: true,
+        })}
       {schedule.finalized_once &&
         item(
-          "View changes…",
+          "Roster changes…",
           () =>
             actions.changes(
               schedule,
-              schedule.published_on ? "published" : "final",
+              schedule.published_on || schedule.has_published_roster
+                ? "published"
+                : "final",
             ),
           { dialog: true },
         )}
-      <hr className="menu-sep" />
-      <p className="menu-group-label">Schedule</p>
-      <Link
-        role="menuitem"
-        className="menu-item"
-        to={scheduleHref(schedule.id)}
-      >
-        {archived ? "View schedule" : "Open schedule"}
-      </Link>
       {!archived &&
         (isCurrent
           ? item("Clear current", () => actions.clearCurrent())

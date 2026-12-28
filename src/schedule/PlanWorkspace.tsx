@@ -147,6 +147,9 @@ const FairnessHistory = lazy(() =>
 const RosterChanges = lazy(() =>
   import("./RosterChanges").then((m) => ({ default: m.RosterChanges })),
 );
+const PublicationDialog = lazy(() =>
+  import("./PublicationDialog").then((m) => ({ default: m.PublicationDialog })),
+);
 const ScheduleTools = lazy(() =>
   import("./ScheduleTools").then((m) => ({ default: m.ScheduleTools })),
 );
@@ -2050,34 +2053,42 @@ export function PlanWorkspace({
           onOpenChange={changeOutput}
         />
       )}
-      {showChanges && detail && (
-        <Suspense fallback={<p className="status-line">Loading changes…</p>}>
-          <RosterChanges
-            source={showChanges === "record" ? "published" : showChanges}
+      {showChanges === "record" && detail && (
+        <Suspense
+          fallback={<p className="status-line">Loading publication…</p>}
+        >
+          <PublicationDialog
             schedule={detail.schedule}
             detail={planDetail}
-            onClose={(publicationChanged) => {
+            onSaved={(date) => {
               setShowChanges(null);
-              if (publicationChanged) {
-                reload();
-                onPlansChanged();
-              }
+              setFeedback({
+                message: date
+                  ? `Recorded publication for ${detail.schedule.name}.`
+                  : `Cleared publication date for ${detail.schedule.name}.`,
+                failed: false,
+                stale: false,
+              });
+              reload();
+              onPlansChanged();
             }}
-            {...(showChanges === "record" &&
-              detail.schedule.status === "final" &&
-              !detail.schedule.archived_at &&
-              !detail.schedule.published_on && {
-                onRecorded: () => {
-                  setShowChanges(null);
-                  setFeedback({
-                    message: `Recorded publication for ${detail.schedule.name}.`,
-                    failed: false,
-                    stale: false,
-                  });
-                  reload();
-                  onPlansChanged();
-                },
-              })}
+            onReviewChanges={() => setShowChanges("published")}
+            onReload={() => {
+              setShowChanges(null);
+              reload();
+              onPlansChanged();
+            }}
+            onClose={() => setShowChanges(null)}
+          />
+        </Suspense>
+      )}
+      {showChanges && showChanges !== "record" && detail && (
+        <Suspense fallback={<p className="status-line">Loading changes…</p>}>
+          <RosterChanges
+            source={showChanges}
+            schedule={detail.schedule}
+            onManagePublication={() => setShowChanges("record")}
+            onClose={() => setShowChanges(null)}
           />
         </Suspense>
       )}

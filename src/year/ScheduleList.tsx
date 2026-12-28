@@ -429,9 +429,7 @@ export function ScheduleList({
                             className="btn btn-sm"
                             aria-haspopup="dialog"
                             aria-label={`Record publication of ${label}`}
-                            onClick={() =>
-                              actions.changes(schedule, "published")
-                            }
+                            onClick={() => actions.changes(schedule, "record")}
                           >
                             Record…
                           </button>

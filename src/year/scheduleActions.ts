@@ -8,7 +8,10 @@ export interface ScheduleActions {
   open: (kind: "archive" | "reopen" | "details", schedule: Schedule) => void;
   /** Opens the confirmation; nothing is deleted before it. */
   remove: (schedule: Schedule) => void;
-  /** "published" also records when staff received an active final. */
-  changes: (schedule: Schedule, source: "published" | "final") => void;
+  /** "record" opens the publication dialog; "published" and "final" open RosterChanges on that baseline. */
+  changes: (
+    schedule: Schedule,
+    source: "published" | "final" | "record",
+  ) => void;
   compare: (schedule: Schedule) => void;
 }

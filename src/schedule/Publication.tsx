@@ -1,15 +1,18 @@
 import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
-import { Confirmation } from "../RecordControls";
 import { guardWrite } from "../hooks/useWindowDraft";
 import { useAnnouncement } from "../lib/announce";
-import { readCommandResult } from "../lib/ipc";
+import { CommandError, readCommandResult } from "../lib/ipc";
 import {
   displayFriendlyDate,
   localDateOrdinal,
   parseLocalDate,
 } from "../lib/localDate";
 import { errorText } from "../lib/recordFeedback";
-import { updateRosterPublication, type Schedule } from "../lib/schedules";
+import {
+  needsScheduleReload,
+  updateRosterPublication,
+  type Schedule,
+} from "../lib/schedules";
 import {
   ownName,
   periodLabelWithYear,
@@ -36,6 +39,7 @@ export function Publication({
   initial,
   today,
   onSaved,
+  onReload,
   onBusy,
   onDirty,
 }: {
@@ -44,13 +48,15 @@ export function Publication({
   initial: string | null;
   today: string;
   onSaved: (date: string | null, previous: string | null) => void;
+  onReload?: (() => void) | undefined;
   onBusy: (busy: boolean) => void;
   onDirty: (dirty: boolean) => void;
 }) {
   const errorId = useId();
   const defaultDraft = (value: string | null) =>
     value ?? (plan.archived_at ? "" : today);
-  const [syncedInitial, setSyncedInitial] = useState(initial);
+  const syncKey = `${plan.id}:${plan.revision}:${initial ?? ""}`;
+  const [syncedKey, setSyncedKey] = useState(syncKey);
   const [saved, setSaved] = useState(initial);
   const [draft, setDraft] = useState(() => defaultDraft(initial));
   const [editing, setEditing] = useState(false);
@@ -60,11 +66,14 @@ export function Publication({
   const inFlight = useRef(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [error, setError] = useState("");
+  const [errorOutdated, setErrorOutdated] = useState(false);
   const [dateTouched, setDateTouched] = useState(false);
 
-  if (initial !== syncedInitial) {
-    setSyncedInitial(initial);
+  if (syncKey !== syncedKey) {
+    setSyncedKey(syncKey);
     setSaved(initial);
+    setConfirmClear(false);
+    setErrorOutdated(false);
     if (!userEdited) {
       setDraft(defaultDraft(initial));
       setIncomplete(false);
@@ -85,6 +94,7 @@ export function Publication({
   const empty = !incomplete && draft === "";
   const disabled =
     busy ||
+    errorOutdated ||
     invalid ||
     empty ||
     draft > today ||
@@ -98,32 +108,41 @@ export function Publication({
   useAnnouncement(error || null, "assertive");
 
   function editDate(value: string, partial = false) {
+    setConfirmClear(false);
     setUserEdited(true);
     setIncomplete(partial);
     setDraft(value);
     onDirty(partial || value !== (saved ?? ""));
-    setError("");
+    if (!errorOutdated) setError("");
   }
   function editInput(input: HTMLInputElement) {
     editDate(input.value, input.validity.badInput);
   }
   function cancelEdit() {
+    setConfirmClear(false);
     setEditing(false);
     setUserEdited(false);
     setIncomplete(false);
     setDraft(defaultDraft(saved));
     setDateTouched(false);
-    setError("");
+    if (!errorOutdated) setError("");
     onDirty(false);
   }
   async function save(explicitValue?: string | null) {
     const nextValue =
       explicitValue !== undefined ? explicitValue : draft || null;
-    if ((explicitValue === undefined && disabled) || inFlight.current) return;
+    if (
+      errorOutdated ||
+      (explicitValue === undefined && disabled) ||
+      inFlight.current
+    )
+      return;
+    setConfirmClear(false);
     inFlight.current = true;
     setBusy(true);
     onBusy(true);
     setError("");
+    setErrorOutdated(false);
     try {
       const value = readCommandResult(
         await guardWrite("publication date", () =>
@@ -140,6 +159,9 @@ export function Publication({
       onSaved(value, saved);
     } catch (e) {
       setError(errorText(e));
+      setErrorOutdated(
+        e instanceof CommandError && needsScheduleReload(e.code),
+      );
     } finally {
       inFlight.current = false;
       setBusy(false);
@@ -183,8 +205,9 @@ export function Publication({
           <button
             type="button"
             className="btn btn-sm btn-quiet"
-            disabled={busy}
+            disabled={busy || errorOutdated}
             onClick={() => {
+              setConfirmClear(false);
               setDraft(saved ?? today);
               setEditing(true);
             }}
@@ -194,7 +217,7 @@ export function Publication({
           <button
             type="button"
             className="btn btn-sm btn-quiet"
-            disabled={busy}
+            disabled={busy || errorOutdated}
             onClick={() => setConfirmClear(true)}
           >
             Clear…
@@ -263,29 +286,53 @@ export function Publication({
           {dateError}
         </p>
       )}
-      {confirmClear && (
-        <Confirmation
-          title="Clear publication?"
-          confirmLabel="Clear publication"
-          danger
-          busy={busy}
-          onCancel={() => setConfirmClear(false)}
-          onConfirm={() => {
-            setConfirmClear(false);
-            void save(null);
-          }}
-        >
+      {confirmClear && !errorOutdated && readOnlyPublished && hasSavedDate && (
+        <div className="notice notice-warn" role="status">
           <p>
-            This removes the publication date (
-            {saved ? displayFriendlyDate(saved) : "—"}) and the saved staff
-            comparison for {label}. The schedule itself will be kept.
+            Clear publication date ({saved ? displayFriendlyDate(saved) : "—"})
+            and its saved staff comparison for {label}? The schedule itself
+            stays intact.
           </p>
-        </Confirmation>
+          <div className="cluster">
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busy}
+              onClick={() => setConfirmClear(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-danger"
+              disabled={busy}
+              onClick={() => {
+                setConfirmClear(false);
+                void save(null);
+              }}
+            >
+              {busy ? "Clearing…" : "Clear publication"}
+            </button>
+          </div>
+        </div>
       )}
       {error && (
-        <p id={dateError ? undefined : errorId} className="notice notice-error">
-          {error}
-        </p>
+        <div
+          id={dateError ? undefined : errorId}
+          className="notice notice-error"
+        >
+          <p>{error}</p>
+          {errorOutdated && onReload && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busy}
+              onClick={onReload}
+            >
+              Reload schedule
+            </button>
+          )}
+        </div>
       )}
     </form>
   );

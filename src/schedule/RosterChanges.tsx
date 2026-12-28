@@ -3,16 +3,13 @@ import { rangeWithYear } from "../lib/calendar";
 import { displayLocalDate } from "../lib/localDate";
 import { displayShiftInterval } from "../lib/localDateTime";
 import { Fragment, useMemo, useState } from "react";
-import { useLocalToday } from "../hooks/useLocalToday";
-import { Publication } from "./Publication";
 import { useCommandQuery } from "../hooks/useCommandQuery";
 import { staffNameKey } from "../lib/staffLabels";
 import { desktopInvoke } from "../lib/ipc";
 import type { Schedule } from "../lib/schedules";
-import { useDraftSwitch } from "../hooks/useDraftSwitch";
-import { useWindowDraft } from "../hooks/useWindowDraft";
-import { DirtySwitchDialog, LoadError } from "../RecordControls";
+import { LoadError } from "../RecordControls";
 import { ModalDialog } from "../components/ModalDialog";
+import { CloseIcon } from "../components/icons";
 import { useAnnouncement } from "../lib/announce";
 import { Popover } from "../Popover";
 import { CopyButton } from "../components/CopyPath";
@@ -345,29 +342,30 @@ function shifts(rows: DisplayShift[], kind: "removed" | "added") {
 export function RosterChanges({
   source,
   schedule,
-  detail,
-  onRecorded,
+  onManagePublication,
   onClose,
 }: {
   source: "published" | "final";
   schedule: Schedule;
-  detail: string | undefined;
-  onRecorded?: () => void;
-  onClose: (publicationChanged: boolean) => void;
+  onManagePublication?: (() => void) | undefined;
+  onClose: () => void;
 }) {
-  const today = useLocalToday();
-  const [publishing, setBusy] = useState(false);
-  const [publicationChanged, setPublicationChanged] = useState(false);
+  const [activeSource, setActiveSource] = useState<"published" | "final">(
+    source,
+  );
+  const [viewMode, setViewMode] = useState<"notify" | "print">("notify");
   const [qrOpenId, setQrOpenId] = useState<string | null>(null);
   const [qrShiftIndex, setQrShiftIndex] = useState(0);
-  const notifiedKey = `${source}.${schedule.id}`;
+  const notifiedKey = `${activeSource}.${schedule.id}`;
   const [notified, setNotified] = useState(() => readNotified(notifiedKey));
-  const dateEdit = useDraftSwitch();
-  useWindowDraft(dateEdit.dirty, "publication date", "dialog");
-  const close = () => dateEdit.change(() => onClose(publicationChanged));
-  const published = source === "published";
+  const [loadedNotifiedKey, setLoadedNotifiedKey] = useState(notifiedKey);
+  if (loadedNotifiedKey !== notifiedKey) {
+    setLoadedNotifiedKey(notifiedKey);
+    setNotified(readNotified(notifiedKey));
+  }
+  const published = activeSource === "published";
   const result = useCommandQuery(
-    JSON.stringify([source, schedule.id, schedule.revision]),
+    JSON.stringify([activeSource, schedule.id, schedule.revision]),
     () =>
       desktopInvoke<RosterReport>(
         published ? "get_published_changes" : "get_reopened_roster",
@@ -375,8 +373,6 @@ export function RosterChanges({
       ),
   );
   const data = result.currentData;
-  // Keep the date form, and its focus, mounted while it reloads after a save.
-  const recorded = result.stale ? null : result.data;
   const revision = data?.final_revision;
   const changes = data?.changes;
   const labels = data?.label_changes;
@@ -396,31 +392,14 @@ export function RosterChanges({
     hasConfirmation,
     feedback,
     confirmation,
-    clearResult,
     target,
     selectTarget,
   } = useCalendarSave({
     stale: comparisonStale,
     source: report,
-    busy: publishing,
+    busy: false,
   });
-  const busy = publishing || saving || hasConfirmation;
-  function publicationSaved(date: string | null, previous: string | null) {
-    if (onRecorded) return onRecorded();
-    setPublicationChanged(true);
-    // Correcting an existing date leaves the captured roster alone. Recording
-    // or clearing it replaces the comparison, so read those changes back.
-    if (data && date && previous && data.current_date === previous) {
-      result.accept({
-        ...data,
-        current_date: date,
-        published_on: data.published_on ? date : null,
-      });
-    } else {
-      if (!saving && !hasConfirmation) clearResult();
-      result.reload();
-    }
-  }
+  const busy = saving || hasConfirmation;
   const staffGroups = useMemo(
     () => report?.groups.filter((g) => g.id !== null) ?? [],
     [report],
@@ -493,120 +472,130 @@ export function RosterChanges({
   const baseline = published ? "publication" : "last final";
   const canRecord =
     published && schedule.status === "final" && !schedule.archived_at;
-  const compactRecordOnly =
-    Boolean(onRecorded) && !revision && !result.loading && !result.error;
   useAnnouncement(result.loading ? "Comparing assignments…" : null);
   return (
     <ModalDialog
       portal
-      className={
-        compactRecordOnly ? "dialog record-pub-dialog" : "print-dialog"
-      }
+      className="print-dialog"
       aria-labelledby="change-title"
       busy={busy}
-      onClose={close}
+      onClose={onClose}
     >
       {confirmation}
-      {dateEdit.pending && (
-        <DirtySwitchDialog
-          subject="the publication date"
-          onCancel={dateEdit.cancel}
-          onDiscard={dateEdit.discard}
-        />
-      )}
       <div className="print-dialog-bar">
-        <h2 id="change-title">
-          {onRecorded ? "Record publication" : "Changes since " + baseline}
-        </h2>
         <div className="cluster">
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={busy}
-            onClick={close}
+          <h2 id="change-title">Roster changes</h2>
+          <div
+            className="segmented"
+            role="group"
+            aria-label="Compare changes against"
           >
-            Close
-          </button>
-          {(!onRecorded || !!revision) && (
             <button
               type="button"
-              className="btn btn-sm btn-primary"
-              disabled={!ready || busy}
-              onClick={() => window.print()}
+              disabled={busy}
+              aria-pressed={activeSource === "published"}
+              onClick={() => {
+                setQrOpenId(null);
+                setActiveSource("published");
+              }}
             >
-              Print changes…
+              Since publication
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              aria-pressed={activeSource === "final"}
+              onClick={() => {
+                setQrOpenId(null);
+                setActiveSource("final");
+              }}
+            >
+              Since last final
+            </button>
+          </div>
+          {report && report.changed > 0 && (
+            <div className="segmented" role="group" aria-label="Changes view">
+              <button
+                type="button"
+                aria-pressed={viewMode === "notify"}
+                onClick={() => setViewMode("notify")}
+              >
+                Notify staff
+              </button>
+              <button
+                type="button"
+                aria-pressed={viewMode === "print"}
+                onClick={() => {
+                  setQrOpenId(null);
+                  setViewMode("print");
+                }}
+              >
+                Print sheet
+              </button>
+            </div>
+          )}
+        </div>
+        <div className="cluster">
+          {canRecord && onManagePublication && (
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              disabled={busy}
+              onClick={onManagePublication}
+            >
+              {schedule.published_on
+                ? "Edit publication date…"
+                : "Record publication…"}
             </button>
           )}
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            disabled={!ready || busy}
+            onClick={() => window.print()}
+          >
+            Print changes…
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-quiet modal-close-btn"
+            aria-label="Close (Esc)"
+            title="Close (Esc)"
+            disabled={busy}
+            onClick={onClose}
+          >
+            <CloseIcon />
+          </button>
         </div>
       </div>
       {feedback && (
         <div className="change-feedback export-controls">{feedback}</div>
       )}
       <div className="print-dialog-body">
-        {canRecord && recorded && (onRecorded || !recorded.current_date) && (
-          <fieldset
-            className="publication-controls"
-            aria-label="Publication date"
-            disabled={saving || !!confirmation}
-          >
-            <p>
-              {recorded.current_date
-                ? "Staff received this final on the recorded date."
-                : "Record the date staff received this final."}
-              {recorded.published_on &&
-                !recorded.current_date &&
-                " Print any changes first. Recording publication replaces the previous comparison."}
-            </p>
-            <Publication
-              plan={schedule}
-              detail={detail}
-              today={today}
-              initial={recorded.current_date}
-              onSaved={publicationSaved}
-              onBusy={setBusy}
-              onDirty={dateEdit.setDirty}
-            />
-          </fieldset>
-        )}
-        {canRecord && recorded && !onRecorded && recorded.current_date && (
-          <details className="change-pub-fold export-controls">
-            <summary>
-              Published {displayLocalDate(recorded.current_date)} · Edit
-              publication date
-            </summary>
-            <fieldset
-              className="publication-controls"
-              aria-label="Publication date"
-              disabled={saving || !!confirmation}
-            >
-              <Publication
-                plan={schedule}
-                detail={detail}
-                today={today}
-                initial={recorded.current_date}
-                onSaved={publicationSaved}
-                onBusy={setBusy}
-                onDirty={dateEdit.setDirty}
-              />
-            </fieldset>
-          </details>
-        )}
         {result.loading ? (
           <p className="status-line">Comparing assignments…</p>
         ) : result.error ? (
           <LoadError message={result.error} onRetry={result.reload} />
         ) : !report ? (
-          // A settled read without a recorded revision has nothing to compare.
-          onRecorded ? null : (
-            <p className="notice notice-info">
+          <div className="notice notice-info cluster">
+            <p>
               {published
-                ? "No staff publication was recorded for this schedule. A publication can be recorded on an active final."
+                ? "No staff publication was recorded for this schedule. Record a publication date on an active final to track changes."
                 : "No earlier final roster was captured. Reopening a final schedule saves its assignments for comparison."}
             </p>
-          )
+            {canRecord && onManagePublication && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={onManagePublication}
+              >
+                Record publication…
+              </button>
+            )}
+          </div>
         ) : (
           <>
-            {report.changed > 0 && (
+            {report.changed > 0 && viewMode === "notify" && (
               <div className="change-summary-line export-controls">
                 <span>
                   <strong>{staffGroups.length}</strong> staff affected ·{" "}
@@ -716,9 +705,11 @@ export function RosterChanges({
                         <th scope="col">Staff</th>
                         <th scope="col">Removed since {baseline}</th>
                         <th scope="col">Added to current roster</th>
-                        <th scope="col" className="export-controls">
-                          Dispatch
-                        </th>
+                        {viewMode === "notify" && (
+                          <th scope="col" className="export-controls">
+                            Dispatch
+                          </th>
+                        )}
                       </tr>
                     </thead>
                     <tbody>
@@ -727,6 +718,7 @@ export function RosterChanges({
                         const isNotified =
                           g.id !== null && notified.get(g.id) === g.told;
                         const qrOpen =
+                          viewMode === "notify" &&
                           g.id !== null &&
                           qrOpenId === g.id &&
                           g.added.length > 0;
@@ -737,7 +729,11 @@ export function RosterChanges({
                         return (
                           <Fragment key={key}>
                             <tr
-                              className={isNotified ? "is-notified" : undefined}
+                              className={
+                                viewMode === "notify" && isNotified
+                                  ? "is-notified"
+                                  : undefined
+                              }
                             >
                               <th scope="row">
                                 {g.previousLabel &&
@@ -748,94 +744,96 @@ export function RosterChanges({
                               </th>
                               <td>{shifts(g.removed, "removed")}</td>
                               <td>{shifts(g.added, "added")}</td>
-                              <td className="export-controls">
-                                {/* Messages and notices go to staff, not to the open shifts row. */}
-                                {g.id !== null && (
-                                  <div className="change-dispatch-cell">
-                                    <CopyButton
-                                      text={g.message}
-                                      label="Copy message"
-                                      copied="Copied"
-                                    />
-                                    <label className="change-notified-check">
-                                      <input
-                                        type="checkbox"
-                                        checked={isNotified}
-                                        onChange={() =>
-                                          toggleNotified(g.id!, g.told)
-                                        }
+                              {viewMode === "notify" && (
+                                <td className="export-controls">
+                                  {/* Messages and notices go to staff, not to the open shifts row. */}
+                                  {g.id !== null && (
+                                    <div className="change-dispatch-cell">
+                                      <CopyButton
+                                        text={g.message}
+                                        label="Copy message"
+                                        copied="Copied"
                                       />
-                                      Notified
-                                    </label>
-                                    {(g.added.length > 0 ||
-                                      g.removed.length > 0) && (
-                                      <Popover
-                                        className="btn btn-sm btn-quiet"
-                                        align="right"
-                                        label="Calendar…"
-                                        panelLabel={`Calendar options for ${g.label}`}
-                                        panelClassName="menu"
-                                        disabled={busy}
-                                      >
-                                        {g.added.length > 0 && (
+                                      <label className="change-notified-check">
+                                        <input
+                                          type="checkbox"
+                                          checked={isNotified}
+                                          onChange={() =>
+                                            toggleNotified(g.id!, g.told)
+                                          }
+                                        />
+                                        Notified
+                                      </label>
+                                      {(g.added.length > 0 ||
+                                        g.removed.length > 0) && (
+                                        <Popover
+                                          className="btn btn-sm btn-quiet"
+                                          align="right"
+                                          label="Calendar…"
+                                          panelLabel={`Calendar options for ${g.label}`}
+                                          panelClassName="menu"
+                                          disabled={busy}
+                                        >
+                                          {g.added.length > 0 && (
+                                            <button
+                                              type="button"
+                                              role="menuitem"
+                                              className="menu-item"
+                                              onClick={() => {
+                                                setQrShiftIndex(0);
+                                                setQrOpenId((cur) =>
+                                                  cur === g.id ? null : g.id!,
+                                                );
+                                              }}
+                                            >
+                                              {qrOpen
+                                                ? "Hide phone QR"
+                                                : `Show phone QR${g.added.length > 1 ? ` (${g.added.length})` : ""}`}
+                                            </button>
+                                          )}
                                           <button
                                             type="button"
                                             role="menuitem"
                                             className="menu-item"
-                                            onClick={() => {
-                                              setQrShiftIndex(0);
-                                              setQrOpenId((cur) =>
-                                                cur === g.id ? null : g.id!,
-                                              );
-                                            }}
+                                            onClick={() =>
+                                              void exportStaffAddedIcs(
+                                                g.label,
+                                                g.added,
+                                                g.removed,
+                                              )
+                                            }
                                           >
-                                            {qrOpen
-                                              ? "Hide phone QR"
-                                              : `Show phone QR${g.added.length > 1 ? ` (${g.added.length})` : ""}`}
+                                            Save .ics (
+                                            {target === "apple"
+                                              ? "Apple"
+                                              : "Google / Outlook"}
+                                            )
                                           </button>
-                                        )}
-                                        <button
-                                          type="button"
-                                          role="menuitem"
-                                          className="menu-item"
-                                          onClick={() =>
-                                            void exportStaffAddedIcs(
-                                              g.label,
-                                              g.added,
-                                              g.removed,
-                                            )
-                                          }
-                                        >
-                                          Save .ics (
-                                          {target === "apple"
-                                            ? "Apple"
-                                            : "Google / Outlook"}
-                                          )
-                                        </button>
-                                        <hr className="menu-sep" />
-                                        <button
-                                          type="button"
-                                          role="menuitem"
-                                          className="menu-item"
-                                          title={timeHint}
-                                          onClick={() =>
-                                            selectTarget(
-                                              target === "apple"
-                                                ? "standard"
-                                                : "apple",
-                                            )
-                                          }
-                                        >
-                                          Switch format to{" "}
-                                          {target === "apple"
-                                            ? "Google & Outlook"
-                                            : "Apple Calendar"}
-                                        </button>
-                                      </Popover>
-                                    )}
-                                  </div>
-                                )}
-                              </td>
+                                          <hr className="menu-sep" />
+                                          <button
+                                            type="button"
+                                            role="menuitem"
+                                            className="menu-item"
+                                            title={timeHint}
+                                            onClick={() =>
+                                              selectTarget(
+                                                target === "apple"
+                                                  ? "standard"
+                                                  : "apple",
+                                              )
+                                            }
+                                          >
+                                            Switch format to{" "}
+                                            {target === "apple"
+                                              ? "Google & Outlook"
+                                              : "Apple Calendar"}
+                                          </button>
+                                        </Popover>
+                                      )}
+                                    </div>
+                                  )}
+                                </td>
+                              )}
                             </tr>
                             {qrOpen && currentShift && (
                               <tr className="change-qr-row export-controls">
