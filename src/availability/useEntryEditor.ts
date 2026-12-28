@@ -42,6 +42,7 @@ export function useEntryEditor(refresh: (entry?: Entry) => void) {
   const [draft, setDraft] = useState<{
     row: Entry | null;
     data: EntryDraft;
+    lockKind?: boolean;
   } | null>(null);
   const [confirmation, setConfirmation] = useState<Entry | null>(null);
   const mutation = useRecordMutation();
@@ -49,8 +50,8 @@ export function useEntryEditor(refresh: (entry?: Entry) => void) {
   useWriteGuard(mutation.busy, "time off changes", mutation.feedback?.failed);
   const { run, setFeedback } = mutation;
   const open = useCallback(
-    (row: Entry | null, data: EntryDraft) => {
-      setDraft({ row, data });
+    (row: Entry | null, data: EntryDraft, lockKind = false) => {
+      setDraft({ row, data, lockKind });
       setFeedback(null);
     },
     [setFeedback],

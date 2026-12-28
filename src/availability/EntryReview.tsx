@@ -119,8 +119,6 @@ export function ImpactPreview({
         )}
         <AffectedShifts
           shifts={query.currentData.shifts}
-          schedules={schedules}
-          withoutCover={withoutCover}
           labels={impact.labels}
           employeeId={data.employee_id}
           employees={employees}
@@ -134,16 +132,12 @@ export function ImpactPreview({
 // Notes and approval status do not change the replacement review.
 const AffectedShifts = memo(function AffectedShifts({
   shifts,
-  schedules,
-  withoutCover,
   labels,
   employeeId,
   employees,
   onLeave,
 }: {
   shifts: NonNullable<ReturnType<typeof useImpact>["query"]["data"]>["shifts"];
-  schedules: string;
-  withoutCover: number;
   labels: ReadonlyMap<string, string>;
   employeeId: string;
   employees: readonly Employee[];
@@ -152,24 +146,13 @@ const AffectedShifts = memo(function AffectedShifts({
   const names = new Map(employees.map((e) => [e.id, e.display_name]));
   return (
     <>
-      <div className="impact-head">
-        <strong>
-          Affected shifts · {shifts.length}
-          {schedules}
-        </strong>
-        {withoutCover > 0 && (
-          <strong className="tag tag-warn">
-            {withoutCover} with no replacement
-          </strong>
-        )}
-      </div>
       {!shifts.length ? (
         <p className="field-help">No overlapping shifts in active schedules.</p>
       ) : (
         <>
           <p className="field-help">
-            Approval leaves shifts unchanged. Options are checked separately on
-            each roster and checked again when assigning.
+            Approval leaves shifts unchanged. Cover options are rechecked when
+            assigning.
           </p>
           <ul className="impact-list">
             {shifts.map((a) => {
@@ -229,44 +212,27 @@ const AffectedShifts = memo(function AffectedShifts({
                         No eligible replacement
                       </strong>
                     ) : (
-                      <span className="tag tag-ok">
-                        {a.replacements.count} possible{" "}
-                        {a.replacements.count === 1
-                          ? "replacement"
-                          : "replacements"}
+                      <span className="fine-print">
+                        <strong>Cover:</strong>{" "}
+                        {a.replacements.preview
+                          .slice(0, 3)
+                          .map((option) => {
+                            const who =
+                              names.get(option.employee_id) ?? "Employee";
+                            return option.review ? `${who} (review)` : who;
+                          })
+                          .join(", ")}
+                        {a.replacements.count > 3
+                          ? ` (+${a.replacements.count - 3})`
+                          : ""}
                       </span>
                     )}
                     {!!a.replacements?.shared && (
                       <span className="tag tag-warn">
-                        {a.replacements.shared} shared across overlapping shifts
+                        {a.replacements.shared} shared
                       </span>
                     )}
                   </div>
-                  {!a.locked && a.replacements && a.replacements.count > 0 && (
-                    <details className="impact-replacements">
-                      <summary>
-                        View{" "}
-                        {a.replacements.count === 1
-                          ? "replacement"
-                          : "replacements"}
-                      </summary>
-                      <ul>
-                        {a.replacements.preview.map((option) => (
-                          <li key={option.employee_id}>
-                            {names.get(option.employee_id) ?? "Employee"}
-                            {option.review && " · Review rules"}
-                            {option.shared && " · Shared"}
-                          </li>
-                        ))}
-                      </ul>
-                      {a.replacements.count > a.replacements.preview.length && (
-                        <small>
-                          Showing {a.replacements.preview.length}. Open the
-                          shift for the full list.
-                        </small>
-                      )}
-                    </details>
-                  )}
                 </li>
               );
             })}

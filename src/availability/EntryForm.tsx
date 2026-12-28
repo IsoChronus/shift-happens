@@ -59,6 +59,7 @@ export function EntryForm({
   noun,
   row,
   initial,
+  lockKind = false,
   employees,
   busy,
   overlap,
@@ -71,6 +72,7 @@ export function EntryForm({
   noun: string;
   row: Entry | null;
   initial: EntryDraft;
+  lockKind?: boolean | undefined;
   employees: readonly Employee[];
   busy: boolean;
   overlap?: ApprovalOverlap | undefined;
@@ -324,7 +326,7 @@ export function EntryForm({
         <fieldset className="form-section" disabled={busy || archived}>
           <legend>Details</legend>
           <div className="entry-details-stack">
-            {row === null && (
+            {row === null && !lockKind && (
               <div className="entry-choice-group">
                 <span className="entry-choice-label">Entry kind</span>
                 <div className="segmented" role="group" aria-label="Entry kind">

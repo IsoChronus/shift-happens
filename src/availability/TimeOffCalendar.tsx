@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -11,12 +12,14 @@ import {
   type SetStateAction,
 } from "react";
 import { Link } from "react-router";
+import { CloseIcon } from "../components/icons";
 import { useRovingButtons } from "../hooks/useRovingButtons";
 import { daysBetween, rangeText } from "../inbox/words";
 import { useAnnouncement } from "../lib/announce";
 import type { Entry } from "../lib/availabilityPto";
 import { positionDescriptionWithSlot } from "../lib/board";
 import { shortMonths, shortWeekdays } from "../lib/calendar";
+import { firstEscape } from "../lib/dialogFocus";
 import type { Employee } from "../lib/employees";
 import { scheduleClock } from "../lib/handoffWeeks";
 import type { Assignment } from "../lib/schedules";
@@ -250,18 +253,123 @@ export function TimeOffCalendar({
   });
 
   const [summary, setSummary] = useState<{ date: string } | null>(null);
+  const summaryCard = useRef<HTMLDivElement>(null);
+  const awayFootRef = useRef<HTMLTableSectionElement>(null);
+  const [summaryPos, setSummaryPos] = useState<{
+    left: number;
+    top: number;
+  } | null>(null);
   const chosenDate = summary?.date;
   const chosen = days.findIndex((day) => day.date === chosenDate);
+  const hasSummaryTarget = chosen >= 0 && Boolean(people?.[chosen]);
+  // Retire a day summary if its date leaves the visible calendar or its
+  // trigger data goes away, without moving focus off period navigation.
+  if (summary !== null && !hasSummaryTarget) setSummary(null);
   const away = useRovingButtons<HTMLTableRowElement>("horizontal");
   function toggleSummary(date: string) {
     setSummary(chosenDate === date ? null : { date });
   }
-  function closeSummary() {
-    away.ref.current
-      ?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')
+  const closeSummary = useCallback(() => {
+    awayFootRef.current
+      ?.querySelector<HTMLButtonElement>(
+        '.off-away-row button[aria-pressed="true"]',
+      )
       ?.focus({ preventScroll: true });
     setSummary(null);
-  }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!hasSummaryTarget) return;
+    const placeCard = () => {
+      const trigger = awayFootRef.current?.querySelector<HTMLButtonElement>(
+        '.off-away-row button[aria-pressed="true"]',
+      );
+      if (!trigger || !trigger.isConnected) {
+        setSummary(null);
+        return;
+      }
+      const card = summaryCard.current;
+      if (!card) return;
+      const anchor = trigger.getBoundingClientRect();
+      const box = card.getBoundingClientRect();
+      const pad = 12;
+      const left = Math.round(
+        Math.max(
+          pad,
+          Math.min(
+            anchor.left + anchor.width / 2 - box.width / 2,
+            window.innerWidth - box.width - pad,
+          ),
+        ),
+      );
+      const above = anchor.top - box.height - 8;
+      const top = Math.round(
+        Math.max(
+          pad,
+          above >= pad
+            ? above
+            : Math.min(
+                anchor.bottom + 8,
+                window.innerHeight - box.height - pad,
+              ),
+        ),
+      );
+      setSummaryPos((cur) =>
+        cur && cur.left === left && cur.top === top ? cur : { left, top },
+      );
+    };
+    placeCard();
+    const footEl = awayFootRef.current;
+    const scrollEl = footEl?.closest<HTMLElement>(".off-scroll") ?? null;
+    const mainEl =
+      footEl?.closest<HTMLElement>(".main-content") ??
+      document.querySelector<HTMLElement>(".main-content");
+    const scrollers = [scrollEl, mainEl].filter(
+      (el, i, arr): el is HTMLElement => el !== null && arr.indexOf(el) === i,
+    );
+    window.addEventListener("resize", placeCard);
+    for (const el of scrollers) {
+      el.addEventListener("scroll", placeCard, { passive: true });
+    }
+    const ro = new ResizeObserver(placeCard);
+    if (scrollEl) ro.observe(scrollEl);
+    if (footEl) ro.observe(footEl);
+    if (summaryCard.current) ro.observe(summaryCard.current);
+    return () => {
+      window.removeEventListener("resize", placeCard);
+      for (const el of scrollers) {
+        el.removeEventListener("scroll", placeCard);
+      }
+      ro.disconnect();
+    };
+  }, [hasSummaryTarget, chosen, days.length]);
+
+  useEffect(() => {
+    if (!hasSummaryTarget) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!firstEscape(event)) return;
+      if (document.querySelector("dialog[open], :popover-open")) return;
+      event.preventDefault();
+      closeSummary();
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (document.querySelector("dialog[open]")) return;
+      const targetEl = event.target;
+      if (!(targetEl instanceof Node)) return;
+      if (
+        summaryCard.current?.contains(targetEl) ||
+        awayFootRef.current?.contains(targetEl)
+      )
+        return;
+      setSummary(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [hasSummaryTarget, closeSummary]);
   const list = useCallback(
     (ids: readonly string[]) =>
       ids.map((id) => names.get(id) ?? "Employee").join(", "),
@@ -496,7 +604,7 @@ export function TimeOffCalendar({
               </tr>
             )}
           </tbody>
-          <tfoot>
+          <tfoot ref={awayFootRef}>
             <tr {...away} className="off-away-row">
               <th scope="row">Away or asked</th>
               {days.map((day, i) => {
@@ -537,9 +645,15 @@ export function TimeOffCalendar({
             info.off.length + info.away.length + info.asked.length;
           return (
             <div
+              ref={summaryCard}
               className="off-day-card"
-              role="region"
-              aria-label="Selected day summary"
+              role="dialog"
+              aria-label={`Day summary for ${day.longLabel}`}
+              style={
+                summaryPos
+                  ? { left: summaryPos.left, top: summaryPos.top }
+                  : undefined
+              }
             >
               <div className="off-day-card-head">
                 <div className="cluster">
@@ -555,10 +669,12 @@ export function TimeOffCalendar({
                 </div>
                 <button
                   type="button"
-                  className="btn btn-sm btn-quiet"
+                  className="btn btn-sm btn-quiet modal-close-btn"
+                  aria-label="Close day summary"
+                  title="Close (Esc)"
                   onClick={closeSummary}
                 >
-                  Close
+                  <CloseIcon />
                 </button>
               </div>
               <div className="off-day-card-body">
@@ -588,16 +704,28 @@ export function TimeOffCalendar({
           );
         })()}
       <div className="off-below">
-        <p className="off-hint">
-          {notice ||
-            "Drag across days to add time off. Click a footer count to inspect day capacity."}
-        </p>
+        <div className="off-inline-legend" aria-label="Core calendar marks">
+          <span>
+            <span className="off-swatch is-off" aria-hidden="true" /> Off
+          </span>
+          <span>
+            <span className="off-swatch is-asked" aria-hidden="true" /> Asked
+          </span>
+          <span>
+            <span className="off-swatch is-away" aria-hidden="true" /> Away
+          </span>
+          <span>
+            <span className="off-swatch is-can" aria-hidden="true" /> Available
+          </span>
+          {notice && <span className="off-hint">{notice}</span>}
+        </div>
         <div className="off-keys">
           <Popover
-            label="Legend & keys"
+            label="Keys & more"
             className="btn btn-sm btn-quiet"
             align="right"
             panelLabel="Calendar legend and keyboard shortcuts"
+            panelRole="group"
             panelClassName="off-keys-popover"
           >
             <ul className="off-legend-list" aria-label="What the marks mean">
@@ -857,24 +985,6 @@ const PersonRow = memo(function PersonRow({
                   onOpen={onOpen}
                 />
               ) : null,
-            )}
-            {bars.length > 0 && (
-              <button
-                type="button"
-                tabIndex={-1}
-                className="off-cell-add"
-                title={`Add another entry for ${person.display_name} on ${day.label}`}
-                aria-label={`Add another entry for ${person.display_name} on ${day.label}`}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onAdd(person.id, date, date, {
-                    x: event.clientX,
-                    y: event.clientY + 8,
-                  });
-                }}
-              >
-                +
-              </button>
             )}
             {working.length > 0 && (
               <span className="off-shifts" aria-hidden="true">

@@ -1,6 +1,15 @@
 import { appendToGroup } from "../lib/grouping";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Link, useLocation } from "react-router";
+import { AlertTriangleIcon } from "../components/icons";
+import { ModalDialog } from "../components/ModalDialog";
 import { PeriodSwitch } from "../components/PeriodSwitch";
 import {
   WeekTiles,
@@ -775,9 +784,10 @@ export function TimeOffView({
       );
     });
   }
-  function approveAll() {
+  function approveAll(targets: readonly RequestRow[]) {
+    if (targets.length === 0) return;
     decisions.change(
-      clear,
+      targets,
       "approved",
       (saved) => {
         if (
@@ -854,7 +864,41 @@ export function TimeOffView({
       );
   }
 
-  const [confirmApproveClear, setConfirmApproveClear] = useState(false);
+  const staleBulkTitleId = useId();
+  const [pendingBulk, setPendingBulk] = useState<{
+    readonly items: readonly {
+      readonly id: string;
+      readonly revision: number;
+      readonly employeeName: string;
+      readonly period: string;
+    }[];
+    readonly checkSignature: string;
+  } | null>(null);
+  const bulkCheckSignature = useMemo(() => {
+    const offSig = (windows?.off ?? [])
+      .map((item) => `${item.entry.id}:${item.entry.revision}`)
+      .sort()
+      .join(",");
+    return `${schedulesVersion}|${offSig}`;
+  }, [schedulesVersion, windows?.off]);
+  // If eligible clear requests drop below 2 while the modal is open, clear
+  // consent permanently so a later count of 2 never resurrects a stale dialog.
+  if (pendingBulk !== null && clear.length < 2) setPendingBulk(null);
+  const bulkMatches =
+    pendingBulk !== null &&
+    canApproveCurrent &&
+    clear.length > 1 &&
+    pendingBulk.checkSignature === bulkCheckSignature &&
+    clear.length === pendingBulk.items.length &&
+    pendingBulk.items.every(
+      (item, index) =>
+        clear[index]?.entry.id === item.id &&
+        clear[index]?.entry.revision === item.revision,
+    );
+  function closeBulkApproval() {
+    setPendingBulk(null);
+    focusAfter(() => listTitle.current, true);
+  }
   const [railPref, setRailPref] = useState<boolean | null>(null);
   const [hadRequests, setHadRequests] = useState(false);
   const [checkingQuick, setCheckingQuick] = useState(false);
@@ -1034,6 +1078,18 @@ export function TimeOffView({
   }
   const busy =
     decisions.busy || editor.busy || checkingQuick || approvalGuard.checking;
+  function openBulkApproval() {
+    if (!canApproveCurrent || busy || clear.length < 2) return;
+    setPendingBulk({
+      items: clear.map((row) => ({
+        id: row.entry.id,
+        revision: row.entry.revision,
+        employeeName: row.employeeName,
+        period: entryPeriod(row.entry),
+      })),
+      checkSignature: bulkCheckSignature,
+    });
+  }
   const headerBusy = busy || approvalGuard.hasWarning;
   useEffect(() => {
     onBusyChange?.(headerBusy);
@@ -1136,9 +1192,10 @@ export function TimeOffView({
     employeeId: string,
     from: string,
     to: string,
+    lockKind = false,
   ) {
     onClearPrefill();
-    open(null, draftOf(kind, employeeId, from, to));
+    open(null, draftOf(kind, employeeId, from, to), lockKind);
   }
   const prefill =
     link?.endDate && link.employeeId === highlightedId ? link : null;
@@ -1159,19 +1216,19 @@ export function TimeOffView({
         highlightedId ?? onlyPerson,
         newDate,
         prefill?.endDate ?? newDate,
+        true,
       );
     }
     onAddHandled?.();
   });
 
   const waiting = rows.filter((row) => row.status === "requested").length;
-  // Once opened for pending requests, keep the rail stable until explicitly closed.
+  // Keep rail closed during initial load so empty state never snaps 316px wide.
   const showRail =
     railPref !== null
       ? railPref
       : rows.length > 0 ||
         hadRequests ||
-        requests.data === null ||
         Boolean(requests.error) ||
         Boolean(decisions.feedback);
   const collapseRail = !showRail;
@@ -1307,49 +1364,128 @@ export function TimeOffView({
               listTitle.current?.focus();
             }}
             effectOf={(row) => effects.get(row.entry.id)?.text ?? ""}
+            statusTagOf={(row) => {
+              const check = checkFor(row.entry);
+              if (!check || check === "skipped") return null;
+              if (check.shifts === null)
+                return {
+                  label: "Check failed",
+                  tone: "tag-danger",
+                  primary: false,
+                };
+              const shiftCount = check.shifts.length;
+              if (shiftCount > 0)
+                return {
+                  label: `${shiftCount} ${shiftCount === 1 ? "shift" : "shifts"} to move`,
+                  tone: "tag-warn",
+                  primary: false,
+                };
+              if (windows === null) {
+                if (around.error)
+                  return {
+                    label: "Check failed",
+                    tone: "tag-danger",
+                    primary: false,
+                  };
+                return null;
+              }
+              const { own: hasOwnOverlap } = approvalOverlap(
+                row.entry,
+                windows.off,
+                row.entry.id,
+              );
+              if (hasOwnOverlap)
+                return {
+                  label: "Overlapping time off",
+                  tone: "tag-warn",
+                  primary: false,
+                };
+              return { label: "0 shifts", tone: "tag-ok", primary: true };
+            }}
             suggestionOf={(row) => openWindows.get(row.entry.id) ?? null}
+            onDoneTriaging={() => setRailPref(false)}
             onJumpWindow={(row, start) =>
               showWindow(row.entry.employee_id, start, null)
             }
             onMoveWindow={moveRequestWindow}
             scheduleHrefOf={planHref}
             selectedId={selectedId}
-            hideUndoForId={single?.entry.id ?? null}
+            hideUndoForId={null}
             onSelect={show}
             onDecide={decide}
             onUndo={undo}
             onOpen={(row) => openEntry(row.entry)}
             clear={clear.length}
-            onApproveClear={() => setConfirmApproveClear(true)}
+            onApproveClear={openBulkApproval}
           />
         )}
       </div>
       {approvalGuard.warningDialog}
-      {confirmApproveClear && clear.length > 1 && (
-        <Confirmation
-          title={`Approve ${clear.length} time off requests?`}
-          confirmLabel={`Approve ${clear.length} requests`}
-          busyLabel="Approving…"
-          busy={busy}
-          onCancel={() => setConfirmApproveClear(false)}
-          onConfirm={() => {
-            setConfirmApproveClear(false);
-            approveAll();
-          }}
-        >
-          <p>
-            None of these requests overlap a scheduled shift or approved time
-            off:
-          </p>
-          <ul className="bullets">
-            {clear.map((row) => (
-              <li key={row.entry.id}>
-                <strong>{row.employeeName}</strong> — {entryPeriod(row.entry)}
-              </li>
-            ))}
-          </ul>
-        </Confirmation>
-      )}
+      {pendingBulk &&
+        (bulkMatches ? (
+          <Confirmation
+            title={`Approve ${pendingBulk.items.length} time off requests?`}
+            confirmLabel={`Approve ${pendingBulk.items.length} requests`}
+            busyLabel="Approving…"
+            busy={busy}
+            onCancel={closeBulkApproval}
+            onConfirm={() => {
+              if (!bulkMatches || busy || !canApproveCurrent) return;
+              const targetById = new Map(
+                clear.map((row) => [row.entry.id, row]),
+              );
+              const targets = pendingBulk.items.flatMap((item) => {
+                const match = targetById.get(item.id);
+                return match && match.entry.revision === item.revision
+                  ? [match]
+                  : [];
+              });
+              if (targets.length !== pendingBulk.items.length) return;
+              setPendingBulk(null);
+              approveAll(targets);
+            }}
+          >
+            <p>
+              None of these requests overlap a scheduled shift or approved time
+              off:
+            </p>
+            <ul className="bullets">
+              {pendingBulk.items.map((item) => (
+                <li key={item.id}>
+                  <strong>{item.employeeName}</strong> — {item.period}
+                </li>
+              ))}
+            </ul>
+          </Confirmation>
+        ) : (
+          <ModalDialog
+            aria-labelledby={staleBulkTitleId}
+            busy={busy}
+            onClose={closeBulkApproval}
+          >
+            <div className="dialog-head">
+              <span className="dialog-tone-icon is-warning" aria-hidden="true">
+                <AlertTriangleIcon />
+              </span>
+              <h2 id={staleBulkTitleId}>Requests changed before approval</h2>
+            </div>
+            <p className="notice notice-warn">
+              Eligible requests or schedule checks changed while this
+              confirmation was open. Review the updated request list before
+              approving.
+            </p>
+            <div className="dialog-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={closeBulkApproval}
+              >
+                Review updated list
+              </button>
+            </div>
+          </ModalDialog>
+        ))}
       {justAnswered.length > 0 && (
         <AnswerBar
           key={answered.join()}
@@ -1428,7 +1564,7 @@ export function TimeOffView({
           onChooseDetails={(kind) => {
             const target = chooser;
             setChooser(null);
-            openNew(kind, target.employeeId, target.from, target.to);
+            openNew(kind, target.employeeId, target.from, target.to, false);
           }}
         />
       )}

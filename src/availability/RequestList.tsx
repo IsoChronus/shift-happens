@@ -7,6 +7,12 @@ import { entryPeriod } from "./intervalPreview";
 
 export type Answer = "approved" | "denied";
 
+export interface RequestStatusTag {
+  readonly label: string;
+  readonly tone: "tag-ok" | "tag-warn" | "tag-danger";
+  readonly primary: boolean;
+}
+
 /** One card per request. An answered one stays, with its own Undo, until the
  * page closes. */
 export function RequestList({
@@ -23,6 +29,7 @@ export function RequestList({
   feedback,
   onReload,
   effectOf,
+  statusTagOf,
   suggestionOf,
   onJumpWindow,
   onMoveWindow,
@@ -35,6 +42,7 @@ export function RequestList({
   onOpen,
   clear,
   onApproveClear,
+  onDoneTriaging,
 }: {
   listRef: Ref<HTMLElement>;
   titleRef: Ref<HTMLHeadingElement>;
@@ -51,6 +59,8 @@ export function RequestList({
   onReload: () => void;
   /** What approving would do, or did. */
   effectOf: (row: RequestRow) => string;
+  /** Structured conflict status tag for pending requests. */
+  statusTagOf?: (row: RequestRow) => RequestStatusTag | null;
   /** A shift-free alternative, preferring fewer coworkers away, then nearer dates. */
   suggestionOf?: (
     row: RequestRow,
@@ -69,6 +79,7 @@ export function RequestList({
   /** How many requests can be approved together without moving a shift. */
   clear: number;
   onApproveClear: () => void;
+  onDoneTriaging?: (() => void) | undefined;
 }) {
   const waiting = rows.filter((row) => row.status === "requested").length;
   return (
@@ -77,15 +88,27 @@ export function RequestList({
       className="off-requests"
       aria-labelledby="off-requests-title"
     >
-      <h2 id="off-requests-title" ref={titleRef} tabIndex={-1}>
-        {waiting
-          ? `${waiting} waiting for an answer`
-          : !loaded
-            ? "Requests"
-            : rows.length
-              ? "All answered"
-              : "No requests waiting"}
-      </h2>
+      <div className="cluster-between">
+        <h2 id="off-requests-title" ref={titleRef} tabIndex={-1}>
+          {waiting
+            ? `${waiting} waiting for an answer`
+            : !loaded
+              ? "Requests"
+              : rows.length
+                ? "All answered"
+                : "No requests waiting"}
+        </h2>
+        {waiting === 0 && rows.length > 0 && onDoneTriaging && (
+          <button
+            type="button"
+            className="btn btn-sm btn-quiet"
+            disabled={busy}
+            onClick={onDoneTriaging}
+          >
+            Done triaging
+          </button>
+        )}
+      </div>
       {error && <LoadError message={error} onRetry={onRetry} />}
       {!loaded && !error && <p className="off-quiet">Loading requests…</p>}
       <RecordFeedback
@@ -103,6 +126,8 @@ export function RequestList({
             const href = scheduleHrefOf(row);
             const suggestion =
               status === "requested" ? (suggestionOf?.(row) ?? null) : null;
+            const statusTag =
+              status === "requested" ? (statusTagOf?.(row) ?? null) : null;
             const selected = entry.id === selectedId;
             return (
               <li
@@ -116,16 +141,23 @@ export function RequestList({
                   .join(" ")}
                 data-request={entry.id}
               >
-                <button
-                  type="button"
-                  className="off-card-name"
-                  aria-pressed={selected}
-                  aria-label={`Show ${about} in the calendar`}
-                  title="Show in the calendar"
-                  onClick={() => onSelect(row)}
-                >
-                  {employeeName}
-                </button>
+                <div className="cluster-between">
+                  <button
+                    type="button"
+                    className="off-card-name"
+                    aria-pressed={selected}
+                    aria-label={`Show ${about} in the calendar`}
+                    title="Show in the calendar"
+                    onClick={() => onSelect(row)}
+                  >
+                    {employeeName}
+                  </button>
+                  {statusTag && (
+                    <span className={`tag ${statusTag.tone}`}>
+                      {statusTag.label}
+                    </span>
+                  )}
+                </div>
                 <p className="off-card-dates">{dates}</p>
                 <p className="off-card-effect">
                   {status !== "requested" && (
@@ -174,7 +206,9 @@ export function RequestList({
                     <>
                       <button
                         type="button"
-                        className="btn btn-primary"
+                        className={
+                          statusTag?.primary ? "btn btn-primary" : "btn"
+                        }
                         aria-label={`Approve time off for ${about}`}
                         aria-disabled={busy || !canApprove}
                         title={!canApprove ? approveDisabledTitle : undefined}

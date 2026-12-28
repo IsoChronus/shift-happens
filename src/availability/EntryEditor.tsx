@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { CloseIcon } from "../components/icons";
 import { ModalDialog } from "../components/ModalDialog";
 import { RecordStatusTag } from "../components/RecordStatusTag";
 import type { Employee } from "../lib/employees";
@@ -104,11 +105,13 @@ function EntryDrawer({
         </div>
         <button
           type="button"
-          className="btn btn-quiet btn-sm"
+          className="btn btn-quiet btn-sm modal-close-btn"
+          aria-label="Close (Esc)"
+          title="Close (Esc)"
           disabled={busy}
           onClick={() => closeRequest.current?.()}
         >
-          Close
+          <CloseIcon />
         </button>
       </div>
       {feedback && (
@@ -122,6 +125,7 @@ function EntryDrawer({
           noun={noun}
           row={draft.row}
           initial={draft.data}
+          lockKind={draft.lockKind}
           employees={employees}
           busy={busy}
           closeRequest={closeRequest}

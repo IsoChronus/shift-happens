@@ -177,6 +177,7 @@ export const EntryPanel = memo(function EntryPanel({
       editor.open(
         null,
         draftOf(addRequest.kind, defaultEmployeeId, defaultDate, defaultDate),
+        true,
       );
     }
     onAddHandled?.();

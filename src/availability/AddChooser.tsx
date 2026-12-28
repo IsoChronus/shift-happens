@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { CloseIcon } from "../components/icons";
 import { dayTitle, rangeWithYear } from "../lib/calendar";
 import { entryKinds, type EntryKind } from "./entryKinds";
 
@@ -86,18 +87,16 @@ export function AddChooser({
         <header>
           <p id="off-chooser-title">
             <b>{name}</b>
-            <span>
-              {rangeWithYear(from, to, dayTitle)} · click to save all-day, or
-              Details for hours/notes
-            </span>
+            <span>{rangeWithYear(from, to, dayTitle)}</span>
           </p>
           <button
             type="button"
-            className="btn btn-sm btn-quiet"
-            aria-label="Cancel"
+            className="btn btn-sm btn-quiet modal-close-btn"
+            aria-label="Close (Esc)"
+            title="Close (Esc)"
             onClick={onClose}
           >
-            ✕
+            <CloseIcon />
           </button>
         </header>
         <div className="off-chooser-groups">
@@ -108,33 +107,34 @@ export function AddChooser({
                 {entryKinds
                   .filter((kind) => kind.group === group)
                   .map((kind) => (
-                    <div key={kind.label} className="off-chooser-row">
-                      <button
-                        type="button"
-                        className="off-chooser-kind"
-                        disabled={busy}
-                        onClick={() => onQuickSave(kind)}
-                      >
-                        <span
-                          className={`off-swatch is-${kind.looks}${kind.swatchClass ? ` ${kind.swatchClass}` : ""}`}
-                          aria-hidden="true"
-                        />
-                        <span>{kind.label}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-quiet off-chooser-details"
-                        disabled={busy}
-                        title={`Add ${kind.label} with custom hours, notes, or repeat`}
-                        onClick={() => onChooseDetails(kind)}
-                      >
-                        Details…
-                      </button>
-                    </div>
+                    <button
+                      key={kind.label}
+                      type="button"
+                      className="off-chooser-kind"
+                      disabled={busy}
+                      onClick={() => onQuickSave(kind)}
+                    >
+                      <span
+                        className={`off-swatch is-${kind.looks}${kind.swatchClass ? ` ${kind.swatchClass}` : ""}`}
+                        aria-hidden="true"
+                      />
+                      <span>{kind.label}</span>
+                    </button>
                   ))}
               </div>
             </div>
           ))}
+        </div>
+        <div className="rule-top" style={{ paddingTop: 8, marginTop: 8 }}>
+          <button
+            type="button"
+            className="btn btn-sm btn-quiet"
+            style={{ width: "100%", justifyContent: "center" }}
+            disabled={busy}
+            onClick={() => onChooseDetails(entryKinds[0]!)}
+          >
+            Custom hours, repeat, or notes…
+          </button>
         </div>
       </div>
     </>
