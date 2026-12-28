@@ -566,22 +566,12 @@ export function AssignmentSheet({
         {row.locked && !readOnly && (
           <div className="as-locked">
             <p>
-              It is locked. Unlock it to reassign someone, swap, mark it open,
-              or edit its note.
+              This shift is locked. Unlock it below to reassign, swap, mark
+              open, or edit its note.
             </p>
-            <button
-              type="button"
-              className="btn btn-sm"
-              aria-disabled={disabled || undefined}
-              onClick={() => {
-                if (!disabled) onEdit({ kind: "unlock" });
-              }}
-            >
-              Unlock shift
-            </button>
           </div>
         )}
-        {actions}
+        {!showsSwap && actions}
 
         {showsSwap && (
           <section aria-labelledby="swap-title">
@@ -654,39 +644,47 @@ export function AssignmentSheet({
               ))}
           </>
         )}
-        {showsNames && candidateRead && pick && (
-          <Part title={`${pick.name}’s rest, hours and rules`}>
-            <CandidateRest
-              id={pick.employeeId}
-              row={row}
-              roster={roster}
-              policy={policy}
-            />
-            {!pick.candidate.details_deferred ? (
-              <AnalysisDetails value={pick.candidate} />
-            ) : candidateLoading ? (
-              <p className="status-line">Loading rule details…</p>
-            ) : (
-              <DeferredAnalysis
-                list={candidateRead}
-                candidate={pick.candidate}
-                disabled={disabled}
-                onReload={onReload}
-              />
+        {((showsNames && candidateRead && pick) || holder) && (
+          <Part title="Rule & hours breakdown">
+            {showsNames && candidateRead && pick && (
+              <div className="as-breakdown-section">
+                {holder && (
+                  <h4 className="as-breakdown-heading">
+                    {pick.name} (selected)
+                  </h4>
+                )}
+                {!pick.candidate.details_deferred ? (
+                  <AnalysisDetails value={pick.candidate} />
+                ) : candidateLoading ? (
+                  <p className="status-line">Loading rule details…</p>
+                ) : (
+                  <DeferredAnalysis
+                    list={candidateRead}
+                    candidate={pick.candidate}
+                    disabled={disabled}
+                    onReload={onReload}
+                  />
+                )}
+              </div>
             )}
-          </Part>
-        )}
-        {holder && (
-          <Part title={`${employeeLabel(row)}’s rest, hours and rules`}>
-            <CandidateRest
-              id={holder.employee_id}
-              row={row}
-              roster={roster}
-              policy={policy}
-            />
-            <AnalysisDetails value={holder} />
-            {candidateRead?.open.source_minimum && (
-              <Minimum value={candidateRead.open.source_minimum} source />
+            {holder && (
+              <div className="as-breakdown-section">
+                {showsNames && candidateRead && pick && (
+                  <h4 className="as-breakdown-heading">
+                    {employeeLabel(row)} (current)
+                  </h4>
+                )}
+                <CandidateRest
+                  id={holder.employee_id}
+                  row={row}
+                  roster={roster}
+                  policy={policy}
+                />
+                <AnalysisDetails value={holder} />
+                {candidateRead?.open.source_minimum && (
+                  <Minimum value={candidateRead.open.source_minimum} source />
+                )}
+              </div>
             )}
           </Part>
         )}
@@ -866,21 +864,6 @@ export function AssignmentSheet({
               ›
             </button>
           </div>
-          {showsNames && pick && pick.tone !== "off" && onNextShift && (
-            <button
-              type="button"
-              className="btn btn-sm"
-              aria-disabled={waiting || notesDirty || undefined}
-              title={noteHint}
-              aria-label={`Assign ${pick.name} and open next ${stepLabel}`}
-              onClick={(event) => {
-                if (!waiting && !notesDirty && event.detail <= 1)
-                  onAssign(pick, true);
-              }}
-            >
-              Assign {pick.name}, next ›
-            </button>
-          )}
         </div>
       )}
     </>

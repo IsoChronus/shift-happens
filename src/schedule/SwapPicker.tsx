@@ -622,11 +622,6 @@ export function SwapPicker({
         )}
       </div>
 
-      {totalVisible + blocked.length > 0 && (
-        <p className="field-help">
-          Hour caps and weekend limits are also checked on save.
-        </p>
-      )}
       {recommended.length > 0 && (
         <>
           <h4>

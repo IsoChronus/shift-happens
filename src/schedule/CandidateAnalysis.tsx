@@ -89,17 +89,17 @@ export function CandidateRest({
 function counterfactualHint(code: string): string | null {
   switch (code) {
     case "employee_assignment_overlap":
-      return "What helps: Trade the overlapping shift to someone free, using Swap.";
+      return "Trade the overlapping shift to someone free, using Swap.";
     case "approved_pto_conflict":
-      return "What helps: This employee has approved time off. Pick someone from Free staff (F).";
+      return "Employee has approved time off. Pick someone from Free staff (F).";
     case "night_capability_missing":
-      return "What helps: In People, under Who can work what, turn on night shifts for this person, or swap with someone set up for nights.";
+      return "Turn on night shifts under People, or swap with someone set up for nights.";
     case "position_restriction":
-      return "What helps: In People, under Who can work what, check which positions this person can work, or assign someone who can work this position.";
+      return "Check position eligibility under People, or assign someone trained for this position.";
     case "max_consecutive_workdays":
-      return "What helps: Swap away one shift in their run of workdays to stay within the consecutive workday limit.";
+      return "Swap away one shift in their run to stay within the consecutive workday limit.";
     case "projected_overtime":
-      return "What helps: Trade an earlier shift this week to someone without overtime.";
+      return "Trade an earlier shift this week to someone without overtime.";
     default:
       return null;
   }
@@ -298,39 +298,38 @@ export function AnalysisDetails({ value }: { value: Analysis }) {
   const hasOt = value.weekly_overtime_minutes > 0;
   return (
     <div className="analysis">
-      <div className="kpi-strip cand-kpi-strip">
-        <div className={`kpi-tile${hasOt ? " is-warn" : ""}`}>
-          <span className="kpi-label">This workweek</span>
-          <span className="kpi-value">
-            {formatHours(value.weekly_paid_minutes)}
-          </span>
-          <span className="fine-print">
+      <dl className="as-breakdown-dl">
+        <div>
+          <dt>This workweek</dt>
+          <dd className={hasOt ? "is-warn" : undefined}>
+            <strong>{formatHours(value.weekly_paid_minutes)}</strong> ·{" "}
             {hasOt
               ? `${formatHours(value.weekly_overtime_minutes)} overtime`
               : "No overtime"}
-          </span>
+          </dd>
         </div>
-        <div className="kpi-tile">
-          <span className="kpi-label">Schedule total</span>
-          <span className="kpi-value">
-            {formatHours(value.projected_paid_minutes)}
-          </span>
-          <span className="fine-print">
+        <div>
+          <dt>Schedule total</dt>
+          <dd>
+            <strong>{formatHours(value.projected_paid_minutes)}</strong> ·{" "}
             {value.projected_assignment_count}{" "}
             {value.projected_assignment_count === 1 ? "shift" : "shifts"}
-          </span>
+          </dd>
         </div>
-      </div>
+        {value.source_paid_minutes !== null && (
+          <div>
+            <dt>Previous person</dt>
+            <dd>
+              <strong>{formatHours(value.source_paid_minutes)}</strong> ·{" "}
+              {value.source_assignment_count}{" "}
+              {value.source_assignment_count === 1 ? "shift" : "shifts"} after
+              removal
+            </dd>
+          </div>
+        )}
+      </dl>
       <Minimum value={value.minimum} />
       <Minimum value={value.source_minimum} source />
-      {value.source_paid_minutes !== null && (
-        <p className="fine-print">
-          Previous person after removal:{" "}
-          <strong>{formatHours(value.source_paid_minutes)}</strong> across{" "}
-          {value.source_assignment_count}{" "}
-          {value.source_assignment_count === 1 ? "shift" : "shifts"}.
-        </p>
-      )}
       <p className="fine-print">
         {value.workweek_start
           ? `Workweek ${dayTitle(value.workweek_start)}${weekEnd ? ` – ${dayTitle(weekEnd)}` : ""}${value.workweek_complete ? "" : ", only partly in this schedule"}. `
