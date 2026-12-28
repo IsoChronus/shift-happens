@@ -21,7 +21,7 @@
   }
   .yr-range {
     min-width: 150px;
-    font-size: 14.5px;
+    font-size: var(--text-base);
     text-align: center;
   }
   .yr-length {
@@ -57,10 +57,10 @@
   .yr-row,
   .yr-foot {
     display: grid;
-    grid-template-columns: clamp(180px, 19%, 220px) minmax(0, 1fr) clamp(
+    grid-template-columns: clamp(180px, 18cqi, 320px) minmax(0, 1fr) clamp(
         210px,
-        24%,
-        270px
+        22cqi,
+        360px
       );
   }
   .yr-head > .yr-track,
@@ -74,7 +74,7 @@
   .yr-head {
     position: sticky;
     top: 0;
-    z-index: 5;
+    z-index: calc(var(--z-head) + 1);
     height: 30px;
     background: var(--board);
     font-size: 14px;
@@ -83,13 +83,13 @@
   .yr-head.has-stars {
     height: 44px;
   }
-  .yr-head span {
+  .yr-head .yr-month {
     position: absolute;
     top: 3px;
     padding-left: 6px;
     white-space: nowrap;
   }
-  .yr-head span.is-right {
+  .yr-head .yr-month.is-right {
     padding-left: 0;
     padding-right: 6px;
     transform: translateX(-100%);
@@ -105,7 +105,7 @@
   .yr-row {
     flex: 0 0 auto;
     align-items: center;
-    min-height: 58px;
+    min-height: clamp(58px, 6dvh, 76px);
     border-top: 1px solid var(--rule);
     transition: background-color var(--dur-fast) ease;
   }
@@ -150,7 +150,7 @@
   .yr-words small {
     display: block;
     color: var(--ink-2);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
     line-height: 1.35;
   }
   .yr-subline {
@@ -169,7 +169,7 @@
     position: absolute;
     top: 0;
     bottom: 0;
-    z-index: 3;
+    z-index: var(--z-col);
     width: 2.5px;
     background: var(--bar);
     pointer-events: none;
@@ -181,7 +181,7 @@
   .yr-bar {
     position: absolute;
     top: 50%;
-    z-index: 1;
+    z-index: var(--z-raise);
     height: 34px;
     overflow: hidden;
     border-radius: var(--radius-md);
@@ -227,7 +227,7 @@
   .yr-mark {
     position: absolute;
     top: 50%;
-    z-index: 2;
+    z-index: var(--z-cell);
     width: 12px;
     height: 12px;
     border-radius: var(--radius-sm);
@@ -247,7 +247,7 @@
     position: absolute;
     top: auto;
     bottom: 2px;
-    z-index: 4;
+    z-index: var(--z-head);
     display: inline-flex;
     align-items: center;
     gap: 1px;
@@ -269,6 +269,9 @@
   .yr-star.is-right {
     transform: translateX(-100%);
   }
+  .yr-star.is-placed {
+    transform: none;
+  }
   .yr-star:focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: 1px;
@@ -288,13 +291,12 @@
   }
   .yr-do-actions > .btn {
     min-width: 60px;
-    min-height: 32px;
   }
   .yr-do-actions > .yr-more,
   .yl-actions > .yr-more {
-    min-width: 32px;
+    min-width: 28px;
     padding: 0;
-    font-size: 17px;
+    font-size: 16px;
   }
   .yr-words {
     margin: 0;
@@ -344,7 +346,7 @@
     gap: 8px 18px;
     margin: 10px 0 0 clamp(180px, 19%, 220px);
     color: var(--ink-2);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
   }
   .yr-legend > span {
     display: flex;
@@ -455,7 +457,7 @@
     max-width: 100%;
     min-height: 32px;
     padding: 4px 10px;
-    font-size: 13.5px;
+    font-size: var(--text-sm);
   }
   .yl-help {
     margin: 0 0 8px;
@@ -469,7 +471,7 @@
   .yl-table small {
     display: block;
     color: var(--ink-2);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
     font-weight: 400;
   }
   .yl-table th[scope="row"] a {

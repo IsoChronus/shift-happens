@@ -652,33 +652,6 @@ function SchedulesPage() {
                 </button>
               )}
             </div>
-            <div className="yr-length">
-              <label className="yr-length-field">
-                <span>Plan length</span>
-                <select
-                  aria-label="Default length for unstarted periods"
-                  value={weeks}
-                  onChange={(e) =>
-                    chooseWeeks(Number(e.target.value) as PeriodWeeks)
-                  }
-                >
-                  {PERIOD_WEEKS.map((w) => (
-                    <option key={w} value={w}>
-                      {w} {w === 1 ? "week" : "weeks"}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {archivedCount > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-quiet"
-                  onClick={() => update("show", "archived")}
-                >
-                  Archived ({archivedCount})
-                </button>
-              )}
-            </div>
           </div>
           <YearAxis
             axis={axis}
@@ -686,6 +659,8 @@ function SchedulesPage() {
             schedules={onScreen}
             overlaps={overlaps}
             periods={periods}
+            weeks={weeks}
+            onWeeks={chooseWeeks}
             holidays={holidays.currentData ?? []}
             reminder={reminder}
             counts={counts}

@@ -508,6 +508,11 @@ export interface HolidayMark {
   readonly count?: number;
 }
 
+export interface PlacedHolidayMark extends HolidayMark {
+  /** Left offset in percent of the track width, clamped within [0, 100]. */
+  readonly leftPct: number;
+}
+
 /** Stars this close together would print on top of each other. */
 const STAR_DAYS = 7;
 
@@ -524,4 +529,64 @@ export function holidayMarks(holidays: Iterable<HolidayMark>): HolidayMark[] {
     label: group.map((holiday) => holiday.label).join(", "),
     count: group.length,
   }));
+}
+
+function holidayMarkerWidth(count: number): number {
+  if (count <= 1) return 20;
+  return count >= 10 ? 44 : 38;
+}
+
+/**
+ * Places holiday markers along the rendered axis track width, iteratively
+ * merging adjacent markers whose clamped horizontal boxes would overlap or
+ * come closer than `minGapPx`. Retains every holiday name and accurate midpoint.
+ */
+export function placeHolidayMarks(
+  holidays: readonly HolidayMark[],
+  axis: Axis,
+  trackWidthPx: number,
+  minGapPx = 4,
+): readonly PlacedHolidayMark[] {
+  if (holidays.length === 0) return [];
+  const width = Math.max(trackWidthPx, 1);
+  const groups: HolidayMark[][] = holidays.map((holiday) => [holiday]);
+
+  const measure = (group: readonly HolidayMark[]) => {
+    const day = (group[0]!.day + group[group.length - 1]!.day) / 2;
+    const rawCenter = (place(axis, day + 0.5) / 100) * width;
+    const markerW = Math.min(width, holidayMarkerWidth(group.length));
+    const left = Math.max(
+      0,
+      Math.min(width - markerW, rawCenter - markerW / 2),
+    );
+    return { day, left, right: left + markerW };
+  };
+
+  while (groups.length > 1) {
+    const boxes = groups.map(measure);
+    let mergeIndex = -1;
+    let worstOverlap = 0;
+    for (let i = 0; i < boxes.length - 1; i++) {
+      const overlap = boxes[i]!.right + minGapPx - boxes[i + 1]!.left;
+      if (overlap > worstOverlap) {
+        worstOverlap = overlap;
+        mergeIndex = i;
+      }
+    }
+    if (mergeIndex < 0) break;
+    groups.splice(mergeIndex, 2, [
+      ...groups[mergeIndex]!,
+      ...groups[mergeIndex + 1]!,
+    ]);
+  }
+
+  return groups.map((group) => {
+    const box = measure(group);
+    return {
+      day: box.day,
+      label: group.map((holiday) => holiday.label).join(", "),
+      count: group.length,
+      leftPct: (box.left / width) * 100,
+    };
+  });
 }

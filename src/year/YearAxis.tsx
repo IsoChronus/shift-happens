@@ -1,5 +1,12 @@
-import { useState, type CSSProperties } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import { Link } from "react-router";
+import { PERIOD_WEEKS, type PeriodWeeks } from "../lib/periods";
 import { planChoiceLabel, scheduleHref, type Schedule } from "../lib/schedules";
 import { plural } from "../lib/text";
 import { ScheduleRowMenu } from "./ScheduleRowMenu";
@@ -11,6 +18,7 @@ import {
   periodLabel,
   periodOf,
   place,
+  placeHolidayMarks,
   publishTarget,
   publishWords,
   scheduleWords,
@@ -22,13 +30,14 @@ import {
   type HolidayMark,
   type OpenPeriod,
   type Period,
+  type PlacedHolidayMark,
   type PublishWords,
   type Reminder,
   type ShiftCount,
 } from "./yearPlan";
 
-/** More rows than this of dates with no schedule read as overdue work. */
-const OPEN_ROWS = 6;
+/** Default to at most 1 "Next up" unstarted row; expand remaining gaps on demand. */
+const OPEN_ROWS = 1;
 
 type Row = Period & { readonly key: string } & (
     | { readonly schedule: Schedule; readonly open?: undefined }
@@ -53,17 +62,16 @@ function AxisLines({ axis, today }: { axis: Axis; today: number }) {
   );
 }
 
-function Stars({ axis, marks }: { axis: Axis; marks: readonly HolidayMark[] }) {
+function Stars({ marks }: { marks: readonly PlacedHolidayMark[] }) {
   return marks.map((mark) => {
-    const pct = place(axis, mark.day + 0.5);
     const clustered = (mark.count ?? 1) > 1;
     return (
       <span
-        key={mark.day}
+        key={`${mark.day}:${mark.label}`}
         role="img"
         tabIndex={0}
-        className={`yr-star${clustered ? " is-cluster" : ""}${pct > 80 ? " is-right" : ""}`}
-        style={{ left: `${pct}%` }}
+        className={`yr-star is-placed${clustered ? " is-cluster" : ""}`}
+        style={{ left: `${mark.leftPct}%` }}
         title={mark.label}
         aria-label={`Holiday: ${mark.label}`}
       >
@@ -110,6 +118,8 @@ export function YearAxis({
   schedules,
   overlaps,
   periods,
+  weeks,
+  onWeeks,
   holidays,
   reminder,
   counts,
@@ -126,6 +136,8 @@ export function YearAxis({
   overlaps: ReadonlyMap<string, string>;
   /** Dates still without a schedule; the first one is next to start. */
   periods: readonly OpenPeriod[];
+  weeks: PeriodWeeks;
+  onWeeks: (weeks: PeriodWeeks) => void;
   /** Ordered by day once when the calendar loads. */
   holidays: readonly HolidayMark[];
   reminder: Reminder;
@@ -137,6 +149,21 @@ export function YearAxis({
   actions: ScheduleActions;
 }) {
   const [allOpen, setAllOpen] = useState(false);
+  const headTrackRef = useRef<HTMLDivElement>(null);
+  const [trackWidth, setTrackWidth] = useState(0);
+  useEffect(() => {
+    const el = headTrackRef.current;
+    if (!el) return;
+    const measure = () => {
+      const next = Math.round(el.clientWidth);
+      setTrackWidth((prev) => (prev === next ? prev : next));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
   const todayNumber = dayNumber(today);
   const onAxis = ({ start, end }: Period) =>
     dayNumber(start) < axis.end && dayNumber(end) >= axis.start;
@@ -163,11 +190,16 @@ export function YearAxis({
       // Of several drafts for the same dates, the current one comes first.
       Number(b.key === currentId) - Number(a.key === currentId),
   );
-  const visible = holidays.filter(
-    (mark) => mark.day >= axis.start && mark.day < axis.end,
+  const visible = useMemo(
+    () =>
+      holidays.filter((mark) => mark.day >= axis.start && mark.day < axis.end),
+    [holidays, axis.start, axis.end],
   );
   // Keep every holiday marker on one clean strip in the top header so rows stay legible.
-  const axisHolidays = holidayMarks(visible);
+  const axisHolidays = useMemo(
+    () => placeHolidayMarks(visible, axis, trackWidth > 0 ? trackWidth : 360),
+    [visible, axis, trackWidth],
+  );
   const rowMarks = rows.map((row) => {
     const first = dayNumber(row.start);
     const last = dayNumber(row.end);
@@ -221,15 +253,7 @@ export function YearAxis({
 
   function mark(row: Row) {
     const published = row.schedule?.published_on;
-    if (published)
-      return (
-        <PublishMark
-          axis={axis}
-          day={dayNumber(published)}
-          kind="done"
-          title={`Published ${shortDate(published)}`}
-        />
-      );
+    if (published) return null;
     const target = publishTarget(row.start, reminder);
     if (target === null || (row.schedule && row.end < today)) return null;
     return (
@@ -247,14 +271,14 @@ export function YearAxis({
       <div
         className={axisHolidays.length > 0 ? "yr-head has-stars" : "yr-head"}
       >
-        <div className="yr-track">
+        <div className="yr-track" ref={headTrackRef}>
           <AxisLines axis={axis} today={todayNumber} />
           {axis.months.map((month) => {
             const pct = place(axis, month.start);
             return (
               <span
                 key={month.key}
-                className={pct > 80 ? "is-right" : undefined}
+                className={pct > 80 ? "yr-month is-right" : "yr-month"}
                 style={{ left: `${pct}%` }}
                 aria-hidden="true"
               >
@@ -265,7 +289,7 @@ export function YearAxis({
               </span>
             );
           })}
-          <Stars axis={axis} marks={axisHolidays} />
+          <Stars marks={axisHolidays} />
         </div>
       </div>
       {axisHolidays.length > 0 && (
@@ -291,9 +315,7 @@ export function YearAxis({
             : row.open.gap
               ? "Not started, fills a gap"
               : "Not started";
-          const secondaryParts = [stateText, name, detail, overlap].filter(
-            Boolean,
-          );
+          const secondaryParts = [stateText, name, detail].filter(Boolean);
           const secondaryLine = secondaryParts.join(" · ");
           return (
             <li key={row.key} className={isNext ? "yr-row is-next" : "yr-row"}>
@@ -306,7 +328,7 @@ export function YearAxis({
                         ? `${fullLabel} · Current`
                         : fullLabel
                     }
-                    title={[fullLabel, secondaryLine]
+                    title={[fullLabel, secondaryLine, overlap]
                       .filter(Boolean)
                       .join(" · ")}
                   >
@@ -318,6 +340,7 @@ export function YearAxis({
                 ) : (
                   <b>{label}</b>
                 )}
+                {overlap && <span className="tag tag-warn">{overlap}</span>}
                 <small className="yr-subline" title={secondaryLine}>
                   {secondaryLine}
                 </small>
@@ -342,20 +365,40 @@ export function YearAxis({
                 />
                 <div className="yr-do-actions">
                   {!schedule ? (
-                    <Link
-                      className={isNext ? "btn" : "btn btn-quiet"}
-                      aria-label={`${isNext ? "Start" : "Plan"} ${label}`}
-                      to={startHref(row)}
-                    >
-                      {isNext ? "Start" : "Plan"}
-                    </Link>
+                    <>
+                      {isNext && (
+                        <select
+                          aria-label="Default length for unstarted periods"
+                          className="yr-inline-length"
+                          value={weeks}
+                          onChange={(e) =>
+                            onWeeks(Number(e.target.value) as PeriodWeeks)
+                          }
+                        >
+                          {PERIOD_WEEKS.map((w) => (
+                            <option key={w} value={w}>
+                              {w}w
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <Link
+                        className={
+                          isNext ? "btn btn-sm" : "btn btn-sm btn-quiet"
+                        }
+                        aria-label={`${isNext ? "Start" : "Plan"} ${label}`}
+                        to={startHref(row)}
+                      >
+                        {isNext ? "Start" : "Plan"}
+                      </Link>
+                    </>
                   ) : record ? (
                     <button
                       type="button"
-                      className="btn"
+                      className="btn btn-sm"
                       aria-haspopup="dialog"
                       aria-label={`Record publication of ${fullLabel}`}
-                      onClick={() => actions.changes(schedule, "published")}
+                      onClick={() => actions.changes(schedule, "record")}
                     >
                       Record…
                     </button>
@@ -377,17 +420,19 @@ export function YearAxis({
         })}
       </ul>
       {rows.length === 0 && (
-        <p className="yr-none">
-          No active schedules in these months.
-          {archivedCount > 0 && (
-            <>
-              {" "}
-              <Link to="/schedules?show=archived">
+        <div className="empty">
+          <p>No active schedules in these months.</p>
+          <div className="cluster">
+            <Link className="btn btn-primary" to="/?open=generate">
+              New schedule
+            </Link>
+            {archivedCount > 0 && (
+              <Link className="btn" to="/schedules?show=archived">
                 View {plural(archivedCount, "archived schedule")}
               </Link>
-            </>
-          )}
-        </p>
+            )}
+          </div>
+        </div>
       )}
       <div className="yr-foot">
         <div className="yr-track" aria-hidden="true">
@@ -412,9 +457,7 @@ export function YearAxis({
             aria-expanded={allOpen}
             onClick={() => setAllOpen(!allOpen)}
           >
-            {allOpen
-              ? "Show fewer not started"
-              : `Show ${hidden} more not started`}
+            {allOpen ? "Hide upcoming gaps" : `Show upcoming gaps (${hidden})`}
           </button>
         )}
       </div>
@@ -442,6 +485,10 @@ export function YearAxis({
         <span>
           <i className="yr-mark is-target" aria-hidden="true" />
           Publish target
+        </span>
+        <span>
+          <i className="yr-mark is-late" aria-hidden="true" />
+          Past target
         </span>
         {axisHolidays.length > 0 && (
           <span>
