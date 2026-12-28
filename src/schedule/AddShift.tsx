@@ -14,7 +14,6 @@ import {
   positionCode,
   positionLabel,
   positionName,
-  positionTitle,
   type AssignmentIndex,
 } from "../lib/board";
 import { formatHours } from "../lib/duration";
@@ -29,7 +28,6 @@ import {
   parseLocalDate,
 } from "../lib/localDate";
 import { parseFlexibleTime } from "../lib/localTime";
-import { timeOfDayClass } from "../lib/timeOfDay";
 import { MAX_SCHEDULE_DAYS } from "../lib/periods";
 import {
   isOvernightShift,
@@ -774,11 +772,6 @@ export function AddShift({
   useAnnouncement(quickTouched ? quickError : "");
   const shownQuickError =
     quickTouched || !unsettled.unfinished ? quickError : "";
-  const pendingPick = unsettled.unmatched
-    ? "Check Quick add"
-    : unsettled.employeeId
-      ? "Choose an employee"
-      : "";
 
   function add() {
     if (!ready || busy) return;
@@ -1116,87 +1109,43 @@ export function AddShift({
           This schedule is {readOnly}. You can’t add a shift. Copy your entry
           before closing.
         </p>
-      ) : (
-        <p className="field-help">
-          Adds a one-off shift on a single day of this draft (for example a
-          Project day or second shift of a double) without changing your weekly
-          needs.
-        </p>
-      )}
+      ) : null}
 
-      <div className="nlp-quick-box">
-        <label htmlFor="nlp-quick-add">
-          Quick add
-          {!unavailable &&
-            " (type staff, position, day and shift, then press Enter)"}
-        </label>
-        <input
-          id="nlp-quick-add"
-          type="text"
-          className="nlp-quick-input"
-          placeholder="e.g. Maria T3 Thu 17 Day  or  Open Buyer Fri 18"
-          value={quickText}
-          disabled={!positions.data || !templates.data}
-          // Unlike disabling it, this keeps focus here if the add is refused.
-          readOnly={busy || unavailable}
-          aria-invalid={shownQuickError ? true : undefined}
-          aria-describedby={shownQuickError ? quickErrorId : undefined}
-          onChange={(e) => applyQuickText(e.target.value)}
-          onBlur={() => setQuickTouched(true)}
-          onKeyDown={(e) => {
-            if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
-            e.preventDefault();
-            if (e.repeat) return;
-            setQuickTouched(true);
-            add();
-          }}
-        />
-        {shownQuickError && (
-          <span id={quickErrorId} className="field-error">
-            {shownQuickError}
-          </span>
-        )}
-      </div>
-
-      {/* Live magnet preview using semantic time-of-day accent */}
-      <div
-        className={`add-shift-preview${selectedShift ? ` ${timeOfDayClass[selectedShift.time_of_day]}` : ""}`}
-      >
-        <div className="add-shift-preview-main">
-          <strong>
-            {selectedStaff?.display_name ||
-              unavailableEmployee ||
-              pendingPick ||
-              "Open shift"}
-            {selectedPos && (
-              <span title={positionTitle(selectedPos)}>
-                {" "}
-                · {positionCodes.get(selectedPos.id)}
-              </span>
-            )}
-          </strong>
-          <span className="fine-print">
-            {inRange ? displayLocalDate(date) : "Pick a date in range"}
-            {inRange && nextDay
-              ? `, starts ${displayLocalDate(moveDate(date, 1))}`
-              : ""}
-            {selectedShift
-              ? ` · ${shiftOptions.get(selectedShift.id)}`
-              : " · Choose a position and shift"}
-            {timingHint && ` · ${timingHint}`}
-          </span>
+      {!(initial.date && initial.employeeId) && (
+        <div className="nlp-quick-box">
+          <label htmlFor="nlp-quick-add">
+            Quick add
+            {!unavailable &&
+              " (type staff, position, day and shift, then press Enter)"}
+          </label>
+          <input
+            id="nlp-quick-add"
+            type="text"
+            className="nlp-quick-input"
+            placeholder="e.g. Maria T3 Thu 17 Day  or  Open Buyer Fri 18"
+            value={quickText}
+            disabled={!positions.data || !templates.data}
+            // Unlike disabling it, this keeps focus here if the add is refused.
+            readOnly={busy || unavailable}
+            aria-invalid={shownQuickError ? true : undefined}
+            aria-describedby={shownQuickError ? quickErrorId : undefined}
+            onChange={(e) => applyQuickText(e.target.value)}
+            onBlur={() => setQuickTouched(true)}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+              e.preventDefault();
+              if (e.repeat) return;
+              setQuickTouched(true);
+              add();
+            }}
+          />
+          {shownQuickError && (
+            <span id={quickErrorId} className="field-error">
+              {shownQuickError}
+            </span>
+          )}
         </div>
-        {selectedStaff
-          ? inRange && (
-              <span className={sameDayCount > 0 ? "tag tag-warn" : "tag"}>
-                {sameDayCount > 0
-                  ? `Already working ${sameDayCount} shift${sameDayCount === 1 ? "" : "s"}`
-                  : "No other shift this day"}
-              </span>
-            )
-          : !employeeId &&
-            !pendingPick && <span className="tag">Unassigned</span>}
-      </div>
+      )}
 
       {error ? (
         <LoadError
@@ -1208,10 +1157,7 @@ export function AddShift({
         />
       ) : (
         <form id="add-shift-form" onSubmit={submit}>
-          <fieldset
-            disabled={busy || unavailable}
-            className="emp-plain-fieldset"
-          >
+          <fieldset disabled={busy || unavailable} className="plain-fieldset">
             <div className="fields add-shift-fields">
               <label>
                 Date
@@ -1321,6 +1267,13 @@ export function AddShift({
                     Choose an active person or leave the shift open.
                   </span>
                 )}
+                {selectedStaff && inRange && sameDayCount > 0 && (
+                  <span className="field-help">
+                    Already working {sameDayCount} shift
+                    {sameDayCount === 1 ? "" : "s"} this day.
+                  </span>
+                )}
+                {timingHint && <span className="field-help">{timingHint}</span>}
               </label>
             </div>
           </fieldset>
