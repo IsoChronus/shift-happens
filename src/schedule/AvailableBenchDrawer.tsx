@@ -241,73 +241,97 @@ export const AvailableBenchDrawer = memo(function AvailableBenchDrawer({
             : undefined
         }
       >
-        <div className="bench-card-main">
-          <div className="bench-card-head">
-            {canDragBench && (
-              <span
-                className="bench-grip"
-                aria-hidden="true"
-                title="Drag onto an open shift on the board"
-              >
-                ⋮⋮
+        {selectedSlot &&
+        !readOnly &&
+        onInspectSlot &&
+        choice?.tone !== "off" ? (
+          <button
+            ref={candidateButton}
+            type="button"
+            className="bench-card-main bench-card-btn"
+            aria-disabled={disabled || undefined}
+            title="Review shift with this person picked"
+            onClick={(event) => {
+              if (!disabled && event.detail <= 1)
+                onInspectSlot(selectedSlot, emp.id);
+            }}
+          >
+            <div className="bench-card-head">
+              {canDragBench && (
+                <span
+                  className="bench-grip"
+                  aria-hidden="true"
+                  title="Drag onto an open shift on the board"
+                >
+                  ⋮⋮
+                </span>
+              )}
+              <strong>{emp.display_name}</strong>
+              <span className="tag">
+                {emp.employment_type === "prn"
+                  ? "PRN"
+                  : emp.employment_type === "part_time"
+                    ? "PT"
+                    : "FT"}
               </span>
-            )}
-            <strong>{emp.display_name}</strong>
-            <span className="tag">
-              {emp.employment_type === "prn"
-                ? "PRN"
-                : emp.employment_type === "part_time"
-                  ? "PT"
-                  : "FT"}
-            </span>
-            {choice?.tone === "caution" && (
-              <span className="tag tag-warn">Caution</span>
-            )}
-            {choice?.tone === "off" && <span className="tag">Unavailable</span>}
+            </div>
+            <div className="fine-print">
+              {choice
+                ? `${choice.assignable ? `${hoursChange(choice)}, ` : ""}${choice.summary}`
+                : metrics.get(emp.id)
+                  ? headroom !== null
+                    ? `${formatHours(scheduled)} this workweek, ${formatHours(headroom)} straight time left`
+                    : `${formatHours(scheduled)} this workweek`
+                  : "Work period unavailable"}
+            </div>
+          </button>
+        ) : (
+          <div className="bench-card-main">
+            <div className="bench-card-head">
+              {canDragBench && (
+                <span
+                  className="bench-grip"
+                  aria-hidden="true"
+                  title="Drag onto an open shift on the board"
+                >
+                  ⋮⋮
+                </span>
+              )}
+              <strong>{emp.display_name}</strong>
+              <span className="tag">
+                {emp.employment_type === "prn"
+                  ? "PRN"
+                  : emp.employment_type === "part_time"
+                    ? "PT"
+                    : "FT"}
+              </span>
+            </div>
+            <div className="fine-print">
+              {choice
+                ? `${choice.assignable ? `${hoursChange(choice)}, ` : ""}${choice.summary}`
+                : metrics.get(emp.id)
+                  ? headroom !== null
+                    ? `${formatHours(scheduled)} this workweek, ${formatHours(headroom)} straight time left`
+                    : `${formatHours(scheduled)} this workweek`
+                  : "Work period unavailable"}
+            </div>
           </div>
-          <div className="fine-print">
-            {choice
-              ? `${choice.assignable ? `${hoursChange(choice)}, ` : ""}${choice.summary}`
-              : metrics.get(emp.id)
-                ? headroom !== null
-                  ? `${formatHours(scheduled)} this workweek, ${formatHours(headroom)} straight time left`
-                  : `${formatHours(scheduled)} this workweek`
-                : "Work period unavailable"}
-          </div>
-        </div>
-        {selectedSlot && !readOnly && choice?.tone !== "off" && (
+        )}
+        {selectedSlot && !readOnly && choice?.assignable && (
           <div className="bench-card-actions">
-            {choice?.assignable && (
-              <button
-                ref={candidateButton}
-                type="button"
-                className="btn btn-sm btn-primary"
-                aria-disabled={disabled || !data || undefined}
-                onClick={(event) => {
-                  if (!disabled && data && event.detail <= 1)
-                    onAssign(selectedSlot, emp.id);
-                }}
-              >
-                Assign
-                <span className="visually-hidden"> {emp.display_name}</span>
-              </button>
-            )}
-            {onInspectSlot ? (
-              <button
-                ref={candidateButton}
-                type="button"
-                className="btn btn-sm btn-quiet"
-                aria-disabled={disabled || undefined}
-                title="Look at the shift with this person picked"
-                onClick={(event) => {
-                  if (!disabled && event.detail <= 1)
-                    onInspectSlot(selectedSlot, emp.id);
-                }}
-              >
-                Review
-                <span className="visually-hidden"> {emp.display_name}</span>
-              </button>
-            ) : null}
+            <button
+              ref={candidateButton}
+              type="button"
+              className="btn btn-sm btn-primary"
+              aria-disabled={disabled || !data || undefined}
+              onClick={(event) => {
+                if (!disabled && data && event.detail <= 1)
+                  onAssign(selectedSlot, emp.id);
+              }}
+            >
+              Assign
+              <span className="visually-hidden"> {emp.display_name}</span>
+            </button>
           </div>
         )}
       </div>
