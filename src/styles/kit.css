@@ -249,7 +249,7 @@
     border: 1px solid transparent;
     border-radius: var(--radius-md);
     color: var(--ink-2);
-    font-size: 13.5px;
+    font-size: var(--text-sm);
     font-weight: 600;
     white-space: nowrap;
     text-decoration: none;
@@ -504,7 +504,7 @@
     padding: 4px 8px;
   }
   .week-tiles[data-density="compact"] .week-tile-text b {
-    font-size: 12.5px;
+    font-size: var(--text-xs);
   }
   .week-tile.is-outside {
     color: var(--ink-2);
@@ -706,7 +706,7 @@
     position: relative;
     height: 20px;
     color: var(--ink-2);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
     font-variant-numeric: tabular-nums;
   }
   .clock-axis span {

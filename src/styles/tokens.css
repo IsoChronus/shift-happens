@@ -46,6 +46,7 @@
   --rail-w-expanded: 212px;
 
   /* Radii & motion */
+  --radius-xs: 2px;
   --radius-sm: 4px;
   --radius-md: 6px;
   --radius-lg: 10px;
@@ -57,6 +58,11 @@
   --dur-slow: 220ms;
 
   /* Managed z-index ladder (top-layer modals/popovers live above this stack) */
+  --z-raise: 1;
+  --z-cell: 2;
+  --z-col: 3;
+  --z-head: 4;
+  --z-corner: 6;
   --z-sticky: 10;
   --z-chrome: 20;
   --z-dock: 30;
@@ -79,6 +85,7 @@
   --accent: #3b82f6;
   --accent-fill: #2d66cc;
   --accent-hover: #2454ad;
+  --accent-soft: #1a2f4d;
   --accent-ink: #ffffff;
   --marker: #93bcf5;
   --highlight: #f4d35e;
@@ -160,6 +167,7 @@
   --accent: #1b4e9b;
   --accent-fill: #1b4e9b;
   --accent-hover: #153e7c;
+  --accent-soft: #e6effa;
   --accent-ink: #ffffff;
   --marker: #1b4e9b;
   --highlight: #ffe066;
@@ -204,6 +212,7 @@
   --accent: #245582;
   --accent-fill: #245582;
   --accent-hover: #1a4166;
+  --accent-soft: #e3edf5;
   --accent-ink: #fffbf2;
   --marker: #245582;
   --highlight: #e3a744;
@@ -248,6 +257,7 @@
   --accent: #ffffff;
   --accent-fill: #ffffff;
   --accent-hover: #ffd700;
+  --accent-soft: #1c1c1c;
   --accent-ink: #000000;
   --marker: #82c0ff;
   --highlight: #ffd700;
@@ -295,6 +305,7 @@
   --accent: #004c99;
   --accent-fill: #004c99;
   --accent-hover: #003770;
+  --accent-soft: #e6f0ff;
   --accent-ink: #ffffff;
   --marker: #004c99;
   --highlight: #ffbf00;
@@ -342,6 +353,7 @@
   --accent: #005282;
   --accent-fill: #005282;
   --accent-hover: #003e63;
+  --accent-soft: #e4f0f8;
   --accent-ink: #ffffff;
   --marker: #005282;
   --highlight: #e69f00;

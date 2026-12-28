@@ -79,7 +79,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 6px 10px;
-    font-size: 12.5px;
+    font-size: var(--text-xs);
   }
   .rules-period-chips {
     display: flex;
@@ -92,7 +92,7 @@
     gap: 6px;
     padding: 4px 9px;
     border-radius: var(--radius-md);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
     font-variant-numeric: tabular-nums;
   }
   .rules-period-chip.is-p1 {
@@ -115,14 +115,14 @@
   }
   .rules-sentence {
     margin: 0;
-    font-size: 15.5px;
+    font-size: var(--text-md);
     line-height: 2;
   }
   .rules-effect,
   .rules-row > .field-error {
     max-width: 68ch;
     margin: 2px 0 0;
-    font-size: 13.5px;
+    font-size: var(--text-sm);
     line-height: 1.45;
   }
   .rules-effect {
@@ -200,7 +200,7 @@
     min-width: 84px;
     padding: 0 8px;
     color: var(--ink);
-    font-size: 15.5px;
+    font-size: var(--text-md);
     font-weight: 700;
     cursor: text;
   }
@@ -233,7 +233,7 @@
     padding-block: 0;
     border: 1.5px solid var(--rule-strong);
     border-radius: var(--radius-lg);
-    font-size: 15.5px;
+    font-size: var(--text-md);
     font-weight: 700;
     vertical-align: middle;
   }
@@ -248,7 +248,7 @@
   .rules-fixed h2 {
     margin: 0 0 6px;
     font-size: 15px;
-    font-weight: 650;
+    font-weight: 600;
   }
   .rules-fixed p {
     margin: 0 0 4px;
@@ -286,7 +286,7 @@
   .rules-aside h3 {
     margin: 0 0 6px;
     font-size: 14px;
-    font-weight: 650;
+    font-weight: 600;
   }
   .rules-aside > p:not(.rules-aside-when) {
     margin: 0 0 12px;

@@ -332,7 +332,7 @@
     min-width: 0;
   }
   .cmdk-item-main strong {
-    font-size: 13.5px;
+    font-size: var(--text-sm);
   }
   .cmdk-item-detail {
     color: var(--ink-3);
