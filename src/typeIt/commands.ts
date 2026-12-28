@@ -1,7 +1,12 @@
 import { useMemo } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { useCommandQuery } from "../hooks/useCommandQuery";
-import { howTo, managerRoutes, type ManagerRouteKey } from "../lib/appManifest";
+import {
+  howTo,
+  importScheduleRoute,
+  managerRoutes,
+  type ManagerRouteKey,
+} from "../lib/appManifest";
 import {
   employmentLabels,
   listEmployees,
@@ -162,7 +167,7 @@ export function useCommandItems(
         label: "Import schedule…",
         detail: "Bring an Excel workbook schedule in as a draft",
         keywords: "import excel xlsx workbook upload schedule",
-        run: go("/schedules/import"),
+        run: go(importScheduleRoute.path),
       },
       {
         id: "action-compare-drafts",

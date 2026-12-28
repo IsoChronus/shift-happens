@@ -14,7 +14,12 @@
     z-index: calc(var(--z-dock) + 5);
     transform: translateX(-50%);
     width: min(820px, calc(100vw - var(--rail-w, 80px) - 32px));
-    display: grid;
+    max-height: clamp(220px, 52dvh, 420px);
+    overflow-x: hidden;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    display: flex;
+    flex-direction: column;
     gap: 6px;
     padding: 9px 12px;
     border: 1px solid var(--rule-strong);
@@ -24,6 +29,7 @@
     color: var(--ink);
   }
   .type-it-main {
+    flex: none;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -77,8 +83,7 @@
     font-weight: 400;
     opacity: 1;
   }
-  .type-it-clear,
-  .type-it-more {
+  .type-it-clear {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -90,43 +95,15 @@
     color: var(--ink-2);
     cursor: pointer;
   }
-  .type-it-clear:hover,
-  .type-it-more:hover,
-  .type-it-more[aria-expanded="true"] {
+  .type-it-clear:hover {
     background: var(--highlight-soft);
     color: var(--ink);
   }
-  .type-it-clear:focus-visible,
-  .type-it-more:focus-visible {
+  .type-it-clear:focus-visible {
     --focus-offset: -3px;
   }
   .type-it-close {
     margin-left: auto;
-  }
-
-  /* Pages and actions open upward from the floating composer */
-  .type-it-pages {
-    position: absolute;
-    bottom: calc(100% + 8px);
-    top: auto;
-    left: 0;
-    z-index: var(--z-menu);
-    width: min(520px, calc(100vw - var(--rail-w, 80px) - 32px));
-    overflow: hidden;
-    border: 1px solid var(--rule-strong);
-    border-radius: var(--radius-lg);
-    background: var(--board-2);
-    color: var(--ink);
-    box-shadow: var(--overlay-shadow);
-  }
-  .type-it-pages .cmdk-list {
-    max-height: min(320px, 50dvh);
-  }
-  .type-it-pages > p {
-    margin: 0;
-    padding: 6px 14px 10px;
-    color: var(--ink-2);
-    font-size: var(--text-sm);
   }
 
   /* What was understood, and what it does */
@@ -168,22 +145,34 @@
     font-size: var(--text-sm);
   }
   .type-it-staged {
+    flex: 0 0 auto;
     display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px 10px;
+    flex-direction: column;
+    gap: 6px;
     padding: 6px 8px;
     border: 1px solid var(--rule-alpha);
     border-radius: var(--radius-md);
     background: var(--cell);
   }
+  .type-it-staged-head {
+    flex: none;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 10px;
+  }
   .type-it-staged-pills {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
+    align-content: flex-start;
     gap: 6px;
     min-width: 0;
+    min-height: 30px;
+    max-height: clamp(64px, 18dvh, 180px);
+    overflow-y: auto;
+    scrollbar-width: thin;
   }
   .type-it-staged-label {
     font-size: var(--text-xs);
@@ -245,7 +234,7 @@
   }
   .type-it-text {
     margin: 0;
-    font-size: 13.5px;
+    font-size: var(--text-sm);
     line-height: 19px;
     font-variant-numeric: tabular-nums;
     overflow-wrap: anywhere;
@@ -256,7 +245,7 @@
     color: var(--warn);
   }
   .type-it-text.is-off {
-    font-weight: 650;
+    font-weight: 700;
     color: var(--danger);
   }
   .type-it-text.is-off::before {
@@ -267,7 +256,7 @@
     flex: none;
     min-height: 36px;
     padding: 0 13px;
-    font-size: 13.5px;
+    font-size: var(--text-sm);
   }
   .type-it-main kbd {
     margin-left: 6px;
@@ -284,22 +273,29 @@
   /* Choices, or lines to try */
   .type-it-try {
     display: flex;
-    align-items: center;
+    flex: 0 0 auto;
+    align-items: flex-start;
     gap: 6px;
-    min-height: var(--ctrl-sm);
+    min-height: 0;
     color: var(--ink-2);
     font-size: var(--text-sm);
   }
   .type-it-try > span {
-    margin: 0 4px 0 2px;
+    flex: none;
+    margin: 4px 4px 0 2px;
     white-space: nowrap;
   }
   .type-it-try [role="listbox"] {
     display: flex;
     flex: 1;
     flex-wrap: wrap;
+    align-content: flex-start;
     gap: 5px;
     min-width: 0;
+    max-height: clamp(44px, 14dvh, 112px);
+    padding: 2px;
+    overflow-y: auto;
+    scrollbar-width: thin;
   }
   .type-it-try [role="option"] {
     min-height: var(--ctrl-sm);
@@ -327,8 +323,18 @@
   }
   @media (max-height: 620px) {
     .type-it {
-      gap: 6px;
-      padding: 8px 10px;
+      max-height: clamp(160px, 44dvh, 250px);
+      gap: 5px;
+      padding: 7px 10px;
+    }
+    .page-workspace:has(.board-floating-dock:is(.is-batch, .is-swap)) .type-it {
+      max-height: clamp(140px, 36dvh, 210px);
+    }
+    .type-it-staged-pills {
+      max-height: clamp(48px, 14dvh, 96px);
+    }
+    .type-it-try [role="listbox"] {
+      max-height: clamp(36px, 11dvh, 72px);
     }
     .type-it-find {
       height: 36px;
@@ -350,12 +356,20 @@
     }
   }
 
-  /* Keep the result bar clear of the bottom composer even when staged items appear. */
-  .ws-result-bar:has(~ .ws-tool-bar > .type-it) {
+  /* Keep the result bar clear of Quick Edit and any lifted batch/swap dock. */
+  .ws-result-bar:not(.in-sheet):has(~ .ws-tool-bar > .type-it) {
     top: auto;
-    bottom: 132px;
+    bottom: calc(var(--type-it-h, 76px) + 26px);
   }
-  .ws-result-bar:has(~ .ws-tool-bar > .type-it .type-it-staged) {
-    bottom: 184px;
+  .page-workspace:has(.board-floating-dock:is(.is-batch, .is-swap))
+    .ws-result-bar:not(.in-sheet):has(~ .ws-tool-bar > .type-it) {
+    top: auto;
+    bottom: calc(var(--type-it-h, 76px) + var(--board-dock-h, 44px) + 38px);
+  }
+  @media (max-height: 620px) {
+    .page-workspace:has(.board-floating-dock:is(.is-batch, .is-swap))
+      .ws-result-bar:not(.in-sheet):has(~ .ws-tool-bar > .type-it) {
+      bottom: calc(var(--type-it-h, 64px) + var(--board-dock-h, 36px) + 28px);
+    }
   }
 }
