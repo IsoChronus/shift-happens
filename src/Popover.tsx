@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { MenuChevron } from "./components/icons";
 
@@ -32,6 +33,7 @@ export function Popover({
   panelLabel,
   panelRole = "menu",
   panelClassName,
+  triggerRef,
   onOpenChange,
   children,
 }: {
@@ -46,9 +48,10 @@ export function Popover({
   side?: "bottom" | "right" | undefined;
   /** Names the panel for assistive technology. */
   panelLabel: string;
-  /** `"menu"` for action lists, `"dialog"` for rich interactive panels. */
+  /** `"menu"` for action lists, `"dialog"` for rich interactive panels, `"group"` for static legends. */
   panelRole?: "menu" | "dialog" | "group" | undefined;
   panelClassName?: string | undefined;
+  triggerRef?: RefObject<HTMLButtonElement | null> | undefined;
   onOpenChange?: ((open: boolean) => void) | undefined;
   children: ReactNode;
 }) {
@@ -224,12 +227,19 @@ export function Popover({
   }, [expanded, place]);
 
   const hasPopup =
-    panelRole === "menu" ? "menu" : panelRole === "dialog" ? "dialog" : "true";
+    panelRole === "menu"
+      ? "menu"
+      : panelRole === "dialog"
+        ? "dialog"
+        : undefined;
 
   return (
     <>
       <button
-        ref={button}
+        ref={(el) => {
+          button.current = el;
+          if (triggerRef) triggerRef.current = el;
+        }}
         type="button"
         className={className}
         disabled={disabled}

@@ -1372,7 +1372,7 @@ export function ScheduleBoard({
       className={`board${gridView ? " has-grid" : ""}`}
       onFocus={holdFoundRow}
     >
-      {strip && !(view === "handoff" && dayOpen) ? (
+      {!stamping && strip && !(view === "handoff" && dayOpen) ? (
         <WeekStrip
           weeks={strip.weeks}
           endDate={endDate}
@@ -1383,10 +1383,8 @@ export function ScheduleBoard({
           onLength={setWeeks}
           onWeek={(firstDay) => {
             if (focusContext && weeks > 1) {
-              // In Focus+Context mode, clicking a week expands that week in place.
               setAnchor(firstDay);
             } else {
-              if (weeks > 2) setWeeks(1);
               showWeek(firstDay);
             }
           }}
@@ -1394,6 +1392,7 @@ export function ScheduleBoard({
           {lensControls}
         </WeekStrip>
       ) : (
+        !stamping &&
         lensControls && <div className="week-bar sb-weeks">{lensControls}</div>
       )}
 

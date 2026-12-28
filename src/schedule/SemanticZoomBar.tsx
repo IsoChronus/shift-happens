@@ -74,9 +74,14 @@ export function BoardLensTelemetry({
 }) {
   const lenses =
     preferences.view === "positions" ? POSITION_LENSES : STAFF_LENSES;
-  const activeLens = useRef<HTMLButtonElement>(null);
+  const displayTrigger = useRef<HTMLButtonElement>(null);
   const currentLensLabel =
     lenses.find(([id]) => id === effectiveLens)?.[1] ?? "Shifts";
+  const displayOptionCount =
+    (effectiveLens !== "shifts" ? 1 : 0) +
+    (preferences.quickFilter !== "all" ? 1 : 0) +
+    (preferences.hideEmpty ? 1 : 0) +
+    (preferences.density === "compact" ? 1 : 0);
 
   const activeChips: {
     key: string;
@@ -119,52 +124,40 @@ export function BoardLensTelemetry({
     >
       <div className="sb-ribbon-actions">
         <Popover
+          triggerRef={displayTrigger}
           label={
             <>
-              {effectiveLens === "shifts"
-                ? "Lens"
-                : `Lens: ${currentLensLabel}`}{" "}
+              {effectiveLens !== "shifts"
+                ? `Display: ${currentLensLabel}`
+                : displayOptionCount > 0
+                  ? `Display (${displayOptionCount})`
+                  : "Display"}{" "}
               <MenuChevron />
             </>
           }
-          className={`btn btn-sm${effectiveLens !== "shifts" ? " is-lens-on" : ""}`}
-          title="Choose board visual lens (Shifts, Fatigue, Coverage, Hours, Availability)"
-          panelLabel="Board visual lens"
-          panelClassName="menu"
-        >
-          {lenses.map(([id, text, tip]) => (
-            <button
-              key={id}
-              ref={effectiveLens === id ? activeLens : undefined}
-              type="button"
-              role="menuitemradio"
-              className="menu-item"
-              aria-checked={effectiveLens === id}
-              title={tip}
-              onClick={() => preferences.setBoardLens(id)}
-            >
-              <span>{text}</span>
-              {effectiveLens === id && (
-                <span className="menu-item-check" aria-hidden="true">
-                  ✓
-                </span>
-              )}
-            </button>
-          ))}
-        </Popover>
-        <Popover
-          label={
-            <>
-              View <MenuChevron />
-            </>
-          }
-          className="btn btn-sm"
-          title="Board filters, row density, and legend"
-          panelLabel="Board view options"
+          className={`btn btn-sm${displayOptionCount > 0 ? " is-lens-on" : ""}`}
+          title="Board lens, shift filters, row density, and legend"
+          panelLabel="Board display options"
           panelRole="dialog"
           panelClassName="menu ws-view-popover"
         >
-          <div data-popover-keep-open="true">
+          <div data-popover-keep-open="true" className="board-view-options">
+            <span className="menu-group-label">Lens</span>
+            <div className="pill-row" role="group" aria-label="Board lens">
+              {lenses.map(([id, text, tip]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className="pill"
+                  aria-pressed={effectiveLens === id}
+                  title={tip}
+                  onClick={() => preferences.setBoardLens(id)}
+                >
+                  {text}
+                </button>
+              ))}
+            </div>
+            <hr className="menu-sep" />
             <BoardViewMenu preferences={preferences} />
           </div>
         </Popover>
@@ -199,7 +192,7 @@ export function BoardLensTelemetry({
             title={`Clear: ${chip.label}`}
             onClick={() => {
               chip.clear();
-              activeLens.current?.focus();
+              displayTrigger.current?.focus();
             }}
           >
             <span>{chip.label}</span>

@@ -43,7 +43,11 @@ export function BoardViewMenu({
   const staff = view === "employees";
   if (!staff && view !== "positions") return null;
   return (
-    <div className="board-view-options" role="group" aria-label="Board view">
+    <div
+      className="board-view-options"
+      role="group"
+      aria-label="Board display filters"
+    >
       <span className="menu-group-label">Shifts shown</span>
       <div className="segmented" role="group" aria-label="Shifts shown">
         {shownShifts.map(([value, text]) => (
@@ -77,7 +81,7 @@ export function BoardViewMenu({
           onChange={preferences.setFocusContext}
           sub="Show the active week at full width while keeping other weeks compact"
         >
-          Expand selected week
+          Expand active week
         </Check>
       )}
       <Check
