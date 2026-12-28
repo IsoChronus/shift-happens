@@ -314,30 +314,48 @@ export function StartupGate() {
                     .join("\n")}
                 />
               </div>
+              {(report.preservation_available || showRestore) && (
+                <div className="stack rule-top" style={{ paddingTop: 12 }}>
+                  {report.preservation_available && (
+                    <details className="startup-details">
+                      <summary>1. Save a safety copy</summary>
+                      <div style={{ marginTop: 10 }}>
+                        <Backup
+                          stepHeading="Step 1: Save a safety copy"
+                          preservationFilename={
+                            report.preservation_filename ??
+                            "shift-happens-preservation.sqlite"
+                          }
+                        />
+                      </div>
+                    </details>
+                  )}
+                  {showRestore && (
+                    <details className="startup-details">
+                      <summary>
+                        {report.preservation_available
+                          ? "2. Restore from a backup"
+                          : "1. Restore from a backup"}
+                      </summary>
+                      <div style={{ marginTop: 10 }}>
+                        <RestoreSection
+                          blocked
+                          stepHeading={
+                            report.preservation_available
+                              ? "Step 2: Restore from a backup"
+                              : "Step 1: Restore from a backup"
+                          }
+                          outcome={report.restore}
+                          preservationFirst={report.preservation_available}
+                        />
+                      </div>
+                    </details>
+                  )}
+                </div>
+              )}
             </>
           )}
         </section>
-        {report?.preservation_available && (
-          <Backup
-            stepHeading="Step 1: Save a safety copy"
-            preservationFilename={
-              report.preservation_filename ??
-              "shift-happens-preservation.sqlite"
-            }
-          />
-        )}
-        {showRestore && (
-          <RestoreSection
-            blocked
-            stepHeading={
-              report.preservation_available
-                ? "Step 2: Restore from a backup"
-                : "Step 1: Restore from a backup"
-            }
-            outcome={report.restore}
-            preservationFirst={report.preservation_available}
-          />
-        )}
       </div>
     </main>
   );

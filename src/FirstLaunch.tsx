@@ -75,9 +75,9 @@ function ExampleWeek() {
     >
       <div className="first-launch-week-head">
         <div>
-          <p className="first-launch-week-dates">Theme preview</p>
+          <p className="first-launch-week-dates">Sample week · ICU</p>
           <p className="first-launch-week-sub">
-            Sample shifts illustrating Day, Evening, and Night contrast
+            Day, Evening, and Night shifts
           </p>
         </div>
       </div>
@@ -198,8 +198,7 @@ export function FirstLaunch({
               })}
             </div>
             <p className="fine-print">
-              Warm Paper, High Contrast Light, and Colorblind Safe are also
-              available anytime in Preferences.
+              More themes are available in Preferences.
             </p>
           </div>
           <div className="first-launch-actions">

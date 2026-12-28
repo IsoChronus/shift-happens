@@ -47,8 +47,8 @@ export function ErrorFallback({
         <div className="stack">
           <h1 id="app-error-title">Something went wrong on this screen</h1>
           <p className="muted">
-            Your saved schedule data is still stored locally. Reload this
-            screen, return to Schedule, or open Backup.
+            Your saved schedule data is safe on this computer. Try reloading
+            this screen or return to Inbox.
           </p>
           <div className="cluster">
             <button
@@ -59,33 +59,35 @@ export function ErrorFallback({
                 else window.location.reload();
               }}
             >
-              Reload screen
+              Try again
             </button>
             <button
               type="button"
               className="btn"
-              onClick={() => goHash(routeByKey.schedule.path)}
+              onClick={() => goHash(routeByKey.inbox.path)}
             >
-              Go to Schedule
+              Return to Inbox
             </button>
+          </div>
+          <div className="cluster rule-top" style={{ paddingTop: 10 }}>
             <button
               type="button"
-              className="btn btn-quiet"
+              className="btn btn-sm btn-quiet"
               onClick={() => goHash(routeByKey.backup.path)}
             >
               Open Backup
             </button>
+            {detail && (
+              <CopyButton
+                text={detail}
+                label="Copy error details"
+                copied="Error details copied"
+              />
+            )}
           </div>
           {detail && (
             <details className="code-disclosure">
               <summary>Technical details</summary>
-              <div className="code-disclosure-controls">
-                <CopyButton
-                  text={detail}
-                  label="Copy error details"
-                  copied="Error details copied"
-                />
-              </div>
               <pre className="code-block">{detail}</pre>
             </details>
           )}
