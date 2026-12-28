@@ -103,6 +103,9 @@ export function BoundaryReview({
   const neighborKey = `${previous.selected?.id ?? ""}|${next.selected?.id ?? ""}`;
   const [seenNeighborKey, setSeenNeighborKey] = useState(neighborKey);
   const [page, setPage] = useState(0);
+  const [showAllWeeks, setShowAllWeeks] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   if (neighborKey !== seenNeighborKey) {
     setSeenNeighborKey(neighborKey);
     if (page !== 0) setPage(0);
@@ -274,70 +277,103 @@ export function BoundaryReview({
                   {staff.length === 0 ? (
                     <p className="fine-print">No paid shifts on these days.</p>
                   ) : (
-                    <div className="table-wrap boundary-ot-wrap">
-                      <table className="data-table boundary-ot-table">
-                        <thead>
-                          <tr>
-                            <th scope="col">Person</th>
-                            <th scope="col" className="num">
-                              This schedule
-                            </th>
-                            <th scope="col" className="num">
-                              {otherLabel}
-                            </th>
-                            <th scope="col" className="num">
-                              Total
-                            </th>
-                            <th scope="col">Over</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {staff.map((t, i) => {
-                            const total = t.draft + t.final;
-                            const shiftId = findBoundaryShift(
-                              t.employeeId,
-                              date,
-                              weekEnd,
-                            );
-                            return (
-                              <tr key={i}>
-                                <td>
-                                  {shiftId && onOpenAssignment ? (
-                                    <button
-                                      type="button"
-                                      className="btn-link"
-                                      onClick={() => onOpenAssignment(shiftId)}
-                                    >
-                                      <strong>{t.name}</strong>
-                                    </button>
-                                  ) : (
-                                    <strong>{t.name}</strong>
-                                  )}
-                                </td>
-                                <td className="num display">
-                                  {formatHours(t.draft)}
-                                </td>
-                                <td className="num display">
-                                  {formatHours(t.final)}
-                                </td>
-                                <td className="num display">
-                                  <strong>{formatHours(total)}</strong>
-                                </td>
-                                <td>
-                                  {isOvertime(t) ? (
-                                    <span className="tag tag-warn">
-                                      {formatHours(total - threshold)}
-                                    </span>
-                                  ) : (
-                                    <span className="fine-print">—</span>
-                                  )}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
+                    (() => {
+                      const showingAll = showAllWeeks.has(date) || over === 0;
+                      const visibleStaff = showingAll
+                        ? staff
+                        : staff.filter(isOvertime);
+                      return (
+                        <>
+                          {over > 0 && staff.length > over && (
+                            <p className="fine-print">
+                              Showing {over} over overtime threshold.{" "}
+                              <button
+                                type="button"
+                                className="btn-link"
+                                onClick={() =>
+                                  setShowAllWeeks((cur) => {
+                                    const next = new Set(cur);
+                                    if (next.has(date)) next.delete(date);
+                                    else next.add(date);
+                                    return next;
+                                  })
+                                }
+                              >
+                                {showingAll
+                                  ? "Show over-limit only"
+                                  : `Show all ${staff.length} staff`}
+                              </button>
+                            </p>
+                          )}
+                          <div className="table-wrap boundary-ot-wrap">
+                            <table className="data-table boundary-ot-table">
+                              <thead>
+                                <tr>
+                                  <th scope="col">Person</th>
+                                  <th scope="col" className="num">
+                                    This schedule
+                                  </th>
+                                  <th scope="col" className="num">
+                                    {otherLabel}
+                                  </th>
+                                  <th scope="col" className="num">
+                                    Total
+                                  </th>
+                                  <th scope="col">Over</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {visibleStaff.map((t) => {
+                                  const total = t.draft + t.final;
+                                  const shiftId = findBoundaryShift(
+                                    t.employeeId,
+                                    date,
+                                    weekEnd,
+                                  );
+                                  return (
+                                    <tr key={t.employeeId}>
+                                      <td>
+                                        {shiftId && onOpenAssignment ? (
+                                          <button
+                                            type="button"
+                                            className="btn-link"
+                                            onClick={() =>
+                                              onOpenAssignment(shiftId)
+                                            }
+                                          >
+                                            <strong>{t.name}</strong>
+                                          </button>
+                                        ) : (
+                                          <strong>{t.name}</strong>
+                                        )}
+                                      </td>
+                                      <td className="num display">
+                                        {formatHours(t.draft)}
+                                      </td>
+                                      <td className="num display">
+                                        {formatHours(t.final)}
+                                      </td>
+                                      <td className="num display">
+                                        <strong>{formatHours(total)}</strong>
+                                      </td>
+                                      <td>
+                                        {isOvertime(t) ? (
+                                          <span className="tag tag-warn">
+                                            {formatHours(total - threshold)}
+                                          </span>
+                                        ) : (
+                                          <span className="fine-print">—</span>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        </>
+                      );
+                    })()
                   )}
                 </details>
               );
