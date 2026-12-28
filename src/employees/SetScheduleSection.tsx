@@ -1,7 +1,18 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { Link } from "react-router";
 import { useAsyncQuery, type useCommandQuery } from "../hooks/useCommandQuery";
-import { useGuardedDraft, type DraftSwitch } from "../hooks/useDraftSwitch";
+import {
+  useGuardedDraft,
+  useSourceSaving,
+  type DraftSwitch,
+} from "../hooks/useDraftSwitch";
 import { useOtherScreenChanges } from "../hooks/useOtherScreenChanges";
 import { useRecordMutation } from "../hooks/useRecordMutation";
 import { useWriteGuard } from "../hooks/useWindowDraft";
@@ -12,6 +23,7 @@ import { formatHours } from "../lib/duration";
 import type { Employee } from "../lib/employees";
 import type { Weekday } from "../lib/ipc";
 import { focusNearestHeading } from "../lib/focusNearestHeading";
+import { Popover } from "../Popover";
 import { isSaveShortcut } from "../lib/dialogFocus";
 import { isActive } from "../lib/records";
 import { updateSetSchedule, type SetSchedule } from "../lib/setSchedules";
@@ -31,23 +43,30 @@ interface Draft {
 export function SetScheduleSection({
   employee,
   edits,
+  sourceId,
   saved,
   templates,
   missingAnchor,
   workweekStart = "sunday",
+  onDone,
 }: {
   employee: Employee;
   edits: DraftSwitch;
+  sourceId?: string;
   saved: ReturnType<typeof useCommandQuery<SetSchedule>>;
   templates: ReturnType<typeof useCommandQuery<readonly ShiftTemplate[]>>;
   missingAnchor: boolean;
   workweekStart?: Weekday;
+  onDone?: (() => void) | undefined;
 }) {
+  const fallbackSourceId = useId();
+  const setSourceId = sourceId ?? fallbackSourceId;
+  const onSetSaving = useSourceSaving(edits, setSourceId);
   // If weekly counts are unavailable, offer shifts in template order.
   const usage = useAsyncQuery("usage", () =>
     loadWeeklyShiftCounts().catch(() => new Map<string, number>()),
   );
-  const mutation = useRecordMutation(edits.setSaving);
+  const mutation = useRecordMutation(onSetSaving);
   useWriteGuard(mutation.busy, "the set schedule", mutation.feedback?.failed);
   // Saving or reloading can remove the focused control. Leave focus alone
   // if it has already moved elsewhere.
@@ -103,6 +122,7 @@ export function SetScheduleSection({
           workweekStart={workweekStart}
           missingAnchor={missingAnchor}
           edits={edits}
+          sourceId={setSourceId}
           ready={!!saved.currentData && !!templates.currentData}
           saving={mutation.busy || saved.loading}
           onSave={(draft) =>
@@ -133,7 +153,15 @@ export function SetScheduleSection({
               failed: false,
             });
           }}
+          onDone={onDone}
         />
+      )}
+      {!schedule && onDone && (
+        <div className="person-form-actions">
+          <button type="button" className="btn btn-quiet" onClick={onDone}>
+            Done
+          </button>
+        </div>
       )}
       <RecordFeedback
         feedback={mutation.feedback}
@@ -157,10 +185,12 @@ function SetScheduleForm({
   workweekStart,
   missingAnchor,
   edits,
+  sourceId,
   ready,
   saving,
   onSave,
   onNothingToSave,
+  onDone,
 }: {
   headingRef: RefObject<HTMLHeadingElement | null>;
   employee: Employee;
@@ -170,13 +200,15 @@ function SetScheduleForm({
   workweekStart: Weekday;
   missingAnchor: boolean;
   edits: DraftSwitch;
+  sourceId: string;
   ready: boolean;
   saving: boolean;
   onSave: (draft: Draft) => void;
   onNothingToSave: () => void;
+  onDone?: (() => void) | undefined;
 }) {
   const initial: Draft = { repeat_weeks: saved.repeat_weeks, days: saved.days };
-  const [draft, setDraft] = useGuardedDraft(initial, edits);
+  const [draft, setDraft] = useGuardedDraft(initial, edits, false, sourceId);
   const dirty = JSON.stringify(draft) !== JSON.stringify(initial);
   // A failed refresh keeps the draft and its Discard action available.
   // Only a save in progress should hold navigation until it finishes.
@@ -406,6 +438,79 @@ function SetScheduleForm({
           </div>
           {!readOnly && (
             <div className="cluster" style={{ gap: 6 }}>
+              {chosenPresetTemplate && (
+                <Popover
+                  label="Apply pattern…"
+                  className="btn btn-sm"
+                  panelLabel="Common weekly patterns"
+                  panelRole="dialog"
+                  panelClassName="menu set-schedule-presets-pop"
+                  disabled={busy}
+                >
+                  <div className="stack" style={{ padding: 10, minWidth: 220 }}>
+                    <label className="set-schedule-preset-shift">
+                      <span>Pattern shift</span>
+                      <select
+                        value={chosenPresetTemplate.id}
+                        disabled={busy}
+                        onChange={(e) => setPresetTemplateId(e.target.value)}
+                      >
+                        {activeOptions}
+                      </select>
+                    </label>
+                    <div className="pill-row">
+                      <button
+                        type="button"
+                        className="pill"
+                        disabled={busy}
+                        onClick={() => applyPreset(1, [1, 2, 3], "Mon–Wed")}
+                      >
+                        Mon–Wed
+                      </button>
+                      <button
+                        type="button"
+                        className="pill"
+                        disabled={busy}
+                        onClick={() => applyPreset(1, [4, 5, 6], "Thu–Sat")}
+                      >
+                        Thu–Sat
+                      </button>
+                      <button
+                        type="button"
+                        className="pill"
+                        disabled={busy || missingAnchor}
+                        onClick={() =>
+                          applyPreset(
+                            2,
+                            [1, 2, 5, 6, 7, 10, 11],
+                            "2-2-3 over two weeks",
+                          )
+                        }
+                      >
+                        2-2-3 (2w)
+                      </button>
+                      <button
+                        type="button"
+                        className="pill"
+                        disabled={busy}
+                        onClick={() => applyPreset(1, [1, 2, 3, 4], "Mon–Thu")}
+                      >
+                        Mon–Thu
+                      </button>
+                      <button
+                        type="button"
+                        className="pill"
+                        disabled={busy}
+                        onClick={() =>
+                          applyPreset(1, [1, 2, 3, 4, 5], "Mon–Fri")
+                        }
+                      >
+                        Mon–Fri
+                      </button>
+                    </div>
+                  </div>
+                </Popover>
+              )}
               {draft.repeat_weeks === 2 && (
                 <>
                   <button
@@ -454,72 +559,6 @@ function SetScheduleForm({
             Inactive or archived shifts can stay only on their saved days.
             Replace or clear them before moving them to other days.
           </p>
-        )}
-        {!readOnly && chosenPresetTemplate && (
-          <div
-            className="set-schedule-presets"
-            role="group"
-            aria-label="Common patterns"
-          >
-            <label className="set-schedule-preset-shift">
-              <span>Pattern shift</span>
-              <select
-                value={chosenPresetTemplate.id}
-                disabled={busy}
-                onChange={(e) => setPresetTemplateId(e.target.value)}
-              >
-                {activeOptions}
-              </select>
-            </label>
-            <div className="pill-row">
-              <button
-                type="button"
-                className="pill"
-                disabled={busy}
-                onClick={() => applyPreset(1, [1, 2, 3], "Mon–Wed")}
-              >
-                Mon–Wed
-              </button>
-              <button
-                type="button"
-                className="pill"
-                disabled={busy}
-                onClick={() => applyPreset(1, [4, 5, 6], "Thu–Sat")}
-              >
-                Thu–Sat
-              </button>
-              <button
-                type="button"
-                className="pill"
-                disabled={busy || missingAnchor}
-                onClick={() =>
-                  applyPreset(
-                    2,
-                    [1, 2, 5, 6, 7, 10, 11],
-                    "2-2-3 over two weeks",
-                  )
-                }
-              >
-                2-2-3 (2w)
-              </button>
-              <button
-                type="button"
-                className="pill"
-                disabled={busy}
-                onClick={() => applyPreset(1, [1, 2, 3, 4], "Mon–Thu")}
-              >
-                Mon–Thu
-              </button>
-              <button
-                type="button"
-                className="pill"
-                disabled={busy}
-                onClick={() => applyPreset(1, [1, 2, 3, 4, 5], "Mon–Fri")}
-              >
-                Mon–Fri
-              </button>
-            </div>
-          </div>
         )}
         {undoSnapshot && !readOnly && (
           <div className="notice notice-info set-schedule-undo" role="status">
@@ -620,7 +659,7 @@ function SetScheduleForm({
                           </td>
                           <td className="num display">
                             {chosen
-                              ? `${chosen.start_time}–${chosen.end_time} (${formatHours(chosen.paid_minutes)})`
+                              ? formatHours(chosen.paid_minutes)
                               : current
                                 ? "Missing shift"
                                 : "—"}
@@ -635,7 +674,16 @@ function SetScheduleForm({
           );
         })}
         {readOnly ? (
-          <p className="muted">Archived people can&rsquo;t be changed.</p>
+          <div className="person-form-actions set-schedule-actions">
+            <p className="muted" style={{ margin: 0 }}>
+              Archived people can&rsquo;t be changed.
+            </p>
+            {onDone && (
+              <button type="button" className="btn btn-quiet" onClick={onDone}>
+                Done
+              </button>
+            )}
+          </div>
         ) : (
           <div className="person-form-actions set-schedule-actions">
             <button
@@ -653,6 +701,16 @@ function SetScheduleForm({
                 onClick={() => replaceDraft(initial)}
               >
                 Discard changes
+              </button>
+            )}
+            {onDone && (
+              <button
+                type="button"
+                className="btn btn-quiet"
+                disabled={saving}
+                onClick={onDone}
+              >
+                Done
               </button>
             )}
           </div>

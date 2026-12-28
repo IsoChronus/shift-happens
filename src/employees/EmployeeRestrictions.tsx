@@ -1,5 +1,5 @@
-import { isActive, matchesFilter, type RecordFilter } from "../lib/records";
-import type { DraftSwitch } from "../hooks/useDraftSwitch";
+import { isActive, matchesFilter } from "../lib/records";
+import { useSourceSaving, type DraftSwitch } from "../hooks/useDraftSwitch";
 import { useId, useMemo, useRef, useState } from "react";
 import { RecordStatusTag } from "../components/RecordStatusTag";
 import {
@@ -23,12 +23,7 @@ import {
   templateRestrictions,
   positionRestrictions,
 } from "../components/restrictionTargets";
-import {
-  Confirmation,
-  LoadError,
-  RecordFeedback,
-  RecordFilterSelect,
-} from "../RecordControls";
+import { Confirmation, LoadError, RecordFeedback } from "../RecordControls";
 import { useAnnouncement } from "../lib/announce";
 import { formatHours } from "../lib/duration";
 import type { ShiftTemplate, TemplateRestriction } from "../lib/shiftTemplates";
@@ -94,6 +89,7 @@ export function EmployeeRestrictions({
   positions,
   week,
   workweekStart = "sunday",
+  headingId,
 }: {
   employee: Employee;
   reloadEmployee: () => void;
@@ -106,8 +102,10 @@ export function EmployeeRestrictions({
   positions: ListQuery<Position>;
   week: RestrictionWeek | null;
   workweekStart?: Weekday;
+  headingId?: string;
 }) {
-  const [filter, setFilter] = useState<RecordFilter>("active");
+  const [showArchived, setShowArchived] = useState(false);
+  const filter = showArchived ? "all" : "current";
 
   const startIdx = sundayFirst.indexOf(workweekStart);
   const visible = useMemo(() => {
@@ -121,17 +119,18 @@ export function EmployeeRestrictions({
       .sort((a, b) => day(a) - day(b));
   }, [times.data, filter, startIdx]);
 
+  const timeFormId = useId();
+  const onTimeSaving = useSourceSaving(edits, timeFormId);
   const [draft, setDraft] = useState<{
     restriction: EmployeeRestriction | null;
     data: RestrictionData;
     saved: readonly RestrictionData[];
   } | null>(null);
   const [archive, setArchive] = useState<EmployeeRestriction | null>(null);
-  const { busy, feedback, setFeedback, run } = useRecordMutation(
-    edits.setSaving,
-  );
+  const { busy, feedback, setFeedback, run } = useRecordMutation(onTimeSaving);
   useWriteGuard(busy, "time restrictions", feedback?.failed);
-  const titleId = useId();
+  const fallbackTitleId = useId();
+  const titleId = headingId ?? fallbackTitleId;
   const heading = useRef<HTMLHeadingElement>(null);
   const form = useRef<HTMLFormElement>(null);
   const focusAfterRender = useFocusAfterRender();
@@ -157,7 +156,7 @@ export function EmployeeRestrictions({
   }
 
   function edit(restriction: EmployeeRestriction | null) {
-    edits.change(() => {
+    edits.changeFor(timeFormId, () => {
       setFeedback(null);
       setDraft({
         restriction,
@@ -294,15 +293,19 @@ export function EmployeeRestrictions({
             {times.currentCount !== null ? ` (${times.currentCount})` : ""}
           </h3>
           <div className="toolbar-end cluster">
-            <RecordFilterSelect
-              label="Status"
-              value={filter}
-              disabled={busy}
-              onChange={(next) => {
-                times.onFilterChange(next);
-                setFilter(next);
-              }}
-            />
+            <label className="choice-line emp-show-archived">
+              <input
+                type="checkbox"
+                checked={showArchived}
+                disabled={busy}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  times.onFilterChange(next ? "all" : "current");
+                  setShowArchived(next);
+                }}
+              />
+              <span>Show archived</span>
+            </label>
             <button
               className="btn btn-sm"
               type="button"
@@ -361,6 +364,7 @@ export function EmployeeRestrictions({
               formRef={form}
               key={`${draft.restriction?.id ?? "new"}:${draft.restriction?.revision ?? 0}`}
               edits={edits}
+              sourceId={timeFormId}
               initial={draft.data}
               editingId={draft.restriction?.id ?? null}
               current={times.currentData}
@@ -420,7 +424,7 @@ export function EmployeeRestrictions({
                       type="button"
                       disabled={busy}
                       onClick={() =>
-                        edits.change(() => {
+                        edits.changeFor(timeFormId, () => {
                           setDraft(null);
                           setArchive(r);
                         })

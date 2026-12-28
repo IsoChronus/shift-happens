@@ -18,17 +18,29 @@ interface NameLink {
  * Unchosen options are skipped, so a second keypress cannot change a choice.
  */
 function controlBefore(row: HTMLElement | null): HTMLElement | null {
-  const scope = row?.closest("form");
+  const scope = row?.closest(
+    "form, .person-facts, .person-sheet, section, main",
+  );
   if (!row || !scope) return null;
   const controls = scope.querySelectorAll<HTMLElement>(
     "button:enabled:not([aria-pressed='false']), input:enabled, select:enabled, textarea:enabled",
   );
   let found: HTMLElement | null = null;
   for (const control of controls) {
-    if (row.compareDocumentPosition(control) & Node.DOCUMENT_POSITION_PRECEDING)
+    if (
+      !row.contains(control) &&
+      row.compareDocumentPosition(control) & Node.DOCUMENT_POSITION_PRECEDING
+    )
       found = control;
   }
-  return found;
+  if (found) return found;
+  return (
+    row
+      .closest(".person-sheet, section, main")
+      ?.querySelector<HTMLElement>(
+        "h2[tabindex], h1[tabindex], .person-facts",
+      ) ?? null
+  );
 }
 
 /** Sheet names a schedule import remembered for this employee. */
@@ -98,6 +110,10 @@ export function ImportNames({
     ? []
     : (names.data ?? []).filter((link) => !forgotten.includes(link.label_key));
   if (!list.length && !error) return null;
+  const confirming = list.find((link) => link.label_key === confirmKey) ?? null;
+  const confirmingIndex = confirming
+    ? list.findIndex((link) => link.label_key === confirming.label_key)
+    : -1;
   const content = (
     <div className={asRow ? "import-names-inline" : "import-names-known"}>
       {!asRow && (
@@ -106,44 +122,56 @@ export function ImportNames({
         </span>
       )}
       <div className="import-names-chips" ref={chips}>
-        {list.map((link, index) => (
+        {list.map((link) => (
           <span className="import-alias-chip" key={link.label_key}>
             <span>{link.label}</span>
-            {!readOnly &&
-              (confirmKey === link.label_key ? (
-                <>
-                  <button
-                    type="button"
-                    className="btn-link import-alias-confirm"
-                    disabled={busy}
-                    onClick={() => void forget(link, index)}
-                  >
-                    Forget
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-link"
-                    disabled={busy}
-                    onClick={() => setConfirmKey(null)}
-                  >
-                    Keep
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className="import-alias-remove"
-                  disabled={busy}
-                  aria-label={`Forget ${link.label}`}
-                  title={`Forget "${link.label}"`}
-                  onClick={() => setConfirmKey(link.label_key)}
-                >
-                  ×
-                </button>
-              ))}
+            {!readOnly && (
+              <button
+                type="button"
+                className="import-alias-remove"
+                disabled={busy}
+                aria-expanded={confirmKey === link.label_key}
+                aria-label={`Forget ${link.label}`}
+                title={`Forget "${link.label}"`}
+                onClick={() =>
+                  setConfirmKey((cur) =>
+                    cur === link.label_key ? null : link.label_key,
+                  )
+                }
+              >
+                ×
+              </button>
+            )}
           </span>
         ))}
       </div>
+      {confirming && !readOnly && (
+        <div
+          className="inline-confirm-bar"
+          role="group"
+          aria-label={`Confirm forgetting ${confirming.label}`}
+        >
+          <span className="fine-print">
+            Forget &ldquo;{confirming.label}&rdquo;?
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm btn-danger"
+            disabled={busy}
+            onClick={() => void forget(confirming, confirmingIndex)}
+          >
+            Forget
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-quiet"
+            disabled={busy}
+            onClick={() => setConfirmKey(null)}
+          >
+            Keep
+          </button>
+        </div>
+      )}
       {error && <span className="import-alias-error">{error}</span>}
     </div>
   );

@@ -21,6 +21,7 @@ import type { Weekday } from "../lib/ipc";
 export function RestrictionForm({
   formRef,
   edits,
+  sourceId,
   initial,
   editingId,
   current,
@@ -33,6 +34,7 @@ export function RestrictionForm({
 }: {
   formRef: RefObject<HTMLFormElement | null>;
   edits: DraftSwitch;
+  sourceId?: string;
   initial: RestrictionData;
   editingId: string | null;
   current: readonly EmployeeRestriction[] | null;
@@ -46,6 +48,8 @@ export function RestrictionForm({
   ) => void;
   onCancel: () => void;
 }) {
+  const fallbackSourceId = useId();
+  const formSourceId = sourceId ?? fallbackSourceId;
   const isNew = editingId === null;
   const orderedWeekdays = useMemo(() => {
     const startIdx = sundayFirst.indexOf(workweekStart);
@@ -54,10 +58,18 @@ export function RestrictionForm({
       (_, i) => sundayFirst[(startIdx + i) % 7]!,
     );
   }, [workweekStart]);
-  const [data, setData] = useGuardedDraft(initial, edits);
+  const initialDay = initial.weekday ?? workweekStart;
   const [selectedDays, setSelectedDays] = useState<readonly Weekday[]>(() => [
-    initial.weekday ?? workweekStart,
+    initialDay,
   ]);
+  const daysDirty =
+    isNew && (selectedDays.length !== 1 || selectedDays[0] !== initialDay);
+  const [data, setData] = useGuardedDraft(
+    initial,
+    edits,
+    daysDirty,
+    formSourceId,
+  );
   const [savedClock, setSavedClock] = useState<{ start: string; end: string }>(
     () => ({
       start:
@@ -173,17 +185,19 @@ export function RestrictionForm({
       <fieldset className="form-section" disabled={busy}>
         <legend>{isNew ? "New time block" : "Edit time block"}</legend>
         <div className="fields">
-          <div className="field-group span-all">
-            <span className="field-label" id={kindLabelId}>
-              Restrict by
-            </span>
-            <div
-              className="segmented"
-              role="group"
-              aria-labelledby={kindLabelId}
-            >
-              {(["recurring_day_time_block", "time_of_day_block"] as const).map(
-                (kind) => (
+          {!isNew && (
+            <div className="field-group span-all">
+              <span className="field-label" id={kindLabelId}>
+                Restrict by
+              </span>
+              <div
+                className="segmented"
+                role="group"
+                aria-labelledby={kindLabelId}
+              >
+                {(
+                  ["recurring_day_time_block", "time_of_day_block"] as const
+                ).map((kind) => (
                   <button
                     key={kind}
                     type="button"
@@ -192,10 +206,10 @@ export function RestrictionForm({
                   >
                     {restrictionKindLabels[kind]}
                   </button>
-                ),
-              )}
+                ))}
+              </div>
             </div>
-          </div>
+          )}
 
           {!recurring ? (
             <div className="field-group span-all">
@@ -351,7 +365,7 @@ export function RestrictionForm({
           type="button"
           className="btn btn-quiet"
           disabled={busy}
-          onClick={() => edits.change(onCancel)}
+          onClick={() => edits.changeFor(formSourceId, onCancel)}
         >
           Cancel
         </button>

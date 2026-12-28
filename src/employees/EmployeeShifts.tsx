@@ -9,7 +9,6 @@ import {
   positionWithSlot,
 } from "../lib/board";
 import { formatHours } from "../lib/duration";
-import { displayShiftInterval } from "../lib/localDateTime";
 import { scheduleHref, type Assignment, type Schedule } from "../lib/schedules";
 import { totalPaidMinutes } from "../lib/schedulingPolicy";
 import {
@@ -18,9 +17,8 @@ import {
   validationCodeLabel,
   type Finding,
 } from "../lib/validation";
-import { CopyButton } from "../components/CopyPath";
+import { LoadingLine } from "../components/LoadingLine";
 import { LoadError } from "../RecordControls";
-import { ScheduleStatusTag } from "../schedule/PlanTags";
 import { dayText } from "./sentences";
 
 function statusLabel(f: Finding) {
@@ -99,35 +97,15 @@ export const EmployeeShifts = memo(function EmployeeShifts({
     }
     return tags;
   }, [checked, shifts]);
-  const handout = useMemo(
-    () =>
-      [
-        `${schedule.name} (${formatHours(minutes)} scheduled)`,
-        ...shifts.map(
-          (a) => `${displayShiftInterval(a, true)}, ${positionWithSlot(a)}`,
-        ),
-      ].join("\n"),
-    [schedule.name, minutes, shifts],
-  );
-
   return (
     <section>
-      <header>
-        <h3>{schedule.name}</h3>
-        <ScheduleStatusTag schedule={schedule} />
+      <p className="fine-print" style={{ margin: "0 0 8px" }}>
         <strong>{formatHours(minutes)} scheduled</strong>
-        <span>
-          <CopyButton
-            text={handout}
-            label="Copy personal schedule"
-            copied="Copied ✓"
-          />
-        </span>
-      </header>
+      </p>
       {validation.error && (
         <LoadError message={validation.error} onRetry={validation.reload} />
       )}
-      {status && <p>{status}</p>}
+      {status && <LoadingLine text={status} />}
       {checked && (!checked.complete || checked.truncated) && (
         <p className="notice notice-warn">Some rule results are unavailable.</p>
       )}

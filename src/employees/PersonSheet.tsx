@@ -11,6 +11,7 @@ import {
   type Ref,
 } from "react";
 import { Link } from "react-router";
+import { CopyButton } from "../components/CopyPath";
 import { LoadingLine } from "../components/LoadingLine";
 import { RecordStatusTag } from "../components/RecordStatusTag";
 import {
@@ -30,8 +31,13 @@ import {
   loadSchedulingEntries,
   upcomingEntries,
 } from "../lib/availabilityPto";
+import { positionWithSlot } from "../lib/board";
 import { formatHours } from "../lib/duration";
-import type { SchedulingPolicy, StaffMinimum } from "../lib/schedulingPolicy";
+import {
+  totalPaidMinutes,
+  type SchedulingPolicy,
+  type StaffMinimum,
+} from "../lib/schedulingPolicy";
 import { plural } from "../lib/text";
 import { timeOfDayTitle } from "../lib/timeOfDay";
 import {
@@ -48,7 +54,7 @@ import {
   type EmployeeRestriction,
 } from "../lib/employees";
 import type { CommandResult, Weekday } from "../lib/ipc";
-import { shiftBeforeDate } from "../lib/localDateTime";
+import { displayShiftInterval, shiftBeforeDate } from "../lib/localDateTime";
 import { isActive, type RecordFilter, type RecordStatus } from "../lib/records";
 import {
   listEmployeeAssignments,
@@ -68,6 +74,7 @@ import {
   factEditors,
   factTitles,
   isPanelFact,
+  type EditableRecordFact,
   type Fact,
   type RecordFact,
 } from "./facts";
@@ -78,7 +85,6 @@ import { scheduleStats } from "./scheduleStats";
 import { ScheduleStrip } from "./ScheduleStrip";
 import {
   availabilitySentence,
-  blockedSentences,
   blockedTargets,
   holidaySentence,
   hoursSentence,
@@ -216,6 +222,9 @@ export function PersonSheet({
   const sheetId = useId();
   const shiftsId = useId();
   const sheetTabsId = useId();
+  const setScheduleSourceId = useId();
+  const [resetEpoch, setResetEpoch] = useState(0);
+  const setScheduleDirty = edits.isDirtyFor(setScheduleSourceId);
   const workweekStart = policy?.workweekStart ?? "sunday";
   const archived = employee.archived_at !== null;
   const [activeTab, setActiveTab] = useState<SheetTab>(() => {
@@ -223,7 +232,21 @@ export function PersonSheet({
     if (opened && !archived) return factTab(opened);
     return "overview";
   });
-  const [open, setOpen] = useState<Fact | null>(archived ? null : opened);
+  const [open, setOpen] = useState<Fact | null>(
+    archived || opened === "works" || opened === "never" ? null : opened,
+  );
+  const worksRef = useRef<HTMLDivElement>(null);
+  const restrictionsId = `${sheetId}-restrictions`;
+  useEffect(() => {
+    if (opened === "works") {
+      const first =
+        worksRef.current?.querySelector<HTMLElement>("button:enabled") ??
+        worksRef.current;
+      first?.focus({ preventScroll: true });
+    } else if (opened === "never") {
+      document.getElementById(restrictionsId)?.focus({ preventScroll: true });
+    }
+  }, [opened, restrictionsId]);
   const [wideRule, setWideRule] = useState<EmployeeRestriction | null>(null);
   const [patch, setPatch] = useState<Partial<EmployeeData>>({});
   /** The fact the last message is about. */
@@ -296,7 +319,7 @@ export function PersonSheet({
     rules.reload();
     shiftBlocks.reload();
     positionBlocks.reload();
-    if (open !== "set" || !edits.dirty) setSchedule.reload();
+    if (open !== "set" || !setScheduleDirty) setSchedule.reload();
     upcoming.reload();
     timeOff.reload();
   }
@@ -311,7 +334,7 @@ export function PersonSheet({
       positionBlocks.reload();
     else if (command === "update_set_schedule") {
       // The open editor accepts the revision returned by its own save.
-      if (open !== "set" || !edits.dirty) setSchedule.reload();
+      if (open !== "set" || !setScheduleDirty) setSchedule.reload();
     } else if (
       command !== "update_employee" &&
       command !== "reset_employment_defaults" &&
@@ -338,21 +361,45 @@ export function PersonSheet({
   }
   const onSheetTabKey = useTablistKeys(SHEET_TABS, activeTab, switchSheetTab);
 
-  function show(fact: Fact) {
-    onLeave(() => {
-      setPatch({});
-      mutation.setFeedback(null);
-      setActiveTab(factTab(fact));
-      setOpen(fact);
-      focusAfterRender(() => {
-        const box = editor.current;
-        return isPanelFact(fact)
-          ? box
-          : (box?.querySelector<HTMLElement>(
-              "[aria-pressed='true'], input, textarea",
-            ) ?? box);
-      });
+  function openFact(fact: Fact) {
+    setPatch({});
+    mutation.setFeedback(null);
+    setActiveTab(factTab(fact));
+    setOpen(fact);
+    focusAfterRender(() => {
+      const box = editor.current;
+      return isPanelFact(fact)
+        ? box
+        : (box?.querySelector<HTMLElement>(
+            "[aria-pressed='true'], input, textarea",
+          ) ?? box);
     });
+  }
+
+  function show(fact: Fact) {
+    if (fact === "never") {
+      if (activeTab === "rules") {
+        focusAfterRender(() => document.getElementById(restrictionsId));
+        return;
+      }
+      onLeave(() => {
+        setPatch({});
+        setOpen(null);
+        mutation.setFeedback(null);
+        setActiveTab("rules");
+        focusAfterRender(() => document.getElementById(restrictionsId));
+      });
+      return;
+    }
+    if (fact === "set" && activeTab === "rules" && !dirty) {
+      if (open === "set") {
+        focusAfterRender(() => editor.current);
+        return;
+      }
+      edits.changeFor(setScheduleSourceId, () => openFact(fact));
+      return;
+    }
+    onLeave(() => openFact(fact));
   }
   function close() {
     const fact = open;
@@ -389,6 +436,7 @@ export function PersonSheet({
     reset: () => {
       setPatch({});
       setOpen(null);
+      setResetEpoch((n) => n + 1);
       mutation.setFeedback(null);
     },
   }));
@@ -458,7 +506,7 @@ export function PersonSheet({
     weekMutation.busy ||
     !rules.currentData ||
     !templates.currentData ||
-    (open === "never" && edits.dirty);
+    (activeTab === "rules" && edits.dirty);
 
   const employeeActive = isActive(employee);
   const blockedShifts = useMemo(
@@ -481,28 +529,8 @@ export function PersonSheet({
       ),
     [positionBlocks.data, positions.data, employeeActive],
   );
-  const blocked = useMemo(
-    () =>
-      timeBlocks && blockedShifts.names && blockedPositions.names
-        ? blockedSentences(
-            timeBlocks,
-            blockedShifts.names,
-            blockedPositions.names,
-          )
-        : null,
-    [timeBlocks, blockedShifts.names, blockedPositions.names],
-  );
   // Names read before stay in use when reading them again fails.
   const templatesError = templates.data ? "" : templates.error;
-  const positionsError = positions.data ? "" : positions.error;
-  const shiftNamesError = !!blockedShifts.names?.length && templatesError;
-  const positionNamesError = !!blockedPositions.names?.length && positionsError;
-  const blockedError =
-    rules.error ||
-    shiftBlocks.error ||
-    positionBlocks.error ||
-    shiftNamesError ||
-    positionNamesError;
   const setError = setSchedule.error || templatesError;
   const setLines = useMemo(
     () =>
@@ -518,6 +546,16 @@ export function PersonSheet({
       shifts?.find((shift) => !shiftBeforeDate(shift, today)) ?? shifts?.[0],
     [shifts, today],
   );
+  const handout = useMemo(() => {
+    if (!schedule || !shifts || shifts.length === 0) return "";
+    const total = minutes ?? totalPaidMinutes(shifts);
+    return [
+      `${schedule.name} (${formatHours(total)} scheduled)`,
+      ...shifts.map(
+        (a) => `${displayShiftInterval(a, true)}, ${positionWithSlot(a)}`,
+      ),
+    ].join("\n");
+  }, [schedule, shifts, minutes]);
 
   function toggleRule(rule: Rule, removedLabel: string, blockedLabel: string) {
     if (archived || paintBusy || !rules.currentData) return;
@@ -662,7 +700,7 @@ export function PersonSheet({
     );
 
   /** A fact of the record itself: its sentence, or its editor. */
-  function recordFact(fact: RecordFact, sentence: ReactNode) {
+  function recordFact(fact: EditableRecordFact, sentence: ReactNode) {
     const Editor = factEditors[fact];
     if (open !== fact)
       return (
@@ -718,7 +756,7 @@ export function PersonSheet({
   }
 
   /** A fact kept in records of its own, with an editor that saves itself. */
-  function panelFact(fact: "never" | "set", sentence: ReactNode) {
+  function panelFact(fact: "set", sentence: ReactNode) {
     const title = factTitles[fact];
     if (open !== fact)
       return (
@@ -729,9 +767,7 @@ export function PersonSheet({
     return (
       <div className="person-fact is-panel">
         {/* The set schedule has the same words as its own heading. */}
-        <dt className={fact === "set" ? "visually-hidden" : undefined}>
-          {title}
-        </dt>
+        <dt className="visually-hidden">{title}</dt>
         <dd>
           <div
             ref={editor}
@@ -740,39 +776,16 @@ export function PersonSheet({
             aria-label={`${title} for ${label}`}
             tabIndex={-1}
           >
-            {fact === "never" ? (
-              <EmployeeRestrictions
-                employee={panelEmployee}
-                reloadEmployee={reloadEmployee}
-                edits={edits}
-                onSavingDays={setSavingDays}
-                times={rules}
-                shiftBlocks={shiftBlocks}
-                positionBlocks={positionBlocks}
-                templates={templates}
-                positions={positions}
-                week={week}
-                workweekStart={workweekStart}
-              />
-            ) : (
-              <SetScheduleSection
-                employee={panelEmployee}
-                edits={edits}
-                saved={setSchedule}
-                templates={templates}
-                missingAnchor={policy?.twoWeekAnchorDate === null}
-                workweekStart={workweekStart}
-              />
-            )}
-            <div className="person-form-actions">
-              <button
-                type="button"
-                className="btn btn-quiet"
-                onClick={() => onLeave(close)}
-              >
-                Done
-              </button>
-            </div>
+            <SetScheduleSection
+              employee={panelEmployee}
+              edits={edits}
+              sourceId={setScheduleSourceId}
+              saved={setSchedule}
+              templates={templates}
+              missingAnchor={policy?.twoWeekAnchorDate === null}
+              workweekStart={workweekStart}
+              onDone={() => edits.changeFor(setScheduleSourceId, close)}
+            />
           </div>
         </dd>
       </div>
@@ -833,7 +846,7 @@ export function PersonSheet({
         </p>
       )}
       <div
-        className="segmented person-sheet-tabs"
+        className="tabs person-sheet-tabs"
         role="tablist"
         aria-label={`Sections for ${label}`}
         onKeyDown={onSheetTabKey}
@@ -842,6 +855,7 @@ export function PersonSheet({
           <button
             key={tab}
             type="button"
+            className="tab"
             disabled={busy || saving}
             {...tabProps(activeTab === tab, `${sheetTabsId}-${tab}`)}
             onClick={() => switchSheetTab(tab)}
@@ -871,7 +885,11 @@ export function PersonSheet({
                   ) : null
                 }
               >
-                <div className="person-works-inline">
+                <div
+                  ref={worksRef}
+                  tabIndex={-1}
+                  className="person-works-inline"
+                >
                   {archived ? (
                     <span>{worksSentence(record)}</span>
                   ) : (
@@ -891,7 +909,11 @@ export function PersonSheet({
                                 aria-pressed={record[field]}
                                 disabled={busy || dirty}
                                 aria-disabled={mutation.busy || undefined}
-                                title={`Toggle ${noun}`}
+                                title={
+                                  dirty
+                                    ? "Save or cancel the open edit first"
+                                    : `Toggle ${noun}`
+                                }
                                 onClick={() => quickToggleCap(field, noun)}
                               >
                                 {text}
@@ -966,7 +988,11 @@ export function PersonSheet({
                 setWideRule(null);
                 weekMutation.setFeedback(null);
               }}
-              onOpenNeverWorks={archived ? undefined : () => show("never")}
+              onOpenNeverWorks={() => {
+                const heading = document.getElementById(restrictionsId);
+                heading?.scrollIntoView({ block: "nearest" });
+                heading?.focus();
+              }}
               onToggleCell={archived ? undefined : toggleUsualWeekCell}
               onToggleDay={archived ? undefined : toggleUsualWeekDay}
               onToggleBand={archived ? undefined : toggleUsualWeekBand}
@@ -978,27 +1004,23 @@ export function PersonSheet({
                     : "what they can work"
               }
             />
-            <h3 className="person-section-head">Rules &amp; set schedule</h3>
+            <EmployeeRestrictions
+              key={resetEpoch}
+              headingId={restrictionsId}
+              employee={panelEmployee}
+              reloadEmployee={reloadEmployee}
+              edits={edits}
+              onSavingDays={setSavingDays}
+              times={rules}
+              shiftBlocks={shiftBlocks}
+              positionBlocks={positionBlocks}
+              templates={templates}
+              positions={positions}
+              week={week}
+              workweekStart={workweekStart}
+            />
+            <h3 className="person-section-head">Set schedule</h3>
             <dl className="person-facts">
-              {panelFact(
-                "never",
-                blockedError ? (
-                  <LoadError
-                    message={blockedError}
-                    onRetry={() => {
-                      if (rules.error) rules.reload();
-                      if (shiftBlocks.error) shiftBlocks.reload();
-                      if (positionBlocks.error) positionBlocks.reload();
-                      if (shiftNamesError) templates.reload();
-                      if (positionNamesError) positions.reload();
-                    }}
-                  />
-                ) : blocked ? (
-                  <Lines lines={blocked} none="Nothing is blocked" />
-                ) : (
-                  <LoadingLine text="Loading restrictions…" />
-                ),
-              )}
               {panelFact(
                 "set",
                 setError ? (
@@ -1033,26 +1055,33 @@ export function PersonSheet({
                     )}
                   </div>
                   {shifts && shifts.length > 0 && (
-                    <div
-                      className="segmented"
-                      role="group"
-                      aria-label="Schedule display"
-                    >
-                      <button
-                        type="button"
-                        aria-pressed={!allShifts}
-                        onClick={() => setAllShifts(false)}
+                    <div className="cluster">
+                      <CopyButton
+                        text={handout}
+                        label="Copy personal schedule"
+                        copied="Copied ✓"
+                      />
+                      <div
+                        className="segmented"
+                        role="group"
+                        aria-label="Schedule display"
                       >
-                        Calendar
-                      </button>
-                      <button
-                        type="button"
-                        aria-pressed={allShifts}
-                        aria-controls={shiftsId}
-                        onClick={() => setAllShifts(true)}
-                      >
-                        Shift list ({shifts.length})
-                      </button>
+                        <button
+                          type="button"
+                          aria-pressed={!allShifts}
+                          onClick={() => setAllShifts(false)}
+                        >
+                          Calendar
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={allShifts}
+                          aria-controls={shiftsId}
+                          onClick={() => setAllShifts(true)}
+                        >
+                          Shift list ({shifts.length})
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>

@@ -59,8 +59,15 @@ export function effectiveBands(
   });
 }
 
-export function bandHours({ start, end }: Band) {
-  return `${start}–${end}${end < start ? " (ends next day)" : ""}`;
+export function bandHours({ start, end, startsNextDay }: Band) {
+  return `${start}–${end}${end < start ? " (ends next day)" : startsNextDay ? " (next day)" : ""}`;
+}
+
+/** Compact clock span derived from the exact effective band used by actions. */
+export function bandLabelSpan({ start, end }: Band) {
+  if (start.endsWith("00") && end.endsWith("00"))
+    return `${start.slice(0, 2)}–${end.slice(0, 2)}`;
+  return `${start.slice(0, 2)}:${start.slice(2)}–${end.slice(0, 2)}:${end.slice(2)}`;
 }
 
 export const nameList = new Intl.ListFormat("en-US", { type: "conjunction" });

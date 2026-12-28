@@ -21,6 +21,7 @@ import {
 import { weekendRotation } from "./personRules";
 import {
   bandHours,
+  bandLabelSpan,
   MATRIX_BANDS,
   type RestrictionWeek,
   type Band,
@@ -248,7 +249,7 @@ export function UsualWeek({
     >
       <div className="person-week-head">
         <h3 id={titleId}>
-          Recurring blocks{" "}
+          {paintMode ? "Recurring blocks" : "Usual week"}{" "}
           <small>
             {paintMode
               ? "click cells, days, or rows to toggle recurring blocks"
@@ -289,111 +290,141 @@ export function UsualWeek({
           </tr>
         </thead>
         <tbody>
-          {rows.map(({ time, band, cells: rowCells }) => (
-            <tr key={time}>
-              <th scope="row">
-                {paintMode && onToggleBand && week !== null ? (
-                  <button
-                    type="button"
-                    className="person-week-hdr-btn is-band"
-                    {...paintLock}
-                    title={`Block or allow all ${timeOfDayTitle[time]} shifts`}
-                    onClick={() => !busy && onToggleBand(band)}
-                  >
-                    {timeOfDayTitle[time]}
-                  </button>
-                ) : (
-                  timeOfDayTitle[time]
-                )}
-              </th>
-              {rowCells.map(
-                ({
-                  weekday,
-                  name,
-                  count,
-                  showWorked,
-                  why,
-                  wideBlock,
-                  exactBlock,
-                  canToggle,
-                  weekdayAvailOnly,
-                  blockedState,
-                  notes,
-                }) => {
-                  const words = [
-                    ...(count === null
-                      ? []
-                      : [count ? plural(count, "shift") : "No shifts"]),
-                    ...notes,
-                  ].join(". ");
-                  const cls = showWorked
-                    ? `person-cell is-worked ${timeOfDayClass[time]}${why ? " is-against" : ""}`
-                    : `person-cell${why ? " is-never hatch-off" : ""}${paintMode && !why ? " is-open-paint" : ""}`;
-                  const actionHint = wideBlock
-                    ? "Covered by a broader rule (edit under Never works)."
-                    : exactBlock
-                      ? `Remove the ${bandHours(band)} time block.`
-                      : `Block shifts overlapping ${bandHours(band)}.`;
-                  const slot = `${name} ${timeOfDayTitle[time].toLowerCase()}`;
-                  const label = words ? `${slot}: ${words}` : slot;
-                  return (
-                    <td
-                      key={weekday}
-                      tabIndex={paintMode && !canToggle ? -1 : undefined}
+          {rows.map(({ time, band, cells: rowCells }) => {
+            const spanLabel = week !== null ? bandLabelSpan(band) : null;
+            const fullSpan = bandHours(band);
+            return (
+              <tr key={time}>
+                <th scope="row">
+                  {paintMode && onToggleBand && week !== null ? (
+                    <button
+                      type="button"
+                      className="person-week-hdr-btn is-band"
+                      {...paintLock}
+                      title={`Block or allow all ${timeOfDayTitle[time]} shifts (${fullSpan})`}
+                      onClick={() => !busy && onToggleBand(band)}
                     >
-                      {paintMode && canToggle ? (
-                        <button
-                          type="button"
-                          className={`${cls} is-interactive`}
-                          {...paintLock}
-                          aria-pressed={exactBlock || wideBlock}
-                          title={`${label}. ${actionHint}`}
-                          onClick={(event) => {
-                            if (busy) return;
-                            editedCell.current =
-                              event.currentTarget.closest("td");
-                            onToggleCell?.(weekday, band);
-                          }}
-                        >
-                          {exactBlock || wideBlock ? (
-                            <span
-                              className="person-cell-mark"
-                              aria-hidden="true"
-                            >
-                              {wideBlock ? "■" : "✕"}
-                            </span>
-                          ) : (
-                            <span
-                              className="person-cell-open"
-                              aria-hidden="true"
-                            >
-                              {blockedState === "partly"
-                                ? "Partly"
-                                : weekdayAvailOnly
-                                  ? "Avail"
-                                  : count
-                                    ? `${count}·✓`
-                                    : "Open"}
-                            </span>
-                          )}
-                          <span className="visually-hidden">
-                            {label}. {actionHint}
-                          </span>
-                        </button>
-                      ) : (
-                        <span className={cls} title={label}>
-                          {showWorked ? (
-                            <b aria-hidden="true">{count}</b>
-                          ) : null}
-                          <span className="visually-hidden">{words}</span>
-                        </span>
+                      <span>{timeOfDayTitle[time]}</span>
+                      {spanLabel && (
+                        <>
+                          <small
+                            className="fine-print display"
+                            aria-hidden="true"
+                          >
+                            {" "}
+                            {spanLabel}
+                          </small>
+                          <span className="visually-hidden"> ({fullSpan})</span>
+                        </>
                       )}
-                    </td>
-                  );
-                },
-              )}
-            </tr>
-          ))}
+                    </button>
+                  ) : (
+                    <>
+                      <span>{timeOfDayTitle[time]}</span>
+                      {spanLabel && (
+                        <>
+                          <small
+                            className="fine-print display"
+                            aria-hidden="true"
+                          >
+                            {" "}
+                            {spanLabel}
+                          </small>
+                          <span className="visually-hidden"> ({fullSpan})</span>
+                        </>
+                      )}
+                    </>
+                  )}
+                </th>
+                {rowCells.map(
+                  ({
+                    weekday,
+                    name,
+                    count,
+                    showWorked,
+                    why,
+                    wideBlock,
+                    exactBlock,
+                    canToggle,
+                    weekdayAvailOnly,
+                    blockedState,
+                    notes,
+                  }) => {
+                    const words = [
+                      ...(count === null
+                        ? []
+                        : [count ? plural(count, "shift") : "No shifts"]),
+                      ...notes,
+                    ].join(". ");
+                    const cls = showWorked
+                      ? `person-cell is-worked ${timeOfDayClass[time]}${why ? " is-against" : ""}`
+                      : `person-cell${why ? " is-never hatch-off" : ""}${paintMode && !why ? " is-open-paint" : ""}`;
+                    const actionHint = wideBlock
+                      ? "Covered by a broader rule (edit under Never works)."
+                      : exactBlock
+                        ? `Remove the ${bandHours(band)} time block.`
+                        : `Block shifts overlapping ${bandHours(band)}.`;
+                    const slot = `${name} ${timeOfDayTitle[time].toLowerCase()}`;
+                    const label = words ? `${slot}: ${words}` : slot;
+                    return (
+                      <td
+                        key={weekday}
+                        tabIndex={paintMode && !canToggle ? -1 : undefined}
+                      >
+                        {paintMode && canToggle ? (
+                          <button
+                            type="button"
+                            className={`${cls} is-interactive`}
+                            {...paintLock}
+                            aria-pressed={exactBlock || wideBlock}
+                            title={`${label}. ${actionHint}`}
+                            onClick={(event) => {
+                              if (busy) return;
+                              editedCell.current =
+                                event.currentTarget.closest("td");
+                              onToggleCell?.(weekday, band);
+                            }}
+                          >
+                            {exactBlock || wideBlock ? (
+                              <span
+                                className="person-cell-mark"
+                                aria-hidden="true"
+                              >
+                                {wideBlock ? "■" : "✕"}
+                              </span>
+                            ) : (
+                              <span
+                                className="person-cell-open"
+                                aria-hidden="true"
+                              >
+                                {blockedState === "partly"
+                                  ? "Partly"
+                                  : weekdayAvailOnly
+                                    ? "Avail"
+                                    : count
+                                      ? `${count}·✓`
+                                      : "Open"}
+                              </span>
+                            )}
+                            <span className="visually-hidden">
+                              {label}. {actionHint}
+                            </span>
+                          </button>
+                        ) : (
+                          <span className={cls} title={label}>
+                            {showWorked ? (
+                              <b aria-hidden="true">{count}</b>
+                            ) : null}
+                            <span className="visually-hidden">{words}</span>
+                          </span>
+                        )}
+                      </td>
+                    );
+                  },
+                )}
+              </tr>
+            );
+          })}
         </tbody>
       </table>
       {feedback && (

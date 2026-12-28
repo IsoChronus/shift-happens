@@ -9,7 +9,6 @@ import {
   PrefersFields,
   StatusFields,
   WeekendFields,
-  WorksFields,
   type FactEditorProps,
 } from "./FactEditors";
 
@@ -31,13 +30,17 @@ export type Fact = keyof typeof factTitles;
 /** Saved with their own records, in editors of their own. */
 export type PanelFact = "never" | "set";
 export type RecordFact = Exclude<Fact, PanelFact>;
+/** Record facts that edit inside a FactForm (`works` toggles inline). */
+export type EditableRecordFact = Exclude<RecordFact, "works">;
 
 export const isPanelFact = (fact: Fact): fact is PanelFact =>
   fact === "never" || fact === "set";
 
-export const factEditors: Record<RecordFact, ComponentType<FactEditorProps>> = {
+export const factEditors: Record<
+  EditableRecordFact,
+  ComponentType<FactEditorProps>
+> = {
   hours: HoursFields,
-  works: WorksFields,
   prefers: PrefersFields,
   weekends: WeekendFields,
   holidays: HolidayFields,

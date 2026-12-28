@@ -26,6 +26,7 @@ export function FactRow({
 /** The field of one fact, with Save and Cancel for that fact alone. */
 export function FactForm({
   title,
+  dirty,
   busy,
   onSave,
   onCancel,
@@ -38,6 +39,7 @@ export function FactForm({
   onCancel: () => void;
   children: ReactNode;
 }) {
+  const unchanged = dirty === false;
   function onKeyDown(event: KeyboardEvent<HTMLFormElement>) {
     if (firstEscape(event.nativeEvent) && !busy) {
       event.preventDefault();
@@ -45,7 +47,7 @@ export function FactForm({
       onCancel();
     } else if (isSaveShortcut(event.nativeEvent)) {
       event.preventDefault();
-      if (!event.repeat) event.currentTarget.requestSubmit();
+      if (!event.repeat && !unchanged) event.currentTarget.requestSubmit();
     }
   }
   return (
@@ -57,13 +59,17 @@ export function FactForm({
       onKeyDown={onKeyDown}
       onSubmit={(event) => {
         event.preventDefault();
-        if (!busy) onSave();
+        if (!busy && !unchanged) onSave();
       }}
     >
       {children}
       {/* aria-disabled keeps focus on the button while the save runs. */}
       <div className="person-form-actions">
-        <button className="btn btn-primary" type="submit" aria-disabled={busy}>
+        <button
+          className="btn btn-primary"
+          type="submit"
+          aria-disabled={busy || unchanged}
+        >
           {busy ? "Saving…" : "Save"}
         </button>
         <button

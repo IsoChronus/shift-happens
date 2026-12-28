@@ -15,12 +15,7 @@ import {
   withMinimumRule,
   type MinimumRule,
 } from "./personRules";
-import {
-  availabilitySentence,
-  dayText,
-  typeChoices,
-  typeWords,
-} from "./sentences";
+import { dayText, typeChoices } from "./sentences";
 
 /** Each editor shows one fact of the record and hands back what changed. */
 export interface FactEditorProps {
@@ -114,6 +109,7 @@ export function HoursFields({ data, change, disabled }: FactEditorProps) {
         <button
           type="button"
           className="btn btn-sm"
+          title="Fills default minimum and clears maximum in this draft only"
           disabled={disabled || !usual}
           onClick={() => {
             if (!usual) return;
@@ -126,7 +122,7 @@ export function HoursFields({ data, change, disabled }: FactEditorProps) {
             });
           }}
         >
-          Use {typeWords[data.employment_type].toLowerCase()} defaults
+          Fill default minimum
         </button>
       </div>
       <div className="hours-bounds-grid">
@@ -263,69 +259,6 @@ export function HoursFields({ data, change, disabled }: FactEditorProps) {
   );
 }
 
-export function WorksFields({ data, change, disabled }: FactEditorProps) {
-  return (
-    <>
-      <fieldset className="person-checks" disabled={disabled}>
-        <legend>Shifts</legend>
-        <Check
-          label="Days"
-          checked={data.can_work_day_shift}
-          disabled={disabled}
-          onChange={(can_work_day_shift) => change({ can_work_day_shift })}
-        />
-        <Check
-          label="Evenings"
-          checked={data.can_work_evening_shift}
-          disabled={disabled}
-          onChange={(can_work_evening_shift) =>
-            change({ can_work_evening_shift })
-          }
-        />
-        <Check
-          label="Nights"
-          checked={data.can_work_night_shift}
-          disabled={disabled}
-          onChange={(can_work_night_shift) => change({ can_work_night_shift })}
-        />
-      </fieldset>
-      <fieldset className="person-checks" disabled={disabled}>
-        <legend>On</legend>
-        <Check
-          label="Weekdays"
-          checked={data.can_work_weekdays}
-          disabled={disabled}
-          onChange={(can_work_weekdays) => change({ can_work_weekdays })}
-        />
-        <Check
-          label="Weekends"
-          checked={data.can_work_weekends}
-          disabled={disabled}
-          onChange={(can_work_weekends) => change({ can_work_weekends })}
-        />
-        <Check
-          label="Holidays"
-          checked={data.can_work_holidays}
-          disabled={disabled}
-          onChange={(can_work_holidays) => change({ can_work_holidays })}
-        />
-      </fieldset>
-      {!data.can_work_weekdays && (
-        <p className="field-help">{availabilitySentence(data)}.</p>
-      )}
-      <fieldset className="person-checks" disabled={disabled}>
-        <legend>Trained for</legend>
-        <Check
-          label="ORTHO & OR"
-          checked={data.can_work_ortho_or}
-          disabled={disabled}
-          onChange={(can_work_ortho_or) => change({ can_work_ortho_or })}
-        />
-      </fieldset>
-    </>
-  );
-}
-
 const PREFERENCES = [
   ["none", "No preference"],
   ["day", "Days"],
@@ -386,10 +319,20 @@ export function WeekendFields({ data, change, disabled }: FactEditorProps) {
   return (
     <>
       {weekendsOff && (
-        <p className="notice notice-info">
-          This person does not work weekends (change under “Works”). Weekend
-          rotation is disabled until weekends are enabled.
-        </p>
+        <div className="notice notice-info cluster-between">
+          <span>
+            This person does not work weekends. Weekend rotation is disabled
+            until weekends are enabled.
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={disabled}
+            onClick={() => change({ can_work_weekends: true })}
+          >
+            Enable weekends
+          </button>
+        </div>
       )}
       <Choices
         label="Weekends"

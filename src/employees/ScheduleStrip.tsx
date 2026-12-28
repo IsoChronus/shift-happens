@@ -242,8 +242,16 @@ export const ScheduleStrip = memo(function ScheduleStrip({
       </ol>
       <p className="person-legend">
         <span>
-          <i className="is-worked-swatch" aria-hidden="true" />
-          Scheduled shift (click to open)
+          <i className={timeOfDayClass.day} aria-hidden="true" />
+          Day
+        </span>
+        <span>
+          <i className={timeOfDayClass.evening} aria-hidden="true" />
+          Evening
+        </span>
+        <span>
+          <i className={timeOfDayClass.night} aria-hidden="true" />
+          Night
         </span>
         <span>
           <i className="hatch-off" aria-hidden="true" />
