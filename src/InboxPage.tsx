@@ -196,6 +196,12 @@ export function InboxPage({
   const failed = summary.incomplete && !loading;
   const overdueCount = summary.dueDrafts.filter((item) => item.overdue).length;
 
+  const waitingCount =
+    summary.dueDrafts.length +
+    publications.remaining +
+    decisions.rows.filter((row) => row.status === "requested").length +
+    (summary.backupStale ? 1 : 0);
+
   return (
     <section className="page inbox-page" aria-labelledby="page-title">
       <div className="inbox-container">
@@ -208,6 +214,9 @@ export function InboxPage({
               <span className="inbox-head-date">{longDay(today)}</span>
               {overdueCount > 0 && (
                 <span className="tag tag-danger">{overdueCount} overdue</span>
+              )}
+              {waitingCount > 0 && (
+                <span className="tag tag-muted">{waitingCount} waiting</span>
               )}
             </div>
           </div>
@@ -278,6 +287,12 @@ export function InboxPage({
             onReload={reload}
           />
           <BackupCard summary={summary} today={today} />
+          {waiting && (
+            <p className="fine-print inbox-keys-hint">
+              <kbd>J</kbd>/<kbd>K</kbd> move · <kbd>Enter</kbd> open ·{" "}
+              <kbd>A</kbd> approve · <kbd>D</kbd> deny · <kbd>Z</kbd> undo
+            </p>
+          )}
         </section>
 
         <StoppedPanel

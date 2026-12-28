@@ -81,13 +81,18 @@
   .inbox-row {
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
+    align-items: flex-start;
     gap: 8px 12px;
     padding: 12px 16px;
+    border-left: 3px solid transparent;
     transition: background-color 110ms ease;
   }
   .inbox-row:hover {
     background: color-mix(in oklab, var(--board-2) 60%, transparent);
+  }
+  .inbox-row:focus-within {
+    border-left-color: var(--accent);
+    background: color-mix(in oklab, var(--highlight-soft) 45%, transparent);
   }
   .inbox-card > * + .inbox-row {
     border-top: 1px solid var(--rule);
@@ -96,6 +101,10 @@
     outline: 2px solid var(--focus);
     outline-offset: -3px;
     border-radius: var(--radius-md);
+  }
+  .inbox-keys-hint {
+    margin: 4px 0 0;
+    text-align: center;
   }
   .inbox-row.is-decided {
     background: var(--board-2);
@@ -162,7 +171,7 @@
   }
   .inbox-ratio {
     color: var(--ink-2);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
     font-weight: 600;
   }
   .inbox-row-text {
@@ -187,7 +196,7 @@
   .inbox-row-text small {
     display: block;
     color: var(--ink-2);
-    font-size: 13.5px;
+    font-size: var(--text-sm);
     line-height: 1.45;
   }
   .inbox-name {
@@ -240,7 +249,7 @@
     padding: 14px 16px;
     border: 1px solid var(--rule);
     border-radius: var(--radius-lg);
-    background: var(--board-2);
+    background: var(--board);
   }
   .stopped-panel.is-refreshing {
     opacity: 0.72;
@@ -271,7 +280,7 @@
   }
   .stopped-text {
     margin: 0;
-    font-size: 14.5px;
+    font-size: var(--text-base);
     line-height: 1.45;
     overflow-wrap: anywhere;
   }
@@ -304,7 +313,8 @@
     padding: 0;
     list-style: none;
   }
-  .stopped-list button {
+  .stopped-list button,
+  .stopped-list a.stopped-item-link {
     display: flex;
     align-items: center;
     gap: 10px;
@@ -314,11 +324,13 @@
     border-top: 1px solid var(--rule);
     background: none;
     color: var(--ink);
-    font-size: 13.5px;
+    font-size: var(--text-sm);
     text-align: left;
+    text-decoration: none;
   }
-  .stopped-list button:hover {
-    background: var(--board);
+  .stopped-list button:hover,
+  .stopped-list a.stopped-item-link:hover {
+    background: var(--board-2);
   }
   .stopped-list .tod-card {
     flex: none;

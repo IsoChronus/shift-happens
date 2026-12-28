@@ -2,7 +2,6 @@ import { memo, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
 import { LoadingLine } from "../components/LoadingLine";
 import { useAsyncQuery } from "../hooks/useCommandQuery";
-import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
 import { onAppEvent } from "../lib/appEvents";
 import type { AttentionSummary } from "../lib/attentionSignals";
 import {
@@ -354,8 +353,6 @@ export const StoppedPanel = memo(function StoppedPanel({
   refreshVersion: number;
 }) {
   const [changes, setChanges] = useState(readRecentChanges);
-  const [shownId, setShownId] = useState<string | null>(null);
-  const focusAfter = useFocusAfterRender();
   const [pendingChange, setPendingChange] = useState<{
     roster: boolean;
   } | null>(null);
@@ -386,8 +383,7 @@ export const StoppedPanel = memo(function StoppedPanel({
   if (!changes.length || !visible) return null;
 
   const usable = data?.changes ?? [];
-  const shown =
-    usable.find((change) => change.shift.id === shownId) ?? usable[0];
+  const shown = usable[0];
   const earlier = usable
     .filter((change) => change !== shown)
     .slice(0, EARLIER_SHOWN);
@@ -457,14 +453,9 @@ export const StoppedPanel = memo(function StoppedPanel({
               <ul className="stopped-list">
                 {earlier.map((change) => (
                   <li key={change.shift.id}>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShownId(change.shift.id);
-                        focusAfter(() =>
-                          document.getElementById("stopped-text"),
-                        );
-                      }}
+                    <Link
+                      className="stopped-item-link"
+                      to={`${scheduleHref(change.scheduleId)}&assignment=${encodeURIComponent(change.shift.id)}`}
                     >
                       <span
                         className={`tod-card prewrap ${change.shift.personId ? timeOfDayClass[change.shift.time] : "is-open"}`}
@@ -490,8 +481,8 @@ export const StoppedPanel = memo(function StoppedPanel({
                           </>
                         )}
                       </span>
-                      <em>Select</em>
-                    </button>
+                      <em>Open →</em>
+                    </Link>
                   </li>
                 ))}
               </ul>

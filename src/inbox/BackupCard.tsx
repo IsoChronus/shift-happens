@@ -180,9 +180,7 @@ export function BackupCard({
           <Link to="/backup">Open the Backup page</Link>
         </BackupFailure>
       )}
-      <BackupWarnings warnings={warnings}>
-        <Link to="/backup">Open the Backup page</Link>
-      </BackupWarnings>
+      <BackupWarnings warnings={warnings} />
       {confirmation && (
         <Confirmation
           title="Replace this existing backup file?"

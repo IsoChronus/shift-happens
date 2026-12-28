@@ -26,7 +26,7 @@ export function SetupCard({ items }: { items: readonly SetupItem[] | null }) {
       : `${done}/${items.length} done`;
   return (
     <section className={`inbox-card ${tierClass}`} aria-labelledby={sectionId}>
-      <h3 id={sectionId}>Getting started</h3>
+      <h3 id={sectionId}>Setup</h3>
       <div
         className="inbox-row"
         data-inbox-row="setup"
@@ -43,7 +43,7 @@ export function SetupCard({ items }: { items: readonly SetupItem[] | null }) {
           </div>
           <small>
             {next
-              ? `${done}/${items.length} done · Next: ${next.title} — ${next.detail}`
+              ? `Next: ${next.title} — ${next.detail}`
               : "Setup is complete. You can build your first draft."}
           </small>
         </div>

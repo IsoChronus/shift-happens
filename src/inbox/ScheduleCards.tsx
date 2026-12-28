@@ -12,7 +12,7 @@ import {
 } from "../lib/schedules";
 import { plural } from "../lib/text";
 import { ownName, planLabel } from "../year/yearPlan";
-import { countWord, daysBetween, monthDay, weekdayText } from "./words";
+import { daysBetween, monthDay, weekdayText } from "./words";
 
 /** "Started Sunday", "Starts in 10 days" */
 function startText(start: string, today: string) {
@@ -51,18 +51,6 @@ function ScheduleName({
       {detail && <span>· {detail}</span>}
     </p>
   );
-}
-
-function dueTitle(items: AttentionSummary["dueDrafts"]) {
-  const late = items.filter((item) => item.overdue).length;
-  const one = items.length === 1;
-  const state =
-    late === items.length
-      ? "past"
-      : late === 0
-        ? "close to"
-        : "past or close to";
-  return `${countWord(items.length)} ${one ? "schedule is" : "schedules are"} ${state} ${one ? "its" : "their"} publish target`;
 }
 
 function countText(count: SavedShiftCount | null | undefined) {
@@ -105,7 +93,7 @@ export function DueSchedules({
       className={`inbox-card ${anyOverdue ? "is-tier-danger" : "is-tier-warn"}`}
       aria-labelledby="inbox-due"
     >
-      <h3 id="inbox-due">{dueTitle(items)}</h3>
+      <h3 id="inbox-due">Publish deadlines ({items.length})</h3>
       {items.map(({ schedule, deadline, overdue }) => {
         // Null once the read is over without a count for it.
         const count = counts.error
@@ -260,7 +248,7 @@ export function AwaitingPublication({
       <h3 id="inbox-publish">
         {remaining === 0
           ? "Publication recorded"
-          : `${countWord(remaining)} ${remaining === 1 ? "schedule is" : "schedules are"} final but not published`}
+          : `Awaiting publication (${remaining})`}
       </h3>
       {error && (
         <div role="alert" className="notice notice-error is-dismissible">
