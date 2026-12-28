@@ -43,7 +43,7 @@ function searchable(schedule: Schedule) {
   return searchText([name, dates, start_date, end_date, ...ends].join(" "));
 }
 
-type SortCol = "dates" | "state" | "publishing" | "updated";
+type SortCol = "dates" | "state" | "open" | "publishing" | "updated";
 
 /** Every saved schedule, newest dates first, with search and filters. */
 export function ScheduleList({
@@ -100,6 +100,13 @@ export function ScheduleList({
           b.start_date.localeCompare(a.start_date)
         );
       }
+      if (sortCol === "open") {
+        const aOpen = counts.get(a.id)?.open ?? -1;
+        const bOpen = counts.get(b.id)?.open ?? -1;
+        return (
+          dir * (aOpen - bOpen) || b.start_date.localeCompare(a.start_date)
+        );
+      }
       if (sortCol === "publishing") {
         return (
           dir * (publishKey(a) - publishKey(b)) ||
@@ -112,7 +119,7 @@ export function ScheduleList({
         dir * compareMetadataInstants(a.created_at, b.created_at)
       );
     });
-  }, [schedules, sortCol, sortAsc, reminder, today]);
+  }, [schedules, sortCol, sortAsc, reminder, today, counts]);
   function toggleSort(col: SortCol) {
     if (sortCol === col) setSortAsc((v) => !v);
     else {
@@ -138,11 +145,9 @@ export function ScheduleList({
   const dueUnknown = reminder.kind === "loading" || reminder.kind === "failed";
   const countOf = (value: ListFilter) =>
     value === "due" && reminder.kind !== "on" ? null : lists[value].length;
-  const visibleFilters = useMemo(() => {
-    if (listFilters.some((item) => item.value === filter)) return listFilters;
-    const extra = allListFilters.find((item) => item.value === filter);
-    return extra ? [...listFilters, extra] : listFilters;
-  }, [filter]);
+  const extraFilter = listFilters.some((item) => item.value === filter)
+    ? null
+    : (allListFilters.find((item) => item.value === filter) ?? null);
 
   function emptyText() {
     if (query) return "No schedules match that search.";
@@ -188,7 +193,7 @@ export function ScheduleList({
     <>
       <div className="yl-bar">
         <div className="pill-row" role="group" aria-label="Show schedules">
-          {visibleFilters.map(({ value, label }) => {
+          {listFilters.map(({ value, label }) => {
             const count = countOf(value);
             return (
               <button
@@ -219,9 +224,22 @@ export function ScheduleList({
           }}
         />
       </div>
-      {(query ||
+      {(extraFilter ||
+        query ||
         ((filter === "due" || filter === "needs_action") && !dueUnknown)) && (
         <p className="yl-help">
+          {extraFilter && (
+            <span>
+              Filtered: <strong>{extraFilter.label}</strong>{" "}
+              <button
+                type="button"
+                className="btn-link"
+                onClick={() => onFilter("needs_action")}
+              >
+                Show Needs action
+              </button>{" "}
+            </span>
+          )}
           {query && (
             <span>
               Showing {rows.length} of {unfilteredLists[filter].length}.{" "}
@@ -303,8 +321,24 @@ export function ScheduleList({
                     State {sortGlyph("state")}
                   </button>
                 </th>
-                <th scope="col" className="num">
-                  Open
+                <th
+                  scope="col"
+                  className="num"
+                  aria-sort={
+                    sortCol === "open"
+                      ? sortAsc
+                        ? "ascending"
+                        : "descending"
+                      : "none"
+                  }
+                >
+                  <button
+                    type="button"
+                    className={`table-sort-btn${sortCol === "open" ? " is-active" : ""}`}
+                    onClick={() => toggleSort("open")}
+                  >
+                    Open {sortGlyph("open")}
+                  </button>
                 </th>
                 <th
                   scope="col"
