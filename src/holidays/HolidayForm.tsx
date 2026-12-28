@@ -235,7 +235,7 @@ export function HolidayForm({
           <p className="field-help">
             No active holiday plan has shifts. Add one under{" "}
             <Link to="/positions-coverage?plans=holiday">
-              Coverage plans and holidays
+              Coverage &amp; positions
             </Link>
             .
           </p>

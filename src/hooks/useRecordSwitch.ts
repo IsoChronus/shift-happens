@@ -4,13 +4,15 @@ import { useFocusAfterRender } from "./useFocusAfterRender";
 import { useRecordMutation, type MutationOptions } from "./useRecordMutation";
 import { useWriteGuard } from "./useWindowDraft";
 
-type Destination<Row> =
-  { kind: "row"; row: Row } | { kind: "new" } | { kind: "close" };
+type Destination<Row, Meta = undefined> =
+  | { kind: "row"; row: Row; meta?: Meta }
+  | { kind: "new"; meta?: Meta }
+  | { kind: "close" };
 
 /** Keep the destination with the submitted save, including when a second
  * confirmation is needed to deactivate a record. Canceling or failing a
  * save leaves no pending navigation for the next submission. */
-export function useRecordSwitch<Row extends RecordMetadata>({
+export function useRecordSwitch<Row extends RecordMetadata, Meta = undefined>({
   subject,
   onBusyChange,
   current,
@@ -24,14 +26,14 @@ export function useRecordSwitch<Row extends RecordMetadata>({
   onBusyChange?: (busy: boolean) => void;
   current: Row | null | undefined;
   dirty: boolean;
-  open: (row: Row | null) => void;
+  open: (row: Row | null, meta?: Meta) => void;
   close: () => void;
   refresh: () => void;
   /** Called with a new record that stays open once saved, so that the page can
    * drop the filters that would leave it out of the list. */
   added?: (row: Row) => void;
 }) {
-  const [pending, setPending] = useState<Destination<Row> | null>(null);
+  const [pending, setPending] = useState<Destination<Row, Meta> | null>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const listHeading = useRef<HTMLParagraphElement>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
@@ -44,18 +46,18 @@ export function useRecordSwitch<Row extends RecordMetadata>({
     focusAfterRender(() => detailHeading.current);
   }
 
-  function move(target: Destination<Row>) {
+  function move(target: Destination<Row, Meta>) {
     mutation.setFeedback(null);
     if (target.kind === "close") {
       close();
       focusAfterRender(() => listHeading.current);
     } else {
-      open(target.kind === "new" ? null : target.row);
+      open(target.kind === "new" ? null : target.row, target.meta);
       focusDetail();
     }
   }
 
-  function requestSwitch(target: Destination<Row>) {
+  function requestSwitch(target: Destination<Row, Meta>) {
     if (mutation.busy) return;
     if (
       target.kind === "row" &&

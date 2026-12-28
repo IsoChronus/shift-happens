@@ -1,8 +1,9 @@
 import { Link } from "react-router";
+import { Popover } from "../Popover";
 import type { RotationPreview as Rotation } from "../lib/holidays";
 import { groupLabel } from "./labels";
 
-/** Compact single-row rotation summary (the full 3-year projection lives in 3-Year Matrix). */
+/** Compact single-row rotation summary with direct staff-group links and a non-reflowing rules popover. */
 export function RotationPreview({
   rotation,
   setACount,
@@ -41,40 +42,51 @@ export function RotationPreview({
         {(noneCount ?? 0) > 0 && (
           <span className="tag">No set ({noneCount})</span>
         )}
-        <details className="hol-rotation-info">
-          <summary>Staff groups &amp; rules</summary>
-          <div className="hol-rotation-info-body">
-            {groupCounts && (
-              <div className="hol-staff-groups">
-                <span className="fine-print">Active staff:</span>
-                <Link
-                  className="tag tag-set-a"
-                  to="/employees?show=active&group=a"
-                >
-                  Group A · {groupCounts.a}
-                </Link>
-                <Link
-                  className="tag tag-set-b"
-                  to="/employees?show=active&group=b"
-                >
-                  Group B · {groupCounts.b}
-                </Link>
-                {groupCounts.none > 0 && (
-                  <Link className="tag" to="/employees?show=active&group=none">
-                    No group · {groupCounts.none}
-                  </Link>
-                )}
-              </div>
+        {groupCounts && (
+          <>
+            <Link
+              className="btn btn-sm btn-quiet"
+              to="/employees?show=active&group=a"
+              title="View active staff in Group A"
+            >
+              Group A: {groupCounts.a}
+            </Link>
+            <Link
+              className="btn btn-sm btn-quiet"
+              to="/employees?show=active&group=b"
+              title="View active staff in Group B"
+            >
+              Group B: {groupCounts.b}
+            </Link>
+            {groupCounts.none > 0 && (
+              <Link
+                className="btn btn-sm btn-quiet"
+                to="/employees?show=active&group=none"
+                title="View active staff without a holiday group"
+              >
+                No group: {groupCounts.none}
+              </Link>
             )}
-            <p className="fine-print">
-              Holiday groups alternate every year starting from{" "}
-              <span className="display">{rotation.start_year}</span> (swapping
-              on Jan 1). Keep New Year&apos;s Eve and New Year&apos;s Day in the{" "}
-              <strong>same set</strong> so one group doesn&apos;t work both
-              back-to-back. Staff need Holidays enabled to work any holiday.
-            </p>
-          </div>
-        </details>
+          </>
+        )}
+        <Popover
+          label="Rotation rules"
+          className="btn btn-sm btn-quiet"
+          panelLabel="Holiday rotation rules"
+          panelRole="group"
+          panelClassName="draft-how-popover"
+        >
+          <p>
+            Holiday groups alternate every year starting from{" "}
+            <span className="display">{rotation.start_year}</span> (swapping on
+            Jan 1).
+          </p>
+          <p>
+            Keep New Year&apos;s Eve and New Year&apos;s Day in the{" "}
+            <strong>same set</strong> so one group doesn&apos;t work both
+            back-to-back. Staff need Holidays enabled to work any holiday.
+          </p>
+        </Popover>
       </div>
     </section>
   );

@@ -5,6 +5,7 @@ import {
 } from "../components/RecordStatusTag";
 import type { HolidayListEntry, HolidaySet } from "../lib/holidays";
 import { displayFriendlyDate } from "../lib/localDate";
+import { isActive } from "../lib/records";
 import { holidaySets, type HolidayLabel } from "./labels";
 
 function HolidaySetTag({ set }: { set: HolidaySet }) {
@@ -93,6 +94,7 @@ export function HolidayList({
           {rows.map((row) => {
             const selected = row.id === selectedId;
             const hasCollision =
+              isActive(row) &&
               row.resolved_date !== null &&
               collisionDates.has(row.resolved_date);
             return (
@@ -120,13 +122,10 @@ export function HolidayList({
                     ) : (
                       `No date in ${year}`
                     )}
-                  </span>
-                  <span className="record-meta hol-item-meta">
+                    {" · "}
                     <HolidaySetTag set={row.holiday_set} />
-                    {row.coverage_behavior === "custom" ? (
+                    {row.coverage_behavior === "custom" && (
                       <span className="tag tag-info">Custom</span>
-                    ) : (
-                      <span>Normal coverage</span>
                     )}
                   </span>
                 </button>

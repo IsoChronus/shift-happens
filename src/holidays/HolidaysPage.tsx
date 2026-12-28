@@ -130,6 +130,7 @@ export function Holidays() {
   >("all");
   const [viewMode, setViewMode] = useState<"year" | "matrix">("year");
   const [pendingMatrix, setPendingMatrix] = useState(false);
+  const [returnToMatrix, setReturnToMatrix] = useState(false);
   const [search, setSearch] = useState("");
   const searchField = useRef<HTMLInputElement>(null);
   const staffGroups = useCommandQuery("holiday-staff-groups", () =>
@@ -215,17 +216,25 @@ export function Holidays() {
     requestSwitch,
     saveOptions,
     archiveOptions,
-  } = useRecordSwitch<Holiday>({
+  } = useRecordSwitch<Holiday, { readonly returnToMatrix: boolean }>({
     subject: "this holiday",
     current: viewMode === "year" ? draft?.row : null,
     dirty: isDirty,
-    open: (row) => {
+    open: (row, meta) => {
       // A successful submit resumes the view requested by that submit.
       setViewMode(pendingMatrix ? "matrix" : "year");
+      if (pendingMatrix) setReturnToMatrix(false);
+      else if (meta !== undefined) setReturnToMatrix(meta.returnToMatrix);
       setDraft({ row, data: row ? holidayData(row) : newHoliday });
       setEpoch((v) => v + 1);
     },
-    close: () => setDraft(null),
+    close: () => {
+      setDraft(null);
+      if (returnToMatrix) {
+        setReturnToMatrix(false);
+        setViewMode("matrix");
+      }
+    },
     refresh: yearInfo.reload,
     added: (row) => {
       setFilter((f) => (matchesFilter(row, f) ? f : "current"));
@@ -284,6 +293,23 @@ export function Holidays() {
       ),
     [current, filter, setChoice, coverageChoice, term, labelHoliday],
   );
+  const yearCollisionDates = useMemo(() => {
+    const all = current?.holidays ?? [];
+    const rotations = current?.rotations ?? [];
+    return rotations.map((_, offset) => {
+      if (offset === 0) return current?.collisionDates ?? new Set<string>();
+      const seen = new Set<string>();
+      const dupes = new Set<string>();
+      for (const h of all) {
+        if (!isActive(h)) continue;
+        const iso = h.following_dates[offset - 1] ?? null;
+        if (!iso) continue;
+        if (seen.has(iso)) dupes.add(iso);
+        else seen.add(iso);
+      }
+      return dupes;
+    });
+  }, [current]);
   const totalHolidays = current?.holidays.length ?? 0;
   function resetFilters() {
     setFilter("current");
@@ -298,6 +324,7 @@ export function Holidays() {
       setPendingMatrix(true);
       return;
     }
+    setReturnToMatrix(false);
     setViewMode(next);
   }
   const yearSummary = useMemo(() => {
@@ -407,7 +434,9 @@ export function Holidays() {
             className="btn btn-primary"
             type="button"
             disabled={busy || !validYear || !current || !!loadError}
-            onClick={() => requestSwitch({ kind: "new" })}
+            onClick={() =>
+              requestSwitch({ kind: "new", meta: { returnToMatrix: false } })
+            }
           >
             Add holiday
           </button>
@@ -509,17 +538,22 @@ export function Holidays() {
                   noneCount={yearSummary.noSet}
                   groupCounts={staffGroups.data ? groupCounts : undefined}
                 />
-                <CollisionList
-                  year={year}
-                  collisions={current.collisions}
-                  labelHoliday={labelHoliday}
-                  disabled={busy || refreshing}
-                  onSelectHoliday={(id) => {
-                    const match = current.holidays.find((r) => r.id === id);
-                    if (match) requestSwitch({ kind: "row", row: match });
-                  }}
-                />
               </div>
+              <CollisionList
+                year={year}
+                collisions={current.collisions}
+                labelHoliday={labelHoliday}
+                disabled={busy || refreshing}
+                onSelectHoliday={(id) => {
+                  const match = current.holidays.find((r) => r.id === id);
+                  if (match)
+                    requestSwitch({
+                      kind: "row",
+                      row: match,
+                      meta: { returnToMatrix: false },
+                    });
+                }}
+              />
             </div>
           )}
           {totalHolidays === 0 && !draft ? (
@@ -532,7 +566,12 @@ export function Holidays() {
                 type="button"
                 className="btn btn-primary"
                 disabled={busy}
-                onClick={() => requestSwitch({ kind: "new" })}
+                onClick={() =>
+                  requestSwitch({
+                    kind: "new",
+                    meta: { returnToMatrix: false },
+                  })
+                }
               >
                 Add holiday
               </button>
@@ -541,14 +580,25 @@ export function Holidays() {
             <HolidayEquityMatrix
               holidays={visible}
               totalCount={totalHolidays}
-              collisionDates={current.collisionDates}
+              yearCollisionDates={yearCollisionDates}
               labelHoliday={labelHoliday}
               rotations={current.rotations}
               disabled={busy || refreshing}
               groupCounts={staffGroups.data ? groupCounts : undefined}
-              onEdit={(row) => requestSwitch({ kind: "row", row })}
+              onEdit={(row) => {
+                requestSwitch({
+                  kind: "row",
+                  row,
+                  meta: { returnToMatrix: true },
+                });
+              }}
               onResetFilters={resetFilters}
-              onAdd={() => requestSwitch({ kind: "new" })}
+              onAdd={() => {
+                requestSwitch({
+                  kind: "new",
+                  meta: { returnToMatrix: false },
+                });
+              }}
             />
           ) : (
             <div className="split">
@@ -562,11 +612,34 @@ export function Holidays() {
                 dirty={isDirty}
                 busy={busy || refreshing}
                 headingRef={listHeading}
-                onChoose={(row) => requestSwitch({ kind: "row", row })}
+                onChoose={(row) => {
+                  requestSwitch({
+                    kind: "row",
+                    row,
+                    meta: { returnToMatrix: false },
+                  });
+                }}
                 onResetFilters={resetFilters}
-                onAdd={() => requestSwitch({ kind: "new" })}
+                onAdd={() => {
+                  requestSwitch({
+                    kind: "new",
+                    meta: { returnToMatrix: false },
+                  });
+                }}
               />
               <div className="split-detail">
+                {returnToMatrix && draft && (
+                  <div style={{ marginBottom: 8 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-quiet"
+                      disabled={busy}
+                      onClick={() => switchView("matrix")}
+                    >
+                      ← Back to 3-year matrix
+                    </button>
+                  </div>
+                )}
                 {draft ? (
                   <HolidayForm
                     formRef={formRef}
@@ -632,6 +705,7 @@ export function Holidays() {
                                   requestSwitch({
                                     kind: "row",
                                     row: yearSummary.nextUpcoming!,
+                                    meta: { returnToMatrix: false },
                                   })
                                 }
                               >
@@ -655,7 +729,12 @@ export function Holidays() {
                       type="button"
                       className="btn btn-primary btn-sm"
                       disabled={busy}
-                      onClick={() => requestSwitch({ kind: "new" })}
+                      onClick={() =>
+                        requestSwitch({
+                          kind: "new",
+                          meta: { returnToMatrix: false },
+                        })
+                      }
                     >
                       Add holiday
                     </button>
@@ -694,6 +773,7 @@ export function Holidays() {
           onCancel={() => setPendingMatrix(false)}
           onDiscard={() => {
             setPendingMatrix(false);
+            setReturnToMatrix(false);
             setDraft((prev) =>
               prev?.row ? { row: prev.row, data: holidayData(prev.row) } : null,
             );
@@ -727,7 +807,7 @@ export function Holidays() {
 function HolidayEquityMatrix({
   holidays,
   totalCount,
-  collisionDates,
+  yearCollisionDates,
   labelHoliday,
   rotations,
   disabled,
@@ -738,7 +818,7 @@ function HolidayEquityMatrix({
 }: {
   holidays: readonly HolidayListEntry[];
   totalCount: number;
-  collisionDates: ReadonlySet<string>;
+  yearCollisionDates: readonly ReadonlySet<string>[];
   labelHoliday: HolidayLabel;
   rotations: readonly Rotation[];
   disabled: boolean;
@@ -799,16 +879,26 @@ function HolidayEquityMatrix({
               </tr>
             ) : (
               holidays.map((h) => {
-                const hasCollision =
-                  h.resolved_date !== null &&
-                  collisionDates.has(h.resolved_date);
+                const active = isActive(h);
+                const hasAnyCollision =
+                  active &&
+                  rotations.some((_, offset) => {
+                    const iso =
+                      offset === 0
+                        ? h.resolved_date
+                        : (h.following_dates[offset - 1] ?? null);
+                    return (
+                      iso !== null &&
+                      Boolean(yearCollisionDates[offset]?.has(iso))
+                    );
+                  });
                 return (
                   <tr key={h.id}>
                     <th scope="row">
                       <span className="hol-equity-name">
                         <strong>{labelHoliday(h)}</strong>
                         <RecordStatusTag record={h} />
-                        {hasCollision && (
+                        {hasAnyCollision && (
                           <span className="tag tag-danger">Collision</span>
                         )}
                       </span>
@@ -840,7 +930,7 @@ function HolidayEquityMatrix({
                       const iso =
                         offset === 0
                           ? h.resolved_date
-                          : h.following_dates[offset - 1];
+                          : (h.following_dates[offset - 1] ?? null);
                       const parsed = iso ? parseLocalDate(iso) : null;
                       if (!parsed?.ok)
                         return (
@@ -848,6 +938,10 @@ function HolidayEquityMatrix({
                             No date
                           </td>
                         );
+                      const cellCollides =
+                        active &&
+                        iso !== null &&
+                        Boolean(yearCollisionDates[offset]?.has(iso));
                       const g = requiredGroup(h, rotation);
                       const bench =
                         g && g !== "none" ? groupCounts?.[g] : undefined;
@@ -862,6 +956,9 @@ function HolidayEquityMatrix({
                             >
                               {dateLabel}
                             </span>
+                            {cellCollides && (
+                              <span className="tag tag-danger">Collision</span>
+                            )}
                             {g === null ? null : g === "none" ? (
                               <span className="muted">No group required</span>
                             ) : (

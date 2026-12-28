@@ -6,13 +6,12 @@ import type { HolidayLabel } from "./labels";
 
 /** Dates in the year that more than one active holiday falls on. */
 export function CollisionList({
-  year,
   collisions,
   labelHoliday,
   disabled = false,
   onSelectHoliday,
 }: {
-  year: number;
+  year?: number | undefined;
   collisions: CollisionPreview;
   labelHoliday: HolidayLabel;
   disabled?: boolean | undefined;
@@ -21,58 +20,53 @@ export function CollisionList({
   const count = collisions.collision_count;
   const unlisted = collisions.omitted_diagnostic_count;
   const summary = `${count} ${count === 1 ? "date has" : "dates have"} more than one active holiday. Resolve each before generating a schedule.`;
-  useAnnouncement(count === 0 ? `No collisions in ${year}` : summary);
+  useAnnouncement(count === 0 ? "" : summary);
+  if (count === 0) return null;
   return (
     <section className="hol-collision-block" aria-labelledby="collisions-title">
       <h2 id="collisions-title" className="visually-hidden">
         Holiday collisions
       </h2>
-      {count === 0 ? (
-        <span className="tag tag-ok">✓ No collisions in {year}</span>
-      ) : (
-        <div className="notice notice-warn">
+      <div className="notice notice-warn">
+        <p>
+          <span className="display">{count}</span>{" "}
+          {count === 1 ? "date has" : "dates have"} more than one active
+          holiday. Resolve each before generating a schedule.
+        </p>
+        <ul className="bullets hol-collisions">
+          {collisions.collisions.map((c) => (
+            <li key={c.date}>
+              <strong className="display">{displayFriendlyDate(c.date)}</strong>
+              :{" "}
+              {c.holidays.map((h, i) => (
+                <Fragment key={h.id}>
+                  {i > 0 && ", "}
+                  {onSelectHoliday ? (
+                    <button
+                      type="button"
+                      className="btn-link"
+                      disabled={disabled}
+                      onClick={() => onSelectHoliday(h.id)}
+                    >
+                      {labelHoliday(h)}
+                    </button>
+                  ) : (
+                    labelHoliday(h)
+                  )}
+                </Fragment>
+              ))}
+              {c.omitted_source_id_count > 0 &&
+                ` and ${c.omitted_source_id_count} more`}
+            </li>
+          ))}
+        </ul>
+        {unlisted > 0 && (
           <p>
-            <span className="display">{count}</span>{" "}
-            {count === 1 ? "date has" : "dates have"} more than one active
-            holiday. Resolve each before generating a schedule.
+            {unlisted} more {unlisted === 1 ? "date isn’t" : "dates aren’t"}{" "}
+            listed. Resolve these first, then check again.
           </p>
-          <ul className="bullets hol-collisions">
-            {collisions.collisions.map((c) => (
-              <li key={c.date}>
-                <strong className="display">
-                  {displayFriendlyDate(c.date)}
-                </strong>
-                :{" "}
-                {c.holidays.map((h, i) => (
-                  <Fragment key={h.id}>
-                    {i > 0 && ", "}
-                    {onSelectHoliday ? (
-                      <button
-                        type="button"
-                        className="btn-link"
-                        disabled={disabled}
-                        onClick={() => onSelectHoliday(h.id)}
-                      >
-                        {labelHoliday(h)}
-                      </button>
-                    ) : (
-                      labelHoliday(h)
-                    )}
-                  </Fragment>
-                ))}
-                {c.omitted_source_id_count > 0 &&
-                  ` and ${c.omitted_source_id_count} more`}
-              </li>
-            ))}
-          </ul>
-          {unlisted > 0 && (
-            <p>
-              {unlisted} more {unlisted === 1 ? "date isn’t" : "dates aren’t"}{" "}
-              listed. Resolve these first, then check again.
-            </p>
-          )}
-        </div>
-      )}
+        )}
+      </div>
     </section>
   );
 }
