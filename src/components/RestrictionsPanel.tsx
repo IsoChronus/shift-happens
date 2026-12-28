@@ -7,7 +7,11 @@ import {
 } from "../lib/records";
 import { capitalize, textSearchKey } from "../lib/text";
 import { StatusAndNotesFields } from "./RecordFields";
-import { useGuardedDraft, type DraftSwitch } from "../hooks/useDraftSwitch";
+import {
+  useGuardedDraft,
+  useSourceSaving,
+  type DraftSwitch,
+} from "../hooks/useDraftSwitch";
 import { useWriteGuard } from "../hooks/useWindowDraft";
 import { useMatrixKeys } from "../hooks/useMatrixKeys";
 import { StaffMatrixToggleCell, StaffTargetMatrix } from "./StaffTargetMatrix";
@@ -17,6 +21,7 @@ import {
   useDeferredValue,
   useEffect,
   useEffectEvent,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -136,7 +141,9 @@ export function RestrictionsPanel<
   // choice shows here first and goes into the URL after.
   const [chosenId, setChosenId] = useState<string | null>(null);
   const [seenLinkedId, setSeenLinkedId] = useState(linkedId);
-  const mutation = useRecordMutation(edits.setSaving);
+  const panelSourceId = useId();
+  const setPanelSaving = useSourceSaving(edits, panelSourceId);
+  const mutation = useRecordMutation(setPanelSaving);
   if (linkedId !== seenLinkedId) {
     setSeenLinkedId(linkedId);
     setChosenId(null);
@@ -277,7 +284,7 @@ export function RestrictionsPanel<
       ) : mode === "matrix" ? (
         <RestrictionsMatrix
           target={target}
-          onSavingChange={edits.setSaving}
+          onSavingChange={setPanelSaving}
           employees={activeStaff}
           targets={activeTargets}
           sourcesReady={sourcesReady}
@@ -335,6 +342,7 @@ export function RestrictionsPanel<
               reloadEmployee={employees.reload}
               reloadTargets={targets.reload}
               edits={edits}
+              sourceId={panelSourceId}
               mutation={mutation}
             />
           )}
@@ -742,7 +750,9 @@ export function EmployeeRestrictionSection<
   edits: DraftSwitch;
   sharedRows: PersonRestrictionList<R>;
 }) {
-  const mutation = useRecordMutation(edits.setSaving);
+  const sectionSourceId = useId();
+  const setSectionSaving = useSourceSaving(edits, sectionSourceId);
+  const mutation = useRecordMutation(setSectionSaving);
   const namedTargets = useNamedTargets(targets.data);
   useAnnouncement(
     !targets.data && !targets.error ? `Loading ${target.noun}s…` : null,
@@ -763,6 +773,7 @@ export function EmployeeRestrictionSection<
           reloadTargets={targets.reload}
           mutation={mutation}
           edits={edits}
+          sourceId={sectionSourceId}
           sharedRows={sharedRows}
         />
       ) : (
@@ -781,6 +792,7 @@ function RestrictionManager<
   targets,
   mutation,
   edits,
+  sourceId,
   sharedRows,
   sourcesReady,
   reloadEmployee,
@@ -791,6 +803,7 @@ function RestrictionManager<
   targets: readonly T[];
   mutation: Mutation;
   edits: DraftSwitch;
+  sourceId: string;
   sharedRows?: PersonRestrictionList<R>;
   sourcesReady: boolean;
   reloadEmployee: () => void;
@@ -872,7 +885,7 @@ function RestrictionManager<
     return "Blocked";
   }
   function open(row: R | null, values: RestrictionValues) {
-    edits.change(() => {
+    edits.changeFor(sourceId, () => {
       setDraft({ row, values });
       setOpened((v) => v + 1);
       setFeedback(null);
@@ -1011,7 +1024,10 @@ function RestrictionManager<
                       }
                       onClick={() => {
                         if (!busy && ready && !excluded)
-                          edits.change(() => void quickToggleTarget(t));
+                          edits.changeFor(
+                            sourceId,
+                            () => void quickToggleTarget(t),
+                          );
                       }}
                     >
                       <span className="restriction-chip-name">{t.name}</span>
@@ -1076,6 +1092,7 @@ function RestrictionManager<
           restricted={restricted}
           ready={ready}
           edits={edits}
+          sourceId={sourceId}
           initial={draft.values}
           targets={targets}
           employeeActive={employeeActive}
@@ -1155,7 +1172,7 @@ function RestrictionManager<
                           type="button"
                           disabled={busy}
                           onClick={() =>
-                            edits.change(() => {
+                            edits.changeFor(sourceId, () => {
                               setDraft(null);
                               setArchive(r);
                             })
@@ -1204,6 +1221,7 @@ function RestrictionForm<T extends RestrictionTargetRecord>({
   restricted,
   ready,
   edits,
+  sourceId,
   initial,
   targets,
   employeeActive,
@@ -1218,6 +1236,7 @@ function RestrictionForm<T extends RestrictionTargetRecord>({
   restricted: ReadonlyMap<string, string>;
   ready: boolean;
   edits: DraftSwitch;
+  sourceId: string;
   initial: RestrictionValues;
   targets: readonly T[];
   employeeActive: boolean;
@@ -1225,7 +1244,7 @@ function RestrictionForm<T extends RestrictionTargetRecord>({
   onSave: (values: RestrictionValues) => void;
   onCancel: () => void;
 }) {
-  const [values, setValues] = useGuardedDraft(initial, edits);
+  const [values, setValues] = useGuardedDraft(initial, edits, false, sourceId);
   const existing = restricted.get(values.targetId);
   const duplicate =
     values.active_status === "active" &&
@@ -1337,7 +1356,7 @@ function RestrictionForm<T extends RestrictionTargetRecord>({
           className="btn btn-quiet"
           type="button"
           disabled={busy}
-          onClick={() => edits.change(onCancel)}
+          onClick={() => edits.changeFor(sourceId, onCancel)}
         >
           Cancel
         </button>
