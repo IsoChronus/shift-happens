@@ -15,7 +15,6 @@ import {
 import type { SchedulingPolicy } from "./lib/schedulingPolicy";
 import { plural } from "./lib/text";
 import { finalizeSchedule, type ValidationResult } from "./lib/validation";
-import { AcceptedNotes } from "./schedule/CauseParts";
 import {
   ReviewPage,
   type ReviewView,
@@ -50,8 +49,7 @@ export function Finalization({
   onReloadNeighbors,
   roster,
   onOpenAssignment,
-  onQuickAssign,
-  onAddShift,
+  onOpenIssue,
   onOpenPrintPreview,
   resultBar,
   children,
@@ -72,9 +70,7 @@ export function Finalization({
   onReloadNeighbors: (() => void) | null;
   roster: AssignmentIndex;
   onOpenAssignment: (id: string, isSwap?: boolean) => void;
-  onQuickAssign?:
-    ((assignmentId: string, employeeId: string) => void) | undefined;
-  onAddShift: (date: string) => void;
+  onOpenIssue?: ((causeId: string, invalidNote?: string) => void) | undefined;
   onOpenPrintPreview: () => void;
   resultBar?: ReactNode;
   children: (finalizeButton: ReactNode) => ReactNode;
@@ -97,7 +93,6 @@ export function Finalization({
   const button = useRef<HTMLButtonElement>(null);
   const focusAfterRender = useFocusAfterRender();
   const isDraft = schedule.status === "draft" && !schedule.archived_at;
-  const { accepted } = issues.accepts;
 
   useEffect(
     () => () => {
@@ -266,8 +261,7 @@ export function Finalization({
           onLeaveReview();
         }}
         onOpenAssignment={onOpenAssignment}
-        onQuickAssign={onQuickAssign}
-        onAddShift={onAddShift}
+        onOpenIssue={onOpenIssue}
         onOpenPrintPreview={onOpenPrintPreview}
         resultBar={resultBar}
       />
@@ -305,7 +299,6 @@ export function Finalization({
           </button>
         </div>
       )}
-      {schedule.status === "final" && <AcceptedNotes accepted={accepted} />}
     </>
   );
 }

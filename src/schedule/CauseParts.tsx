@@ -4,7 +4,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type CSSProperties,
   type ReactNode,
   type Ref,
 } from "react";
@@ -16,7 +15,6 @@ import { LoadError } from "../RecordControls";
 import { useAnnouncement } from "../lib/announce";
 import type { AssignmentIndex } from "../lib/board";
 import { hoursChange } from "../lib/candidateRanking";
-import { hoursText } from "../lib/duration";
 import { hasFacts } from "../lib/findings";
 import { displayLocalDateTime } from "../lib/localDateTime";
 import { useQuickCovers, type IssueReview } from "./quickCovers";
@@ -28,12 +26,7 @@ import {
   type AcceptedFindings,
   type Finding,
 } from "../lib/validation";
-import {
-  findingText,
-  shortHoursTable,
-  type Cause,
-  type CauseNames,
-} from "./causes";
+import { findingText, type CauseNames } from "./causes";
 import { FindingDetails } from "./FindingDetails";
 import { useReviewPages } from "../hooks/useReviewPages";
 
@@ -44,79 +37,6 @@ export type OpenFinding = (
   employeeId?: string,
   isSwap?: boolean,
 ) => void;
-
-const FULL_WEEK = 40 * 60;
-const SHORT_LIST = 12;
-
-/** Who is short, and by how much, in each period. */
-export function ShortHours({
-  cause,
-  names,
-}: {
-  cause: Cause;
-  names: CauseNames;
-}) {
-  const [showsAll, setShowsAll] = useState(false);
-  const { columns, rows } = useMemo(() => shortHoursTable(cause), [cause]);
-  if (!rows.length) return null;
-  const visible = showsAll ? rows : rows.slice(0, SHORT_LIST);
-  return (
-    <div className="cause-weeks">
-      <div className="cause-weeks-scroll">
-        <table>
-          <caption>Hours short, by period</caption>
-          <thead>
-            <tr>
-              <td />
-              {columns.map(({ key, label }) => (
-                <th key={key} scope="col">
-                  {label}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map((row) => (
-              <tr key={row.employeeId}>
-                <th scope="row">{names.full(row.employeeId)}</th>
-                {columns.map(({ key }) => {
-                  const short = row.cells.get(key);
-                  return (
-                    <td key={key}>
-                      {short !== undefined && (
-                        <span
-                          className="cause-short"
-                          style={
-                            {
-                              "--v": Math.min(1, short / FULL_WEEK),
-                            } as CSSProperties
-                          }
-                        >
-                          {hoursText(short)}
-                          <span className="visually-hidden"> h</span>
-                        </span>
-                      )}
-                    </td>
-                  );
-                })}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {rows.length > SHORT_LIST && (
-        <button
-          type="button"
-          className="btn-link"
-          aria-expanded={showsAll}
-          onClick={() => setShowsAll(!showsAll)}
-        >
-          {showsAll ? "Show fewer" : `Show all ${rows.length} people`}
-        </button>
-      )}
-    </div>
-  );
-}
 
 /** A stale candidate read invalidates every decision on this review. */
 export function ReviewReadError({
@@ -140,7 +60,7 @@ export function ReviewReadError({
   );
 }
 
-/** Shared 1-click quick-assign pills used across IssuesPanel, CauseParts, and ReviewRows. */
+/** Shared 1-click quick-assign pills used across OpenShiftCoverRow and CauseParts. */
 export function QuickAssignPills({
   options,
   disabled,

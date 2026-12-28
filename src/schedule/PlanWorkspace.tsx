@@ -16,22 +16,28 @@ import {
   useEffect,
   useEffectEvent,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type MouseEvent,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import type { ArchivedDraftOutcome } from "../draft/unkeptDrafts";
 import { CloseIcon } from "../components/icons";
 import { ModalDialog } from "../components/ModalDialog";
 import { Finalization } from "../Finalization";
+import { importScheduleRoute } from "../lib/appManifest";
 import { displayLocalDate } from "../lib/localDate";
 import { setShellContext } from "../lib/shellStatus";
 import { rememberedInspectorWidth } from "../lib/theme";
 import { usePlanData } from "./usePlanData";
-import { useInspectorLayout } from "./useInspectorLayout";
+import {
+  useInspectorLayout,
+  type IssuesReturnFocus,
+} from "./useInspectorLayout";
 import { Confirmation, LoadError } from "../RecordControls";
 import { CopyButton } from "../components/CopyPath";
 import { ScheduleBoard } from "../ScheduleBoard";
@@ -84,7 +90,11 @@ import { callOffLeftOpen, forgetCalls, useCallMemory } from "../callOff/calls";
 import { DockSplitter } from "./DockSplitter";
 import { ConfirmAdd, ConfirmAssign, ConfirmRemove } from "./ConfirmEdit";
 import { changedIds, type SavedEdit } from "./editSentence";
-import { IssuesPanel, type IssueView } from "./IssuesPanel";
+import {
+  IssuesPanel,
+  type InvalidNoteHandoff,
+  type IssueView,
+} from "./IssuesPanel";
 import { PlanLifecycleDialog, type Lifecycle } from "./PlanLifecycleDialog";
 import { noteConflict, useNotesAutosave, useShiftNotes } from "./useShiftNotes";
 import { PlanMenu, type PlanMenuExtras } from "./PlanMenu";
@@ -93,7 +103,7 @@ import { HoursBalanceDialog } from "./HoursBalance";
 import { ResultBar } from "./ResultBar";
 import type { ScheduleTool } from "./ScheduleTools";
 import { AvailableBenchDrawer } from "./AvailableBenchDrawer";
-import { isTypingTarget } from "../lib/dialogFocus";
+import { isTypingTarget, trapDialogFocusIn } from "../lib/dialogFocus";
 import type { BoardFocus } from "./boardFocus";
 import { useBoardFocus } from "./useBoardFocus";
 import { useBoardPreferences, type BoardView } from "./useBoardPreferences";
@@ -260,7 +270,27 @@ export function PlanWorkspace({
     "shift",
   );
   const [issueView, setIssueView] = useState(initialIssueView);
-  const [issuesFocus, setIssuesFocus] = useState<string | null>(null);
+  const [issuesFocus, setIssuesFocus] = useState<IssuesReturnFocus | null>(
+    null,
+  );
+  const issuesFocusSeq = useRef(0);
+  const requestIssuesFocus = useCallback((target: string) => {
+    issuesFocusSeq.current += 1;
+    setIssuesFocus({ id: issuesFocusSeq.current, target });
+  }, []);
+  const consumeIssuesFocus = useCallback((id: number) => {
+    setIssuesFocus((cur) => (cur?.id === id ? null : cur));
+  }, []);
+  const [inspectorHost] = useState(() => {
+    const el = document.createElement("div");
+    el.className = "dock-inspector-host";
+    return el;
+  });
+  const dockAsideRef = useRef<HTMLElement>(null);
+  const sheetSectionRef = useRef<HTMLElement>(null);
+  const [invalidNoteHandoff, setInvalidNoteHandoff] =
+    useState<InvalidNoteHandoff | null>(null);
+  const invalidNoteSeq = useRef(0);
   /** The finding to go back to, or `REVIEW` for the review page. */
   const [returnTo, setReturnTo] = useState<string | null>(null);
   const [isSwapping, setSwapping] = useState(false);
@@ -968,6 +998,9 @@ export function PlanWorkspace({
   // A link can request Issues before the roster has loaded. Wait for its
   // actual size before showing the manual-check prompt or opening a modal.
   const issuesOpen = inspectorMode === "issues" && detail !== null;
+  if (!issuesOpen && invalidNoteHandoff !== null) {
+    setInvalidNoteHandoff(null);
+  }
   const benchOpen =
     inspectorMode === "bench" &&
     detail !== null &&
@@ -981,15 +1014,53 @@ export function PlanWorkspace({
     detail.roster.rows.length > 0 &&
     (boardPrefs.view === "employees" || boardPrefs.view === "positions");
 
-  const { isDocked, dockedOpen, sheetOpen, inspector, issuesButton } =
-    useInspectorLayout({
-      shiftOpen,
-      issuesOpen,
-      benchOpen,
-      issuesFocus,
-      candidateId: isChosen && pick ? pick.employeeId : "",
-      returnTo,
-    });
+  const {
+    isDocked,
+    dockedOpen,
+    sheetOpen,
+    anyInspectorOpen,
+    inspector,
+    issuesButton,
+    attachInspectorHost,
+    onSheetOpened,
+  } = useInspectorLayout({
+    inspectorHost,
+    shiftOpen,
+    issuesOpen,
+    benchOpen,
+    activeContextKey: shiftOpen
+      ? `shift:${row?.id ?? ""}`
+      : issuesOpen
+        ? "issues"
+        : benchOpen
+          ? "bench"
+          : "",
+    issuesFocus,
+    issuesStatus: issues.status,
+    openCauseId: issueView.cause ?? null,
+    onConsumeIssuesFocus: consumeIssuesFocus,
+    skipIssuesAutoFocus: invalidNoteHandoff !== null,
+    candidateId: isChosen && pick ? pick.employeeId : "",
+    returnTo,
+  });
+  const attachDockSlot = useCallback(
+    (node: HTMLElement | null) => {
+      dockAsideRef.current = node;
+      if (node) attachInspectorHost(node);
+    },
+    [attachInspectorHost],
+  );
+  const attachSheetSlot = useCallback(
+    (node: HTMLElement | null) => {
+      sheetSectionRef.current = node;
+      if (node) attachInspectorHost(node);
+    },
+    [attachInspectorHost],
+  );
+  useLayoutEffect(() => {
+    if (!dockedOpen && !sheetOpen) attachInspectorHost(null);
+  }, [dockedOpen, sheetOpen, attachInspectorHost]);
+  useEffect(() => () => inspectorHost.remove(), [inspectorHost]);
 
   const plan = detail?.schedule ?? initial;
   const planDetails = useMemo(() => planChoiceDetails(schedules), [schedules]);
@@ -1103,13 +1174,14 @@ export function PlanWorkspace({
     } else if (mode === "issues") {
       clearCandidate();
       if (returnTo) {
-        setIssuesFocus(returnTo);
+        requestIssuesFocus(returnTo);
         setReturnTo(null);
       }
       if (issues.status === "idle") void issues.run();
     } else {
       clearCandidate();
       setReturnTo(null);
+      setIssuesFocus(null);
     }
     setInspectorMode(mode);
   }
@@ -1131,6 +1203,9 @@ export function PlanWorkspace({
     setIssueView(view);
     setIssuesFocus(null);
   }, []);
+  const syncReturnIssueView = useCallback((view: IssueView) => {
+    setIssueView(view);
+  }, []);
 
   function showIssues(cause?: string) {
     clearCandidate();
@@ -1146,6 +1221,7 @@ export function PlanWorkspace({
     clearCandidate();
     setCallOff(null);
     setReturnTo(null);
+    setIssuesFocus(null);
     setSheetFor(null);
     setInspectorMode(null);
     setFeedback(null);
@@ -1173,6 +1249,7 @@ export function PlanWorkspace({
     setCallOff(null);
     setReviewOpen(false);
     setReturnTo(null);
+    setIssuesFocus(null);
     setSheetFor(null);
     setInspectorMode(null);
     setBoardFocus(null);
@@ -1180,6 +1257,7 @@ export function PlanWorkspace({
   function openCallOff(shift = "", absent: string | null = null) {
     setFeedback(null);
     setReviewOpen(false);
+    setIssuesFocus(null);
     setInspectorMode(null);
     requestCallOff(shift, absent);
   }
@@ -1213,6 +1291,7 @@ export function PlanWorkspace({
     setHoverId("");
     setChosenId(employeeId ?? "");
     setReturnTo(fromIssuesKey);
+    setIssuesFocus(null);
     setStepContext(
       fromIssuesKey
         ? "issue"
@@ -1336,6 +1415,16 @@ export function PlanWorkspace({
     );
   }
 
+  function hasInspectorFocus() {
+    const active = document.activeElement;
+    const host = inspector.current;
+    if (!host || !active) return false;
+    return (
+      host.contains(active) ||
+      (active instanceof HTMLDialogElement && active.contains(host))
+    );
+  }
+
   function closeInspector() {
     clearCandidate();
     if (callOffOpen) {
@@ -1347,12 +1436,13 @@ export function PlanWorkspace({
       return;
     }
     if (returnTo) {
-      setIssuesFocus(returnTo);
+      requestIssuesFocus(returnTo);
       setReturnTo(null);
       setInspectorMode("issues");
       return;
     }
-    const hadFocus = inspector.current?.contains(document.activeElement);
+    const hadFocus = hasInspectorFocus();
+    setIssuesFocus(null);
     setSheetFor(null);
     setInspectorMode(null);
     // The button that opened it can be gone, as with the bar of the gap view.
@@ -1371,8 +1461,9 @@ export function PlanWorkspace({
   /** Unconditionally closes the docked right inspector (used by dock close button). */
   function dismissInspector() {
     clearCandidate();
-    const hadFocus = inspector.current?.contains(document.activeElement);
+    const hadFocus = hasInspectorFocus();
     setReturnTo(null);
+    setIssuesFocus(null);
     setSheetFor(null);
     setInspectorMode(null);
     if (shiftOpen && selectedId)
@@ -1427,7 +1518,7 @@ export function PlanWorkspace({
     canDismiss:
       typeIt.isOpen ||
       stamps.isOn ||
-      ((callOffOpen || (isDocked && !!inspectorMode)) && !busy),
+      ((callOffOpen || (dockedOpen && !!inspectorMode)) && !busy),
     closeInspector: typeIt.isOpen
       ? typeIt.leave
       : stamps.isOn
@@ -1440,7 +1531,7 @@ export function PlanWorkspace({
             setFeedback(null);
           }
         : null,
-    undoInSheet: shiftOpen && !isDocked,
+    undoInSheet: shiftOpen && sheetOpen,
     print: printPlan,
     undo,
     redo,
@@ -1450,7 +1541,7 @@ export function PlanWorkspace({
   const openAnalytics = useCallback(() => setTool("analytics"), []);
   const toggleBench = useStableHandler(() => {
     // F also works inside the panel that it replaces or closes.
-    if (inspector.current?.contains(document.activeElement))
+    if (hasInspectorFocus())
       focusAfterRender(
         () => document.getElementById("bench-title") ?? headerFocusTarget(),
         true,
@@ -1458,9 +1549,11 @@ export function PlanWorkspace({
     setCallOff(null);
     clearCandidate();
     setReturnTo(null);
+    setIssuesFocus(null);
     setInspectorMode((mode) => (mode === "bench" ? null : "bench"));
   });
   const closeBench = useCallback(() => {
+    setIssuesFocus(null);
     setInspectorMode(null);
   }, []);
   const inspectShift = useStableHandler(
@@ -1477,7 +1570,7 @@ export function PlanWorkspace({
   // The Add shift dialog and the modal Issues and Free staff drawers cover the
   // result bar, so they show and announce the message themselves.
   const feedbackInPanel =
-    adding !== null || ((benchOpen || issuesOpen) && !isDocked);
+    adding !== null || ((benchOpen || issuesOpen) && sheetOpen);
 
   // Record every non-error board feedback message into the session Undo history log
   const lastLoggedRef = useRef<EditFeedback | null>(null);
@@ -1506,7 +1599,7 @@ export function PlanWorkspace({
   }, [feedback, feedbackInPanel, lifecycle]);
 
   // The shift sheet covers the board in a narrow window and holds the bar then.
-  const barInSheet = shiftOpen && !isDocked;
+  const barInSheet = shiftOpen && sheetOpen;
   const feedbackHeading = () =>
     barInSheet ? sheetTitle() : headerFocusTarget();
   const dismissFeedback = useCallback(() => setFeedback(null), [setFeedback]);
@@ -1615,7 +1708,9 @@ export function PlanWorkspace({
         onSwitch={onSwitch}
         onGenerate={onGenerate}
         onImport={
-          applyingBatch ? undefined : () => void navigate("/schedules/import")
+          applyingBatch
+            ? undefined
+            : () => void navigate(importScheduleRoute.path)
         }
         view={
           detail ? { value: boardPrefs.view, onChange: changeView } : undefined
@@ -1681,9 +1776,16 @@ export function PlanWorkspace({
     <IssuesPanel
       review={issueReview}
       schedule={detail?.schedule ?? null}
+      schedules={schedules}
       roster={detail?.roster}
       policy={detail?.policy}
       returnFocus={issuesFocus}
+      onConsumeReturnFocus={consumeIssuesFocus}
+      onSyncReturnView={syncReturnIssueView}
+      pendingInvalidNote={invalidNoteHandoff}
+      onConsumeInvalidNote={(id) =>
+        setInvalidNoteHandoff((cur) => (cur?.id === id ? null : cur))
+      }
       view={issueView}
       onViewChange={changeIssueView}
       docked
@@ -1692,6 +1794,7 @@ export function PlanWorkspace({
       onBoardFocus={lightCause}
       onOpenAssignment={openFromIssues}
       onQuickAssign={!readOnly ? quickAssign : undefined}
+      onReloadNeighbors={onReloadNeighbors}
       disabled={disabled}
       feedback={isDocked ? null : feedback}
       busy={busy}
@@ -1810,6 +1913,70 @@ export function PlanWorkspace({
       onDateHighlight={isDocked ? lightBenchDate : undefined}
       onClose={closeBench}
     />
+  );
+
+  const renderInspectorBody = (idPrefix: string) => (
+    <>
+      <div className="dock-header-rail">
+        <div
+          className="tabs dock-tabs"
+          role="tablist"
+          aria-label="Inspector mode"
+          onKeyDown={onInspectorKey}
+        >
+          <button
+            type="button"
+            className="tab"
+            {...tabProps(inspectorMode === "shift", `${idPrefix}-shift`)}
+            disabled={!row}
+            onClick={() => selectInspectorTab("shift")}
+          >
+            Shift
+          </button>
+          <button
+            type="button"
+            className="tab"
+            {...tabProps(inspectorMode === "issues", `${idPrefix}-issues`)}
+            onClick={() => selectInspectorTab("issues")}
+          >
+            Issues
+            {issuesLeft > 0 ? ` (${issuesLeft})` : ""}
+          </button>
+          {canOpenBench && (
+            <button
+              type="button"
+              className="tab"
+              {...tabProps(inspectorMode === "bench", `${idPrefix}-bench`)}
+              onClick={() => selectInspectorTab("bench")}
+            >
+              Free staff
+            </button>
+          )}
+        </div>
+        <div className="dock-header-actions">
+          <button
+            type="button"
+            className="btn btn-quiet btn-sm"
+            disabled={busy}
+            onClick={dismissInspector}
+            aria-label="Close inspector"
+            title="Close inspector (Esc)"
+          >
+            <CloseIcon />
+          </button>
+        </div>
+      </div>
+      {inspectorMode && (
+        <div
+          className="tab-panel"
+          {...panelProps(`${idPrefix}-${inspectorMode}`)}
+        >
+          {shiftContent}
+          {issuesContent}
+          {benchContent}
+        </div>
+      )}
+    </>
   );
 
   const openNear = (date: string, period: TimeOfDay) =>
@@ -2113,11 +2280,22 @@ export function PlanWorkspace({
             openFromIssues(REVIEW, id, undefined, isSwap);
             focusAfterRender(() => sheetTitle() ?? title.current);
           }}
-          onQuickAssign={(assignmentId, employeeId) => {
-            const target = detail.roster.get(assignmentId);
-            if (target) quickAssign(target, employeeId);
+          onOpenIssue={(causeId, invalidNote) => {
+            setReviewOpen(false);
+            changeIssueView({ cause: causeId, isListed: false, page: 0 });
+            setIssuesFocus(null);
+            if (invalidNote) {
+              invalidNoteSeq.current += 1;
+              setInvalidNoteHandoff({
+                id: invalidNoteSeq.current,
+                causeId,
+                message: invalidNote,
+              });
+            } else {
+              setInvalidNoteHandoff(null);
+            }
+            setInspectorMode("issues");
           }}
-          onAddShift={openExtraShift}
           onOpenPrintPreview={printReview}
           resultBar={isReviewing ? resultBar : null}
           onChanged={(schedule, historyUnavailable) => {
@@ -2347,93 +2525,25 @@ export function PlanWorkspace({
               <>
                 <DockSplitter
                   inspectorId={inspectorTabsId}
-                  panelRef={inspector}
+                  panelRef={dockAsideRef}
                   width={dockWidth}
                   onWidth={setDockWidth}
                   onResizing={setResizingDock}
                 />
                 <aside
-                  ref={inspector}
+                  ref={attachDockSlot}
                   id={inspectorTabsId}
                   className="dock-inspector"
                   style={{ width: dockWidth ?? undefined }}
                   aria-label="Schedule inspector"
-                >
-                  <div className="dock-header-rail">
-                    <div
-                      className="tabs dock-tabs"
-                      role="tablist"
-                      aria-label="Inspector mode"
-                      onKeyDown={onInspectorKey}
-                    >
-                      <button
-                        type="button"
-                        className="tab"
-                        {...tabProps(
-                          inspectorMode === "shift",
-                          `${inspectorTabsId}-shift`,
-                        )}
-                        disabled={!row}
-                        onClick={() => selectInspectorTab("shift")}
-                      >
-                        Shift
-                      </button>
-                      <button
-                        type="button"
-                        className="tab"
-                        {...tabProps(
-                          inspectorMode === "issues",
-                          `${inspectorTabsId}-issues`,
-                        )}
-                        onClick={() => selectInspectorTab("issues")}
-                      >
-                        Issues
-                        {issuesLeft > 0 ? ` (${issuesLeft})` : ""}
-                      </button>
-                      {canOpenBench && (
-                        <button
-                          type="button"
-                          className="tab"
-                          {...tabProps(
-                            inspectorMode === "bench",
-                            `${inspectorTabsId}-bench`,
-                          )}
-                          onClick={() => selectInspectorTab("bench")}
-                        >
-                          Free staff
-                        </button>
-                      )}
-                    </div>
-                    <div className="dock-header-actions">
-                      <button
-                        type="button"
-                        className="btn btn-quiet btn-sm"
-                        onClick={dismissInspector}
-                        aria-label="Close inspector"
-                        title="Close inspector (Esc)"
-                      >
-                        <CloseIcon />
-                      </button>
-                    </div>
-                  </div>
-                  {inspectorMode && (
-                    <div
-                      className="tab-panel"
-                      {...panelProps(`${inspectorTabsId}-${inspectorMode}`)}
-                    >
-                      {shiftContent}
-                      {issuesContent}
-                      {benchContent}
-                    </div>
-                  )}
-                </aside>
+                />
               </>
             )}
           </div>
         </Activity>
       )}
 
-      {/* Unified modal slide-over sheet used below 1200px viewport width */}
+      {/* Unified modal slide-over sheet used below 1360px viewport width */}
       {sheetOpen && (
         <ModalDialog
           variant="sheet"
@@ -2443,87 +2553,42 @@ export function PlanWorkspace({
           aria-label="Schedule inspector"
           busy={busy}
           nonDismissible={shiftOpen && notes !== savedNotes}
+          onOpen={onSheetOpened}
           onClose={() => {
             if (shiftOpen) closeInspector();
             else dismissInspector();
           }}
         >
           <section
-            ref={inspector}
+            ref={attachSheetSlot}
             className="dock-sheet-wrap"
             aria-label="Schedule inspector"
-          >
-            <div className="dock-header-rail">
-              <div
-                className="tabs dock-tabs"
-                role="tablist"
-                aria-label="Inspector mode"
-                onKeyDown={onInspectorKey}
-              >
-                <button
-                  type="button"
-                  className="tab"
-                  {...tabProps(
-                    inspectorMode === "shift",
-                    `${inspectorTabsId}-sheet-shift`,
-                  )}
-                  disabled={!row}
-                  onClick={() => selectInspectorTab("shift")}
-                >
-                  Shift
-                </button>
-                <button
-                  type="button"
-                  className="tab"
-                  {...tabProps(
-                    inspectorMode === "issues",
-                    `${inspectorTabsId}-sheet-issues`,
-                  )}
-                  onClick={() => selectInspectorTab("issues")}
-                >
-                  Issues
-                  {issuesLeft > 0 ? ` (${issuesLeft})` : ""}
-                </button>
-                {canOpenBench && (
-                  <button
-                    type="button"
-                    className="tab"
-                    {...tabProps(
-                      inspectorMode === "bench",
-                      `${inspectorTabsId}-sheet-bench`,
-                    )}
-                    onClick={() => selectInspectorTab("bench")}
-                  >
-                    Free staff
-                  </button>
-                )}
-              </div>
-              <div className="dock-header-actions">
-                <button
-                  type="button"
-                  className="btn btn-quiet btn-sm"
-                  disabled={busy}
-                  onClick={dismissInspector}
-                  aria-label="Close inspector"
-                  title="Close inspector (Esc)"
-                >
-                  <CloseIcon />
-                </button>
-              </div>
-            </div>
-            {inspectorMode && (
-              <div
-                className="tab-panel"
-                {...panelProps(`${inspectorTabsId}-sheet-${inspectorMode}`)}
-              >
-                {shiftContent}
-                {issuesContent}
-                {benchContent}
-              </div>
-            )}
-          </section>
+          />
         </ModalDialog>
       )}
+
+      {anyInspectorOpen &&
+        createPortal(
+          <div
+            className="dock-inspector-content"
+            onKeyDown={(event) => {
+              const dialog = event.currentTarget.closest("dialog");
+              if (!dialog) return;
+              if (
+                event.key === "Escape" &&
+                event.repeat &&
+                !event.nativeEvent.isComposing
+              ) {
+                event.preventDefault();
+                return;
+              }
+              trapDialogFocusIn(event, dialog);
+            }}
+          >
+            {renderInspectorBody(inspectorTabsId)}
+          </div>,
+          inspectorHost,
+        )}
 
       {adding && (
         <AddShift

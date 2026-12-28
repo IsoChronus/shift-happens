@@ -6,11 +6,8 @@ import {
   useMemo,
   useRef,
   useState,
-  type CSSProperties,
   type ReactNode,
-  type RefObject,
 } from "react";
-import { Link } from "react-router";
 import { BackIcon, CheckIcon, PrintIcon } from "../components/icons";
 import { LoadingLine } from "../components/LoadingLine";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
@@ -20,26 +17,16 @@ import { formatHours } from "../lib/duration";
 import type { Schedule } from "../lib/schedules";
 import type { SchedulingPolicy } from "../lib/schedulingPolicy";
 import { notesError, plural } from "../lib/text";
-import { warningCount, type ValidationResult } from "../lib/validation";
-import { Confirmation, LoadError } from "../RecordControls";
-import { AcceptanceForm, FindingList, ShortHours } from "./CauseParts";
+import { warningCount } from "../lib/validation";
+import { LoadError } from "../RecordControls";
 import {
-  asSentence,
   causeKey,
-  causeLink,
   causeNames,
-  causeNotes,
   causeTexts,
-  findCause,
   fineChecks,
-  saysEverything,
   scheduleDates,
   type Cause,
-  type CauseNames,
-  type CauseText,
 } from "./causes";
-import { OpenRows, PreferenceRows, type OpenShift } from "./ReviewRows";
-import { Shortfalls } from "./Shortfalls";
 import {
   useBoundary,
   type Boundary,
@@ -51,22 +38,15 @@ const BoundaryReview = lazy(() =>
   import("./BoundaryReview").then((m) => ({ default: m.BoundaryReview })),
 );
 
-/** What the page shows. It outlives the page, so opening a shift and coming
- * back loses neither the place nor a typed note. */
+/** Persists adjacent final selections while previewing print or inspecting shifts. */
 export interface ReviewView {
-  /** The chosen decision, or `ADJACENT`. Null picks the first. */
   readonly selected: string | null;
-  /** The page of a long list of findings. */
   readonly page: number;
-  /** The finding whose shift was opened from here. */
   readonly opened: string | null;
-  /** Adjacent finals picked before opening a shift or print preview. */
   readonly neighbors?: NeighborChoices;
 }
 
-const ADJACENT = "adjacent";
 const noChecks: readonly string[] = [];
-
 const isOpen = (cause: Cause) => cause.state === "open";
 
 function boundaryStatus({ checking, previous, next }: Boundary) {
@@ -77,8 +57,7 @@ function boundaryStatus({ checking, previous, next }: Boundary) {
   return null;
 }
 
-/** What crosses the edges of the schedule, or null until a neighbor is read. */
-function boundaryText(
+function boundarySummary(
   { alerts, longRuns, overtime, hasEdge, sides }: Boundary,
   policy: SchedulingPolicy,
 ) {
@@ -96,11 +75,6 @@ function boundaryText(
     : `No boundary alerts between ${sides}`;
 }
 
-/**
- * What must be settled before finalizing, with the largest groups first. A row
- * keeps its place when it is accepted. When only part of a group is accepted,
- * the rest stands above it.
- */
 function decisionsOf(causes: readonly Cause[]) {
   const shown = causes.filter((cause) => cause.state !== "explained");
   const sizes = new Map<string, number>();
@@ -123,7 +97,8 @@ export interface StagedChanges {
   readonly open: () => void;
 }
 
-/** Review of one draft before it is finalized, in place of the board. */
+/** Focused pre-finalization checklist. Resolution of individual shifts and
+ * warning notes lives in the docked Issues panel on the board. */
 export function ReviewPage({
   schedule,
   schedules,
@@ -145,8 +120,7 @@ export function ReviewPage({
   onFinalize,
   onBack,
   onOpenAssignment,
-  onQuickAssign,
-  onAddShift,
+  onOpenIssue,
   onOpenPrintPreview,
   resultBar,
 }: {
@@ -162,26 +136,19 @@ export function ReviewPage({
   staged: StagedChanges | null;
   discardNotes: boolean;
   onDiscardNotes: (value: boolean) => void;
-  /** The schedule is being finalized. */
   busy: boolean;
-  /** Something else is being saved. */
   disabled: boolean;
-  /** Why the last attempt did not work. */
   message: string;
   onReload: () => void;
   onReloadNeighbors: (() => void) | null;
   onFinalize: () => void;
   onBack: () => void;
   onOpenAssignment: (id: string, isSwap?: boolean) => void;
-  onQuickAssign?:
-    ((assignmentId: string, employeeId: string) => void) | undefined;
-  onAddShift: (date: string) => void;
+  onOpenIssue?: ((causeId: string, invalidNote?: string) => void) | undefined;
   onOpenPrintPreview: () => void;
   resultBar?: ReactNode;
 }) {
-  const { result, accepts, status, outdated, causes, typedNotes, keepNote } =
-    issues;
-  const { accepted } = accepts;
+  const { result, accepts, status, outdated, causes, typedNotes } = issues;
   const names = useMemo(() => causeNames(roster), [roster]);
   const decisions = useMemo(() => decisionsOf(causes), [causes]);
   const texts = useMemo(
@@ -195,55 +162,62 @@ export function ReviewPage({
   const boundary = useBoundary(schedule, schedules, roster.rows, policy, {
     choices: view.neighbors,
     onChoose: (side, id) =>
-      onViewChange((view) => ({
-        ...view,
-        neighbors: { ...view.neighbors, [side]: id },
+      onViewChange((prev) => ({
+        ...prev,
+        neighbors: { ...prev.neighbors, [side]: id },
       })),
   });
   const adjacent = [...boundary.previous.options, ...boundary.next.options];
   const left = useMemo(() => decisions.filter(isOpen), [decisions]);
-  const openKeys = useMemo(
-    () => new Set(left.map((cause) => causeKey(cause.id))),
-    [left],
+  const accepted = useMemo(
+    () => decisions.filter((c) => c.state === "accepted"),
+    [decisions],
   );
   const problems = left.filter((cause) => cause.severity === "error");
-  const showsAdjacent = view.selected === ADJACENT && adjacent.length > 0;
-  const current = showsAdjacent
-    ? undefined
-    : (view.selected && findCause(decisions, view.selected)) ||
-      left[0] ||
-      decisions[0];
-  const currentText = current && texts.get(current);
-  const kept = useMemo(
-    () => (current?.state === "accepted" ? causeNotes(current, accepted) : []),
-    [current, accepted],
+  const openWarnings = left.filter((cause) => cause.severity === "warning");
+  const blockerCount = warningCount(problems);
+  const openShiftCount = warningCount(
+    openWarnings.filter((cause) => cause.kind === "open"),
   );
+  const openWarningCount = warningCount(openWarnings);
+  const otherWarningCount = openWarningCount - openShiftCount;
+  const acceptedCount = warningCount(accepted);
+
   const isLocked = busy || disabled;
   const checkDisabled = isLocked || accepts.isAccepting;
-
-  const root = useRef<HTMLDivElement>(null);
-  const title = useRef<HTMLHeadingElement>(null);
-  const nav = useRef<HTMLDivElement>(null);
-  const article = useRef<HTMLElement>(null);
-  const heading = useRef<HTMLHeadingElement>(null);
-  const finalizeButton = useRef<HTMLButtonElement>(null);
-  const focusAfterRender = useFocusAfterRender();
-  /** Counts the moves to another decision or a shift. A save that ends after
-   * one leaves the place and the focus alone. */
-  const moves = useRef(0);
-  useAnnouncement(status === "checking" ? "Checking rules…" : null);
-  useAnnouncement(message, "assertive");
-  useAnnouncement(accepts.acceptError, "assertive");
-
+  const checkComplete = result !== null && result.complete && !result.truncated;
+  const total = roster.rows.length;
+  const filled = total - roster.openRows.length;
+  const firstUnsaved = unsavedNotes.keys().next().value;
   const canFinalize =
-    result !== null &&
-    result.complete &&
-    !result.truncated &&
+    checkComplete &&
     !left.length &&
     !staged &&
     (!unsavedNotes.size || discardNotes);
 
-  // The control that led here is gone, and so is a row whose shift changed.
+  const [confirmAcceptAll, setConfirmAcceptAll] = useState<
+    readonly Cause[] | null
+  >(null);
+  const confirmWarningCount = confirmAcceptAll
+    ? warningCount(confirmAcceptAll)
+    : 0;
+  const [noteWarning, setNoteWarning] = useState("");
+  const sameWarnings =
+    checkComplete &&
+    !problems.length &&
+    confirmAcceptAll !== null &&
+    confirmAcceptAll.length === openWarnings.length &&
+    confirmAcceptAll.every((group, index) => group === openWarnings[index]);
+  if (confirmAcceptAll !== null && !sameWarnings && !accepts.isAccepting)
+    setConfirmAcceptAll(null);
+
+  const title = useRef<HTMLHeadingElement>(null);
+  const finalizeButton = useRef<HTMLButtonElement>(null);
+  const focusAfterRender = useFocusAfterRender();
+  useAnnouncement(status === "checking" ? "Checking rules…" : null);
+  useAnnouncement(message, "assertive");
+  useAnnouncement(accepts.acceptError || noteWarning || null, "assertive");
+
   const placeFocus = useEffectEvent(() => {
     const active = document.activeElement;
     if (
@@ -253,132 +227,72 @@ export function ReviewPage({
       active.checkVisibility()
     )
       return;
-    const opened =
-      result &&
-      view.opened &&
-      root.current?.querySelector<HTMLElement>(
-        `[data-finding-id="${CSS.escape(view.opened)}"]`,
-      );
-    const target = opened
-      ? opened
-      : result && ((view.opened && left.length) || view.selected === ADJACENT)
-        ? heading.current
-        : canFinalize
-          ? finalizeButton.current
-          : title.current;
-    target?.focus();
+    (canFinalize ? finalizeButton.current : title.current)?.focus();
   });
   const hasResult = result !== null;
-  // A reload can remove the selected final and its entire review section.
-  useEffect(() => placeFocus(), [hasResult, showsAdjacent]);
-
-  /** In a narrow window the page scrolls, so the decision goes to its top. */
-  function showDecision() {
-    article.current?.scrollIntoView();
-    return heading.current;
-  }
-  function noteField() {
-    return (
-      article.current?.querySelector<HTMLTextAreaElement>(
-        ".review-decision textarea",
-      ) ?? heading.current
-    );
-  }
-  function select(selected: string, moveFocus = false) {
-    // In a narrow window the decision is below the list it was chosen from.
-    const isBelow =
-      nav.current &&
-      article.current &&
-      article.current.getBoundingClientRect().top >=
-        nav.current.getBoundingClientRect().bottom - 1;
-    if (moveFocus || isBelow) focusAfterRender(showDecision);
-    moves.current += 1;
-    onViewChange((view) => ({ ...view, selected, page: 0 }));
-  }
-  async function accept(cause: Cause, note: string) {
-    if (isLocked || accepts.isAccepting) return;
-    const at = decisions.indexOf(cause);
-    const next =
-      [...decisions.slice(at + 1), ...decisions.slice(0, at)].find(isOpen) ??
-      null;
-    const move = moves.current;
-    if (!(await accepts.accept([{ cause, note }]))) return;
-    if (moves.current !== move) return;
-    focusAfterRender(() =>
-      next ? showDecision() : (finalizeButton.current ?? heading.current),
-    );
-    onViewChange((view) => ({
-      ...view,
-      selected: next?.id ?? cause.id,
-      page: 0,
-    }));
-  }
-  async function undo(cause: Cause) {
-    if (isLocked || accepts.isAccepting) return;
-    const move = moves.current;
-    if (!(await accepts.undoAccept(cause))) return;
-    if (moves.current !== move) return;
-    focusAfterRender(noteField);
-    onViewChange((view) => ({ ...view, selected: cause.id }));
-  }
-  const openShift: OpenShift = (returnTo, id, isSwap = false) => {
-    moves.current += 1;
-    onViewChange((view) => ({
-      ...view,
-      selected: current?.id ?? view.selected,
-      opened: returnTo,
-    }));
-    onOpenAssignment(id, isSwap);
-  };
-
-  const [confirmAcceptAll, setConfirmAcceptAll] = useState<
-    readonly Cause[] | null
-  >(null);
-  const total = roster.rows.length;
-  const firstUnsaved = unsavedNotes.keys().next().value;
-  const checkComplete = result !== null && result.complete && !result.truncated;
-  const openWarnings = left.filter((c) => c.severity === "warning");
-  const acceptingAll = !!confirmAcceptAll && accepts.isAccepting;
-  const sameWarnings =
-    checkComplete &&
-    !problems.length &&
-    confirmAcceptAll?.length === openWarnings.length &&
-    confirmAcceptAll.every((group, index) => group === openWarnings[index]);
-  const pendingBoundary = boundaryStatus(boundary);
+  useEffect(() => placeFocus(), [hasResult]);
 
   function decisionNote(cause: Cause) {
     return typedNotes.get(cause.noteKey) ?? texts.get(cause)?.suggestion ?? "";
   }
 
   function requestAcceptAll() {
-    if (isLocked || accepts.isAccepting) return;
-    // A draft from Issues or a reopened decision can be off screen.
+    if (isLocked || accepts.isAccepting || !checkComplete || problems.length)
+      return;
+    setNoteWarning("");
     const invalid = openWarnings.find((cause) =>
       notesError(decisionNote(cause)),
     );
     if (invalid) {
-      select(invalid.id);
-      focusAfterRender(noteField);
-    } else setConfirmAcceptAll(openWarnings);
+      const errorMessage = notesError(decisionNote(invalid));
+      const label = texts.get(invalid)?.title ?? "a warning group";
+      setNoteWarning(
+        `Fix the note on "${label}" in Issues first: ${errorMessage}`,
+      );
+      if (onOpenIssue) onOpenIssue(invalid.id, errorMessage);
+      return;
+    }
+    setConfirmAcceptAll(openWarnings);
   }
 
   async function acceptAllWarnings() {
-    if (isLocked || accepts.isAccepting || !sameWarnings || !result) return;
+    if (isLocked || accepts.isAccepting || !sameWarnings || !confirmAcceptAll)
+      return;
+    const invalid = confirmAcceptAll.find((cause) =>
+      notesError(decisionNote(cause)),
+    );
+    if (invalid) {
+      setConfirmAcceptAll(null);
+      const errorMessage = notesError(decisionNote(invalid));
+      const label = texts.get(invalid)?.title ?? "a warning group";
+      setNoteWarning(
+        `Fix the note on "${label}" in Issues first: ${errorMessage}`,
+      );
+      if (onOpenIssue) onOpenIssue(invalid.id, errorMessage);
+      return;
+    }
+    setNoteWarning("");
     const saved = await accepts.accept(
-      openWarnings.map((cause) => ({
+      confirmAcceptAll.map((cause) => ({
         cause,
         note: decisionNote(cause),
       })),
     );
     setConfirmAcceptAll(null);
-    if (!saved) return;
-    focusAfterRender(() => finalizeButton.current ?? heading.current);
+    if (saved) focusAfterRender(() => finalizeButton.current ?? title.current);
   }
+
+  const pendingBoundary = boundaryStatus(boundary);
+  const boundaryNote =
+    pendingBoundary ??
+    boundarySummary(boundary, policy) ??
+    (adjacent.length ? adjacent.map(scheduleDates).join(", ") : null);
+  const boundaryAlertCount =
+    boundary.alerts.length + boundary.longRuns + boundary.overtime;
 
   return (
     <div
       className="review-page"
-      ref={root}
       onKeyDown={(e) => {
         if (
           e.key !== "Escape" ||
@@ -396,7 +310,7 @@ export function ReviewPage({
       <header className="review-head">
         <button
           type="button"
-          className="btn"
+          className="btn btn-sm btn-quiet"
           aria-disabled={busy || undefined}
           onClick={() => {
             if (!busy) onBack();
@@ -406,366 +320,368 @@ export function ReviewPage({
           Back to schedule
         </button>
         <h1 id="page-title" ref={title} tabIndex={-1}>
-          Review {scheduleDates(schedule)}
+          Finalize checklist · {scheduleDates(schedule)}
           {planDetail && <small> {planDetail}</small>}
         </h1>
         <span className="tag tag-draft">Draft</span>
       </header>
 
       {resultBar && <div className="review-result-pin">{resultBar}</div>}
-      {confirmAcceptAll && (
-        <Confirmation
-          title={`Accept all ${warningCount(confirmAcceptAll)} warnings?`}
-          confirmLabel={`Accept all ${warningCount(confirmAcceptAll)}`}
-          busy={acceptingAll}
-          confirmDisabled={isLocked || !sameWarnings}
-          onCancel={() => setConfirmAcceptAll(null)}
-          onConfirm={() => void acceptAllWarnings()}
-        >
-          {!sameWarnings && !acceptingAll ? (
-            <p>
-              The rule check changed. Close this dialog and review the warnings
-              again.
-            </p>
-          ) : (
-            <p>
-              Each of the {confirmAcceptAll.length} groups keeps its current or
-              suggested note. You can undo each group before finalizing.
+
+      <div className="review-checklist-body">
+        <div className="review-checklist-inner">
+          <div className="review-counts-strip" role="status">
+            <span>
+              <strong>
+                {filled}/{total}
+              </strong>{" "}
+              shifts filled
+            </span>
+            <span
+              className={blockerCount > 0 ? "tag tag-danger" : "tag tag-ok"}
+            >
+              {plural(blockerCount, "blocker")}
+            </span>
+            {openShiftCount > 0 && (
+              <span className="tag tag-warn">
+                {plural(openShiftCount, "open shift")}
+              </span>
+            )}
+            <span
+              className={otherWarningCount > 0 ? "tag tag-warn" : "tag tag-ok"}
+            >
+              {openShiftCount > 0
+                ? plural(otherWarningCount, "other warning")
+                : plural(openWarningCount, "warning")}
+            </span>
+            {accepted.length > 0 && (
+              <span className="tag">
+                {plural(acceptedCount, "warning")} accepted (
+                {plural(accepted.length, "group")})
+              </span>
+            )}
+            {adjacent.length > 0 && (
+              <span
+                className={`tag ${boundaryAlertCount > 0 ? "tag-warn" : ""}`}
+              >
+                {boundaryAlertCount > 0
+                  ? plural(boundaryAlertCount, "boundary alert")
+                  : "Boundaries checked"}
+              </span>
+            )}
+          </div>
+
+          {message && <p className="notice notice-error">{message}</p>}
+          {accepts.acceptError && (
+            <p className="notice notice-error">{accepts.acceptError}</p>
+          )}
+          {noteWarning && (
+            <p className="notice notice-error" role="alert">
+              {noteWarning}
             </p>
           )}
-        </Confirmation>
-      )}
 
-      <div className="review-body">
-        <div className="review-side">
-          <nav aria-label="Decisions" ref={nav}>
-            {result && (
-              <>
-                <div className="review-side-head">
-                  <h2>
-                    {left.length
-                      ? [
-                          problems.length &&
-                            `${plural(problems.length, "blocker")}`,
-                          left.length > problems.length &&
-                            `${plural(left.length - problems.length, "warning")}`,
-                        ]
-                          .filter(Boolean)
-                          .join(", ")
-                      : decisions.length
-                        ? "All decided"
-                        : "Nothing to decide"}
-                  </h2>
-                  {checkComplete &&
-                    openWarnings.length > 1 &&
-                    problems.length === 0 && (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        aria-disabled={
-                          isLocked || accepts.isAccepting || undefined
-                        }
-                        onClick={requestAcceptAll}
-                      >
-                        {acceptingAll
-                          ? "Accepting…"
-                          : `Accept all ${warningCount(openWarnings)}…`}
-                      </button>
-                    )}
+          {staged && (
+            <div className="notice notice-warn cluster">
+              <p>
+                Quick edit has {plural(staged.count, "staged change")}. Apply or
+                clear them before finalizing.
+              </p>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={isLocked}
+                onClick={() => {
+                  onBack();
+                  staged.open();
+                }}
+              >
+                Open Quick edit
+              </button>
+            </div>
+          )}
+
+          {firstUnsaved !== undefined && (
+            <div className="notice notice-warn review-unsaved">
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-disabled={isLocked || undefined}
+                onClick={() => {
+                  if (!isLocked) onOpenAssignment(firstUnsaved);
+                }}
+              >
+                Review unsaved notes ({unsavedNotes.size})
+              </button>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={discardNotes}
+                  disabled={busy}
+                  onChange={(e) => onDiscardNotes(e.target.checked)}
+                />{" "}
+                Discard unsaved notes when finalizing
+              </label>
+            </div>
+          )}
+
+          {status === "failed" && (
+            <LoadError
+              message={issues.error}
+              onRetry={outdated ? onReload : () => void issues.run()}
+              retryLabel={outdated ? "Reload schedule" : undefined}
+              disabled={checkDisabled}
+            />
+          )}
+
+          {!result && status !== "failed" && (
+            <section className="review-section-card">
+              <div className="review-section-head">
+                <h2>
+                  {status === "checking"
+                    ? "Checking schedule rules…"
+                    : outdated
+                      ? "Schedule changed"
+                      : "Rule check required"}
+                </h2>
+                {status !== "checking" && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={checkDisabled}
+                    onClick={() => {
+                      if (outdated) onReload();
+                      else void issues.run();
+                    }}
+                  >
+                    {outdated ? "Reload schedule" : "Check rules now"}
+                  </button>
+                )}
+              </div>
+              <p className="fine-print">
+                Run a complete rule check before finalizing this draft.
+              </p>
+            </section>
+          )}
+
+          {result && (!result.complete || result.truncated) && (
+            <div className="notice notice-error cluster">
+              <p>
+                {result.truncated
+                  ? "Too many findings to show in one pass. Resolve items in Issues, then recheck."
+                  : "The check could not finish, so finalizing is paused until you recheck."}
+              </p>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={checkDisabled}
+                onClick={() => void issues.run()}
+              >
+                Recheck
+              </button>
+            </div>
+          )}
+
+          {result && (
+            <section className="review-section-card">
+              <div className="review-section-head">
+                <h2>
+                  {left.length === 0
+                    ? "Checks & warnings"
+                    : `Unresolved groups (${left.length})`}
+                </h2>
+                {checkComplete &&
+                  openWarnings.length > 0 &&
+                  problems.length === 0 &&
+                  !confirmAcceptAll && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      aria-disabled={
+                        isLocked || accepts.isAccepting || undefined
+                      }
+                      onClick={requestAcceptAll}
+                    >
+                      {openWarningCount === 1
+                        ? "Accept 1 warning…"
+                        : openWarnings.length === 1
+                          ? `Accept ${openWarningCount} warnings (1 group)…`
+                          : `Accept all ${openWarningCount} warnings (${openWarnings.length} groups)…`}
+                    </button>
+                  )}
+              </div>
+
+              {sameWarnings && confirmAcceptAll && (
+                <div className="notice notice-warn" role="status">
+                  <p>
+                    {confirmWarningCount === 1
+                      ? "Accept 1 warning (1 group)?"
+                      : confirmAcceptAll.length === 1
+                        ? `Accept all ${confirmWarningCount} warnings in 1 group?`
+                        : `Accept all ${confirmWarningCount} warnings across ${confirmAcceptAll.length} groups?`}{" "}
+                    Each group keeps its current or suggested note and can be
+                    undone before finalizing.
+                  </p>
+                  <div className="cluster">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={isLocked || accepts.isAccepting}
+                      onClick={() => setConfirmAcceptAll(null)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={isLocked || accepts.isAccepting}
+                      onClick={() => void acceptAllWarnings()}
+                    >
+                      {accepts.isAccepting
+                        ? "Accepting…"
+                        : confirmWarningCount === 1
+                          ? "Accept 1 warning"
+                          : confirmAcceptAll.length === 1
+                            ? `Accept ${confirmWarningCount} warnings`
+                            : `Accept all ${confirmWarningCount} warnings`}
+                    </button>
+                  </div>
                 </div>
-                <ul>
-                  {decisions.map((cause) => {
-                    const { label, summary } = texts.get(cause)!;
-                    const isAccepted = cause.state === "accepted";
+              )}
+
+              {left.length === 0 ? (
+                <p className="fine-print">
+                  No unresolved blockers or warnings remain.
+                </p>
+              ) : (
+                <ul className="review-checklist-rows">
+                  {left.map((cause) => {
+                    const text = texts.get(cause);
+                    const isError = cause.severity === "error";
                     return (
-                      <li key={cause.id}>
-                        <button
-                          type="button"
-                          className={`review-item${isAccepted ? " is-accepted" : cause.severity === "error" ? " is-error" : ""}`}
-                          aria-current={cause === current || undefined}
-                          onClick={() => select(cause.id)}
-                        >
-                          <i>
-                            {isAccepted ? <CheckIcon /> : cause.findings.length}
-                          </i>
-                          <span>
-                            <b>{label}</b>
-                            <small>
-                              {!isAccepted
-                                ? summary
-                                : openKeys.has(causeKey(cause.id))
-                                  ? `${cause.findings.length} accepted`
-                                  : "Accepted"}
-                            </small>
+                      <li key={cause.id} className="review-checklist-row">
+                        <div className="review-checklist-row-text">
+                          <span className="cluster">
+                            <span
+                              className={`tag ${isError ? "tag-danger" : "tag-warn"}`}
+                            >
+                              {cause.findings.length}{" "}
+                              {isError ? "blocker" : "warning"}
+                              {cause.findings.length === 1 ? "" : "s"}
+                            </span>
+                            <strong>{text?.label ?? cause.id}</strong>
                           </span>
-                        </button>
+                          {text?.summary && <small>{text.summary}</small>}
+                        </div>
+                        {onOpenIssue && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={isLocked}
+                            onClick={() => onOpenIssue(cause.id)}
+                          >
+                            Resolve in Issues →
+                          </button>
+                        )}
                       </li>
                     );
                   })}
                 </ul>
-              </>
-            )}
-          </nav>
-          {adjacent.length > 0 && (
-            <div className="review-adjacent">
-              <h2>Good to know</h2>
-              <button
-                type="button"
-                className="review-item"
-                aria-current={showsAdjacent || undefined}
-                onClick={() => select(ADJACENT)}
-              >
-                <span>
-                  <b>Schedules before and after</b>
-                  <small>
-                    {pendingBoundary ??
-                      boundaryText(boundary, policy) ??
-                      adjacent.map(scheduleDates).join(", ")}
-                  </small>
-                </span>
-              </button>
-            </div>
+              )}
+
+              {accepted.length > 0 && (
+                <details className="as-fold">
+                  <summary>
+                    Accepted warnings ({plural(acceptedCount, "warning")} in{" "}
+                    {plural(accepted.length, "group")})
+                  </summary>
+                  <ul className="review-checklist-rows">
+                    {accepted.map((cause) => {
+                      const text = texts.get(cause);
+                      return (
+                        <li key={cause.id} className="review-checklist-row">
+                          <div className="review-checklist-row-text">
+                            <span className="cluster">
+                              <CheckIcon />
+                              <strong>{text?.label ?? cause.id}</strong>
+                              <span className="fine-print">
+                                ({plural(cause.findings.length, "warning")})
+                              </span>
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-quiet"
+                            disabled={isLocked || accepts.isAccepting}
+                            onClick={() => void accepts.undoAccept(cause)}
+                          >
+                            Undo
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </details>
+              )}
+
+              {fine.length > 0 && (
+                <div className="review-fine">
+                  <ul className="cluster" style={{ gap: "4px 12px" }}>
+                    {fine.map((item) => (
+                      <li key={item}>
+                        <CheckIcon />
+                        {item}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </section>
           )}
-          {fine.length > 0 && (
-            <div className="review-fine">
-              <h2>Already fine{adjacent.length > 0 && " in this schedule"}</h2>
-              <ul>
-                {fine.map((text) => (
-                  <li key={text}>
-                    <CheckIcon />
-                    {text}
-                  </li>
-                ))}
-              </ul>
-            </div>
+
+          {adjacent.length > 0 && (
+            <section className="review-section-card">
+              <div className="review-section-head">
+                <h2>Schedules before &amp; after</h2>
+                {boundaryNote && (
+                  <span className="fine-print">{boundaryNote}</span>
+                )}
+              </div>
+              <Suspense
+                fallback={<LoadingLine text="Loading adjacent schedules…" />}
+              >
+                <BoundaryReview
+                  schedule={schedule}
+                  roster={roster}
+                  policy={policy}
+                  boundary={boundary}
+                  onReloadNeighbors={checkDisabled ? null : onReloadNeighbors}
+                  onOpenAssignment={(id) => onOpenAssignment(id)}
+                />
+              </Suspense>
+            </section>
           )}
         </div>
-
-        <article
-          ref={article}
-          key={current ? causeKey(current.id) : (view.selected ?? "")}
-          aria-labelledby="review-subject"
-        >
-          <div className="review-scroll">
-            {message && <p className="notice notice-error">{message}</p>}
-            {accepts.acceptError && (
-              <p className="notice notice-error">{accepts.acceptError}</p>
-            )}
-            {status === "failed" && (
-              <LoadError
-                message={issues.error}
-                onRetry={outdated ? onReload : () => void issues.run()}
-                retryLabel={outdated ? "Reload schedule" : undefined}
-                disabled={checkDisabled}
-              />
-            )}
-            {result && (!result.complete || result.truncated) && (
-              <p className="notice notice-error">
-                {result.truncated
-                  ? "There is more than this list can hold. Fix some of these, then recheck."
-                  : "The check could not finish, so finalizing is paused until you recheck."}{" "}
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={checkDisabled}
-                  onClick={() => void issues.run()}
-                >
-                  Recheck
-                </button>
-              </p>
-            )}
-            {firstUnsaved !== undefined && (
-              <div className="notice notice-warn review-unsaved">
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  aria-disabled={isLocked || undefined}
-                  onClick={() => {
-                    if (!isLocked) onOpenAssignment(firstUnsaved);
-                  }}
-                >
-                  Review unsaved notes ({unsavedNotes.size})
-                </button>
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={discardNotes}
-                    disabled={busy}
-                    onChange={(e) => onDiscardNotes(e.target.checked)}
-                  />{" "}
-                  Discard unsaved notes when finalizing
-                </label>
-              </div>
-            )}
-            {showsAdjacent ? (
-              <>
-                <h2 id="review-subject" ref={heading} tabIndex={-1}>
-                  Schedules before and after
-                </h2>
-                <Suspense
-                  fallback={<LoadingLine text="Loading adjacent schedules…" />}
-                >
-                  <BoundaryReview
-                    schedule={schedule}
-                    roster={roster}
-                    policy={policy}
-                    boundary={boundary}
-                    onReloadNeighbors={checkDisabled ? null : onReloadNeighbors}
-                    onOpenAssignment={(id) => onOpenAssignment(id)}
-                  />
-                </Suspense>
-              </>
-            ) : result && current && currentText ? (
-              <Decision text={currentText} heading={heading}>
-                {current.kind === "hours" ? (
-                  <HoursBody
-                    cause={current}
-                    shortage={currentText.shortage}
-                    result={result}
-                    names={names}
-                    roster={roster}
-                    schedule={schedule}
-                    opened={view.opened}
-                    disabled={isLocked}
-                    onOutdated={issues.markOutdated}
-                    onOpen={openShift}
-                    onAddShift={onAddShift}
-                  />
-                ) : current.kind === "open" ? (
-                  <OpenRows
-                    cause={current}
-                    names={names}
-                    roster={roster}
-                    schedule={schedule}
-                    policy={policy}
-                    opened={view.opened}
-                    disabled={isLocked}
-                    onOutdated={issues.markOutdated}
-                    onOpen={openShift}
-                    onQuickAssign={onQuickAssign}
-                  />
-                ) : current.kind === "preference" ? (
-                  <PreferenceRows
-                    cause={current}
-                    names={names}
-                    opened={view.opened}
-                    disabled={isLocked}
-                    onOpen={openShift}
-                  />
-                ) : (
-                  <OtherBody
-                    cause={current}
-                    names={names}
-                    roster={roster}
-                    schedule={schedule}
-                    policy={policy}
-                    page={view.page}
-                    onPage={(page) =>
-                      onViewChange((view) => ({ ...view, page }))
-                    }
-                    disabled={isLocked}
-                    onOpen={openShift}
-                  />
-                )}
-              </Decision>
-            ) : (
-              <>
-                <h2 id="review-subject" ref={heading} tabIndex={-1}>
-                  {result
-                    ? "Nothing to decide"
-                    : status === "checking"
-                      ? "Checking rules…"
-                      : outdated
-                        ? "Review paused"
-                        : "Not checked yet"}
-                </h2>
-                <p className="review-lead">
-                  {result
-                    ? result.complete
-                      ? "The check found nothing that needs your say."
-                      : "The check did not finish."
-                    : status === "checking"
-                      ? "This takes a moment on a long schedule."
-                      : "The rules must be checked before you can finalize."}
-                </p>
-                {!result && status !== "checking" && (
-                  <p className="review-idle-action">
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={checkDisabled}
-                      onClick={() => {
-                        focusAfterRender(() => title.current, true);
-                        if (outdated) onReload();
-                        else void issues.run();
-                      }}
-                    >
-                      {outdated ? "Reload schedule" : "Check rules now"}
-                    </button>
-                  </p>
-                )}
-              </>
-            )}
-          </div>
-          {current && currentText && (
-            <DecisionBar
-              cause={current}
-              note={decisionNote(current)}
-              kept={kept}
-              isSaving={accepts.isAccepting || isLocked}
-              onNote={(note) =>
-                keepNote(
-                  current,
-                  note === (currentText.suggestion ?? "") ? null : note,
-                )
-              }
-              onAccept={(note) => void accept(current, note)}
-              onUndo={() => void undo(current)}
-            />
-          )}
-        </article>
       </div>
 
       <footer className="review-foot">
         <div className="review-foot-status">
           <p>
             <b>
-              {total - roster.openRows.length}/{total} shifts filled.
+              {filled}/{total} shifts filled.
             </b>{" "}
             {staged
               ? `Apply or clear ${plural(staged.count, "staged change")} in Quick edit before finalizing.`
-              : problems.length > 0
-                ? `${plural(problems.length, "blocker")} must be fixed before finalizing.`
-                : left.length > 0
-                  ? `${plural(left.length, "warning")} still need a decision.`
+              : blockerCount > 0
+                ? `${plural(blockerCount, "blocker")} must be fixed before finalizing.`
+                : openWarningCount > 0
+                  ? openWarningCount === 1
+                    ? "1 warning (1 group) still needs a decision."
+                    : `${plural(openWarningCount, "warning")} across ${plural(openWarnings.length, "group")} still need a decision.`
                   : unsavedNotes.size > 0 && !discardNotes
                     ? `${plural(unsavedNotes.size, "unsaved shift note")} must be reviewed or discarded.`
                     : "Finalizing makes the schedule read-only. You can reopen it as a draft."}
           </p>
-          {!canFinalize && !busy && (
-            <FooterJumpLink
-              status={status}
-              outdated={outdated}
-              result={result}
-              problems={problems.length}
-              left={left.length}
-              hasUnsaved={unsavedNotes.size > 0 && !discardNotes}
-              staged={staged}
-              disabled={checkDisabled}
-              onCheck={() => {
-                focusAfterRender(() => title.current, true);
-                if (outdated) onReload();
-                else void issues.run();
-              }}
-              onNext={() => {
-                const next = problems[0] ?? left[0];
-                if (next) select(next.id, true);
-              }}
-              onNotes={() => {
-                if (firstUnsaved !== undefined) onOpenAssignment(firstUnsaved);
-              }}
-            />
-          )}
         </div>
         <button
           type="button"
@@ -791,309 +707,5 @@ export function ReviewPage({
         </button>
       </footer>
     </div>
-  );
-}
-
-function Decision({
-  text: { title, reviewTitle, lead },
-  heading,
-  children,
-}: {
-  text: CauseText;
-  heading: RefObject<HTMLHeadingElement | null>;
-  children: ReactNode;
-}) {
-  return (
-    <>
-      <h2 id="review-subject" ref={heading} tabIndex={-1}>
-        {reviewTitle ?? title}
-      </h2>
-      {lead && <p className="review-lead">{lead}</p>}
-      {children}
-    </>
-  );
-}
-
-/** Too few hours: the two totals, who is short, and the ways out. */
-function HoursBody({
-  cause,
-  shortage,
-  result,
-  names,
-  roster,
-  schedule,
-  opened,
-  disabled,
-  onOutdated,
-  onOpen,
-  onAddShift,
-}: {
-  cause: Cause;
-  shortage: CauseText["shortage"];
-  result: ValidationResult;
-  names: CauseNames;
-  roster: AssignmentIndex;
-  schedule: Schedule;
-  opened: string | null;
-  disabled: boolean;
-  onOutdated: () => void;
-  onOpen: OpenShift;
-  onAddShift: (date: string) => void;
-}) {
-  const link = useMemo(() => causeLink(cause), [cause]);
-  const hasOpenings = useMemo(
-    () => roster.openRows.some((r) => !r.locked),
-    [roster.openRows],
-  );
-  return (
-    <>
-      {shortage && (
-        <dl className="review-bars">
-          <div>
-            <dt>Minimum hours</dt>
-            <dd>{formatHours(shortage.minimum)}</dd>
-          </div>
-          <div className="is-schedule">
-            <dt>Available shift hours</dt>
-            <dd
-              style={
-                {
-                  "--share": Math.min(
-                    1,
-                    Math.max(
-                      0,
-                      shortage.shifts / Math.max(1, shortage.minimum),
-                    ),
-                  ),
-                } as CSSProperties
-              }
-            >
-              {formatHours(shortage.shifts)}
-            </dd>
-          </div>
-        </dl>
-      )}
-      <div className="review-two">
-        <ShortHours cause={cause} names={names} />
-        <div>
-          <h3>What you can do</h3>
-          <ul className="review-options">
-            {!shortage && <li>Give more shifts to the people who are short</li>}
-            {link && (
-              <li>
-                <Link to={link.to}>Lower a minimum</Link> if these hours are out
-                of date
-              </li>
-            )}
-            <li>
-              <button
-                type="button"
-                className="btn-link"
-                aria-disabled={disabled || undefined}
-                onClick={() => {
-                  if (disabled) return;
-                  const first =
-                    shortage?.start ??
-                    cause.findings.reduce((earliest, { context }) => {
-                      const start = context.period_start;
-                      return typeof start === "string" && start < earliest
-                        ? start
-                        : earliest;
-                    }, schedule.end_date);
-                  onAddShift(first);
-                }}
-              >
-                Add shifts
-              </button>{" "}
-              such as a project day
-            </li>
-            <li>Accept it and keep a note with the schedule</li>
-          </ul>
-        </div>
-      </div>
-      {hasOpenings && (
-        <div className="review-shortfalls">
-          <Shortfalls
-            shortfalls={cause.findings}
-            result={result}
-            employeeNames={roster.employeeNames}
-            assignments={roster.rows}
-            schedule={schedule}
-            disabled={disabled}
-            onOutdated={onOutdated}
-            returnFocus={opened}
-            onOpenAssignment={(focus, id) => onOpen(focus, id)}
-          />
-        </div>
-      )}
-    </>
-  );
-}
-
-function OtherBody({
-  cause,
-  names,
-  roster,
-  schedule,
-  policy,
-  page,
-  onPage,
-  disabled,
-  onOpen,
-}: {
-  cause: Cause;
-  names: CauseNames;
-  roster: AssignmentIndex;
-  schedule: Schedule;
-  policy: SchedulingPolicy;
-  page: number;
-  onPage: (page: number) => void;
-  disabled: boolean;
-  onOpen: OpenShift;
-}) {
-  const link = useMemo(() => causeLink(cause), [cause]);
-  return (
-    <>
-      <FindingList
-        findings={cause.findings}
-        names={names}
-        roster={roster}
-        schedule={schedule}
-        page={page}
-        onPage={onPage}
-        hasText={!saysEverything(cause)}
-        disabled={disabled}
-        policy={policy}
-        onOpen={(returnTo, id, _employee, isSwap) =>
-          onOpen(returnTo, id, isSwap)
-        }
-      />
-      {link && (
-        <p className="review-link">
-          <Link to={link.to}>{link.label}</Link>
-        </p>
-      )}
-    </>
-  );
-}
-
-/** Accepts a decision with its note, or says that it was accepted. */
-function DecisionBar({
-  cause,
-  note,
-  kept,
-  isSaving,
-  onNote,
-  onAccept,
-  onUndo,
-}: {
-  cause: Cause;
-  note: string;
-  kept: readonly string[];
-  isSaving: boolean;
-  onNote: (note: string) => void;
-  onAccept: (note: string) => void;
-  onUndo: () => void;
-}) {
-  if (cause.severity === "error")
-    return (
-      <p className="review-decision is-error">
-        {cause.findings.length === 1
-          ? "Fix this before finalizing. It can’t be accepted."
-          : "Fix these before finalizing. They can’t be accepted."}
-      </p>
-    );
-  if (cause.state === "accepted")
-    return (
-      <div className="review-decision is-accepted">
-        <CheckIcon />
-        <p>
-          <b>Accepted.</b> {kept.map(asSentence).join(" ")}
-        </p>
-        <button
-          type="button"
-          className="btn"
-          aria-disabled={isSaving || undefined}
-          onClick={() => {
-            if (!isSaving) onUndo();
-          }}
-        >
-          Undo accept
-        </button>
-      </div>
-    );
-  const count = cause.findings.length;
-  return (
-    <AcceptanceForm
-      review
-      isSaving={isSaving}
-      note={note}
-      onNote={onNote}
-      onAccept={onAccept}
-      label={count > 1 ? `Accept all ${count}` : "Accept"}
-    />
-  );
-}
-
-/** Inline link in footer status leading straight to whatever blocks finalizing. */
-function FooterJumpLink({
-  status,
-  outdated,
-  result,
-  problems,
-  left,
-  hasUnsaved,
-  staged,
-  disabled,
-  onCheck,
-  onNext,
-  onNotes,
-}: {
-  status: Issues["status"];
-  outdated: boolean;
-  result: ValidationResult | null;
-  problems: number;
-  left: number;
-  hasUnsaved: boolean;
-  staged: StagedChanges | null;
-  disabled: boolean;
-  onCheck: () => void;
-  onNext: () => void;
-  onNotes: () => void;
-}) {
-  let label = "";
-  let action: (() => void) | null = null;
-  if (outdated) {
-    label = "Reload schedule";
-    action = onCheck;
-  } else if (!result) {
-    label = status === "checking" ? "" : "Check rules now";
-    action = status === "checking" ? null : onCheck;
-  } else if (problems) {
-    label = "Jump to next blocker";
-    action = onNext;
-  } else if (!result.complete || result.truncated) {
-    label = "Recheck rules";
-    action = onCheck;
-  } else if (left) {
-    label = "Jump to next warning";
-    action = onNext;
-  } else if (hasUnsaved) {
-    label = "Review unsaved notes";
-    action = onNotes;
-  } else if (staged) {
-    label = "Review staged changes";
-    action = staged.open;
-  }
-  if (!label || !action) return null;
-  return (
-    <button
-      type="button"
-      className="btn-link review-foot-jump"
-      disabled={disabled}
-      onClick={() => action?.()}
-    >
-      {label} →
-    </button>
   );
 }

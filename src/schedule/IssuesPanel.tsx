@@ -1,34 +1,36 @@
 import {
+  lazy,
+  Suspense,
+  useCallback,
   useEffect,
   useEffectEvent,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
-  type ReactNode,
 } from "react";
 import { Link } from "react-router";
 import { CloseIcon } from "../components/icons";
+import { LoadingLine } from "../components/LoadingLine";
 import { useFocusAfterRender } from "../hooks/useFocusAfterRender";
+import { REVIEW_PAGE_SIZE } from "../hooks/useReviewPages";
 import { useAnnouncement } from "../lib/announce";
-import { positionTitleWithSlot, type AssignmentIndex } from "../lib/board";
+import type { AssignmentIndex } from "../lib/board";
 import type { Feedback } from "../lib/recordFeedback";
-import { hoursChange } from "../lib/candidateRanking";
 import type { Assignment, Schedule } from "../lib/schedules";
 import type { SchedulingPolicy } from "../lib/schedulingPolicy";
-import { plural } from "../lib/text";
+import { notesError, plural } from "../lib/text";
 import type { ValidationResult } from "../lib/validation";
 import { LoadError, RecordFeedback } from "../RecordControls";
 import type { BoardFocus } from "./boardFocus";
 import {
+  AcceptedNotes,
   CauseActions,
   FindingList,
-  QuickAssignPills,
-  ReviewReadError,
-  ShortHours,
   type OpenFinding,
 } from "./CauseParts";
-import { useQuickCovers, type IssueReview } from "./quickCovers";
+import type { IssueReview } from "./quickCovers";
 import {
   causeFocus,
   causeKey,
@@ -39,12 +41,17 @@ import {
   findCause,
   firstCause,
   saysEverything,
-  shiftChip,
   type Cause,
-  type CauseNames,
 } from "./causes";
+import { OpenShiftCoverList } from "./OpenShiftCoverRow";
 import { Shortfalls } from "./Shortfalls";
+import { useBoundary, type NeighborChoices } from "./useBoundary";
+import type { IssuesReturnFocus } from "./useInspectorLayout";
 import type { Issues } from "./useIssues";
+
+const BoundaryReview = lazy(() =>
+  import("./BoundaryReview").then((m) => ({ default: m.BoundaryReview })),
+);
 
 const clock = (value: Date) =>
   `${String(value.getHours()).padStart(2, "0")}:${String(value.getMinutes()).padStart(2, "0")}`;
@@ -52,9 +59,8 @@ const clock = (value: Date) =>
 /** Causes with more findings than this show the first few. */
 const LISTED = 6;
 const FIRST_FEW = 5;
-/** Open shifts shown as chips until all are asked for. */
-const FIRST_CHIPS = 24;
 const noNames: ReadonlyMap<string, string> = new Map();
+const noSchedules: readonly Schedule[] = [];
 
 export interface IssueView {
   /** The open cause. Null when all are closed; unset picks the first. */
@@ -64,6 +70,12 @@ export interface IssueView {
   readonly page: number;
 }
 
+export interface InvalidNoteHandoff {
+  readonly id: number;
+  readonly causeId: string;
+  readonly message: string;
+}
+
 /**
  * What the rule check found, read by cause. It sits beside the board, or in a
  * drawer over it in a narrow window.
@@ -71,9 +83,14 @@ export interface IssueView {
 export function IssuesPanel({
   review,
   schedule,
+  schedules = noSchedules,
   roster,
   policy,
   returnFocus,
+  onConsumeReturnFocus,
+  onSyncReturnView,
+  pendingInvalidNote = null,
+  onConsumeInvalidNote,
   view,
   onViewChange,
   docked = true,
@@ -82,6 +99,7 @@ export function IssuesPanel({
   onBoardFocus,
   onOpenAssignment,
   onQuickAssign,
+  onReloadNeighbors = null,
   disabled,
   feedback,
   busy,
@@ -90,9 +108,14 @@ export function IssuesPanel({
 }: {
   review: IssueReview;
   schedule: Schedule | null;
+  schedules?: readonly Schedule[] | undefined;
   roster: AssignmentIndex | undefined;
   policy: SchedulingPolicy | undefined;
-  returnFocus: string | null;
+  returnFocus: IssuesReturnFocus | null;
+  onConsumeReturnFocus?: ((id: number) => void) | undefined;
+  onSyncReturnView?: ((view: IssueView) => void) | undefined;
+  pendingInvalidNote?: InvalidNoteHandoff | null | undefined;
+  onConsumeInvalidNote?: ((id: number) => void) | undefined;
   view: IssueView;
   onViewChange: (view: IssueView) => void;
   docked?: boolean | undefined;
@@ -105,6 +128,7 @@ export function IssuesPanel({
   onOpenAssignment: OpenFinding;
   onQuickAssign?:
     ((assignment: Assignment, employeeId: string) => void) | undefined;
+  onReloadNeighbors?: (() => void) | null | undefined;
   /** No shift can be opened or assigned right now. */
   disabled: boolean;
   /** Set when this is a modal drawer, which covers the workspace's message. */
@@ -186,11 +210,13 @@ export function IssuesPanel({
         ? "Nothing to check"
         : "Not fully checked";
   const [severityFilter, setSeverityFilter] = useState<
-    "all" | "error" | "warning" | "accepted"
+    "all" | "error" | "warning" | "accepted" | "explained"
   >("all");
-  // Never keep a filter active after the filter controls disappear.
-  if (causes.length <= 2 && severityFilter !== "all") setSeverityFilter("all");
-  const effectiveFilter = causes.length <= 2 ? "all" : severityFilter;
+  const [confirmAcceptAll, setConfirmAcceptAll] = useState<
+    readonly Cause[] | null
+  >(null);
+  const [bulkNoteError, setBulkNoteError] = useState("");
+  const focusAfterRender = useFocusAfterRender();
   const isChecking = status === "checking";
   const active = causes.filter((cause) => cause.state !== "accepted");
   const done = causes.filter((cause) => cause.state === "accepted");
@@ -198,6 +224,137 @@ export function IssuesPanel({
   const warningCauses = active.filter(
     (c) => c.severity !== "error" && c.state === "open",
   );
+  const explainedCauses = active.filter((c) => c.state === "explained");
+  const countFindings = (list: readonly Cause[]) =>
+    list.reduce((sum, cause) => sum + cause.findings.length, 0);
+  const allFindingCount = countFindings(causes);
+  const blockerFindingCount = countFindings(blockerCauses);
+  const totalOpenWarnings = countFindings(warningCauses);
+  const openShiftWarningCount = countFindings(
+    warningCauses.filter((c) => c.kind === "open"),
+  );
+  const otherWarningCount = totalOpenWarnings - openShiftWarningCount;
+  const acceptedFindingCount = countFindings(done);
+  const explainedFindingCount = countFindings(explainedCauses);
+  const filterBucketCount =
+    (blockerCauses.length > 0 ? 1 : 0) +
+    (warningCauses.length > 0 ? 1 : 0) +
+    (done.length > 0 ? 1 : 0) +
+    (explainedCauses.length > 0 ? 1 : 0);
+  const showFilterBar = filterBucketCount > 1;
+  const [lastIssueView, setLastIssueView] = useState(view);
+  let nextSeverityFilter = severityFilter;
+  if (!showFilterBar && nextSeverityFilter !== "all") {
+    nextSeverityFilter = "all";
+  }
+  if (view !== lastIssueView) {
+    setLastIssueView(view);
+    if (
+      view.cause &&
+      (!openCause ||
+        openCause.id !== view.cause ||
+        !matchesSeverityFilter(openCause, nextSeverityFilter))
+    ) {
+      nextSeverityFilter = "all";
+    }
+  }
+  if (nextSeverityFilter !== severityFilter) {
+    setSeverityFilter(nextSeverityFilter);
+  }
+  const effectiveFilter = showFilterBar ? nextSeverityFilter : "all";
+  const canAcceptAllWarnings = Boolean(
+    isEditable &&
+    result?.complete &&
+    !result.truncated &&
+    blockerCauses.length === 0 &&
+    warningCauses.length > 1,
+  );
+  const sameWarnings =
+    canAcceptAllWarnings &&
+    confirmAcceptAll !== null &&
+    confirmAcceptAll.length === warningCauses.length &&
+    confirmAcceptAll.every((group, index) => group === warningCauses[index]);
+  if (confirmAcceptAll !== null && !sameWarnings) setConfirmAcceptAll(null);
+
+  function decisionNote(cause: Cause) {
+    return typedNotes.get(cause.noteKey) ?? texts.get(cause)?.suggestion ?? "";
+  }
+
+  function revealInvalidNote(cause: Cause, message: string) {
+    setConfirmAcceptAll(null);
+    const label = texts.get(cause)?.title ?? "a warning group";
+    setBulkNoteError(`Fix the note on "${label}" first: ${message}`);
+    if (typedNotes.get(cause.noteKey) === undefined)
+      keepNote(cause, decisionNote(cause));
+    if (effectiveFilter !== "all" && effectiveFilter !== "warning")
+      setSeverityFilter("all");
+    onViewChange({ cause: cause.id, isListed: false, page: 0 });
+    focusAfterRender(
+      () =>
+        root.current?.querySelector<HTMLElement>(
+          `[data-cause-id="${CSS.escape(cause.id)}"] textarea`,
+        ) ?? title.current,
+    );
+  }
+
+  const handledInvalidNoteRef = useRef<number | null>(null);
+  const applyPendingInvalidNote = useEffectEvent(
+    (handoff: InvalidNoteHandoff) => {
+      onConsumeInvalidNote?.(handoff.id);
+      const target = findCause(causes, handoff.causeId);
+      if (target) {
+        const currentError = notesError(decisionNote(target));
+        if (currentError) {
+          revealInvalidNote(target, currentError);
+        }
+      } else {
+        setBulkNoteError(`Fix the note first: ${handoff.message}`);
+        focusAfterRender(() => title.current);
+      }
+    },
+  );
+  useEffect(() => {
+    if (!pendingInvalidNote) {
+      handledInvalidNoteRef.current = null;
+      return;
+    }
+    if (handledInvalidNoteRef.current === pendingInvalidNote.id) return;
+    handledInvalidNoteRef.current = pendingInvalidNote.id;
+    applyPendingInvalidNote(pendingInvalidNote);
+  }, [pendingInvalidNote]);
+
+  function requestAcceptAll() {
+    if (disabled || accepts.isAccepting || !canAcceptAllWarnings) return;
+    setBulkNoteError("");
+    const invalid = warningCauses.find((cause) =>
+      notesError(decisionNote(cause)),
+    );
+    if (invalid) {
+      revealInvalidNote(invalid, notesError(decisionNote(invalid)));
+      return;
+    }
+    setConfirmAcceptAll(warningCauses);
+  }
+
+  async function acceptAllWarnings() {
+    if (disabled || accepts.isAccepting || !sameWarnings || !confirmAcceptAll)
+      return;
+    const invalid = confirmAcceptAll.find((cause) =>
+      notesError(decisionNote(cause)),
+    );
+    if (invalid) {
+      revealInvalidNote(invalid, notesError(decisionNote(invalid)));
+      return;
+    }
+    setBulkNoteError("");
+    const items = confirmAcceptAll.map((cause) => ({
+      cause,
+      note: decisionNote(cause),
+    }));
+    const saved = await accepts.accept(items);
+    setConfirmAcceptAll(null);
+    if (saved) actionToFocus.current = true;
+  }
   const shownActive =
     effectiveFilter === "accepted"
       ? []
@@ -205,9 +362,68 @@ export function IssuesPanel({
         ? blockerCauses
         : effectiveFilter === "warning"
           ? warningCauses
-          : active;
+          : effectiveFilter === "explained"
+            ? explainedCauses
+            : active;
   const shownDone =
-    effectiveFilter === "error" || effectiveFilter === "warning" ? [] : done;
+    effectiveFilter === "error" ||
+    effectiveFilter === "warning" ||
+    effectiveFilter === "explained"
+      ? []
+      : done;
+
+  const clearReturnFocus = useCallback(() => {
+    if (returnFocus) onConsumeReturnFocus?.(returnFocus.id);
+  }, [returnFocus, onConsumeReturnFocus]);
+
+  // If a returning `FindingList` link moved to a different page after refresh
+  // (or sits past FIRST_FEW), align `view` before paint so the target button
+  // mounts in time for `useInspectorLayout` to focus and reveal it.
+  const syncedFindingReturnRef = useRef<number | null>(null);
+  const syncReturnView = useEffectEvent((next: IssueView) =>
+    onSyncReturnView?.(next),
+  );
+  useLayoutEffect(() => {
+    if (!returnFocus) {
+      syncedFindingReturnRef.current = null;
+      return;
+    }
+    if (syncedFindingReturnRef.current === returnFocus.id) return;
+    if (
+      !openCause ||
+      openCause.kind === "open" ||
+      returnFocus.target === "fill" ||
+      returnFocus.target.startsWith("chip:") ||
+      returnFocus.target.startsWith("minimum:")
+    ) {
+      return;
+    }
+    const baseId = returnFocus.target.replace(/:(?:related|swap)$/u, "");
+    const idx = openCause.findings.findIndex((f) => f.id === baseId);
+    if (idx < 0) return;
+    syncedFindingReturnRef.current = returnFocus.id;
+    const isGroupCause =
+      (openCause.kind === "hours" || openCause.kind === "shift-count") &&
+      Boolean(roster);
+    const neededListed = isGroupCause
+      ? true
+      : openCause.findings.length > LISTED
+        ? idx >= FIRST_FEW || view.isListed
+        : view.isListed;
+    const neededPage =
+      neededListed || !isGroupCause ? Math.floor(idx / REVIEW_PAGE_SIZE) : 0;
+    if (
+      view.cause !== openCause.id ||
+      view.isListed !== neededListed ||
+      view.page !== neededPage
+    ) {
+      syncReturnView({
+        cause: openCause.id,
+        isListed: neededListed,
+        page: neededPage,
+      });
+    }
+  }, [returnFocus, openCause, roster, view.cause, view.isListed, view.page]);
 
   // Keep the expanded cause when filtering, but only light a visible one.
   const litCause =
@@ -228,6 +444,7 @@ export function IssuesPanel({
     return (
       <section
         key={cause.id}
+        data-cause-id={cause.id}
         className={`cause${isOpen ? " is-open" : ""}${cause.severity === "error" && cause.state === "open" ? " is-error" : ""}`}
       >
         <h3>
@@ -265,7 +482,9 @@ export function IssuesPanel({
       onViewChange({ ...view, cause: cause.id });
       onOpenAssignment(returnTo, ...rest);
     };
-    const isGroup = kind === "open" || kind === "hours";
+    const isGroup =
+      kind === "open" ||
+      ((kind === "hours" || kind === "shift-count") && Boolean(roster));
     const isLong = n > LISTED;
     const list = (visible = findings) => (
       <FindingList
@@ -320,7 +539,7 @@ export function IssuesPanel({
           </p>
         ))}
         {kind === "open" && (
-          <OpenShiftChips
+          <OpenShiftCoverList
             review={review}
             cause={cause}
             names={names}
@@ -328,14 +547,29 @@ export function IssuesPanel({
             roster={roster}
             policy={policy}
             returnFocus={returnFocus}
+            onClearReturnFocus={clearReturnFocus}
             disabled={disabled}
             onOpen={open}
             onOutdated={issues.markOutdated}
             onQuickAssign={isEditable ? onQuickAssign : undefined}
           />
         )}
-        {kind === "hours" && <ShortHours cause={cause} names={names} />}
-        {isGroup ? (
+        {(kind === "hours" || kind === "shift-count") && roster && (
+          <Shortfalls
+            onOutdated={issues.markOutdated}
+            shortfalls={findings}
+            schedule={schedule}
+            assignments={roster.openRows}
+            returnFocus={returnFocus}
+            onConsumeReturnFocus={onConsumeReturnFocus}
+            onClearReturnFocus={clearReturnFocus}
+            result={result}
+            employeeNames={roster.employeeNames ?? noNames}
+            disabled={disabled}
+            onOpenAssignment={open}
+          />
+        )}
+        {kind === "open" ? null : isGroup ? (
           <>
             {toggleList}
             {view.isListed && list()}
@@ -350,25 +584,6 @@ export function IssuesPanel({
             {isLong && toggleList}
           </>
         )}
-        {(kind === "hours" || kind === "shift-count") &&
-          isEditable &&
-          !!roster?.openRows.some((r) => !r.locked) && (
-            <OpenShiftsThatFit
-              isInitiallyOpen={returnFocus?.startsWith("minimum:") ?? false}
-            >
-              <Shortfalls
-                onOutdated={issues.markOutdated}
-                shortfalls={findings}
-                schedule={schedule}
-                assignments={roster.openRows}
-                returnFocus={returnFocus}
-                result={result}
-                employeeNames={roster.employeeNames ?? noNames}
-                disabled={disabled}
-                onOpenAssignment={open}
-              />
-            </OpenShiftsThatFit>
-          )}
         <CauseActions
           isAccepted={cause.state === "accepted"}
           isSaving={disabled || accepts.isAccepting}
@@ -378,7 +593,11 @@ export function IssuesPanel({
             cause.state !== "explained"
           }
           note={typedNotes.get(cause.noteKey) ?? null}
-          onNote={(note) => keepNote(cause, note)}
+          onNote={(note) => {
+            clearReturnFocus();
+            if (bulkNoteError) setBulkNoteError("");
+            keepNote(cause, note);
+          }}
           label={kind === "hours" ? "Accept for this schedule" : "Accept"}
           onAccept={(note) => settle(cause, note)}
           onUndo={() => settle(cause, null)}
@@ -432,6 +651,14 @@ export function IssuesPanel({
   });
   useEffect(() => focusAction(), [accepts.isAccepting, accepted]);
 
+  const openCauseHasInlineNoteError = Boolean(
+    openCause &&
+    isEditable &&
+    openCause.severity === "warning" &&
+    openCause.state !== "explained" &&
+    notesError(typedNotes.get(openCause.noteKey) ?? null),
+  );
+
   const inner = (
     <div className="cause-panel" ref={root}>
       <header>
@@ -452,6 +679,7 @@ export function IssuesPanel({
           className="btn btn-quiet btn-sm"
           aria-disabled={disabled || isChecking || issues.outdated || undefined}
           onClick={() => {
+            clearReturnFocus();
             if (!disabled && !isChecking && !issues.outdated) void issues.run();
           }}
         >
@@ -493,6 +721,14 @@ export function IssuesPanel({
         <div className="cause-messages">
           {accepts.acceptError && (
             <p className="notice notice-error">{accepts.acceptError}</p>
+          )}
+          {bulkNoteError && (
+            <p
+              className="notice notice-error"
+              role={openCauseHasInlineNoteError ? undefined : "alert"}
+            >
+              {bulkNoteError}
+            </p>
           )}
           {status === "failed" && (
             <LoadError
@@ -541,7 +777,7 @@ export function IssuesPanel({
           )}
         </div>
 
-        {(causes.length > 2 || severityFilter !== "all") && (
+        {showFilterBar && (
           <div
             className="cause-filter-bar"
             role="group"
@@ -549,37 +785,114 @@ export function IssuesPanel({
           >
             {(
               [
-                ["all", `All (${causes.length})`, causes.length],
+                [
+                  "all",
+                  `All (${allFindingCount})`,
+                  allFindingCount,
+                  `${plural(allFindingCount, "finding")} across ${plural(causes.length, "group")}`,
+                ],
                 [
                   "error",
-                  `Blockers (${blockerCauses.length})`,
-                  blockerCauses.length,
+                  `Blockers (${blockerFindingCount})`,
+                  blockerFindingCount,
+                  `${plural(blockerFindingCount, "blocker")} in ${plural(blockerCauses.length, "group")}`,
                 ],
                 [
                   "warning",
-                  `Warnings (${warningCauses.length})`,
-                  warningCauses.length,
+                  `Warnings (${totalOpenWarnings})`,
+                  totalOpenWarnings,
+                  openShiftWarningCount > 0 && otherWarningCount > 0
+                    ? `${plural(openShiftWarningCount, "open shift")} and ${plural(otherWarningCount, "other warning")} across ${plural(warningCauses.length, "group")}`
+                    : openShiftWarningCount > 0
+                      ? `${plural(openShiftWarningCount, "open shift")} in ${plural(warningCauses.length, "group")}`
+                      : `${plural(totalOpenWarnings, "warning")} across ${plural(warningCauses.length, "group")}`,
                 ],
-                ["accepted", `Accepted (${done.length})`, done.length],
+                [
+                  "accepted",
+                  `Accepted (${acceptedFindingCount})`,
+                  acceptedFindingCount,
+                  `${plural(acceptedFindingCount, "accepted warning")} in ${plural(done.length, "group")}`,
+                ],
+                [
+                  "explained",
+                  `No action (${explainedFindingCount})`,
+                  explainedFindingCount,
+                  `${plural(explainedFindingCount, "explained finding")} in ${plural(explainedCauses.length, "group")}`,
+                ],
               ] as const
             )
               .filter(
                 ([key, , count]) =>
                   key === "all" || count > 0 || effectiveFilter === key,
               )
-              .map(([key, label]) => (
+              .map(([key, label, , detail]) => (
                 <button
                   key={key}
                   type="button"
-                  className="cause-filter-pill"
+                  className="pill"
+                  title={detail}
                   aria-pressed={effectiveFilter === key}
-                  onClick={() => setSeverityFilter(key)}
+                  onClick={() => {
+                    clearReturnFocus();
+                    setSeverityFilter(key);
+                  }}
                 >
                   {label}
+                  <span className="visually-hidden">, {detail}</span>
                 </button>
               ))}
           </div>
         )}
+
+        {canAcceptAllWarnings &&
+          (sameWarnings && confirmAcceptAll ? (
+            <div className="cause-messages">
+              <div className="notice notice-warn" role="status">
+                <p>
+                  Accept all{" "}
+                  {confirmAcceptAll.reduce(
+                    (sum, c) => sum + c.findings.length,
+                    0,
+                  )}{" "}
+                  warnings across {confirmAcceptAll.length} groups? You can undo
+                  any group before finalizing.
+                </p>
+                <div className="cluster">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={disabled || accepts.isAccepting}
+                    onClick={() => setConfirmAcceptAll(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={disabled || accepts.isAccepting}
+                    onClick={() => void acceptAllWarnings()}
+                  >
+                    {accepts.isAccepting
+                      ? "Accepting…"
+                      : `Accept all ${confirmAcceptAll.reduce((sum, c) => sum + c.findings.length, 0)}`}
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="cause-messages" style={{ paddingBlock: "8px 0" }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-disabled={disabled || accepts.isAccepting || undefined}
+                onClick={requestAcceptAll}
+              >
+                Accept all {totalOpenWarnings} warnings…
+              </button>
+            </div>
+          ))}
+
+        {!isEditable && <AcceptedNotes accepted={accepted} />}
 
         {shownActive.map(section)}
         {shownDone.length > 0 && (
@@ -600,19 +913,33 @@ export function IssuesPanel({
               <button
                 type="button"
                 className="btn btn-sm btn-quiet"
-                onClick={() => setSeverityFilter("all")}
+                onClick={() => {
+                  clearReturnFocus();
+                  setSeverityFilter("all");
+                }}
               >
-                Show all ({causes.length})
+                Show all ({plural(allFindingCount, "finding")})
               </button>
             </div>
           )}
 
-        <div className="cause-guide">
-          <p className="fine-print">
-            Blockers must be fixed before finalizing. Warnings can be accepted
-            with a note. <Link to="/rules">View scheduling rules</Link>
+        {schedule && roster && policy && schedules.length > 0 && (
+          <IssuesBoundarySection
+            schedule={schedule}
+            schedules={schedules}
+            roster={roster}
+            policy={policy}
+            disabled={disabled}
+            onReloadNeighbors={onReloadNeighbors}
+            onOpenAssignment={onOpenAssignment}
+          />
+        )}
+
+        {causes.length > 0 && (
+          <p className="fine-print" style={{ marginTop: 8, paddingInline: 16 }}>
+            <Link to="/rules">Scheduling rules →</Link>
           </p>
-        </div>
+        )}
       </div>
     </div>
   );
@@ -620,11 +947,101 @@ export function IssuesPanel({
   return inner;
 }
 
+function IssuesBoundarySection({
+  schedule,
+  schedules,
+  roster,
+  policy,
+  disabled,
+  onReloadNeighbors,
+  onOpenAssignment,
+}: {
+  schedule: Schedule;
+  schedules: readonly Schedule[];
+  roster: AssignmentIndex;
+  policy: SchedulingPolicy;
+  disabled: boolean;
+  onReloadNeighbors: (() => void) | null;
+  onOpenAssignment: OpenFinding;
+}) {
+  const [choices, setChoices] = useState<NeighborChoices>({});
+  const [open, setOpen] = useState(false);
+  const boundary = useBoundary(schedule, schedules, roster.rows, policy, {
+    choices,
+    onChoose: (side, id) => setChoices((prev) => ({ ...prev, [side]: id })),
+  });
+  if (boundary.previous.options.length + boundary.next.options.length === 0)
+    return null;
+  const alertCount =
+    boundary.alerts.length + boundary.longRuns + boundary.overtime;
+  return (
+    <section className={`cause${open ? " is-open" : ""}`}>
+      <h3>
+        <button
+          type="button"
+          className="cause-head"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <span className="cause-title">Adjacent schedules</span>
+          {alertCount > 0 ? (
+            <span className="cause-count">{alertCount}</span>
+          ) : (
+            <span className="cause-chip">Boundary</span>
+          )}
+        </button>
+      </h3>
+      {open && (
+        <div className="cause-body">
+          <Suspense fallback={<LoadingLine text="Loading boundary alerts…" />}>
+            <BoundaryReview
+              schedule={schedule}
+              roster={roster}
+              policy={policy}
+              boundary={boundary}
+              onReloadNeighbors={disabled ? null : onReloadNeighbors}
+              onOpenAssignment={(id) => onOpenAssignment("boundary", id)}
+            />
+          </Suspense>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function matchesSeverityFilter(
+  cause: Cause,
+  filter: "all" | "error" | "warning" | "accepted" | "explained",
+): boolean {
+  if (filter === "all") return true;
+  if (filter === "accepted") return cause.state === "accepted";
+  if (filter === "explained") return cause.state === "explained";
+  if (filter === "error")
+    return cause.state === "open" && cause.severity === "error";
+  return cause.state === "open" && cause.severity !== "error";
+}
+
 function CauseBadge({ cause }: { cause: Cause }) {
   if (cause.state === "explained")
-    return <span className="cause-chip">No action</span>;
+    return (
+      <span className="cause-chip">
+        No action · {cause.findings.length}
+        <span className="visually-hidden">
+          {" "}
+          {cause.findings.length === 1 ? "finding" : "findings"}
+        </span>
+      </span>
+    );
   if (cause.state === "accepted")
-    return <span className="cause-chip is-ok">Accepted</span>;
+    return (
+      <span className="cause-chip is-ok">
+        Accepted · {cause.findings.length}
+        <span className="visually-hidden">
+          {" "}
+          {cause.findings.length === 1 ? "warning" : "warnings"}
+        </span>
+      </span>
+    );
   return (
     <span
       className={`cause-count${cause.severity === "error" ? " is-error" : ""}`}
@@ -649,220 +1066,4 @@ function Figures({ text }: { text: string }) {
     .map((part, index) =>
       index === 1 || index === 3 ? <strong key={index}>{part}</strong> : part,
     );
-}
-
-/** Each open shift as a chip with optional inline 1-click QuickAssign. */
-function OpenShiftChips({
-  review,
-  cause: { findings },
-  names,
-  schedule,
-  roster,
-  policy,
-  returnFocus,
-  disabled,
-  onOpen,
-  onOutdated,
-  onQuickAssign,
-}: {
-  review: IssueReview;
-  cause: Cause;
-  names: CauseNames;
-  schedule: Schedule | null;
-  roster: AssignmentIndex | undefined;
-  policy: SchedulingPolicy | undefined;
-  returnFocus: string | null;
-  disabled: boolean;
-  onOpen: OpenFinding;
-  onOutdated: () => void;
-  onQuickAssign?:
-    ((assignment: Assignment, employeeId: string) => void) | undefined;
-}) {
-  const chips = useMemo(
-    () =>
-      findings.flatMap((f) => {
-        const row = names.shift(f.assignment_id);
-        return row ? [{ id: `chip:${f.id}`, row }] : [];
-      }),
-    [findings, names],
-  );
-  const [showsAll, setShowsAll] = useState(
-    () => chips.findIndex(({ id }) => id === returnFocus) >= FIRST_CHIPS,
-  );
-  const focusAfterRender = useFocusAfterRender();
-  const panel = useRef<HTMLDivElement>(null);
-  const trigger = useRef<HTMLButtonElement>(null);
-  const [pickedId, setPickedId] = useState<string | null>(null);
-  const pickedIndex = pickedId
-    ? chips.findIndex((chip) => chip.id === pickedId && !chip.row.locked)
-    : -1;
-  const pickedChip =
-    showsAll || pickedIndex < FIRST_CHIPS ? chips[pickedIndex] : undefined;
-  const {
-    options: quickCovers,
-    loading: quickLoading,
-    error: quickError,
-    outdated,
-    reload,
-  } = useQuickCovers(
-    schedule,
-    onQuickAssign ? pickedChip?.row : null,
-    roster,
-    policy,
-    review.refresh,
-    review.reviewed,
-    review.remember,
-  );
-
-  function inspectChip(chip: { id: string; row: Assignment }) {
-    if (
-      !onQuickAssign ||
-      !schedule ||
-      !roster ||
-      !policy ||
-      chip.row.locked ||
-      pickedId === chip.id
-    ) {
-      onOpen(chip.id, chip.row.id);
-      return;
-    }
-    setPickedId(chip.id);
-    focusAfterRender(() => panel.current);
-  }
-
-  function dismiss() {
-    const button = trigger.current;
-    setPickedId(null);
-    focusAfterRender(() => button, true);
-  }
-
-  return (
-    <>
-      {pickedChip && onQuickAssign && (
-        <div
-          className="cause-quickfix is-anchored"
-          role="group"
-          ref={panel}
-          tabIndex={-1}
-          aria-label={`Quick fill for ${shiftChip(pickedChip.row)}`}
-        >
-          <div className="cause-quickfix-head">
-            <strong title={positionTitleWithSlot(pickedChip.row)}>
-              {shiftChip(pickedChip.row)}
-            </strong>
-            <button
-              type="button"
-              className="btn btn-sm btn-quiet"
-              aria-label="Dismiss quick fill"
-              onClick={dismiss}
-            >
-              ✕
-            </button>
-          </div>
-          <div className="cause-quickfix-actions">
-            {quickLoading && (
-              <span className="fine-print">Checking clean covers…</span>
-            )}
-            {quickError && (
-              <ReviewReadError
-                message={quickError}
-                outdated={outdated}
-                onOutdated={onOutdated}
-                onRetry={reload}
-                disabled={disabled}
-              />
-            )}
-            {quickCovers && quickCovers.length > 0 && (
-              <QuickAssignPills
-                options={quickCovers.map((c) => ({
-                  employeeId: c.employeeId,
-                  label: c.name,
-                  hours: hoursChange(c),
-                  title: c.summary,
-                }))}
-                disabled={disabled}
-                onPick={(employeeId) => {
-                  onQuickAssign(pickedChip.row, employeeId);
-                  dismiss();
-                }}
-              />
-            )}
-            {quickCovers?.length === 0 && (
-              <span className="fine-print">No clean cover found.</span>
-            )}
-            <button
-              type="button"
-              className="btn btn-sm btn-quiet"
-              aria-disabled={disabled || undefined}
-              onClick={() => {
-                if (!disabled) onOpen(pickedChip.id, pickedChip.row.id);
-              }}
-            >
-              All options →
-            </button>
-          </div>
-        </div>
-      )}
-      <p className="cause-chips">
-        {(showsAll ? chips : chips.slice(0, FIRST_CHIPS)).map((chip) => {
-          const isPicked = pickedChip === chip;
-          return (
-            <button
-              key={chip.id}
-              ref={isPicked ? trigger : undefined}
-              type="button"
-              className={`tod-chip is-open${isPicked ? " is-picked" : ""}`}
-              data-finding-id={chip.id}
-              title={positionTitleWithSlot(chip.row)}
-              aria-pressed={
-                onQuickAssign && !chip.row.locked ? isPicked : undefined
-              }
-              aria-disabled={disabled || undefined}
-              onClick={() => {
-                if (!disabled) inspectChip(chip);
-              }}
-            >
-              {shiftChip(chip.row)}
-            </button>
-          );
-        })}
-      </p>
-      {chips.length > FIRST_CHIPS && (
-        <button
-          type="button"
-          className="btn-link cause-more"
-          aria-expanded={showsAll}
-          onClick={() => {
-            if (showsAll && pickedIndex >= FIRST_CHIPS) setPickedId(null);
-            setShowsAll(!showsAll);
-          }}
-        >
-          {showsAll ? "Show fewer" : `Show all ${chips.length} shifts`}
-        </button>
-      )}
-    </>
-  );
-}
-
-function OpenShiftsThatFit({
-  isInitiallyOpen,
-  children,
-}: {
-  isInitiallyOpen: boolean;
-  children: ReactNode;
-}) {
-  const [isOpen, setIsOpen] = useState(isInitiallyOpen);
-  return (
-    <>
-      <button
-        type="button"
-        className="btn-link cause-more"
-        aria-expanded={isOpen}
-        onClick={() => setIsOpen(!isOpen)}
-      >
-        Find open shifts that fit
-      </button>
-      {isOpen && children}
-    </>
-  );
 }

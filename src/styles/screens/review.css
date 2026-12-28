@@ -7,7 +7,8 @@
     flex-direction: column;
     min-height: 0;
   }
-  .dock-inspector > .tab-panel > .cause-panel {
+  .dock-inspector > .tab-panel > .cause-panel,
+  .dock-inspector .dock-inspector-content > .tab-panel > .cause-panel {
     flex-shrink: 1;
   }
   .cause-panel > header {
@@ -29,10 +30,7 @@
     line-height: 1.2;
   }
   /* Positioned, so hidden labels scroll with them instead of stretching the page. */
-  .cause-scroll,
-  .review-body,
-  .review-side,
-  .review-scroll {
+  .cause-scroll {
     position: relative;
   }
   .cause-scroll {
@@ -58,33 +56,12 @@
     border-bottom: 1px solid var(--rule);
     background: var(--board-2);
   }
-  .cause-filter-pill {
-    padding: 2px 9px;
-    border: 1px solid var(--rule);
-    border-radius: var(--radius-pill);
-    background: var(--board);
-    color: var(--ink-2);
-    font: inherit;
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-  .cause-filter-pill:hover {
-    color: var(--ink);
-    border-color: var(--rule-strong);
-  }
-  .cause-filter-pill[aria-pressed="true"] {
-    border-color: var(--highlight);
-    background: var(--highlight-soft);
-    color: var(--highlight-ink);
-  }
   .cause-filter-empty {
     padding: 14px 16px;
     margin: 0;
   }
 
   .cause + .cause,
-  .cause-guide,
   .cause-group {
     border-top: 1px solid var(--rule);
   }
@@ -134,7 +111,7 @@
     border-radius: var(--radius-pill);
     background: var(--warn);
     color: var(--ink-inverse);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
     font-weight: 700;
     font-variant-numeric: tabular-nums;
     text-align: center;
@@ -149,7 +126,9 @@
     border-radius: var(--radius-sm);
     background: var(--board-2);
     color: var(--ink-2);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
   .cause-chip.is-ok {
     background: var(--ok-soft);
@@ -190,85 +169,14 @@
     padding-left: 10px;
     border-left: 3px solid var(--ok);
   }
-  .cause-chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 5px 4px;
-  }
-  .cause-chips .tod-chip {
-    min-height: 26px;
-    font: inherit;
-    font-size: 13px;
-    font-weight: 700;
-    cursor: pointer;
-  }
   .cause-more {
     display: block;
     min-height: 24px;
     margin-top: 6px;
-    font-size: 13.5px;
-  }
-  .cause-guide {
-    padding: 12px 16px 18px;
-    font-size: 13px;
-  }
-  .cause-guide p {
-    margin: 0;
+    font-size: var(--text-sm);
   }
 
   /* ---------- Parts the panel and the review share ---------- */
-  .cause-weeks-scroll {
-    overflow-x: auto;
-  }
-  .cause-weeks table {
-    border-collapse: collapse;
-    font-size: 13.5px;
-    font-variant-numeric: tabular-nums;
-  }
-  .cause-weeks caption {
-    margin-bottom: 2px;
-    color: var(--ink-3);
-    font-size: 12.5px;
-    text-align: left;
-  }
-  .cause-weeks thead th {
-    padding: 0 0 3px 4px;
-    color: var(--ink-3);
-    font-size: 12.5px;
-    font-weight: 400;
-    text-align: left;
-    white-space: nowrap;
-  }
-  .cause-weeks tbody th {
-    padding: 2px 8px 2px 0;
-    font-weight: 500;
-    text-align: left;
-    white-space: nowrap;
-  }
-  .cause-weeks tbody td {
-    min-width: 58px;
-    padding: 2px 0 2px 4px;
-  }
-  .cause-short {
-    display: block;
-    padding: 2px 7px;
-    border-radius: var(--radius-sm);
-    background: color-mix(
-      in oklab,
-      var(--open-line) calc(10% + var(--v) * 28%),
-      var(--warn-soft)
-    );
-    font-weight: 650;
-    white-space: nowrap;
-  }
-  :root[data-color-scheme="light"] .cause-short {
-    background: color-mix(
-      in oklab,
-      #f0a020 calc(12% + var(--v) * 80%),
-      var(--warn-soft)
-    );
-    color: var(--open-ink);
-  }
   .cause-findings {
     margin: 0;
     padding: 0;
@@ -289,7 +197,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 2px 16px;
-    font-size: 13.5px;
+    font-size: var(--text-sm);
   }
   .cause-links .btn-link {
     min-height: 24px;
@@ -308,13 +216,6 @@
     border: 1px solid var(--highlight);
     border-radius: var(--radius-lg);
     background: var(--highlight-soft);
-  }
-  .cause-quickfix-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 12.5px;
   }
   .cause-quickfix-actions {
     display: flex;
@@ -337,6 +238,162 @@
     margin: 12px 0 0;
     font-size: 13px;
     font-weight: 600;
+  }
+
+  /* Shared OpenShiftCoverRow & unified Shortfalls table */
+  .open-cover-wrap {
+    display: grid;
+    gap: 6px;
+  }
+  .open-cover-list {
+    display: grid;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    border-top: 1px solid var(--rule-alpha);
+  }
+  .open-cover-row {
+    border-bottom: 1px solid var(--rule-alpha);
+    padding: 6px 0;
+  }
+  .open-cover-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .open-cover-trigger {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--ink);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+  }
+  .open-cover-trigger:hover {
+    background: var(--board-2);
+  }
+  .open-cover-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .open-cover-body {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+    padding: 6px 8px;
+    border-radius: var(--radius-md);
+    background: var(--board-2);
+  }
+  .shortfall-row-toggle {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 8px;
+    padding: 2px 4px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .shortfall-row-toggle:hover {
+    background: var(--board-2);
+  }
+  .shortfall-matches-body {
+    display: grid;
+    gap: 6px;
+    margin-top: 6px;
+  }
+
+  /* Focused pre-finalization checklist */
+  .review-checklist-body {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding: 16px 24px 24px;
+  }
+  .review-checklist-inner {
+    display: grid;
+    gap: 16px;
+    max-width: 820px;
+    margin-inline: auto;
+  }
+  .review-counts-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    padding: 10px 14px;
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-lg);
+    background: var(--board-2);
+    font-size: var(--text-sm);
+    font-variant-numeric: tabular-nums;
+  }
+  .review-section-card {
+    display: grid;
+    gap: 10px;
+    padding: 14px 16px;
+    border: 1px solid var(--rule);
+    border-radius: var(--radius-lg);
+    background: var(--board);
+  }
+  .review-section-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .review-section-head h2 {
+    margin: 0;
+    font-size: var(--text-md);
+    font-weight: 700;
+  }
+  .review-checklist-rows {
+    display: grid;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .review-checklist-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 14px;
+    padding: 10px 0;
+    border-top: 1px solid var(--rule-alpha);
+  }
+  .review-checklist-row:first-child {
+    border-top: 0;
+    padding-top: 2px;
+  }
+  .review-checklist-row-text {
+    display: grid;
+    gap: 2px;
+    flex: 1 1 260px;
+    min-width: 0;
+  }
+  .review-checklist-row-text small {
+    color: var(--ink-2);
+    font-size: var(--text-xs);
   }
   .cause-note textarea {
     width: 100%;
@@ -422,100 +479,6 @@
     outline: none;
   }
 
-  .review-body {
-    display: grid;
-    flex: 1;
-    grid-template-rows: minmax(0, 1fr);
-    grid-template-columns: 340px minmax(0, 1fr);
-    min-height: 0;
-  }
-  .review-side {
-    padding: 18px 14px;
-    overflow: auto;
-    border-right: 1px solid var(--rule);
-    background: var(--board-2);
-  }
-  .review-side-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px 8px;
-    margin: 0 10px 8px;
-  }
-  .review-side-head h2 {
-    margin: 0;
-  }
-  .review-side h2 {
-    margin: 0 10px 8px;
-    font: 700 14px/1.4 var(--font-sans);
-  }
-  .review-side > * + * {
-    margin-top: 22px;
-  }
-  .review-side ul {
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-  .review-item {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    width: 100%;
-    margin-bottom: 4px;
-    padding: 11px 12px;
-    border: 0;
-    border-radius: var(--radius-lg);
-    background: none;
-    color: var(--ink);
-    font: inherit;
-    text-align: left;
-  }
-  .review-item:hover,
-  .review-item[aria-current="true"] {
-    background: var(--board);
-  }
-  .review-item[aria-current="true"] {
-    box-shadow: inset 0 0 0 1.5px var(--ink);
-  }
-  .review-item i {
-    display: grid;
-    flex: none;
-    place-items: center;
-    min-width: 32px;
-    height: 32px;
-    padding: 0 6px;
-    border-radius: var(--radius-pill);
-    background: var(--warn);
-    color: var(--ink-inverse);
-    font-size: 15px;
-    font-style: normal;
-    font-weight: 700;
-    font-variant-numeric: tabular-nums;
-  }
-  .review-item.is-error i {
-    background: var(--danger);
-  }
-  .review-item.is-accepted i {
-    background: var(--ok);
-  }
-  .review-item span {
-    min-width: 0;
-  }
-  .review-item b,
-  .review-item small {
-    display: block;
-    overflow-wrap: anywhere;
-  }
-  .review-item b {
-    font-size: 15px;
-    line-height: 1.3;
-  }
-  .review-item small {
-    color: var(--ink-2);
-    font-size: 13px;
-  }
   .review-fine li {
     display: flex;
     align-items: flex-start;
@@ -530,166 +493,11 @@
     margin-top: 2px;
     color: var(--ok);
   }
-
-  .review-body > article {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    min-height: 0;
-  }
-  .review-scroll {
-    flex: 1;
-    min-height: 0;
-    padding: 30px 44px;
-    overflow: auto;
-  }
-  .review-scroll > .notice {
-    max-width: 820px;
-    margin: 0 0 18px;
-  }
   .review-unsaved {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 8px 14px;
-  }
-  .review-scroll > h2 {
-    margin: 0;
-    font-family: var(--font-display);
-    font-size: 28px;
-    font-weight: 700;
-    line-height: 1.2;
-  }
-  .review-scroll h3 {
-    margin: 0;
-    font: 700 15px/1.4 var(--font-sans);
-  }
-  .review-lead {
-    max-width: 640px;
-    margin: 8px 0 0;
-    color: var(--ink-2);
-    font-size: 16px;
-    line-height: 1.5;
-  }
-  .review-bars {
-    display: grid;
-    gap: 10px;
-    max-width: 820px;
-    margin: 24px 0 30px;
-  }
-  .review-bars dt {
-    font-size: 14px;
-  }
-  .review-bars dd {
-    box-sizing: border-box;
-    width: 100%;
-    margin: 3px 0 0;
-    padding: 9px 14px;
-    border-radius: var(--radius-md);
-    background: color-mix(in oklab, var(--ink) 13%, var(--board));
-    color: var(--ink);
-    font-size: 15px;
-    font-weight: 700;
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-  }
-  .review-bars .is-schedule dd {
-    width: calc(var(--share) * 100%);
-    min-width: max-content;
-    background: var(--accent-fill, var(--accent));
-    color: var(--accent-ink);
-  }
-  .review-two {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 28px 56px;
-    margin-top: 24px;
-  }
-  .review-bars + .review-two {
-    margin-top: 0;
-  }
-  .review-two > * {
-    min-width: 0;
-  }
-  .review-two .cause-weeks {
-    width: 470px;
-    max-width: 100%;
-  }
-  .review-two .cause-weeks table {
-    width: 100%;
-  }
-  .review-two .cause-weeks tbody th {
-    width: 99%;
-  }
-  .review-two .cause-weeks caption {
-    margin-bottom: 8px;
-    color: var(--ink);
-    font-size: 15px;
-    font-weight: 700;
-  }
-  .review-options {
-    margin: 6px 0 0;
-    padding: 0;
-    font-size: 15px;
-    line-height: 1.75;
-    list-style: none;
-  }
-  .review-options :is(a, .btn-link) {
-    font-weight: 600;
-  }
-  .review-options .btn-link {
-    font-size: inherit;
-    line-height: inherit;
-  }
-
-  .review-rows {
-    max-width: 820px;
-    margin: 22px 0 10px;
-    padding: 0;
-    list-style: none;
-  }
-  .review-rows li {
-    display: grid;
-    grid-template-columns: 96px minmax(0, 1fr) auto;
-    align-items: center;
-    gap: 6px 18px;
-    padding: 12px 0;
-    border-top: 1px solid var(--rule);
-  }
-  .review-rows .tod-card {
-    height: 44px;
-  }
-  .review-rows .review-row-body {
-    grid-column: 2;
-    min-width: 0;
-  }
-  .review-rows .review-row-title {
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
-  .review-rows .review-row-title > b {
-    display: block;
-    font-size: 15.5px;
-  }
-  .review-rows .review-row-sub {
-    margin-top: 3px;
-    color: var(--ink-2);
-    font-size: 13.5px;
-    overflow-wrap: anywhere;
-  }
-  .review-idle-action {
-    margin-top: 14px;
-  }
-  .review-shortfalls {
-    margin-top: 22px;
-    padding-top: 16px;
-    border-top: 1px solid var(--rule);
-    max-width: 820px;
-  }
-  .review-scroll .cause-findings,
-  .review-link {
-    max-width: 820px;
-    margin-top: 22px;
   }
 
   .review-decision {
@@ -720,7 +528,7 @@
     width: 100%;
     min-height: 54px;
     height: auto;
-    font-size: 14.5px;
+    font-size: var(--text-base);
     font-weight: 400;
   }
   .review-decision .btn {
@@ -752,7 +560,7 @@
     gap: 8px 12px;
     padding: 12px 18px;
     border-top: 1px solid var(--rule-strong);
-    font-size: 14.5px;
+    font-size: var(--text-base);
   }
   .review-foot-status {
     display: flex;
@@ -765,32 +573,18 @@
     flex: none;
     margin: 0;
   }
-  .review-foot-jump {
-    font-size: 14px;
-    font-weight: 650;
-  }
   .review-foot b {
     font-variant-numeric: tabular-nums;
   }
   .review-foot .btn {
     min-height: 38px;
   }
-  .review-finalize[aria-disabled="true"] {
-    opacity: 0.65;
-  }
 
   @container review (width < 1000px) {
-    .review-body {
-      grid-template-columns: 270px minmax(0, 1fr);
-    }
-    .review-scroll {
-      padding: 22px 24px;
-    }
     .review-decision {
       padding-inline: 24px;
     }
   }
-  /* One column: the decisions, the open one, then what is fine. */
   @container review (width < 760px) {
     .review-head {
       padding: 8px 14px;
@@ -798,56 +592,12 @@
     .review-head h1 {
       font-size: 20px;
     }
-    .review-body {
-      display: flex;
-      flex-direction: column;
-      overflow: auto;
-    }
-    .review-side {
-      display: contents;
-    }
-    .review-side > *,
-    .review-body > article {
-      flex: none;
-      order: 1;
-    }
-    .review-side > * {
-      margin: 0;
-      padding: 12px 14px;
-      background: var(--board-2);
-    }
-    .review-side > * + * {
-      padding-top: 0;
-    }
-    .review-body > article,
-    .review-body > .review-side > .review-fine {
-      border-top: 1px solid var(--rule);
-    }
-    .review-body > .review-side > .review-fine {
-      order: 2;
-      padding-top: 12px;
-    }
-    .review-scroll {
-      padding: 18px 14px;
-      overflow: visible;
-    }
-    .review-scroll > h2 {
-      font-size: 23px;
-    }
     .review-decision {
       flex-wrap: wrap;
       padding-inline: 14px;
     }
     .review-decision label {
       flex-basis: 260px;
-    }
-    .review-rows li {
-      grid-template-columns: 88px minmax(0, 1fr);
-      gap: 6px 12px;
-    }
-    .review-rows .btn {
-      grid-column: 2;
-      justify-self: start;
     }
     .review-foot {
       padding: 8px 14px;
@@ -863,13 +613,7 @@
 
   /* Windows contrast themes drop fills: what they said needs a line. */
   @media (forced-colors: active) {
-    .review-item[aria-current="true"] {
-      outline: 2px solid Highlight;
-      outline-offset: -2px;
-    }
-    .cause-count,
-    .review-item i,
-    .review-bars dd {
+    .cause-count {
       border: 1px solid CanvasText;
     }
     .review-fine svg,

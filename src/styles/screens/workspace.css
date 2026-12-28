@@ -297,14 +297,12 @@
     margin-top: 16px;
   }
 
-  .page-workspace .finalization-panel {
-    margin: 0;
-  }
   .page-workspace .board {
     margin-top: 0;
   }
   .page-workspace:has(> .ws-dock-shell.has-grid),
-  .page-workspace:has(.fairness-view) {
+  .page-workspace:has(.fairness-view),
+  .page-workspace:has(.handoff-shell) {
     height: 100%;
     display: flex;
     flex-direction: column;
@@ -313,7 +311,8 @@
     flex: none;
   }
   .ws-dock-shell.has-grid,
-  .ws-dock-shell:has(.fairness-view) {
+  .ws-dock-shell:has(.fairness-view),
+  .ws-dock-shell:has(.handoff-shell) {
     flex: 1;
     min-height: 240px;
     grid-template-rows: minmax(0, 1fr);
@@ -321,27 +320,40 @@
   }
   .ws-dock-main.has-grid,
   .ws-dock-main:has(.fairness-view),
+  .ws-dock-main:has(.handoff-shell),
   .board.has-grid,
-  .board:has(> .fairness-view) {
+  .board:has(> .fairness-view),
+  .board:has(> .handoff-shell) {
     display: flex;
     flex-direction: column;
     min-height: 0;
   }
   .ws-dock-main .board.has-grid,
-  .ws-dock-main .board:has(> .fairness-view) {
+  .ws-dock-main .board:has(> .fairness-view),
+  .ws-dock-main .board:has(> .handoff-shell) {
     flex: 1;
     max-height: none;
   }
   .ws-dock-shell.has-grid .dock-inspector,
-  .ws-dock-shell:has(.fairness-view) .dock-inspector {
+  .ws-dock-shell:has(.fairness-view) .dock-inspector,
+  .ws-dock-shell:has(.handoff-shell) .dock-inspector {
     position: static;
     height: 100%;
     max-height: none;
     min-height: 0;
   }
 
+  .dock-inspector-host,
+  .dock-inspector-content {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
+  }
   .dock-inspector > .dock-header-rail,
-  .dock-sheet-wrap > .dock-header-rail {
+  .dock-sheet-wrap > .dock-header-rail,
+  .dock-inspector-content > .dock-header-rail {
     flex: 0 0 auto;
   }
   .dock-sheet-wrap {
@@ -352,10 +364,11 @@
     overflow: hidden;
   }
   .dock-inspector > .tab-panel,
-  .dock-sheet-wrap > .tab-panel {
+  .dock-sheet-wrap > .tab-panel,
+  .dock-inspector-content > .tab-panel {
     display: flex;
     flex-direction: column;
-    flex: 1 1 0;
+    flex: 1 1 auto;
     min-height: 0;
     overflow: hidden;
   }
@@ -636,17 +649,6 @@
     align-items: center;
     gap: 6px;
     margin-top: 3px;
-  }
-  .shortfall-more-btn {
-    justify-self: start;
-    font-size: 12px;
-  }
-  .shortfall-unmatched-list {
-    display: grid;
-    gap: 4px;
-    margin: 0;
-    padding: 4px 16px 12px 28px;
-    font-size: 13px;
   }
   .minimum-match {
     display: grid;
