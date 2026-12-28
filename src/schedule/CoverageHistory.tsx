@@ -241,7 +241,9 @@ export function CoverageHistory({
     );
   }
   const detailRows = selected ? rows : tablePages.visible;
-  const showDetailTable = Boolean(selected) || showAllRows;
+  const showHeatmap = heatmap.length > 0 && !showAllRows;
+  const showDetailTable =
+    Boolean(selected) || showAllRows || heatmap.length === 0;
 
   return (
     <div aria-busy={report.loading || undefined}>
@@ -269,18 +271,47 @@ export function CoverageHistory({
       </div>
 
       <div className="hist-subbar">
-        <label className="choice-line">
-          <input
-            type="checkbox"
-            checked={gapsOnly}
-            disabled={csv.busy}
-            onChange={(e) => {
-              setGapsOnly(e.target.checked);
-              setTablePage(0);
-            }}
-          />
-          Repeated gaps only ({repeated.length})
-        </label>
+        <div className="cluster">
+          {heatmap.length > 0 && (
+            <div
+              className="segmented"
+              role="group"
+              aria-label="Coverage display"
+            >
+              <button
+                type="button"
+                disabled={csv.busy}
+                aria-pressed={!showAllRows}
+                onClick={() => setShowAllRows(false)}
+              >
+                Grid
+              </button>
+              <button
+                type="button"
+                disabled={csv.busy}
+                aria-pressed={showAllRows}
+                onClick={() => {
+                  setSelectedCell(null);
+                  setShowAllRows(true);
+                }}
+              >
+                Table ({rows.length})
+              </button>
+            </div>
+          )}
+          <label className="choice-line">
+            <input
+              type="checkbox"
+              checked={gapsOnly}
+              disabled={csv.busy}
+              onChange={(e) => {
+                setGapsOnly(e.target.checked);
+                setTablePage(0);
+              }}
+            />
+            Repeated gaps only ({repeated.length})
+          </label>
+        </div>
         <div className="cluster">
           {selected && (
             <button
@@ -289,7 +320,7 @@ export function CoverageHistory({
               disabled={csv.busy}
               onClick={(event) => clearSelection(event.detail > 0)}
             >
-              Filter: <span title={selected.title}>{selected.name}</span>
+              Clear filter: <span title={selected.title}>{selected.name}</span>
               {selectedCell?.weekday !== null &&
               selectedCell?.weekday !== undefined
                 ? ` · ${weekdayNames[selectedCell.weekday]}`
@@ -309,7 +340,7 @@ export function CoverageHistory({
       </div>
       {csv.feedback}
 
-      {heatmap.length > 0 && (
+      {showHeatmap && (
         <div
           className="review-results"
           role="region"
@@ -414,21 +445,6 @@ export function CoverageHistory({
         </div>
       )}
 
-      {!selected && rows.length > 0 && (
-        <div className="hist-table-toggle">
-          <button
-            type="button"
-            className="btn btn-sm btn-quiet"
-            aria-expanded={showAllRows}
-            onClick={() => setShowAllRows((v) => !v)}
-          >
-            {showAllRows
-              ? "Hide full breakdown table"
-              : `Show all breakdown rows (${rows.length})`}
-          </button>
-        </div>
-      )}
-
       {showDetailTable && (
         <div
           className="hist-drilldown"
@@ -446,14 +462,6 @@ export function CoverageHistory({
                   ? ` · ${weekdayNames[selectedCell.weekday]}`
                   : " · All weekdays"}
               </strong>
-              <button
-                type="button"
-                className="btn btn-sm btn-quiet"
-                disabled={csv.busy}
-                onClick={() => clearSelection()}
-              >
-                Clear filter
-              </button>
             </div>
           )}
           {detailRows.length > 0 ? (
