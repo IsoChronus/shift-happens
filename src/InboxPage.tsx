@@ -5,6 +5,8 @@ import {
   useRef,
   useState,
 } from "react";
+import { useNavigate } from "react-router";
+import { usePtoApprovalGuard } from "./availability/usePtoApprovalGuard";
 import { LoadingLine } from "./components/LoadingLine";
 import { useFocusAfterRender } from "./hooks/useFocusAfterRender";
 import { useLocalToday } from "./hooks/useLocalToday";
@@ -20,7 +22,9 @@ import {
   type RequestRow,
 } from "./inbox/useRequestDecisions";
 import { longDay } from "./inbox/words";
+import { announce } from "./lib/announce";
 import { EMPTY_ATTENTION, type AttentionSummary } from "./lib/attentionSignals";
+import { calendarHref } from "./lib/availabilityPto";
 import { isTypingTarget } from "./lib/dialogFocus";
 import { LoadError } from "./RecordControls";
 
@@ -37,6 +41,7 @@ export function InboxPage({
   loading: boolean;
   onRefresh: () => void;
 }) {
+  const navigate = useNavigate();
   const today = useLocalToday();
   const list = useRef<HTMLElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
@@ -72,7 +77,7 @@ export function InboxPage({
     );
   }
 
-  function decide(row: RequestRow, status: "approved" | "denied") {
+  function commitDecision(row: RequestRow, status: "approved" | "denied") {
     decisions.change(row, status, () => {
       focusAfter(
         () =>
@@ -83,12 +88,39 @@ export function InboxPage({
       );
     });
   }
+  const approvalGuard = usePtoApprovalGuard<RequestRow>({
+    canApprove: !loading && !opening,
+    busy: decisions.busy,
+    deps: [summary.pendingPto, decisions.rows],
+    isCurrentEntry: (entry) =>
+      decisions.rows.some(
+        (row) =>
+          row.entry.id === entry.id &&
+          row.entry.revision === entry.revision &&
+          row.status === "requested",
+      ),
+    onApproved: (row) => commitDecision(row, "approved"),
+    onLookupFailed: (row) => {
+      announce(
+        "Could not check shift or leave conflicts. Opening Time off to review.",
+      );
+      void navigate(calendarHref(row.entry));
+    },
+  });
+  function decide(row: RequestRow, status: "approved" | "denied") {
+    if (status === "approved") {
+      approvalGuard.approve(row);
+      return;
+    }
+    commitDecision(row, status);
+  }
   function undo(row: RequestRow) {
     decisions.change(row, "requested", () => {
       focusAfter(() => rowElement(row.entry.id) ?? title.current, true);
     });
   }
   function refresh() {
+    approvalGuard.invalidate();
     decisions.forget();
     publications.forget();
     setRefreshVersion((version) => version + 1);
@@ -96,6 +128,7 @@ export function InboxPage({
     onRefresh();
   }
   function reload() {
+    approvalGuard.invalidate();
     decisions.forget();
     refresh();
     title.current?.focus();
@@ -167,7 +200,8 @@ export function InboxPage({
         rows[at]?.querySelector<HTMLElement>("[data-inbox-open]")?.click();
       return;
     }
-    if (decisions.busy) return;
+    if (decisions.busy || approvalGuard.checking || approvalGuard.hasWarning)
+      return;
     if (key === "z") {
       if (decisions.lastDecided) undo(decisions.lastDecided);
       return;
@@ -278,6 +312,7 @@ export function InboxPage({
             decisions={decisions}
             planLabels={summary.planLabels}
             checkFor={checkFor}
+            checkingId={approvalGuard.checkingId}
             onCheckNow={(entry) => {
               checkNow(entry);
               focusAfter(() => rowElement(entry.id) ?? title.current, true);
@@ -302,6 +337,7 @@ export function InboxPage({
           refreshVersion={refreshVersion}
         />
       </div>
+      {approvalGuard.warningDialog}
     </section>
   );
 }

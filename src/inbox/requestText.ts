@@ -106,33 +106,48 @@ function offDuring(entry: PtoEntry, theirs: readonly PtoEntry[]) {
 const NAMED_COWORKERS = 3;
 
 /** Which approvals overlap this request, grouped without parsing them again. */
-export function coworkersSentence(
+export function coworkersImpact(
   entry: PtoEntry,
   approved: ReturnType<typeof approvedWindows<PtoEntry>>,
   names: ReadonlyMap<string, string>,
-) {
+): { readonly text: string; readonly hasOwnOverlap: boolean } {
   const matches = groupBy(
     overlappingEntries(entry, approved, entry.id),
     (other) => other.employee_id,
   );
-  const own = matches.delete(entry.employee_id) ? ownTimeOffConflict : "";
-  if (!matches.size) return own || "No other time off.";
+  const hasOwnOverlap = matches.delete(entry.employee_id);
+  const own = hasOwnOverlap ? ownTimeOffConflict : "";
+  if (!matches.size)
+    return { text: own || "No other time off.", hasOwnOverlap };
   const prefix = own ? `${own} ` : "";
   if (matches.size > NAMED_COWORKERS)
-    return `${prefix}${plural(matches.size, "other person", "other people")} are off then too.`;
+    return {
+      text: `${prefix}${plural(matches.size, "other person", "other people")} are off then too.`,
+      hasOwnOverlap,
+    };
   const byPhrase = new Map<string, string[]>();
   for (const [id, theirs] of matches) {
     const phrase = offDuring(entry, theirs);
     appendToGroup(byPhrase, phrase, names.get(id)!);
   }
-  return (
-    prefix +
-    [...byPhrase]
-      .map(
-        ([phrase, people]) =>
-          `${andList(people)} ${people.length === 1 ? "is" : "are"} ${phrase}`,
-      )
-      .join(". ") +
-    "."
-  );
+  return {
+    text:
+      prefix +
+      [...byPhrase]
+        .map(
+          ([phrase, people]) =>
+            `${andList(people)} ${people.length === 1 ? "is" : "are"} ${phrase}`,
+        )
+        .join(". ") +
+      ".",
+    hasOwnOverlap,
+  };
+}
+
+export function coworkersSentence(
+  entry: PtoEntry,
+  approved: ReturnType<typeof approvedWindows<PtoEntry>>,
+  names: ReadonlyMap<string, string>,
+) {
+  return coworkersImpact(entry, approved, names).text;
 }

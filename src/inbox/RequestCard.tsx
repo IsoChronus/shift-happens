@@ -11,12 +11,12 @@ import { plural } from "../lib/text";
 import { firstShiftHref, shiftsSentence } from "./requestText";
 import { needsInboxCheck, type useRequestChecks } from "./useRequestChecks";
 import type { RequestRow, useRequestDecisions } from "./useRequestDecisions";
-import { countWord } from "./words";
 
 export function RequestCard({
   decisions,
   planLabels,
   checkFor,
+  checkingId = null,
   onCheckNow,
   onDecide,
   onUndo,
@@ -25,12 +25,14 @@ export function RequestCard({
   decisions: ReturnType<typeof useRequestDecisions>;
   planLabels: AttentionSummary["planLabels"];
   checkFor: ReturnType<typeof useRequestChecks>["checkFor"];
+  checkingId?: string | null | undefined;
   onCheckNow: ReturnType<typeof useRequestChecks>["checkNow"];
   onDecide: (row: RequestRow, status: "approved" | "denied") => void;
   onUndo: (row: RequestRow) => void;
   onReload: () => void;
 }) {
   const { rows, busy, feedback } = decisions;
+  const actionBusy = busy || checkingId !== null;
   const effects = useMemo(
     () =>
       new Map(
@@ -64,10 +66,13 @@ export function RequestCard({
   );
   if (!rows.length && !feedback) return null;
   const waiting = rows.filter((row) => row.status === "requested");
-  const people = new Set(waiting.map((row) => row.entry.employee_id)).size;
   const hasConflicts = waiting.some((row) => {
     const c = checkFor(row.entry);
-    return c && c !== "skipped" && (c.shifts?.length ?? 0) > 0;
+    return (
+      c &&
+      c !== "skipped" &&
+      ((c.shifts?.length ?? 0) > 0 || c.hasOwnOverlap === true)
+    );
   });
   return (
     <section
@@ -76,10 +81,8 @@ export function RequestCard({
     >
       <h3 id="inbox-requests">
         {waiting.length === 0
-          ? "Time off"
-          : people === waiting.length
-            ? `${countWord(people)} ${people === 1 ? "person" : "people"} asked for time off`
-            : `${countWord(waiting.length)} requests for time off`}
+          ? "Time off requests"
+          : `Time off requests (${waiting.length})`}
       </h3>
       <RecordFeedback
         feedback={feedback}
@@ -98,6 +101,14 @@ export function RequestCard({
             : [];
         const shiftCount =
           check && check !== "skipped" ? (check.shifts?.length ?? null) : null;
+        const hasOwnOverlap =
+          check && check !== "skipped" ? check.hasOwnOverlap === true : false;
+        const isCleanApproval =
+          shiftCount === 0 &&
+          check !== undefined &&
+          check !== "skipped" &&
+          !needsInboxCheck(check) &&
+          check.hasOwnOverlap === false;
         const toMove =
           status === "approved" && shifts.length > 0
             ? firstShiftHref(shifts)
@@ -127,13 +138,15 @@ export function RequestCard({
                   <span>{dates}</span>
                 </p>
                 {!decided &&
-                  (shiftCount !== null ? (
+                  (shiftCount !== null && !needsInboxCheck(check) ? (
                     <span
-                      className={`tag ${shiftCount > 0 ? "tag-warn" : "tag-ok"}`}
+                      className={`tag ${shiftCount > 0 || hasOwnOverlap ? "tag-warn" : "tag-ok"}`}
                     >
                       {shiftCount > 0
                         ? `${plural(shiftCount, "shift")} to move`
-                        : "No shift conflicts"}
+                        : hasOwnOverlap
+                          ? "Overlapping time off"
+                          : "No conflicts"}
                     </span>
                   ) : !check ? (
                     <span className="tag tag-muted">Checking…</span>
@@ -183,7 +196,7 @@ export function RequestCard({
                                 </span>
                               )}
                             </span>
-                            <em>Cover on board →</em>
+                            <em>Open on board →</em>
                           </Link>
                         </li>
                       );
@@ -199,10 +212,10 @@ export function RequestCard({
                   className="btn btn-quiet"
                   aria-label={`Undo ${status === "approved" ? "approving" : "denying"} time off for ${about}`}
                   title="Undo (Z undoes the last one)"
-                  aria-disabled={busy}
+                  aria-disabled={actionBusy}
                   data-inbox-undo
                   onClick={() => {
-                    if (!busy) onUndo(row);
+                    if (!actionBusy) onUndo(row);
                   }}
                 >
                   Undo
@@ -215,25 +228,25 @@ export function RequestCard({
                     aria-label={`Deny time off for ${about}`}
                     aria-keyshortcuts="d"
                     title="Deny (D)"
-                    aria-disabled={busy}
+                    aria-disabled={actionBusy}
                     onClick={() => {
-                      if (!busy) onDecide(row, "denied");
+                      if (!actionBusy) onDecide(row, "denied");
                     }}
                   >
                     Deny
                   </button>
                   <button
                     type="button"
-                    className={`btn${shiftCount !== null && !needsInboxCheck(check) ? " btn-primary" : ""}`}
+                    className={`btn${isCleanApproval ? " btn-primary" : ""}`}
                     aria-label={`Approve time off for ${about}`}
                     aria-keyshortcuts="a"
                     title="Approve (A)"
-                    aria-disabled={busy}
+                    aria-disabled={actionBusy}
                     onClick={() => {
-                      if (!busy) onDecide(row, "approved");
+                      if (!actionBusy) onDecide(row, "approved");
                     }}
                   >
-                    Approve
+                    {checkingId === entry.id ? "Checking…" : "Approve"}
                   </button>
                 </>
               )}

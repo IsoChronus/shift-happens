@@ -14,7 +14,7 @@ import {
 } from "../lib/availabilityPto";
 import { readCommandResult } from "../lib/ipc";
 import { changesOnlyAvailability } from "../lib/operations";
-import { coworkersSentence } from "./requestText";
+import { coworkersImpact } from "./requestText";
 import type { RequestRow } from "./useRequestDecisions";
 
 /** Each waiting request needs its own check, so only the first ones get one. */
@@ -36,11 +36,17 @@ export interface RequestCheck {
   readonly shifts: readonly AffectedShift[] | null;
   /** The Inbox shares this summary between the list and the decision pane. */
   readonly coworkers: string | null;
+  /** Whether the requesting person already has overlapping approved time off.
+   * Null when approved leave could not be read or is not checked here. */
+  readonly hasOwnOverlap: boolean | null;
 }
 
 export function needsInboxCheck(check: RequestCheck | "skipped" | undefined) {
   return (
-    check === "skipped" || check?.shifts === null || check?.coworkers === null
+    check === "skipped" ||
+    check?.shifts === null ||
+    check?.coworkers === null ||
+    check?.hasOwnOverlap === null
   );
 }
 
@@ -200,7 +206,8 @@ export function useRequestChecks(
       const check = checks.get(key);
       if (!check) continue;
       const { shifts, approved } = check;
-      let coworkers = null;
+      let coworkers: string | null = null;
+      let hasOwnOverlap: boolean | null = null;
       if (inbox && approved && status !== "denied") {
         let windows = merged.get(approved);
         if (!windows) {
@@ -213,9 +220,11 @@ export function useRequestChecks(
           );
           merged.set(approved, windows);
         }
-        coworkers = coworkersSentence(entry, windows, inbox.staff);
+        const impact = coworkersImpact(entry, windows, inbox.staff);
+        coworkers = impact.text;
+        hasOwnOverlap = impact.hasOwnOverlap;
       }
-      result.set(key, { shifts, coworkers });
+      result.set(key, { shifts, coworkers, hasOwnOverlap });
     }
     return result;
   }, [checks, rows, inbox]);
