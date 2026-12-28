@@ -1,9 +1,11 @@
 import { shortWeekdays } from "../lib/calendar";
 import {
   useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -22,7 +24,7 @@ import {
   type NeighborIndex,
 } from "../lib/board";
 import { handoffTimeline } from "../lib/handoffTimeline";
-import { dayTitle, handoffWeeks } from "../lib/handoffWeeks";
+import { dayTitle, handoffWeeks, placeAxisLabels } from "../lib/handoffWeeks";
 import { moveDate } from "../lib/localDate";
 import { clockWithDay as clock, localMinutes } from "../lib/localTime";
 import { PERIOD_WEEKS, type PeriodWeeks } from "../lib/periods";
@@ -216,8 +218,35 @@ export function DayHandoffView(
     return groups;
   }, [dayOpen, assignments, issues]);
 
+  const canStepPrevWeek = useMemo(() => {
+    const firstShown = weekDays[0]?.date;
+    return Boolean(firstShown && firstShown > startDate);
+  }, [weekDays, startDate]);
+  const canStepNextWeek = useMemo(() => {
+    const lastShown = weekDays.at(-1)?.date;
+    return Boolean(lastShown && lastShown < endDate);
+  }, [weekDays, endDate]);
+  function stepWeek(delta: -7 | 7) {
+    const shifted = moveDate(date, delta);
+    const clamped =
+      shifted < startDate ? startDate : shifted > endDate ? endDate : shifted;
+    if (clamped !== date) onDate(clamped);
+  }
+
   const dayStrip = dayOpen && (
     <div className="handoff-day-strip" role="group" aria-label="Day">
+      {days.length > 7 && (
+        <button
+          type="button"
+          className="btn btn-sm btn-quiet"
+          disabled={!canStepPrevWeek}
+          aria-label="Previous week"
+          title="Previous week"
+          onClick={() => stepWeek(-7)}
+        >
+          ‹
+        </button>
+      )}
       {weekDays.map((d) => {
         const {
           rows = [],
@@ -258,6 +287,18 @@ export function DayHandoffView(
           </button>
         );
       })}
+      {days.length > 7 && (
+        <button
+          type="button"
+          className="btn btn-sm btn-quiet"
+          disabled={!canStepNextWeek}
+          aria-label="Next week"
+          title="Next week"
+          onClick={() => stepWeek(7)}
+        >
+          ›
+        </button>
+      )}
     </div>
   );
 
@@ -304,12 +345,6 @@ export function DayHandoffView(
 
   return (
     <div className={`handoff-shell${dayOpen ? "" : " is-weeks"}`} ref={shell}>
-      {!dayOpen && (
-        <div className="handoff-day-head">
-          {modeSwitch}
-          <h2>Shifts by time of day</h2>
-        </div>
-      )}
       {model && (
         <>
           {coverageNotice && (
@@ -323,6 +358,7 @@ export function DayHandoffView(
           )}
           <HandoffWeeks
             model={model}
+            modeSwitch={modeSwitch}
             weeks={shownWeeks}
             date={date}
             startDate={startDate}
@@ -454,6 +490,53 @@ function OperationalDay({
     [model],
   );
 
+  const axisRef = useRef<HTMLDivElement>(null);
+  const [axisWidth, setAxisWidth] = useState(0);
+  const hasLanes = Boolean(model && coverage && model.lanes.length > 0);
+  useEffect(() => {
+    const el = axisRef.current;
+    if (!hasLanes || !el) return;
+    const measure = () => {
+      const next = Math.round(el.clientWidth);
+      setAxisWidth((prev) => (prev === next ? prev : next));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasLanes]);
+
+  const startMin = model?.start ?? 0;
+  const endMin = model?.end ?? 0;
+  const ticks = useMemo(
+    () =>
+      endMin > startMin
+        ? Array.from(
+            { length: Math.ceil((endMin - startMin) / 120) },
+            (_, i) => startMin + 120 * i,
+          )
+        : [],
+    [startMin, endMin],
+  );
+  const axisLabels = useMemo(() => {
+    const span = endMin - startMin;
+    if (span <= 0) return [];
+    const width = axisWidth > 0 ? axisWidth : 480;
+    const hasNextDay = endMin > 24 * 60;
+    const minPitch = hasNextDay ? 58 : 44;
+    const step =
+      [120, 240, 360, 480].find((s) => (width * s) / span >= minPitch) ?? 480;
+    const candidates = Array.from(
+      { length: Math.ceil(span / step) },
+      (_, i) => {
+        const minute = startMin + step * i;
+        return { minute, text: clock(minute), priority: 0 };
+      },
+    );
+    return placeAxisLabels(candidates, startMin, endMin, width, "start");
+  }, [startMin, endMin, axisWidth]);
+
   if (!model || !coverage)
     return (
       <p className="notice notice-error">
@@ -519,10 +602,6 @@ function OperationalDay({
       if (isOpen(assignment) || issues?.has(assignment.id))
         flagged.push(assignment);
 
-  const ticks = Array.from(
-    { length: Math.ceil((end - start) / 120) },
-    (_, i) => start + 120 * i,
-  );
   const required = segments
     .map(
       (s) =>
@@ -570,8 +649,13 @@ function OperationalDay({
       />
     ) : null;
 
+  const totalTracks = lanes.reduce((sum, lane) => sum + lane.ends.length, 0);
+
   return (
-    <div className="handoff-unified">
+    <div
+      className="handoff-unified"
+      style={{ "--handoff-tracks": Math.max(1, totalTracks) } as CSSProperties}
+    >
       {/* Row 1: Mode toggle, active day, 7-day pills, and gap jump */}
       <div className="handoff-day-head">
         {modeSwitch}
@@ -594,15 +678,11 @@ function OperationalDay({
           <span className="handoff-span-label">
             {clock(start)}–{clock(end)}
           </span>
-          {activeScrub !== null ? (
+          {activeScrub !== null && (
             <span
               className={`handoff-live-badge${currentSegment?.gap ? " is-gap" : " is-ok"}`}
             >
               {scrubText}
-            </span>
-          ) : (
-            <span className="fine-print">
-              Click the timeline or move the slider to inspect who is on duty.
             </span>
           )}
         </div>
@@ -780,7 +860,7 @@ function OperationalDay({
 
               <div className="handoff-line">
                 <strong>Position</strong>
-                <div className="handoff-axis">
+                <div className="handoff-axis" ref={axisRef}>
                   {periods(start, end).map((b) => (
                     <span
                       key={b.t}
@@ -793,20 +873,16 @@ function OperationalDay({
                       {b.label}
                     </span>
                   ))}
-                  {ticks.map((t, index) => {
-                    const label = clock(t);
-                    const isLast = index === ticks.length - 1;
-                    return (
-                      <small
-                        key={t}
-                        className={isLast ? "is-last" : undefined}
-                        style={{ left: percent(t) + "%" }}
-                        title={label}
-                      >
-                        {label}
-                      </small>
-                    );
-                  })}
+                  {axisLabels.map((item) => (
+                    <small
+                      key={item.minute}
+                      className={item.align === "end" ? "is-last" : undefined}
+                      style={{ left: percent(item.minute) + "%" }}
+                      title={item.text}
+                    >
+                      {item.text}
+                    </small>
+                  ))}
                   {midnight}
                   {playhead}
                 </div>
@@ -945,69 +1021,69 @@ function OperationalDay({
           </div>
         )}
 
-        {/* Fixed-presence on-duty / issue strip so the layout never bounces */}
-        <div className="handoff-active-ribbon">
-          {activeScrub !== null ? (
-            <>
-              <span className="handoff-active-label">
-                On duty at {clock(activeScrub)}:
-              </span>
-              {activeAtScrub.length === 0 ? (
-                <span className="muted">No shifts scheduled at this time.</span>
-              ) : (
-                activeAtScrub.map((assignment) => {
-                  const open = isOpen(assignment);
+        {(activeScrub !== null || flagged.length > 0 || Boolean(onNext)) && (
+          <div className="handoff-active-ribbon">
+            {activeScrub !== null ? (
+              <>
+                <span className="handoff-active-label">
+                  On duty at {clock(activeScrub)}:
+                </span>
+                {activeAtScrub.length === 0 ? (
+                  <span className="muted">
+                    No shifts scheduled at this time.
+                  </span>
+                ) : (
+                  activeAtScrub.map((assignment) => {
+                    const open = isOpen(assignment);
+                    return (
+                      <button
+                        key={assignment.id}
+                        type="button"
+                        className={`pill${open ? " is-warn" : ""}`}
+                        title={positionTitleWithSlot(assignment)}
+                        disabled={fixed(assignment)}
+                        onClick={() => onSelect?.(assignment)}
+                      >
+                        <strong>{positionLabel(assignment)}</strong> ·{" "}
+                        {open ? "Open" : employeeLabel(assignment)}
+                      </button>
+                    );
+                  })
+                )}
+              </>
+            ) : (
+              <div className="handoff-issues">
+                {flagged.map((a) => {
+                  const issue = issues?.get(a.id);
                   return (
                     <button
-                      key={assignment.id}
                       type="button"
-                      className={`pill${open ? " is-warn" : ""}`}
-                      title={positionTitleWithSlot(assignment)}
-                      disabled={fixed(assignment)}
-                      onClick={() => onSelect?.(assignment)}
+                      key={a.id}
+                      title={[
+                        positionTitleWithSlot(a),
+                        ...(issue?.messages ?? []),
+                      ].join(" · ")}
+                      className={`pill issue-jump ${issue?.severity === "error" ? "is-danger" : "is-warn"}`}
+                      disabled={fixed(a)}
+                      onClick={() => onSelect?.(a)}
                     >
-                      <strong>{positionLabel(assignment)}</strong> ·{" "}
-                      {open ? "Open" : employeeLabel(assignment)}
+                      {positionWithSlot(a)} ·{" "}
+                      {isOpen(a) ? "Open" : issue?.labels[0]}
+                      {issue && issue.labels.length > 1
+                        ? ` +${issue.labels.length - 1}`
+                        : ""}
                     </button>
                   );
-                })
-              )}
-            </>
-          ) : (
-            <div className="handoff-issues">
-              {!coverageNotice && !flagged.length && (
-                <span className="muted">No shift issues reported</span>
-              )}
-              {flagged.map((a) => {
-                const issue = issues?.get(a.id);
-                return (
-                  <button
-                    type="button"
-                    key={a.id}
-                    title={[
-                      positionTitleWithSlot(a),
-                      ...(issue?.messages ?? []),
-                    ].join(" · ")}
-                    className={`pill issue-jump ${issue?.severity === "error" ? "is-danger" : "is-warn"}`}
-                    disabled={fixed(a)}
-                    onClick={() => onSelect?.(a)}
-                  >
-                    {positionWithSlot(a)} ·{" "}
-                    {isOpen(a) ? "Open" : issue?.labels[0]}
-                    {issue && issue.labels.length > 1
-                      ? ` +${issue.labels.length - 1}`
-                      : ""}
+                })}
+                {onNext && (
+                  <button type="button" className="btn btn-sm" onClick={onNext}>
+                    Next flagged shift ›
                   </button>
-                );
-              })}
-              {onNext && (
-                <button type="button" className="btn btn-sm" onClick={onNext}>
-                  Next flagged shift ›
-                </button>
-              )}
-            </div>
-          )}
-        </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

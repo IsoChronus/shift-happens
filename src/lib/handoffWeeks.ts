@@ -208,3 +208,91 @@ export function handoffTicks(
       ticks.push({ minute, handoff: false });
   return ticks.sort((a, b) => a.minute - b.minute);
 }
+
+export interface AxisLabelCandidate {
+  readonly minute: number;
+  readonly text: string;
+  /** Higher priority labels (such as shift handoff boundaries) are placed first. */
+  readonly priority: number;
+}
+
+export interface PlacedAxisLabel extends AxisLabelCandidate {
+  readonly align: "start" | "center" | "end";
+}
+
+function axisLabelWidth(text: string, emphasized: boolean): number {
+  const base = text.length <= 4 ? 34 : 34 + (text.length - 4) * 8;
+  return emphasized ? base + 4 : base;
+}
+
+/**
+ * Selects non-overlapping clock labels for a rendered horizontal track width.
+ * Accounts for "+1" next-day suffixes, emphasized handoff weight, edge
+ * clamping, and a minimum clearance gap so labels never collide at any width.
+ */
+export function placeAxisLabels(
+  candidates: readonly AxisLabelCandidate[],
+  start: number,
+  end: number,
+  trackWidthPx: number,
+  mode: "start" | "center",
+  minGapPx = 8,
+): readonly PlacedAxisLabel[] {
+  const span = end - start;
+  if (span <= 0 || trackWidthPx <= 0 || candidates.length === 0) return [];
+
+  const measured = candidates.map((candidate) => {
+    const x = ((candidate.minute - start) / span) * trackWidthPx;
+    const width = axisLabelWidth(candidate.text, candidate.priority > 0);
+    let align: "start" | "center" | "end";
+    let left: number;
+    let right: number;
+    if (mode === "start") {
+      if (x + width + 3 <= trackWidthPx) {
+        align = "start";
+        left = x;
+        right = x + width + 3;
+      } else {
+        align = "end";
+        left = x - width - 3;
+        right = x;
+      }
+    } else if (x - width / 2 < 0) {
+      align = "start";
+      left = x;
+      right = x + width;
+    } else if (x + width / 2 > trackWidthPx) {
+      align = "end";
+      left = x - width;
+      right = x;
+    } else {
+      align = "center";
+      left = x - width / 2;
+      right = x + width / 2;
+    }
+    return { ...candidate, align, left, right };
+  });
+
+  // Place higher-priority labels first (chronologically within each tier).
+  const ordered = [...measured].sort(
+    (a, b) => b.priority - a.priority || a.minute - b.minute,
+  );
+  const placed: typeof measured = [];
+  for (const item of ordered) {
+    if (item.left < -1 || item.right > trackWidthPx + 1) continue;
+    const collides = placed.some(
+      (other) =>
+        item.left < other.right + minGapPx &&
+        other.left < item.right + minGapPx,
+    );
+    if (!collides) placed.push(item);
+  }
+  return placed
+    .sort((a, b) => a.minute - b.minute)
+    .map(({ minute, text, priority, align }) => ({
+      minute,
+      text,
+      priority,
+      align,
+    }));
+}
