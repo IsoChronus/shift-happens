@@ -59,7 +59,7 @@
   }
   .roster-review summary {
     cursor: pointer;
-    font-weight: 650;
+    font-weight: 600;
   }
   .roster-review details[open] summary {
     margin-bottom: 6px;
@@ -144,7 +144,7 @@
     gap: 6px 8px;
   }
   .impact-replacements {
-    font-size: 12.5px;
+    font-size: var(--text-xs);
   }
   .impact-replacements ul {
     margin: 4px 0 0;
@@ -195,49 +195,16 @@
   .roster-import-head h2 {
     margin: 0;
   }
-  .import-step-strip {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    font-size: 12px;
-    font-weight: 600;
-  }
-  .import-step-strip li {
-    padding: 3px 10px;
-    border: 1px solid var(--rule-alpha);
-    border-radius: var(--radius-pill);
-    background: var(--board-2);
-    color: var(--ink-3);
-  }
-  .import-step-strip li.is-current {
-    border-color: var(--highlight);
-    background: var(--highlight-soft);
-    color: var(--highlight-ink);
-  }
-  .import-step-strip li.is-done {
-    border-color: color-mix(in oklab, var(--ok) 45%, var(--rule));
-    background: var(--ok-soft);
-    color: var(--ok);
-  }
   .roster-template-bar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px 12px;
-    padding: 10px 12px;
+    padding: 8px 12px;
     border: 1px solid var(--rule-alpha);
     border-radius: var(--radius-lg);
     background: var(--board-2);
-  }
-  .roster-accepted-pills {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
   }
   .roster-file-card {
     display: flex;
@@ -253,7 +220,7 @@
   .roster-file-meta {
     margin-left: 8px;
     color: var(--ink-2);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
   }
   .roster-review-bar {
     display: flex;
@@ -267,9 +234,32 @@
     gap: 4px;
     justify-items: start;
   }
-  .roster-source-switch {
+  .roster-fix-row > td {
+    padding: 12px 14px;
+    background: var(--board-2);
+    border-top: 0;
+  }
+  .roster-fix-panel {
+    display: grid;
+    gap: 10px;
+  }
+  .roster-fix-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 8px 10px;
+  }
+  .roster-fix-fields label {
+    display: grid;
+    gap: 4px;
+    font-size: var(--text-xs);
+    font-weight: 600;
+  }
+  .roster-fix-actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
   }
   .import-scroll {
     max-height: 45dvh;
@@ -284,7 +274,7 @@
   .import-scroll thead th {
     position: sticky;
     top: 0;
-    z-index: 2;
+    z-index: var(--z-cell);
     background: var(--board-2);
   }
   .import-scroll small {
@@ -296,10 +286,7 @@
     font-size: 12px;
   }
   .import-scroll select {
-    min-width: 136px;
-  }
-  .import-scroll .roster-inline-fix-meta select {
-    min-width: 96px;
+    min-width: 120px;
   }
   .roster-inline-label {
     margin-top: 6px;

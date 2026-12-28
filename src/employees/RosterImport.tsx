@@ -4,6 +4,7 @@ import { useReviewPages } from "../hooks/useReviewPages";
 import { guardWrite, useDialogDraft } from "../hooks/useWindowDraft";
 import { Confirmation, DirtySwitchDialog } from "../RecordControls";
 import {
+  Fragment,
   memo,
   useCallback,
   useMemo,
@@ -207,8 +208,14 @@ const ImportRow = memo(function ImportRow({
   decision,
   label,
   editedCells,
+  editing,
+  matchSource,
   conflict,
+  onToggleEdit,
   onEditCell,
+  onRevertRow,
+  onSkipInvalid,
+  onRecheck,
   onDecide,
   setLabels,
 }: {
@@ -217,8 +224,14 @@ const ImportRow = memo(function ImportRow({
   decision: Decision;
   label: string | undefined;
   editedCells: readonly string[] | undefined;
+  editing: boolean;
+  matchSource: string | undefined;
   conflict: string | undefined;
+  onToggleEdit: (row: number) => void;
   onEditCell: (row: number, col: number, value: string) => void;
+  onRevertRow: (row: number) => void;
+  onSkipInvalid: (row: number) => void;
+  onRecheck: () => void;
   onDecide: (row: number, choice: Decision, pressed: HTMLButtonElement) => void;
   setLabels: Dispatch<SetStateAction<Record<number, string>>>;
 }) {
@@ -226,153 +239,242 @@ const ImportRow = memo(function ImportRow({
   const cells = editedCells ?? r.cells;
   const employmentType = cells[3]?.trim() ?? "";
   const holidayGroup = cells[4]?.trim() || "None";
+  const showEditor = Boolean(r.error && (editing || editedCells));
+  const fullName = `${cells[0]?.trim() ?? ""} ${cells[1]?.trim() ?? ""}`.trim();
   return (
-    <tr className={r.error ? "is-roster-invalid" : undefined}>
-      <th scope="row">{r.row}</th>
-      <td>
-        {r.error ? (
-          <div className="roster-inline-fix-names">
-            <input
-              aria-label={`First name for row ${r.row}`}
-              placeholder="First name"
-              disabled={busy}
-              value={cells[0] ?? ""}
-              onChange={(e) => onEditCell(r.row, 0, e.target.value)}
-            />
-            <input
-              aria-label={`Last name for row ${r.row}`}
-              placeholder="Last name"
-              disabled={busy}
-              value={cells[1] ?? ""}
-              onChange={(e) => onEditCell(r.row, 1, e.target.value)}
-            />
-            <input
-              aria-label={`Display name for row ${r.row}`}
-              placeholder="Display name"
-              disabled={busy}
-              value={cells[2] ?? ""}
-              onChange={(e) => onEditCell(r.row, 2, e.target.value)}
-            />
-            {r.cells[5] !== undefined && (
-              <input
-                aria-label={`Extra columns for row ${r.row}`}
-                placeholder="Clear extra columns"
-                disabled={busy}
-                value={cells[5] ?? ""}
-                onChange={(e) => onEditCell(r.row, 5, e.target.value)}
-              />
-            )}
-          </div>
-        ) : (
-          <>
-            {cells[0]} {cells[1]}
-            {r.duplicate && decision === "add" ? (
-              <label className="roster-inline-label">
-                Display name
-                <input
-                  aria-label={`Display name for row ${r.row}`}
+    <Fragment>
+      <tr className={r.error ? "is-roster-invalid" : undefined}>
+        <th scope="row">{r.row}</th>
+        <td>
+          {r.error ? (
+            <>
+              <span>{fullName || "Missing name"}</span>
+              {cells[2]?.trim() && <small>{cells[2]}</small>}
+            </>
+          ) : (
+            <>
+              {cells[0]} {cells[1]}
+              {r.duplicate && decision === "add" ? (
+                <label className="roster-inline-label">
+                  Display name
+                  <input
+                    aria-label={`Display name for row ${r.row}`}
+                    disabled={busy}
+                    aria-invalid={!!conflict}
+                    aria-describedby={
+                      conflict ? "name-conflict-" + r.row : undefined
+                    }
+                    value={label ?? cells[2] ?? ""}
+                    placeholder={cells[0] + " " + cells[1]}
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      setLabels((current) => ({ ...current, [r.row]: value }));
+                    }}
+                  />
+                  {conflict && (
+                    <small
+                      className="field-error"
+                      id={"name-conflict-" + r.row}
+                    >
+                      {conflict}
+                    </small>
+                  )}
+                </label>
+              ) : (
+                <>
+                  {cells[2]?.trim() && <small>{cells[2]}</small>}
+                  {conflict && (
+                    <small
+                      className="field-error"
+                      id={"name-conflict-" + r.row}
+                    >
+                      {conflict}
+                    </small>
+                  )}
+                </>
+              )}
+            </>
+          )}
+        </td>
+        <td>{formatTypeAndGroup(cells)}</td>
+        <td>
+          {r.error ? (
+            <div className="roster-review-error">
+              <span className="tag tag-danger">Invalid</span>
+              <span role="note">{r.error}</span>
+            </div>
+          ) : r.duplicate ? (
+            <div className="roster-review-match">
+              <span className="tag tag-warn">Name match</span>
+              <small className="muted">
+                {matchSource ?? "Matches existing or earlier row"}
+              </small>
+            </div>
+          ) : (
+            <span className="tag tag-ok">New</span>
+          )}
+        </td>
+        <td>
+          {r.error ? (
+            <div className="cluster" style={{ gap: 6 }}>
+              {editedCells ? (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-quiet"
                   disabled={busy}
-                  aria-invalid={!!conflict}
-                  aria-describedby={
-                    conflict ? "name-conflict-" + r.row : undefined
-                  }
-                  value={label ?? cells[2] ?? ""}
-                  placeholder={cells[0] + " " + cells[1]}
-                  onChange={(e) => {
-                    const value = e.target.value;
-                    setLabels((current) => ({ ...current, [r.row]: value }));
-                  }}
-                />
-                {conflict && (
-                  <small className="field-error" id={"name-conflict-" + r.row}>
-                    {conflict}
-                  </small>
+                  onClick={() => onSkipInvalid(r.row)}
+                >
+                  Skip
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy}
+                  aria-expanded={showEditor}
+                  onClick={() => onToggleEdit(r.row)}
+                >
+                  {showEditor ? "Close" : "Fix"}
+                </button>
+              )}
+              {!editedCells && !showEditor && (
+                <span className="muted">Skipped</span>
+              )}
+            </div>
+          ) : (
+            <div
+              className="segmented roster-row-seg"
+              role="group"
+              aria-label={`Action for row ${r.row}`}
+            >
+              <button
+                type="button"
+                disabled={busy}
+                aria-pressed={decision === "add"}
+                onClick={(e) => onDecide(r.row, "add", e.currentTarget)}
+              >
+                {r.duplicate ? "Add separately" : "Add"}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                aria-pressed={decision === "skip"}
+                onClick={(e) => onDecide(r.row, "skip", e.currentTarget)}
+              >
+                Skip
+              </button>
+            </div>
+          )}
+        </td>
+      </tr>
+      {showEditor && (
+        <tr className="roster-fix-row">
+          <td colSpan={5}>
+            <div
+              className="roster-fix-panel"
+              role="group"
+              aria-label={`Fix invalid row ${r.row}`}
+            >
+              <div className="roster-fix-fields">
+                <label>
+                  First name
+                  <input
+                    disabled={busy}
+                    value={cells[0] ?? ""}
+                    onChange={(e) => onEditCell(r.row, 0, e.target.value)}
+                  />
+                </label>
+                <label>
+                  Last name
+                  <input
+                    disabled={busy}
+                    value={cells[1] ?? ""}
+                    onChange={(e) => onEditCell(r.row, 1, e.target.value)}
+                  />
+                </label>
+                <label>
+                  Display name
+                  <input
+                    disabled={busy}
+                    placeholder="Optional"
+                    value={cells[2] ?? ""}
+                    onChange={(e) => onEditCell(r.row, 2, e.target.value)}
+                  />
+                </label>
+                <label>
+                  Employment type
+                  <select
+                    disabled={busy}
+                    value={employmentType}
+                    onChange={(e) => onEditCell(r.row, 3, e.target.value)}
+                  >
+                    <option value="">Type…</option>
+                    {importOptions(employmentTypes, employmentType)}
+                  </select>
+                </label>
+                <label>
+                  Holiday group
+                  <select
+                    disabled={busy}
+                    value={holidayGroup}
+                    onChange={(e) => onEditCell(r.row, 4, e.target.value)}
+                  >
+                    {importOptions(holidayGroups, holidayGroup)}
+                  </select>
+                </label>
+                {r.cells[5] !== undefined && (
+                  <label>
+                    Extra columns (clear to fix)
+                    <input
+                      disabled={busy}
+                      value={cells[5] ?? ""}
+                      onChange={(e) => onEditCell(r.row, 5, e.target.value)}
+                    />
+                  </label>
                 )}
-              </label>
-            ) : (
-              <>
-                {cells[2]?.trim() && <small>{cells[2]}</small>}
-                {conflict && (
-                  <small className="field-error" id={"name-conflict-" + r.row}>
-                    {conflict}
-                  </small>
-                )}
-              </>
-            )}
-          </>
-        )}
-      </td>
-      <td>
-        {r.error ? (
-          <div className="roster-inline-fix-meta">
-            <select
-              aria-label={`Employment type for row ${r.row}`}
-              disabled={busy}
-              value={employmentType}
-              onChange={(e) => onEditCell(r.row, 3, e.target.value)}
-            >
-              <option value="">Type…</option>
-              {importOptions(employmentTypes, employmentType)}
-            </select>
-            <select
-              aria-label={`Holiday group for row ${r.row}`}
-              disabled={busy}
-              value={holidayGroup}
-              onChange={(e) => onEditCell(r.row, 4, e.target.value)}
-            >
-              {importOptions(holidayGroups, holidayGroup)}
-            </select>
-          </div>
-        ) : (
-          formatTypeAndGroup(cells)
-        )}
-      </td>
-      <td>
-        {r.error ? (
-          <div className="roster-review-error">
-            <span className="tag tag-danger">Invalid</span>
-            <span role="note">{r.error}</span>
-          </div>
-        ) : r.duplicate ? (
-          <div className="roster-review-match">
-            <span className="tag tag-warn">Name match</span>
-            <small className="muted">Matches existing or earlier row</small>
-          </div>
-        ) : (
-          <span className="tag tag-ok">New</span>
-        )}
-      </td>
-      <td>
-        {r.error ? (
-          <span className="muted">
-            {editedCells ? "Edited · Re-check" : "Fix left or skip"}
-          </span>
-        ) : (
-          <div
-            className="segmented roster-row-seg"
-            role="group"
-            aria-label={`Action for row ${r.row}`}
-          >
-            <button
-              type="button"
-              disabled={busy}
-              aria-pressed={decision === "add"}
-              onClick={(e) => onDecide(r.row, "add", e.currentTarget)}
-            >
-              {r.duplicate ? "Add separately" : "Add"}
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              aria-pressed={decision === "skip"}
-              onClick={(e) => onDecide(r.row, "skip", e.currentTarget)}
-            >
-              Skip
-            </button>
-          </div>
-        )}
-      </td>
-    </tr>
+              </div>
+              <div className="roster-fix-actions">
+                <span className="fine-print">
+                  {editedCells
+                    ? "Re-validate to apply fixes, or Skip to leave this row out."
+                    : "Edit the fields above, or Skip to leave this row out."}
+                </span>
+                <div className="cluster" style={{ gap: 6 }}>
+                  {editedCells && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={busy}
+                        onClick={onRecheck}
+                      >
+                        {busy ? "Checking…" : "Re-validate edits"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={busy}
+                        onClick={() => onRevertRow(r.row)}
+                      >
+                        Revert
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-quiet"
+                    disabled={busy}
+                    onClick={() => onSkipInvalid(r.row)}
+                  >
+                    Skip row
+                  </button>
+                </div>
+              </div>
+            </div>
+          </td>
+        </tr>
+      )}
+    </Fragment>
   );
 });
 
@@ -419,6 +521,9 @@ export function RosterImport({
   const [choices, setChoices] = useState<Record<number, Decision>>({});
   const [labels, setLabels] = useState<Record<number, string>>({});
   const [rowEdits, setRowEdits] = useState<Record<number, string[]>>({});
+  const [openFixRows, setOpenFixRows] = useState<ReadonlySet<number>>(
+    () => new Set(),
+  );
   const hasInlineFixes = Object.keys(rowEdits).length > 0;
   const edited =
     previous?.corrected ||
@@ -506,6 +611,65 @@ export function RosterImport({
   const invalidRows = rows?.filter((r) => !!r.error) ?? [];
   const skippedRows =
     rows?.filter((r) => !r.error && decision(r) === "skip") ?? [];
+  const matchSources = useMemo(() => {
+    const out = new Map<number, string>();
+    if (!rows) return out;
+    const seenFull = new Map<string, number>();
+    const seenDisplay = new Map<string, number>();
+    const byRow = new Map<number, Row>();
+    for (const r of rows) {
+      if (r.error) continue;
+      byRow.set(r.row, r);
+      const firstKey = staffNameKey(r.cells[0] ?? "");
+      const lastKey = staffNameKey(r.cells[1] ?? "");
+      const fullKey = `${firstKey}\n${lastKey}`;
+      const disp = displayName(r, r.cells[2]);
+      const dispKey = staffNameKey(disp);
+      if (r.duplicate) {
+        const earlier = seenFull.get(fullKey) ?? seenDisplay.get(dispKey);
+        if (earlier !== undefined) {
+          const prev = byRow.get(earlier);
+          const prevName = prev ? displayName(prev, prev.cells[2]) : disp;
+          out.set(r.row, `Matches row ${earlier} (“${prevName}”)`);
+        } else {
+          out.set(r.row, `Matches existing staff (“${disp}”)`);
+        }
+      }
+      if (!seenFull.has(fullKey)) seenFull.set(fullKey, r.row);
+      if (!seenDisplay.has(dispKey)) seenDisplay.set(dispKey, r.row);
+    }
+    return out;
+  }, [rows]);
+  const toggleFixRow = useCallback((rowNum: number) => {
+    setOpenFixRows((prev) => {
+      const next = new Set(prev);
+      if (next.has(rowNum)) next.delete(rowNum);
+      else next.add(rowNum);
+      return next;
+    });
+  }, []);
+  const revertRow = useCallback((rowNum: number) => {
+    setRowEdits((prev) => {
+      if (!(rowNum in prev)) return prev;
+      const next = { ...prev };
+      delete next[rowNum];
+      return next;
+    });
+  }, []);
+  const skipInvalidRow = useCallback((rowNum: number) => {
+    setRowEdits((prev) => {
+      if (!(rowNum in prev)) return prev;
+      const next = { ...prev };
+      delete next[rowNum];
+      return next;
+    });
+    setOpenFixRows((prev) => {
+      if (!prev.has(rowNum)) return prev;
+      const next = new Set(prev);
+      next.delete(rowNum);
+      return next;
+    });
+  }, []);
   const filteredRows =
     rows?.filter((r) => {
       if (filter === "add") return decision(r) === "add";
@@ -639,7 +803,10 @@ export function RosterImport({
       setChoices(keptChoices);
       setLabels(keptLabels);
       if (resetFilter) selectFilter("all");
-      if (!prior || recheck) setRowEdits({});
+      if (!prior || recheck) {
+        setRowEdits({});
+        setOpenFixRows(new Set());
+      }
       setPrevious({
         source: input,
         data,
@@ -728,20 +895,6 @@ export function RosterImport({
         <h2 id="import-title" ref={heading} tabIndex={-1}>
           {rows ? "Review people" : "Import roster"}
         </h2>
-        <ol className="import-step-strip" aria-label="Import steps">
-          <li
-            className={!rows ? "is-current" : "is-done"}
-            aria-current={!rows ? "step" : undefined}
-          >
-            1. Source
-          </li>
-          <li
-            className={rows ? "is-current" : undefined}
-            aria-current={rows ? "step" : undefined}
-          >
-            2. Review
-          </li>
-        </ol>
       </div>
       {rows ? (
         <>
@@ -763,34 +916,42 @@ export function RosterImport({
               >
                 All ({rows.length})
               </button>
-              <button
-                type="button"
-                aria-pressed={filter === "add"}
-                onClick={() => selectFilter("add")}
-              >
-                To add ({selected.length})
-              </button>
-              <button
-                type="button"
-                aria-pressed={filter === "matches"}
-                onClick={() => selectFilter("matches")}
-              >
-                Matches ({nameMatches.length})
-              </button>
-              <button
-                type="button"
-                aria-pressed={filter === "invalid"}
-                onClick={() => selectFilter("invalid")}
-              >
-                Invalid ({invalidRows.length})
-              </button>
-              <button
-                type="button"
-                aria-pressed={filter === "skipped"}
-                onClick={() => selectFilter("skipped")}
-              >
-                Skipped ({skippedRows.length})
-              </button>
+              {(selected.length > 0 || filter === "add") && (
+                <button
+                  type="button"
+                  aria-pressed={filter === "add"}
+                  onClick={() => selectFilter("add")}
+                >
+                  To add ({selected.length})
+                </button>
+              )}
+              {(nameMatches.length > 0 || filter === "matches") && (
+                <button
+                  type="button"
+                  aria-pressed={filter === "matches"}
+                  onClick={() => selectFilter("matches")}
+                >
+                  Matches ({nameMatches.length})
+                </button>
+              )}
+              {(invalidRows.length > 0 || filter === "invalid") && (
+                <button
+                  type="button"
+                  aria-pressed={filter === "invalid"}
+                  onClick={() => selectFilter("invalid")}
+                >
+                  Invalid ({invalidRows.length})
+                </button>
+              )}
+              {(skippedRows.length > 0 || filter === "skipped") && (
+                <button
+                  type="button"
+                  aria-pressed={filter === "skipped"}
+                  onClick={() => selectFilter("skipped")}
+                >
+                  Skipped ({skippedRows.length})
+                </button>
+              )}
             </div>
             {nameMatches.length > 0 && (
               <div className="cluster" style={{ gap: 6 }}>
@@ -842,8 +1003,16 @@ export function RosterImport({
                       decision={decision(r)}
                       label={labels[r.row]}
                       editedCells={rowEdits[r.row]}
+                      editing={openFixRows.has(r.row)}
+                      matchSource={matchSources.get(r.row)}
                       conflict={conflicts.get(r.row)}
+                      onToggleEdit={toggleFixRow}
                       onEditCell={onEditCell}
+                      onRevertRow={revertRow}
+                      onSkipInvalid={skipInvalidRow}
+                      onRecheck={() => {
+                        if (previous) void preview(previous.source, true);
+                      }}
                       setLabels={setLabels}
                       onDecide={decide}
                     />
@@ -859,9 +1028,8 @@ export function RosterImport({
       ) : (
         <>
           <p className="field-help" style={{ margin: 0 }}>
-            Choose an Excel, CSV or TSV file, or paste the cells with their
-            header row. From an Excel file, the first visible sheet is read. Up
-            to 1,000 people and 2 MB. The file stays on this computer.
+            Upload an Excel (.xlsx), CSV, or TSV file, or paste cells with the 5
+            template headers (up to 1,000 people, 2 MB).
           </p>
           {edited && (
             <p className="field-help">
@@ -871,43 +1039,6 @@ export function RosterImport({
             </p>
           )}
           <div className="roster-template-bar">
-            <div className="cluster">
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={busy || templateSave.busy}
-                onClick={() => void downloadTemplate()}
-              >
-                {templateSave.busy ? "Saving…" : "Download CSV template"}
-              </button>
-              <CopyButton
-                text={headers.join("\t")}
-                label="Copy headers"
-                copied="Headers copied"
-              />
-            </div>
-            <div className="roster-accepted-pills">
-              <span className="tag tag-muted">
-                Type: Full-time / Part-time / PRN
-              </span>
-              <span className="tag tag-muted">Group: A / B / None</span>
-            </div>
-          </div>
-          {(templateNotice ||
-            templateSave.file ||
-            templateSave.notice ||
-            templateSave.failure) && (
-            <p
-              className={`notice ${templateSave.failure ? "notice-error" : templateSave.file || templateNotice ? "notice-success" : ""}`}
-            >
-              {templateSave.failure
-                ? describeError(templateSave.failure)
-                : templateSave.file
-                  ? `Saved template to ${templateSave.file.destination_path}`
-                  : templateNotice || templateSave.notice}
-            </p>
-          )}
-          <div className="roster-source-switch">
             <div
               className="segmented"
               role="group"
@@ -939,7 +1070,36 @@ export function RosterImport({
                 Paste cells
               </button>
             </div>
+            <div className="cluster">
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy || templateSave.busy}
+                onClick={() => void downloadTemplate()}
+              >
+                {templateSave.busy ? "Saving…" : "Download CSV template"}
+              </button>
+              <CopyButton
+                text={headers.join("\t")}
+                label="Copy headers"
+                copied="Headers copied"
+              />
+            </div>
           </div>
+          {(templateNotice ||
+            templateSave.file ||
+            templateSave.notice ||
+            templateSave.failure) && (
+            <p
+              className={`notice ${templateSave.failure ? "notice-error" : templateSave.file || templateNotice ? "notice-success" : ""}`}
+            >
+              {templateSave.failure
+                ? describeError(templateSave.failure)
+                : templateSave.file
+                  ? `Saved template to ${templateSave.file.destination_path}`
+                  : templateNotice || templateSave.notice}
+            </p>
+          )}
           {detectedColumns && (
             <div className="roster-col-map" aria-label="Detected columns">
               {headers.map((h, idx) => {
@@ -971,13 +1131,19 @@ export function RosterImport({
           {inputMode === "file" ? (
             file ? (
               <div className="roster-file-card">
-                <div>
+                <div className="cluster">
                   <strong>{file.name}</strong>
                   <span className="display roster-file-meta">
                     {file.size > IMPORT_BYTE_LIMIT
                       ? `${file.size.toLocaleString()} bytes`
                       : formatFileSize(file.size)}
                   </span>
+                  {/\.xlsx$/i.test(file.name) && (
+                    <span className="tag tag-info">
+                      Excel workbook (.xlsx) · first visible sheet validated on
+                      preview
+                    </span>
+                  )}
                 </div>
                 <button
                   className="btn btn-sm"
@@ -999,7 +1165,7 @@ export function RosterImport({
                 accept=".xlsx,.csv,.tsv"
                 maxBytes={IMPORT_BYTE_LIMIT}
                 label="Drop a spreadsheet here, or click to browse"
-                help="Accepts .xlsx, .csv, or .tsv up to 2 MB"
+                help="Accepts .xlsx, .csv, or .tsv · Types: Full-time, Part-time, PRN · Groups: A, B, None"
                 busy={busy}
                 onFile={(nextFile) => {
                   setFile(nextFile);
@@ -1012,7 +1178,8 @@ export function RosterImport({
             )
           ) : (
             <label>
-              Paste spreadsheet cells (with header row)
+              Paste spreadsheet cells (with header row · Types: Full-time,
+              Part-time, PRN · Groups: A, B, None)
               <textarea
                 disabled={busy}
                 value={text}

@@ -977,6 +977,36 @@
     flex: 1;
   }
 
+  /* Shared multi-step import progress strip */
+  .import-step-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: var(--text-xs);
+    font-weight: 600;
+  }
+  .import-step-strip li {
+    padding: 3px 10px;
+    border: 1px solid var(--rule-alpha);
+    border-radius: var(--radius-pill);
+    background: var(--board-2);
+    color: var(--ink-3);
+  }
+  .import-step-strip li.is-current {
+    border-color: var(--highlight);
+    background: var(--highlight-soft);
+    color: var(--highlight-ink);
+  }
+  .import-step-strip li.is-done {
+    border-color: color-mix(in oklab, var(--ok) 45%, var(--rule));
+    background: var(--ok-soft);
+    color: var(--ok);
+  }
+
   /* ---------- Small pieces ---------- */
   .swatch {
     display: inline-block;
