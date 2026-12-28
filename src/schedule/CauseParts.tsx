@@ -502,6 +502,17 @@ export function AcceptanceForm({
   const focusAfterRender = useFocusAfterRender();
   const error = notesError(note);
   useAnnouncement(error);
+  const handleNoteKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (
+      e.key !== "Enter" ||
+      e.shiftKey ||
+      e.defaultPrevented ||
+      e.nativeEvent.isComposing
+    )
+      return;
+    e.preventDefault();
+    if (!isSaving && !e.repeat) e.currentTarget.form?.requestSubmit();
+  };
   const submit = (
     <button
       type="submit"
@@ -511,6 +522,22 @@ export function AcceptanceForm({
     >
       {label}
     </button>
+  );
+  const noteField = note !== null && (
+    <textarea
+      id={labelId}
+      ref={input}
+      className="input"
+      rows={1}
+      placeholder="Optional note kept with the schedule…"
+      aria-describedby={helpId}
+      aria-invalid={!!error || undefined}
+      data-cause-action={!!error || undefined}
+      value={note}
+      readOnly={isSaving}
+      onChange={(e) => onNote(e.target.value)}
+      onKeyDown={handleNoteKeyDown}
+    />
   );
   return (
     <form
@@ -528,69 +555,23 @@ export function AcceptanceForm({
             <label htmlFor={labelId} className="review-decision-label">
               Note kept with the schedule
             </label>
-            <textarea
-              id={labelId}
-              ref={input}
-              className="input"
-              rows={2}
-              aria-describedby={helpId}
-              aria-invalid={!!error || undefined}
-              data-cause-action={!!error || undefined}
-              value={note}
-              readOnly={isSaving}
-              onChange={(e) => onNote(e.target.value)}
-              onKeyDown={(e) => {
-                if (
-                  e.key !== "Enter" ||
-                  e.shiftKey ||
-                  e.defaultPrevented ||
-                  e.nativeEvent.isComposing
-                )
-                  return;
-                e.preventDefault();
-                if (!isSaving && !e.repeat)
-                  e.currentTarget.form?.requestSubmit();
-              }}
-            />
+            {noteField}
             {submit}
             <span
               id={helpId}
               className={`review-decision-help ${error ? "field-error" : "fine-print"}`}
             >
-              {error || "Press Enter to accept. Shift+Enter adds a line."}
+              {error || "Enter accepts · Shift+Enter adds a line"}
             </span>
           </div>
         ) : (
-          <label className="cause-note">
-            <span id={labelId}>Note kept with the schedule</span>
-            <textarea
-              ref={input}
-              className="input"
-              rows={2}
-              aria-labelledby={labelId}
-              aria-describedby={helpId}
-              aria-invalid={!!error || undefined}
-              data-cause-action={!!error || undefined}
-              value={note}
-              readOnly={isSaving}
-              onChange={(e) => onNote(e.target.value)}
-              onKeyDown={(e) => {
-                if (
-                  e.key !== "Enter" ||
-                  e.shiftKey ||
-                  e.defaultPrevented ||
-                  e.nativeEvent.isComposing
-                )
-                  return;
-                e.preventDefault();
-                if (!isSaving && !e.repeat)
-                  e.currentTarget.form?.requestSubmit();
-              }}
-            />
+          <div className="cause-note">
+            <label htmlFor={labelId}>Note kept with the schedule</label>
+            {noteField}
             <span id={helpId} className={error ? "field-error" : "fine-print"}>
-              {error || "Press Enter to accept. Shift+Enter adds a line."}
+              {error || "Enter accepts · Shift+Enter adds a line"}
             </span>
-          </label>
+          </div>
         ))}
       {!review ? (
         <div className="cause-actions">
