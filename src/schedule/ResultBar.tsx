@@ -3,9 +3,9 @@ import { CloseIcon } from "../components/icons";
 import { useKeepUndoBarsOpen } from "../lib/theme";
 import type { EditFeedback } from "./useAssignmentEdits";
 
-/** Long enough to read a short message twice. Longer ones stay longer. */
-const SHORTEST_MS = 8000;
-const PER_LETTER_MS = 90;
+/** Compact toast duration so undo feedback clears quickly without occluding rows. */
+const SHORTEST_MS = 5000;
+const PER_LETTER_MS = 65;
 
 /**
  * What the last edit did, in one sentence, with Undo beside it. It pauses

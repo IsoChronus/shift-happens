@@ -787,7 +787,7 @@
     max-width: none;
     margin: 0;
     padding-left: 12px;
-    font-size: 13.5px;
+    font-size: var(--text-sm);
     box-shadow: none;
   }
   .ws-result-bar.in-sheet kbd {
