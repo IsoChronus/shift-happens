@@ -1,5 +1,5 @@
 import { type ReactNode } from "react";
-import { Link, NavLink, useLocation } from "react-router";
+import { Link, matchPath, NavLink, useLocation } from "react-router";
 import { Popover } from "./Popover";
 import {
   ChevronRightIcon,
@@ -16,10 +16,9 @@ import {
 } from "./components/icons";
 import { useDraftSubject } from "./hooks/useWindowDraft";
 import { EMPTY_ATTENTION, type AttentionSummary } from "./lib/attentionSignals";
-import { routeByKey } from "./lib/appManifest";
+import { importScheduleRoute, routeByKey } from "./lib/appManifest";
 import type { RailMode } from "./lib/layout";
 import { useShellSetupAlert } from "./lib/shellStatus";
-import { getThemeDefinition, type ThemePreference } from "./lib/themes";
 
 const SETUP_PATHS: readonly string[] = [
   routeByKey.shift_templates.path,
@@ -32,6 +31,10 @@ const PEOPLE_PATHS: readonly string[] = [
   routeByKey.employees.path,
   routeByKey.availability_pto.path,
 ];
+
+function matchesPath(pattern: string, pathname: string): boolean {
+  return Boolean(matchPath({ path: pattern, end: true }, pathname));
+}
 
 interface RailPlace {
   readonly key: string;
@@ -54,7 +57,6 @@ export function AppRail({
   openHelp,
   openShortcuts,
   openWelcome,
-  theme,
 }: {
   railMode: RailMode;
   onToggleRail: () => void;
@@ -63,31 +65,32 @@ export function AppRail({
   openHelp: () => void;
   openShortcuts: () => void;
   openWelcome: () => void;
-  theme: ThemePreference;
 }) {
   const { pathname, search } = useLocation();
   const setupAlert = useShellSetupAlert();
   const draft = useDraftSubject();
 
-  const legacyTab =
-    pathname === "/settings" ? new URLSearchParams(search).get("tab") : null;
+  const legacyTab = matchesPath("/settings", pathname)
+    ? new URLSearchParams(search).get("tab")
+    : null;
   const onAppearanceLegacy =
     legacyTab === "appearance" || legacyTab === "welcome";
-  const inSetup = SETUP_PATHS.includes(pathname) && !onAppearanceLegacy;
-  const inPeople = PEOPLE_PATHS.includes(pathname);
+  const inSetup =
+    SETUP_PATHS.some((path) => matchesPath(path, pathname)) &&
+    !onAppearanceLegacy;
+  const inPeople = PEOPLE_PATHS.some((path) => matchesPath(path, pathname));
 
-  const activeTheme = getThemeDefinition(theme);
   const waiting = attention.totalCount;
   const expanded = railMode === "expanded";
   const hasSetupWarning =
     setupAlert ||
     (inSetup && Boolean(draft)) ||
     (attention.setup !== null &&
-      attention.setup.some((item) => item.state !== "ok"));
-  const backupActive = pathname === routeByKey.backup.path;
+      attention.setup.some((item) => item.state === "blocking"));
+  const backupActive = matchesPath(routeByKey.backup.path, pathname);
   const prefsActive =
-    pathname === routeByKey.appearance.path || onAppearanceLegacy;
-  const helpActive = pathname === routeByKey.about.path;
+    matchesPath(routeByKey.appearance.path, pathname) || onAppearanceLegacy;
+  const helpActive = matchesPath(routeByKey.about.path, pathname);
 
   const inboxState =
     waiting > 0
@@ -112,11 +115,14 @@ export function AppRail({
       to: routeByKey.schedule.path,
       label: "Schedule",
       icon: <NavIcon routeKey="schedule" />,
-      paths: [
-        routeByKey.schedule.path,
-        routeByKey.schedules.path,
-        "/schedules/import",
-      ],
+      paths: [routeByKey.schedule.path],
+    },
+    {
+      key: "schedules",
+      to: routeByKey.schedules.path,
+      label: "All schedules",
+      icon: <NavIcon routeKey="schedules" />,
+      paths: [routeByKey.schedules.path, importScheduleRoute.path],
     },
     {
       key: "people",
@@ -139,6 +145,45 @@ export function AppRail({
     : "Expand sidebar (Ctrl+B)";
 
   const utilityOverflowActive = backupActive || prefsActive || helpActive;
+
+  const helpMenuItems = (
+    <>
+      <button
+        type="button"
+        role="menuitem"
+        className="menu-item"
+        onClick={openHelp}
+      >
+        <HelpIcon />
+        <span className="menu-item-label">Help &amp; quick reference</span>
+        <kbd>F1</kbd>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="menu-item"
+        onClick={openShortcuts}
+      >
+        <KeyboardIcon />
+        <span className="menu-item-label">Keyboard shortcuts</span>
+        <kbd>?</kbd>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        className="menu-item"
+        onClick={openWelcome}
+      >
+        <WelcomeIcon />
+        <span className="menu-item-label">Getting started</span>
+      </button>
+      <hr className="menu-sep" />
+      <NavLink to={routeByKey.about.path} role="menuitem" className="menu-item">
+        <NavIcon routeKey="about" />
+        <span className="menu-item-label">About · v{__APP_VERSION__}</span>
+      </NavLink>
+    </>
+  );
 
   return (
     <aside
@@ -174,10 +219,10 @@ export function AppRail({
         type="button"
         className="rail-item rail-find"
         onClick={openQuickJump}
-        title="Command palette: jump to a person, schedule, screen, action, or help (Ctrl+K)"
+        title="Search: jump to a person, schedule, screen, action, or help (Ctrl+K)"
       >
         <SearchIcon />
-        <span className="rail-label">Command</span>
+        <span className="rail-label">Search</span>
         {expanded && <kbd>Ctrl+K</kbd>}
       </button>
 
@@ -186,7 +231,9 @@ export function AppRail({
           {places.map((place) => {
             const inbox = place.key === "inbox";
             const setup = place.key === "setup";
-            const active = setup ? inSetup : place.paths.includes(pathname);
+            const active = setup
+              ? inSetup
+              : place.paths.some((path) => matchesPath(path, pathname));
             return (
               <li key={place.key}>
                 <Link
@@ -257,16 +304,10 @@ export function AppRail({
           to={routeByKey.appearance.path}
           className={`rail-item rail-small${prefsActive ? " is-active" : ""}`}
           aria-current={prefsActive ? "page" : undefined}
-          aria-label={`Preferences, theme ${activeTheme.name}`}
-          title={`Preferences (${activeTheme.name})`}
+          title="Preferences"
         >
           <SlidersIcon />
           <span className="rail-label">Preferences</span>
-          {expanded && (
-            <span className="rail-sub" aria-hidden="true">
-              {activeTheme.name}
-            </span>
-          )}
         </Link>
 
         <Popover
@@ -285,44 +326,7 @@ export function AppRail({
           panelLabel="Help and app info"
           panelClassName="menu rail-help"
         >
-          <button
-            type="button"
-            role="menuitem"
-            className="menu-item"
-            onClick={openHelp}
-          >
-            <HelpIcon />
-            <span className="menu-item-label">Help &amp; quick reference</span>
-            <kbd>F1</kbd>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="menu-item"
-            onClick={openShortcuts}
-          >
-            <KeyboardIcon />
-            <span className="menu-item-label">Keyboard shortcuts</span>
-            <kbd>?</kbd>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="menu-item"
-            onClick={openWelcome}
-          >
-            <WelcomeIcon />
-            <span className="menu-item-label">Welcome guide</span>
-          </button>
-          <hr className="menu-sep" />
-          <NavLink
-            to={routeByKey.about.path}
-            role="menuitem"
-            className="menu-item"
-          >
-            <NavIcon routeKey="about" />
-            <span className="menu-item-label">About · v{__APP_VERSION__}</span>
-          </NavLink>
+          {helpMenuItems}
         </Popover>
       </div>
 
@@ -362,43 +366,7 @@ export function AppRail({
             <span className="menu-item-label">Preferences</span>
           </NavLink>
           <hr className="menu-sep" />
-          <button
-            type="button"
-            role="menuitem"
-            className="menu-item"
-            onClick={openHelp}
-          >
-            <HelpIcon />
-            <span className="menu-item-label">Help &amp; quick reference</span>
-            <kbd>F1</kbd>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="menu-item"
-            onClick={openShortcuts}
-          >
-            <KeyboardIcon />
-            <span className="menu-item-label">Keyboard shortcuts</span>
-            <kbd>?</kbd>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="menu-item"
-            onClick={openWelcome}
-          >
-            <WelcomeIcon />
-            <span className="menu-item-label">Welcome guide</span>
-          </button>
-          <NavLink
-            to={routeByKey.about.path}
-            role="menuitem"
-            className="menu-item"
-          >
-            <NavIcon routeKey="about" />
-            <span className="menu-item-label">About · v{__APP_VERSION__}</span>
-          </NavLink>
+          {helpMenuItems}
         </Popover>
       </div>
     </aside>

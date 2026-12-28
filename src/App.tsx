@@ -1080,7 +1080,6 @@ export function App({
             openHelp={() => openHelp()}
             openShortcuts={openShortcuts}
             openWelcome={openWelcome}
-            theme={theme}
           />
 
           <main

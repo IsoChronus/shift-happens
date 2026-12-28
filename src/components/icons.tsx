@@ -34,6 +34,7 @@ export function NavIcon({
   routeKey: Extract<
     ManagerRouteKey,
     | "schedule"
+    | "schedules"
     | "employees"
     | "shift_templates"
     | "positions_coverage"
@@ -50,6 +51,14 @@ export function NavIcon({
         <Icon className={className}>
           <rect x="2" y="3" width="12" height="11" rx="1.8" />
           <path d="M5 1.8v2.4M11 1.8v2.4M2 6.5h12" />
+        </Icon>
+      );
+    case "schedules":
+      return (
+        <Icon className={className}>
+          <path d="M2.5 4h5M2.5 8h11M6.5 12h7" />
+          <circle cx="9.8" cy="4" r="1.2" />
+          <circle cx="4.2" cy="12" r="1.2" />
         </Icon>
       );
     case "employees":

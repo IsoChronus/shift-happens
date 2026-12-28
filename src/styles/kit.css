@@ -11,8 +11,9 @@
     flex-direction: column;
     align-items: center;
     min-height: 0;
-    padding: 10px 6px 10px;
+    padding: 10px 4px 10px;
     overflow-y: auto;
+    overflow-x: hidden;
     overscroll-behavior: none;
     background: var(--wall);
     z-index: var(--z-chrome);
@@ -57,13 +58,17 @@
     padding: 0;
     list-style: none;
     width: 100%;
+    min-width: 0;
   }
   .rail-item {
     position: relative;
     display: grid;
     justify-items: center;
     gap: 3px;
-    width: 68px;
+    width: 100%;
+    max-width: 68px;
+    min-width: 0;
+    box-sizing: border-box;
     margin-inline: auto;
     padding: 7px 2px 6px;
     border: 0;
@@ -75,6 +80,9 @@
     line-height: 1.25;
     text-align: center;
     text-decoration: none;
+  }
+  .rail-item:focus-visible {
+    outline-offset: -2px;
   }
   .rail-item:hover,
   .rail-item[aria-expanded="true"] {
@@ -135,7 +143,7 @@
   .rail-count {
     position: absolute;
     top: 2px;
-    right: 4px;
+    right: 2px;
     min-width: 18px;
     height: 18px;
     padding: 0 5px;
@@ -150,7 +158,7 @@
   .rail-alert-dot {
     position: absolute;
     top: 5px;
-    right: 9px;
+    right: 6px;
     width: 7px;
     height: 7px;
     border-radius: var(--radius-pill);
@@ -164,6 +172,7 @@
     padding-top: 10px;
     border-top: 1px solid var(--rule);
     width: 100%;
+    min-width: 0;
     justify-items: center;
   }
   .rail-narrow-more {
@@ -192,9 +201,10 @@
     align-items: center;
     gap: 10px;
     width: 100%;
+    max-width: none;
     margin-inline: 0;
     padding: 8px 10px;
-    font-size: 13.5px;
+    font-size: var(--text-sm);
     text-align: left;
   }
   .app-rail.is-expanded .rail-item kbd {
