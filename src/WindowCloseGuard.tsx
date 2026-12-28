@@ -5,6 +5,7 @@ import { flushSync } from "react-dom";
 import { CloseIcon } from "./components/icons";
 import { DirtySwitchDialog } from "./RecordControls";
 import {
+  beginPendingLeave,
   useDraftSave,
   pendingDrafts,
   usePendingDrafts,
@@ -89,10 +90,14 @@ export function WindowCloseGuard() {
 
   async function closeWindow() {
     if (busy) return;
+    const release = beginPendingLeave();
     setBusy(true);
     try {
       await getCurrentWindow().destroy();
+      // Keep the pending-leave lease held while native destruction finishes so
+      // delayed teardown cannot expose fallback actions.
     } catch {
+      release();
       setBusy(false);
       reportError(
         pendingDrafts("window")
@@ -107,8 +112,10 @@ export function WindowCloseGuard() {
       busy={busy}
       error={error}
       onSaved={() => {
-        setPrompting(false);
+        // Acquire closeWindow's lease before unmounting ClosePrompt so
+        // pendingLeaves never drops to zero across the handoff.
         void closeWindow();
+        setPrompting(false);
       }}
       onDiscard={() => void closeWindow()}
       onCancel={() => {

@@ -20,6 +20,7 @@ const drafts = new Map<
 const savers = new Map<symbol, (() => void) | null>();
 let confirmations = 0;
 let pendingLeaves = 0;
+let blockedPageFailedWrites: number | null = null;
 const failedWrites = { page: 0, window: 0 };
 // Prompts read the subject. Setup only needs to know if any draft exists.
 const { subscribe, notify } = createSubscribers();
@@ -153,6 +154,10 @@ export function hasPageDraft() {
   return [...drafts.values()].some((draft) => draft.owner === "page");
 }
 
+export function useHasPageDraft() {
+  return useSyncExternalStore(subscribe, hasPageDraft);
+}
+
 function saveStatus(scope: Scope) {
   let canSaveAll = true;
   for (const { owner, state } of drafts.values()) {
@@ -173,6 +178,31 @@ export function hasPendingWrite() {
 /** An automatic navigation after saving must respect Back and window close. */
 export function hasPendingLeave() {
   return pendingLeaves > 0;
+}
+
+export function useHasPendingLeave() {
+  return useSyncExternalStore(subscribe, hasPendingLeave);
+}
+
+/**
+ * Holds a pending-leave lease across the full lifecycle of a router blocker
+ * (from synchronous acceptance through proceeding/POP completion) or native
+ * window destruction, returning an idempotent release function.
+ */
+export function beginPendingLeave(scope?: Scope) {
+  let active = true;
+  pendingLeaves++;
+  if (scope === "page" && blockedPageFailedWrites === null) {
+    blockedPageFailedWrites = failedWrites.page;
+  }
+  notify();
+  return () => {
+    if (!active) return;
+    active = false;
+    pendingLeaves--;
+    if (scope === "page") blockedPageFailedWrites = null;
+    notify();
+  };
 }
 
 export function useDraftSubject() {
@@ -224,13 +254,12 @@ export function usePendingDrafts(
   onFailed: () => void,
   scope: Scope = "page",
 ) {
-  const [before] = useState(() => failedWrites[scope]);
-  useLayoutEffect(() => {
-    pendingLeaves++;
-    return () => {
-      pendingLeaves--;
-    };
-  }, []);
+  const [before] = useState(() =>
+    scope === "page" && blockedPageFailedWrites !== null
+      ? blockedPageFailedWrites
+      : failedWrites[scope],
+  );
+  useLayoutEffect(() => beginPendingLeave(), []);
   // A failed save ends this leave request even if the form stays dirty.
   // Wait for overlapping writes, then reveal the error on the form. A
   // later retry opens a fresh prompt with its own failure count.

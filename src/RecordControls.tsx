@@ -1,5 +1,6 @@
 import { type RecordFilter } from "./lib/records";
 import {
+  beginPendingLeave,
   useDraftSave,
   pendingDrafts,
   usePendingConfirmation,
@@ -7,7 +8,14 @@ import {
   useWindowDraft,
 } from "./hooks/useWindowDraft";
 import { useBlocker, type BlockerFunction } from "react-router";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { ModalDialog } from "./components/ModalDialog";
 import { AlertTriangleIcon, CheckIcon, CloseIcon } from "./components/icons";
 import type { Feedback } from "./lib/recordFeedback";
@@ -125,12 +133,32 @@ export function NavigationGuard({
   // The router asks about every navigation, and each one replaces the one it
   // was holding. It throws when told to continue one that was already answered
   // or replaced, and `blocker` can still show that one until the next render.
-  // For example, a draft can finish generating while the prompt is open.
+  // Hold the pending-leave lease synchronously from blocker acceptance through
+  // proceeding completion (including slow POP navigation) so urgent saves
+  // committing ahead of RouterProvider's transition cannot override it.
   const awaitingAnswer = useRef(false);
+  const pendingLeave = useRef<(() => void) | null>(null);
+  const releasePendingLeave = () => {
+    pendingLeave.current?.();
+    pendingLeave.current = null;
+  };
   const blocker = useBlocker((navigation) => {
-    awaitingAnswer.current = losesEdits(navigation);
-    return awaitingAnswer.current;
+    const block = losesEdits(navigation);
+    awaitingAnswer.current = block;
+    if (block) {
+      if (!pendingLeave.current)
+        pendingLeave.current = beginPendingLeave("page");
+    } else {
+      releasePendingLeave();
+    }
+    return block;
   });
+  useLayoutEffect(() => {
+    if (blocker.state === "unblocked" && !awaitingAnswer.current) {
+      releasePendingLeave();
+    }
+  }, [blocker.state]);
+  useLayoutEffect(() => releasePendingLeave, []);
   if (blocker.state !== "blocked") return null;
   function answer(action: () => void) {
     if (!awaitingAnswer.current) return;
@@ -141,6 +169,7 @@ export function NavigationGuard({
     <LeavePrompt
       onCancel={() =>
         answer(() => {
+          releasePendingLeave();
           onStay?.();
           blocker.reset();
         })
