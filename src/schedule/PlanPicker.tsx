@@ -1,10 +1,10 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { MenuChevron, Popover } from "../Popover";
+import { useUnkeptDrafts } from "../draft/unkeptDrafts";
 import { displayLocalDate } from "../lib/localDate";
 import { scheduleHref, type Schedule } from "../lib/schedules";
 import { textSearchKey } from "../lib/text";
-import { PlanTags } from "./PlanTags";
 
 /** Switches the workspace to another draft or final plan. Archived plans are
  * listed in All schedules. */
@@ -34,6 +34,11 @@ export function PlanPicker({
   // Archiving a schedule can shorten this list while the picker is closed.
   // Keep a used filter visible, even as its last character is erased.
   const [query, setQuery] = useState<string | null>(null);
+  const unkeptDrafts = useUnkeptDrafts(schedules);
+  const unkeptIds = useMemo(
+    () => new Set(unkeptDrafts.map((s) => s.id)),
+    [unkeptDrafts],
+  );
   const needle = textSearchKey(query ?? "");
   const { drafts, finals } = useMemo(() => {
     const matches = needle
@@ -56,7 +61,6 @@ export function PlanPicker({
   }, [schedules, details, needle]);
 
   const showSearch = schedules.length >= 4 || query !== null;
-  const showGroupHeadings = drafts.length > 0 && finals.length > 0;
   const renderList = (items: readonly Schedule[]) => (
     <ul className="plan-picker-list">
       {items.map((schedule) => (
@@ -83,15 +87,16 @@ export function PlanPicker({
                 {displayLocalDate(schedule.start_date)} –{" "}
                 {displayLocalDate(schedule.end_date)}
               </span>
-              {showGroupHeadings ? (
-                schedule.id === currentId && (
-                  <span className="tag tag-current">Current</span>
-                )
-              ) : (
-                <PlanTags
-                  schedule={schedule}
-                  current={schedule.id === currentId}
-                />
+              {schedule.id === currentId && (
+                <span className="tag tag-current">Current</span>
+              )}
+              {unkeptIds.has(schedule.id) && (
+                <span
+                  className="tag tag-warn"
+                  title="Waiting for Keep or Discard"
+                >
+                  Unkept
+                </span>
               )}
               {details.has(schedule.id) && (
                 <span>· {details.get(schedule.id)}</span>
@@ -151,49 +156,47 @@ export function PlanPicker({
             )}
           {drafts.length > 0 && (
             <>
-              {showGroupHeadings && (
-                <span className="menu-group-label">Drafts</span>
-              )}
+              <span className="menu-group-label">Drafts</span>
               {renderList(drafts)}
             </>
           )}
           {finals.length > 0 && (
             <>
-              {showGroupHeadings && (
-                <span className="menu-group-label">Final</span>
-              )}
+              <span className="menu-group-label">Final</span>
               {renderList(finals)}
             </>
           )}
         </div>
-        <div className="plan-picker-footer">
+        <div
+          className="plan-picker-footer cluster"
+          style={{ flexWrap: "wrap", gap: 6, padding: "8px 10px" }}
+        >
           {onGenerate && (
             <button
               type="button"
-              className="menu-item"
+              className="btn btn-sm"
               onClick={() => {
                 setQuery(null);
                 onGenerate();
               }}
             >
-              + New schedule…
+              + New…
             </button>
           )}
           {onImport && (
             <button
               type="button"
-              className="menu-item"
-              aria-haspopup="dialog"
+              className="btn btn-sm btn-quiet"
               onClick={() => {
                 setQuery(null);
                 onImport();
               }}
             >
-              Import schedule…
+              Import…
             </button>
           )}
           <Link
-            className="menu-item"
+            className="btn btn-sm btn-quiet push"
             to="/schedules"
             onClick={() => setQuery(null)}
           >

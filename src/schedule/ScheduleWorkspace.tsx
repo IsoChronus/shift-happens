@@ -18,7 +18,6 @@ import {
 } from "react-router";
 import { LoadError, NavigationGuard, RecordFeedback } from "../RecordControls";
 import { LoadingLine } from "../components/LoadingLine";
-import { UnkeptDrafts } from "../draft/UnkeptDrafts";
 import {
   forgetUnkept,
   keepDraftState,
@@ -475,7 +474,6 @@ function ScheduleScreen() {
         reloadLabel="Reload"
       />
       {error && <LoadError message={error} onRetry={reload} />}
-      <UnkeptDrafts schedules={schedules} onDiscarded={reload} />
       {resolvedId ? (
         <PlanWorkspace
           key={resolvedId}

@@ -1,13 +1,14 @@
 import type { MouseEvent, ReactNode, Ref } from "react";
-import { MenuChevron, Popover } from "../Popover";
+import { MenuChevron } from "../Popover";
 import { PhoneIcon, RedoIcon, UndoIcon } from "../components/icons";
+import { useUnkeptDrafts } from "../draft/unkeptDrafts";
 import { displayLocalDate } from "../lib/localDate";
 import type { BoardHistory } from "../lib/scheduleEditor";
 import type { Schedule } from "../lib/schedules";
 import { plural } from "../lib/text";
 import type { FindingCounts, ValidationResult } from "../lib/validation";
 import { PlanPicker } from "./PlanPicker";
-import { PlanTags } from "./PlanTags";
+import { ScheduleStatusTag } from "./PlanTags";
 import type { BoardView } from "./useBoardPreferences";
 import type { IssuesStatus } from "./useIssues";
 
@@ -43,55 +44,6 @@ export function WorkspaceViewSwitcher({
         </button>
       ))}
     </div>
-  );
-}
-
-/** What Undo and Redo would do next, and the latest edits in this session. */
-export function HistoryList({
-  history,
-  recentLog,
-}: {
-  history: BoardHistory;
-  recentLog: readonly { action: string; time: string }[];
-}) {
-  return (
-    <>
-      <div className="cluster-between">
-        <strong>Undo and redo</strong>
-        <span className="fine-print">
-          {history.undo_count} undo · {history.redo_count} redo
-        </span>
-      </div>
-      <ul className="ws-history-list">
-        {history.undo?.summary && (
-          <li className="ws-history-item is-next">
-            <span>Next undo: {history.undo.summary}</span>
-            <kbd>Ctrl+Z</kbd>
-          </li>
-        )}
-        {history.redo?.summary && (
-          <li className="ws-history-item">
-            <span>Next redo: {history.redo.summary}</span>
-            <kbd>Ctrl+Y</kbd>
-          </li>
-        )}
-        {recentLog.map((entry, idx) => (
-          <li className="ws-history-item" key={`${entry.time}:${idx}`}>
-            <span>{entry.action}</span>
-            <span className="fine-print">{entry.time}</span>
-          </li>
-        ))}
-        {!history.undo?.summary &&
-          !history.redo?.summary &&
-          recentLog.length === 0 && (
-            <li className="ws-history-item">
-              <span className="muted">
-                No edits recorded in this session yet.
-              </span>
-            </li>
-          )}
-      </ul>
-    </>
   );
 }
 
@@ -131,61 +83,87 @@ export function BoardTopBar({
 }) {
   const detail = details.get(plan.id);
   const dates = `${displayLocalDate(plan.start_date)} – ${displayLocalDate(plan.end_date)}`;
+  const unkeptCount = useUnkeptDrafts(schedules).length;
   return (
     <header className="ws-top">
-      <div className="ws-top-group">
-        <h1 id="page-title" ref={ref} tabIndex={-1} className="visually-hidden">
-          {plan.name}
-          {detail && " · " + detail}
-        </h1>
-        <PlanPicker
-          schedules={schedules}
-          details={details}
-          openId={plan.id}
-          currentId={currentId}
-          onSwitch={onSwitch}
-          onGenerate={onGenerate}
-          onImport={onImport}
-          triggerClassName="btn btn-sm ws-top-picker"
-          triggerTitle={[plan.name, detail, dates].filter(Boolean).join(" · ")}
-          triggerLabel={
-            <>
-              <span className="ws-top-picker-name">{plan.name}</span>
-              <span className="ws-top-dates">{dates}</span>
-              <MenuChevron />
-            </>
-          }
-        />
-        <span className="ws-top-tags">
-          <PlanTags schedule={plan} current={kind === "current"} />
-        </span>
-        {view && (
-          <WorkspaceViewSwitcher view={view.value} onChange={view.onChange} />
-        )}
-      </div>
-      <div
-        className="ws-top-group is-actions"
-        role="group"
-        aria-label="Schedule actions"
-        onClickCapture={onClickCapture}
-      >
-        {history && <HistoryButtons {...history} />}
-        {callOff && (
-          <button
-            type="button"
-            className="btn btn-sm ws-top-calloff"
-            title="Someone cannot come in: find who can take the shift"
-            data-call-off=""
-            aria-pressed={callOff.open}
-            disabled={status.disabled}
-            onClick={callOff.onClick}
+      <div className="ws-top-bar">
+        <div className="ws-top-group">
+          <h1
+            id="page-title"
+            ref={ref}
+            tabIndex={-1}
+            className="visually-hidden"
           >
-            <PhoneIcon />
-            Call-off
-          </button>
-        )}
-        <StatusButton {...status} />
-        {children}
+            {plan.name}
+            {detail && " · " + detail}
+          </h1>
+          <PlanPicker
+            schedules={schedules}
+            details={details}
+            openId={plan.id}
+            currentId={currentId}
+            onSwitch={onSwitch}
+            onGenerate={onGenerate}
+            onImport={onImport}
+            triggerClassName="btn btn-sm ws-top-picker"
+            triggerTitle={[
+              plan.name,
+              detail,
+              dates,
+              unkeptCount > 0 ? `${unkeptCount} unkept draft waiting` : "",
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+            triggerLabel={
+              <>
+                <span className="ws-top-picker-name">{plan.name}</span>
+                <span className="ws-top-dates">{dates}</span>
+                <ScheduleStatusTag schedule={plan} />
+                {unkeptCount > 0 && (
+                  <span
+                    className="tag tag-warn"
+                    title={`${unkeptCount} unkept ${unkeptCount === 1 ? "draft" : "drafts"} waiting for Keep or Discard`}
+                  >
+                    {unkeptCount} unkept
+                  </span>
+                )}
+                <MenuChevron />
+              </>
+            }
+          />
+          {kind === "current" && (
+            <span className="ws-top-tags">
+              <span className="tag tag-current">Current</span>
+            </span>
+          )}
+          {view && (
+            <WorkspaceViewSwitcher view={view.value} onChange={view.onChange} />
+          )}
+        </div>
+        <div
+          className="ws-top-group is-actions"
+          role="group"
+          aria-label="Schedule actions"
+          onClickCapture={onClickCapture}
+        >
+          {history && <HistoryButtons {...history} />}
+          {callOff && (
+            <button
+              type="button"
+              className="btn btn-sm ws-top-calloff"
+              title="Someone cannot come in: find who can take the shift"
+              data-call-off=""
+              aria-pressed={callOff.open}
+              disabled={status.disabled}
+              onClick={callOff.onClick}
+            >
+              <PhoneIcon />
+              Call-off
+            </button>
+          )}
+          <StatusButton {...status} />
+          {children}
+        </div>
       </div>
     </header>
   );
@@ -193,13 +171,12 @@ export function BoardTopBar({
 
 function HistoryButtons({
   state,
-  recentLog,
   disabled,
   undo,
   redo,
 }: {
   state: BoardHistory;
-  recentLog: readonly { action: string; time: string }[];
+  recentLog?: readonly { action: string; time: string }[] | undefined;
   disabled: boolean;
   undo: () => void;
   redo: () => void;
@@ -240,17 +217,6 @@ function HistoryButtons({
       >
         <RedoIcon />
       </button>
-      <Popover
-        label={<MenuChevron />}
-        className="btn btn-sm btn-quiet ws-top-history-list"
-        ariaLabel="Recent edits"
-        title="Recent session edits"
-        panelLabel="Recent edits"
-        panelRole="dialog"
-        panelClassName="ws-history-popover"
-      >
-        <HistoryList history={state} recentLog={recentLog} />
-      </Popover>
     </div>
   );
 }
@@ -324,28 +290,25 @@ function StatusButton({
     : check === "failed"
       ? " is-error"
       : "";
+  const showOpenBtn = openCount === null || open > 0 || isEmpty;
   return (
     <div
       className={`ws-top-status${open > 0 || state ? " has-work" : ""}`}
       role="group"
       aria-label="Schedule status"
     >
-      <button
-        type="button"
-        className={open > 0 ? "is-open" : undefined}
-        disabled={disabled}
-        aria-disabled={open === 0}
-        title={open > 0 ? "Go to the next open shift" : undefined}
-        onClick={open > 0 ? onNextOpen : undefined}
-      >
-        {openCount === null
-          ? "…"
-          : open > 0
-            ? `${open} open`
-            : isEmpty
-              ? "No shifts"
-              : "All filled"}
-      </button>
+      {showOpenBtn && (
+        <button
+          type="button"
+          className={open > 0 ? "is-open" : undefined}
+          disabled={disabled}
+          aria-disabled={open === 0}
+          title={open > 0 ? "Go to the next open shift" : undefined}
+          onClick={open > 0 ? onNextOpen : undefined}
+        >
+          {openCount === null ? "…" : open > 0 ? `${open} open` : "No shifts"}
+        </button>
+      )}
       <button
         ref={ref}
         type="button"

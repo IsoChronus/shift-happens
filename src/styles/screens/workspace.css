@@ -8,16 +8,21 @@
     margin: 0 0 10px;
   }
   /* The workspace top row. Its container query follows the width that the
-     navigation rail leaves, not the width of the window. */
+     navigation rail leaves, not the width of the window. The flex bar sits
+     inside the container so container rules and wrapping apply reliably. */
   .ws-top {
     container: ws-top / inline-size;
     flex: none;
+    min-width: 0;
+    padding-bottom: 4px;
+  }
+  .ws-top-bar {
     display: flex;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px 8px;
     min-height: 40px;
-    padding-bottom: 4px;
+    min-width: 0;
   }
   .ws-top-group {
     display: flex;
@@ -25,6 +30,7 @@
     align-items: center;
     gap: 6px;
     min-width: 0;
+    max-width: 100%;
   }
   .ws-top-group.is-actions {
     margin-left: auto;
@@ -42,6 +48,7 @@
   }
   .ws-top .ws-top-picker {
     min-width: 0;
+    max-width: 100%;
     gap: 6px;
     border-color: var(--rule);
     background: var(--board-2);
@@ -62,7 +69,7 @@
     white-space: nowrap;
     color: var(--ink-3);
     font-family: var(--font-sans);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
     font-weight: 500;
     font-variant-numeric: tabular-nums;
   }
@@ -88,9 +95,6 @@
   }
   .ws-top-history .btn + .btn {
     border-left: 1px solid var(--rule-alpha);
-  }
-  .ws-top-history .btn.ws-top-history-list {
-    padding-inline: 5px;
   }
   .ws-top-history .btn:focus-visible {
     outline-offset: -2px;
@@ -153,9 +157,14 @@
   .ws-top-status button:focus-visible {
     outline-offset: -3px;
   }
-  @container ws-top (max-width: 1120px) {
+  @container ws-top (max-width: 1280px) {
+    .ws-top-dates {
+      display: none;
+    }
+  }
+  @container ws-top (max-width: 1180px) {
     .ws-top-group {
-      gap: 6px;
+      gap: 5px;
     }
     .ws-top .segmented button {
       padding-inline: 8px;
@@ -167,18 +176,10 @@
       padding-inline: 8px;
     }
     .ws-top-picker-name {
-      max-width: 20ch;
-    }
-  }
-  @container ws-top (max-width: 1040px) {
-    .ws-top-dates {
-      display: none;
+      max-width: 18ch;
     }
   }
   @container ws-top (max-width: 960px) {
-    .ws-top {
-      flex-wrap: wrap;
-    }
     .ws-top-group {
       flex-wrap: wrap;
     }
@@ -445,7 +446,7 @@
     align-items: center;
     gap: 4px 8px;
     color: var(--ink-2);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
   }
 
   /* ---------- Assignment sheet ---------- */
@@ -676,8 +677,10 @@
       padding: 6px 8px 8px;
     }
     .page-workspace .ws-top {
-      min-height: 38px;
       padding-bottom: 4px;
+    }
+    .page-workspace .ws-top-bar {
+      min-height: 36px;
       gap: 4px 6px;
     }
     .page-workspace .ws-top .btn {
@@ -806,40 +809,6 @@
     align-items: center;
     gap: 10px;
     padding: 12px 14px;
-  }
-  .ws-history-popover {
-    width: min(320px, 90vw);
-    padding: 10px;
-  }
-  .ws-history-popover:popover-open {
-    display: grid;
-    gap: 8px;
-  }
-  .ws-history-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: grid;
-    gap: 4px;
-    max-height: 220px;
-    overflow-y: auto;
-  }
-  .ws-history-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 6px 8px;
-    border-radius: var(--radius-md);
-    background: var(--board-2);
-    font-size: 12px;
-  }
-  .ws-history-item > :last-child:not(:first-child) {
-    flex: none;
-  }
-  .ws-history-item.is-next {
-    border: 1px solid var(--accent);
-    font-weight: 600;
   }
 
   .nlp-quick-box {
