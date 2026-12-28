@@ -27,7 +27,11 @@ import {
 import { onAppEvent } from "./lib/appEvents";
 import { describeError } from "./lib/errors";
 import { readCommandResult, type AppError } from "./lib/ipc";
-import { displayLocalDate } from "./lib/localDate";
+import {
+  displayLocalDate,
+  localDateOrdinal,
+  parseLocalDate,
+} from "./lib/localDate";
 import { useAnnouncement } from "./lib/announce";
 import {
   savePreservationBackup,
@@ -41,13 +45,13 @@ function FileResult({ file }: { file: BackupFile }) {
       className="notice notice-success bk-result"
       aria-label="Completed backup"
     >
-      <div className="cluster">
-        <h3>Backup saved and verified</h3>
-        <CopyPath path={file.destination_path} />
-      </div>
+      <h3>Backup saved and verified</h3>
       <dl className="facts">
         <dt>File</dt>
-        <dd className="literal">{file.destination_path}</dd>
+        <dd className="cluster">
+          <span className="literal">{file.destination_path}</span>
+          <CopyPath path={file.destination_path} />
+        </dd>
         <dt>Size</dt>
         <dd className="display">{formatFileSize(file.file_size_bytes)}</dd>
         <dt>Completed</dt>
@@ -103,11 +107,6 @@ function History({
 }) {
   return (
     <>
-      {run.destination_path && (
-        <div className="cluster bk-history-bar">
-          <CopyPath path={run.destination_path} />
-        </div>
-      )}
       <dl className="facts">
         <dt>Result</dt>
         <dd>
@@ -128,7 +127,10 @@ function History({
           </>
         )}
         <dt>File</dt>
-        <dd className="literal">{run.destination_path}</dd>
+        <dd className="cluster">
+          <span className="literal">{run.destination_path}</span>
+          {run.destination_path && <CopyPath path={run.destination_path} />}
+        </dd>
         {run.file_size_bytes !== null && (
           <>
             <dt>Size</dt>
@@ -519,6 +521,30 @@ export function RestoreOutcomeNotice({ outcome }: { outcome: RestoreOutcome }) {
   );
 }
 
+function countDeltaTag(backup: number | null, current: number | null) {
+  if (backup === null || current === null || backup === current) return null;
+  const diff = backup - current;
+  return (
+    <span className={`tag ${diff < 0 ? "tag-warn" : "tag-info"} display`}>
+      {diff > 0 ? `+${diff}` : String(diff)}
+    </span>
+  );
+}
+
+function dateDeltaTag(backup: string | null, current: string | null) {
+  if (!backup || !current || backup === current) return null;
+  const a = parseLocalDate(backup);
+  const b = parseLocalDate(current);
+  if (!a.ok || !b.ok) return null;
+  const diff = localDateOrdinal(a.value) - localDateOrdinal(b.value);
+  if (diff === 0) return null;
+  return (
+    <span className={`tag ${diff < 0 ? "tag-warn" : "tag-info"} display`}>
+      {diff < 0 ? `older by ${Math.abs(diff)}d` : `newer by ${diff}d`}
+    </span>
+  );
+}
+
 function RestoreConfirmation({
   preview,
   firstLaunch,
@@ -576,7 +602,10 @@ function RestoreConfirmation({
           <tr>
             <th scope="row">Active schedules</th>
             <td className="num display">
-              {formatSummaryMetric(preview, "schedules")}
+              {formatSummaryMetric(preview, "schedules")}{" "}
+              {!firstLaunch &&
+                current &&
+                countDeltaTag(preview.schedule_count, current.schedule_count)}
             </td>
             {!firstLaunch && (
               <td className="num display">
@@ -589,7 +618,10 @@ function RestoreConfirmation({
           <tr>
             <th scope="row">Active staff</th>
             <td className="num display">
-              {formatSummaryMetric(preview, "staff")}
+              {formatSummaryMetric(preview, "staff")}{" "}
+              {!firstLaunch &&
+                current &&
+                countDeltaTag(preview.employee_count, current.employee_count)}
             </td>
             {!firstLaunch && (
               <td className="num display">
@@ -600,7 +632,13 @@ function RestoreConfirmation({
           <tr>
             <th scope="row">Latest schedule end</th>
             <td className="num display">
-              {formatSummaryMetric(preview, "latest")}
+              {formatSummaryMetric(preview, "latest")}{" "}
+              {!firstLaunch &&
+                current &&
+                dateDeltaTag(
+                  preview.latest_schedule_end_date,
+                  current.latest_schedule_end_date,
+                )}
             </td>
             {!firstLaunch && (
               <td className="num display">
@@ -646,25 +684,6 @@ function RestoreConfirmation({
               </li>
             ))}
           </ul>
-        </details>
-      )}
-      {preview.employee_names.length > 0 && (
-        <details className="bk-tm-staff">
-          <summary>
-            Active staff in backup ({preview.employee_names.length}
-            {preview.employee_count !== null &&
-            preview.employee_count > preview.employee_names.length
-              ? ` of ${preview.employee_count}`
-              : ""}
-            )
-          </summary>
-          <div className="bk-tm-chips">
-            {preview.employee_names.map((name, index) => (
-              <span key={`${index}-${name}`} className="tag">
-                {name}
-              </span>
-            ))}
-          </div>
         </details>
       )}
       {firstLaunch ? (

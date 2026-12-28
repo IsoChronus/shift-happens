@@ -71,14 +71,14 @@
   }
   .bk-action-row > .muted {
     max-width: 62ch;
-    font-size: 13.5px;
+    font-size: var(--text-sm);
   }
   .bk-action > h2 {
     margin-bottom: 0;
   }
   .bk-action > .muted {
     max-width: 68ch;
-    font-size: 13.5px;
+    font-size: var(--text-sm);
   }
   .bk-action > .status-line {
     margin: 0;
@@ -97,10 +97,8 @@
   .bk-tm-list {
     display: grid;
     gap: 5px;
-    max-height: 140px;
     margin: 0;
     padding: 0;
-    overflow-y: auto;
     list-style: none;
   }
   .bk-tm-list li {
@@ -130,7 +128,7 @@
   }
   .bk-tm-staff {
     margin-bottom: 8px;
-    font-size: 12.5px;
+    font-size: var(--text-xs);
   }
   .bk-tm-staff summary {
     cursor: pointer;
@@ -164,6 +162,6 @@
     margin-bottom: 6px;
   }
   .bk-intro .muted {
-    font-size: 13.5px;
+    font-size: var(--text-sm);
   }
 }
