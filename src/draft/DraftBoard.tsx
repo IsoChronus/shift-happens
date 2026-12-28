@@ -1,13 +1,14 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ComponentProps,
 } from "react";
 import { Link } from "react-router";
-import { SearchIcon } from "../components/icons";
+import { CloseIcon, SearchIcon } from "../components/icons";
 import { useAnnouncement } from "../lib/announce";
 import {
   assignmentsInRange,
@@ -58,7 +59,7 @@ const noMoves: ComponentProps<typeof WeekGrid>["moves"] = [];
 const noIds: ReadonlySet<string> = new Set();
 const nothing = () => undefined;
 
-/** Open-shift cover inspector rendered in .draft-side so WeekGrid never jumps. */
+/** Compact read-only open-shift popover anchored to the clicked shift so .draft-side stays steady. */
 export function DraftOpenInspector({
   schedule,
   roster,
@@ -66,6 +67,8 @@ export function DraftOpenInspector({
   warnings,
   policy,
   busy,
+  canEdit = true,
+  reloadDisabled = busy,
   candidateRefresh,
   fresh,
   onReload,
@@ -78,16 +81,141 @@ export function DraftOpenInspector({
   warnings: readonly GenerationWarning[] | undefined;
   policy: SchedulingPolicy;
   busy: boolean;
+  canEdit?: boolean;
+  reloadDisabled?: boolean;
   candidateRefresh: number | null;
   fresh: boolean;
   onReload: () => void;
   onToggle: (shift: Assignment) => void;
   onClose: () => void;
 }) {
+  const panelRef = useRef<HTMLElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   useEffect(() => {
     headingRef.current?.focus();
   }, [shift.id]);
+
+  useLayoutEffect(() => {
+    const anchorSelector = `.draft-board .sb-card[data-assignment-id="${CSS.escape(shift.id)}"]`;
+    const findAnchor = () =>
+      document.querySelector<HTMLElement>(anchorSelector);
+    const place = () => {
+      const panel = panelRef.current;
+      if (!panel) return;
+      const anchor = findAnchor();
+      const box = panel.getBoundingClientRect();
+      const pad = 12;
+      let nextLeft: number;
+      let nextTop: number;
+      if (!anchor) {
+        nextLeft = Math.max(pad, window.innerWidth - box.width - pad);
+        nextTop = Math.max(pad, 96);
+      } else {
+        const rect = anchor.getBoundingClientRect();
+        const rightSpace = window.innerWidth - rect.right - pad;
+        nextLeft =
+          rightSpace >= box.width + 8
+            ? rect.right + 8
+            : rect.left - box.width - 8 >= pad
+              ? rect.left - box.width - 8
+              : Math.max(
+                  pad,
+                  Math.min(
+                    rect.left + rect.width / 2 - box.width / 2,
+                    window.innerWidth - box.width - pad,
+                  ),
+                );
+        nextTop = Math.max(
+          pad,
+          Math.min(rect.top, window.innerHeight - box.height - pad),
+        );
+      }
+      const left = Math.round(nextLeft);
+      const top = Math.round(nextTop);
+      setPos((cur) =>
+        cur && cur.left === left && cur.top === top ? cur : { left, top },
+      );
+    };
+    place();
+    const anchor = findAnchor();
+    const scrollEl = document.querySelector<HTMLElement>(
+      ".draft-board .sb-wrap",
+    );
+    const cellEl = anchor?.closest<HTMLElement>(".sb-cell") ?? null;
+    const mainEl =
+      anchor?.closest<HTMLElement>(".main-content") ??
+      document.querySelector<HTMLElement>(".main-content");
+    const scrollers = [cellEl, mainEl].filter(
+      (el, i, arr): el is HTMLElement => el !== null && arr.indexOf(el) === i,
+    );
+    window.addEventListener("resize", place);
+    scrollEl?.addEventListener("scroll", place, {
+      passive: true,
+      capture: true,
+    });
+    for (const el of scrollers) {
+      el.addEventListener("scroll", place, { passive: true });
+    }
+    const ro = new ResizeObserver(place);
+    if (panelRef.current) ro.observe(panelRef.current);
+    if (scrollEl) ro.observe(scrollEl);
+    if (anchor) ro.observe(anchor);
+    return () => {
+      window.removeEventListener("resize", place);
+      scrollEl?.removeEventListener("scroll", place, true);
+      for (const el of scrollers) {
+        el.removeEventListener("scroll", place);
+      }
+      ro.disconnect();
+    };
+  }, [shift.id]);
+
+  const dismiss = useCallback(() => {
+    const shiftId = shift.id;
+    onClose();
+    requestAnimationFrame(() => {
+      const card = document.querySelector<HTMLElement>(
+        `.draft-board .sb-card[data-assignment-id="${CSS.escape(shiftId)}"]`,
+      );
+      if (card?.isConnected) {
+        card.focus({ preventScroll: true });
+        return;
+      }
+      const fallback =
+        document.querySelector<HTMLElement>(
+          '.draft-board .sb-wrap [tabindex="0"]',
+        ) ?? document.querySelector<HTMLElement>(".draft-board .sb-wrap");
+      fallback?.focus({ preventScroll: true });
+    });
+  }, [onClose, shift.id]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!firstEscape(event)) return;
+      if (document.querySelector("dialog[open], :popover-open")) return;
+      event.preventDefault();
+      dismiss();
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (document.querySelector("dialog[open]")) return;
+      const targetEl = event.target;
+      if (!(targetEl instanceof Node)) return;
+      if (
+        panelRef.current?.contains(targetEl) ||
+        (targetEl instanceof Element &&
+          targetEl.closest(".draft-board .sb-card"))
+      )
+        return;
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [dismiss, onClose]);
 
   const autoReasons = useMemo(
     () =>
@@ -127,7 +255,7 @@ export function DraftOpenInspector({
       ]
         .filter(Boolean)
         .join(", ") || noFreeCandidates(ranked);
-    return { summary, topReasons, sample: ranked.slice(0, 5) };
+    return { summary, topReasons };
   }, [shift, openCheck.data, roster, policy]);
 
   useAnnouncement(
@@ -137,17 +265,25 @@ export function DraftOpenInspector({
   );
 
   return (
-    <section className="draft-open-panel" aria-label="Open shift cover details">
+    <section
+      ref={panelRef}
+      className="draft-open-panel is-anchored"
+      role="dialog"
+      aria-label="Open shift cover details"
+      style={pos ? { left: pos.left, top: pos.top } : undefined}
+    >
       <div className="draft-locks-head">
         <h2 ref={headingRef} tabIndex={-1}>
           Open shift
         </h2>
         <button
           type="button"
-          className="btn btn-sm btn-quiet"
-          onClick={onClose}
+          className="btn btn-sm btn-quiet modal-close-btn"
+          aria-label="Close open shift details"
+          title="Close (Esc)"
+          onClick={dismiss}
         >
-          Back to locks
+          <CloseIcon />
         </button>
       </div>
       <p className="draft-open-meta">
@@ -166,7 +302,9 @@ export function DraftOpenInspector({
         <LoadError
           message={openCheck.error}
           retryLabel={openCheck.outdated ? "Reload the draft" : undefined}
-          disabled={candidateRefresh === null}
+          disabled={
+            openCheck.outdated ? reloadDisabled : candidateRefresh === null
+          }
           onRetry={openCheck.outdated ? onReload : openCheck.reload}
         />
       )}
@@ -189,9 +327,9 @@ export function DraftOpenInspector({
         <button
           type="button"
           className="btn btn-sm"
-          aria-disabled={busy}
+          aria-disabled={busy || !canEdit}
           onClick={() => {
-            if (!busy) onToggle(shift);
+            if (!busy && canEdit) onToggle(shift);
           }}
         >
           {shift.locked ? "Unlock open shift" : "Lock as open"}
@@ -222,22 +360,6 @@ export function DraftOpenInspector({
               ))}
             </div>
           )}
-          {openExplainer.sample.length > 0 && (
-            <ul className="ruled-list draft-lines">
-              {openExplainer.sample.map((c) => (
-                <li key={c.employeeId}>
-                  <b>{c.name}</b>
-                  <small>
-                    {c.tone === "ready"
-                      ? `Can assign · ${c.summary}`
-                      : c.tone === "caution"
-                        ? `Warning · ${c.summary}`
-                        : whyNot(c)}
-                  </small>
-                </li>
-              ))}
-            </ul>
-          )}
         </div>
       )}
     </section>
@@ -258,6 +380,7 @@ export function DraftBoard({
   changed,
   today,
   busy,
+  canEdit = true,
   besideFailed,
   onReloadNeighbors,
   onToggle,
@@ -277,6 +400,8 @@ export function DraftBoard({
   today: string;
   /** Clicks do nothing while a draft is built. */
   busy: boolean;
+  /** False while the draft needs reload or its rebuild read is still pending. */
+  canEdit?: boolean;
   besideFailed: boolean;
   onReloadNeighbors: (() => void) | null;
   onToggle: (shift: Assignment) => void;
@@ -373,7 +498,7 @@ export function DraftBoard({
     },
     firstVisible: dates[0],
     lastVisible: dates.at(-1),
-    selectedId: "",
+    selectedId: inspectedOpen?.id ?? "",
     sourceKey: null,
     targetKey: undefined,
     issueDetails: undefined,
@@ -384,6 +509,7 @@ export function DraftBoard({
     keepOrder: true,
     keepOpenRow: false,
   });
+  const [cardsVersion, setCardsVersion] = useState("");
   const keyboard = useBoardKeys(
     wrapRef,
     rows,
@@ -396,6 +522,9 @@ export function DraftBoard({
       const first = shown && turnedPage(shown, step);
       if (first) setAnchor(first);
     },
+    undefined,
+    undefined,
+    cardsVersion,
   );
   const toggle = useStableHandler((shift: Assignment) => {
     if (busy) return;
@@ -403,6 +532,7 @@ export function DraftBoard({
       onInspectOpen(inspectedOpenId === shift.id ? null : shift.id);
       return;
     }
+    if (!canEdit) return;
     onToggle(shift);
   });
   const actions = useMemo<BoardActions>(
@@ -526,6 +656,7 @@ export function DraftBoard({
         onOpenGap={undefined}
         onOpenShift={undefined}
         onDragStartCapture={nothing}
+        onCardsVersionChange={setCardsVersion}
       />
       <TimeLegend staff />
     </div>

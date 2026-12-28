@@ -20,7 +20,6 @@ import {
 import { announce, useAnnouncement } from "../lib/announce";
 import { isOpen, type AssignmentIndex } from "../lib/board";
 import { hasPrimaryModifier, isTypingTarget } from "../lib/dialogFocus";
-import { formatHours } from "../lib/duration";
 import { listEmployees } from "../lib/employees";
 import {
   commandOutcome,
@@ -68,7 +67,7 @@ import { FatalDetails } from "./BuildNotes";
 import { DatesMenu } from "./DatesMenu";
 import { DraftBoard, DraftOpenInspector } from "./DraftBoard";
 import { boardLength, nameFor, validPeriod } from "./draftText";
-import { computeDraftMetrics, type DraftSnapshot } from "./draftMetrics";
+import { computeDraftMetrics } from "./draftMetrics";
 import { LockPanel } from "./LockPanel";
 import {
   forgetUnkept,
@@ -80,7 +79,6 @@ import { useDraftPlan } from "./useDraftPlan";
 import { WhatGoesIn } from "./WhatGoesIn";
 
 const noSchedules: readonly Schedule[] = [];
-const noChangedIds: ReadonlySet<string> = new Set();
 
 /** Count setup shifts and the work that rebuilding or discarding would lose. */
 function draftSummary(roster: AssignmentIndex | null) {
@@ -276,19 +274,6 @@ export function DraftPage({
   const [asking, setAsking] = useStateOf<Asking | null>(shownId, null);
   const [customName, setCustomName] = useStateOf<string | null>(shownId, null);
   const [makeCurrent, setMakeCurrent] = useStateOf(shownId, true);
-  const [snapshots, setSnapshots] = useStateOf<readonly DraftSnapshot[]>(
-    shownId,
-    [],
-  );
-  const [removedSnapshot, setRemovedSnapshot] = useStateOf<{
-    snapshot: DraftSnapshot;
-    index: number;
-  } | null>(shownId, null);
-  const [compareId, setCompareId] = useStateOf<string | null>(shownId, null);
-  const [restoreConfirm, setRestoreConfirm] = useStateOf<DraftSnapshot | null>(
-    shownId,
-    null,
-  );
   const [sideTab, setSideTab] = useStateOf<"locks" | "readiness">(
     `${shownId ?? ""}:${mode}`,
     "locks",
@@ -302,7 +287,6 @@ export function DraftPage({
     const found = plan.roster.get(inspectedOpenId);
     return found && isOpen(found) ? found : null;
   }, [inspectedOpenId, plan.roster]);
-  // Pending lock clicks change neither staffing nor the comparison metrics.
   const savedRoster = plan.detail?.roster;
   const liveMetrics = useMemo(
     () =>
@@ -315,79 +299,6 @@ export function DraftPage({
         : null,
     [savedRoster, plan.detail?.policy],
   );
-  const activeSnapshot = useMemo(
-    () => snapshots.find((s) => s.id === compareId) ?? null,
-    [snapshots, compareId],
-  );
-  const snapshotDiffIds = useMemo(() => {
-    if (!activeSnapshot || !savedRoster) return null;
-    const diff = new Set<string>();
-    for (const row of savedRoster.rows) {
-      const wanted = activeSnapshot.assignmentsById.get(row.id);
-      if (wanted !== undefined && wanted !== row.assigned_employee_id) {
-        diff.add(row.id);
-      }
-    }
-    return diff;
-  }, [activeSnapshot, savedRoster]);
-  const restoreStats = useMemo(() => {
-    if (!restoreConfirm || !plan.roster) return null;
-    let changed = 0;
-    let lockedToUnlock = 0;
-    for (const row of plan.roster.rows) {
-      if (!restoreConfirm.assignmentsById.has(row.id)) continue;
-      const wantedEmp = restoreConfirm.assignmentsById.get(row.id) ?? null;
-      const currentEmp = row.open_shift ? null : row.assigned_employee_id;
-      if (wantedEmp !== currentEmp) {
-        changed += 1;
-        if (row.locked) lockedToUnlock += 1;
-      }
-    }
-    return { changed, lockedToUnlock };
-  }, [restoreConfirm, plan.roster]);
-  // Show strictly snapshot diffs when comparing a snapshot, and rebuild changes on Live.
-  const highlightedChanges = activeSnapshot
-    ? (snapshotDiffIds ?? noChangedIds)
-    : plan.changed;
-
-  function saveSnapshot() {
-    if (!plan.roster || !liveMetrics || snapshots.length >= 3) return;
-    const labels = ["Plan A", "Plan B", "Plan C"];
-    const used = new Set(snapshots.map((s) => s.label));
-    const label =
-      labels.find((l) => !used.has(l)) ?? `Plan ${snapshots.length + 1}`;
-    const snap: DraftSnapshot = {
-      id: `${Date.now()}-${snapshots.length}`,
-      label,
-      ...liveMetrics,
-      assignmentsById: new Map(
-        plan.roster.rows.map((r) => [r.id, r.assigned_employee_id]),
-      ),
-    };
-    setRemovedSnapshot(null);
-    setSnapshots([...snapshots, snap]);
-    setCompareId(snap.id);
-  }
-  function removeSnapshot(id: string) {
-    const index = snapshots.findIndex((s) => s.id === id);
-    if (index < 0) return;
-    const removed = snapshots[index]!;
-    setSnapshots(snapshots.filter((s) => s.id !== id));
-    setRemovedSnapshot({ snapshot: removed, index });
-    if (compareId === id) setCompareId(null);
-  }
-  function undoRemoveSnapshot() {
-    if (!removedSnapshot || snapshots.length >= 3) return;
-    const next = [...snapshots];
-    next.splice(
-      Math.min(removedSnapshot.index, next.length),
-      0,
-      removedSnapshot.snapshot,
-    );
-    setSnapshots(next);
-    setCompareId(removedSnapshot.snapshot.id);
-    setRemovedSnapshot(null);
-  }
   // Each save changes the draft's revision, so the draft can't be removed or
   // replaced before the last one.
   const held = doing !== null || plan.busy;
@@ -692,9 +603,10 @@ export function DraftPage({
         policy={plan.detail.policy}
         weeks={weeks}
         onWeeks={pages ? setChosenWeeks : undefined}
-        changed={highlightedChanges}
+        changed={plan.changed}
         today={today}
         busy={doing !== null || (plan.busy && !plan.saving)}
+        canEdit={plan.canEdit}
         besideFailed={!!plan.detail.besideError}
         onReloadNeighbors={canReloadNeighbors ? reloadNeighbors : null}
         onToggle={plan.toggle}
@@ -745,7 +657,7 @@ export function DraftPage({
     >
       <header className="draft-top">
         <Link
-          className="btn"
+          className="btn btn-sm btn-quiet"
           to={
             mode === "ordinary" && shownId
               ? scheduleHref(shownId)
@@ -758,11 +670,6 @@ export function DraftPage({
         <h1 id="page-title" ref={titleRef} tabIndex={-1}>
           {title}
         </h1>
-        {mode !== "ordinary" && (
-          <span className="draft-stage-cue">
-            {mode === "setup" ? "1. Dates & readiness" : "2. Review & keep"}
-          </span>
-        )}
         {mode === "fresh" && <span className="tag tag-warn">Unkept draft</span>}
         {mode === "ordinary" ? (
           period && (
@@ -796,124 +703,6 @@ export function DraftPage({
           </>
         )}
         <div className="draft-end">
-          {shown && !building && !closed && liveMetrics && (
-            <Popover
-              className={`btn${activeSnapshot ? " is-active" : ""}`}
-              align="right"
-              disabled={held}
-              panelLabel="Compare session snapshots"
-              panelClassName="draft-compare-popover"
-              label={
-                <>
-                  {activeSnapshot
-                    ? `Diff vs ${activeSnapshot.label}`
-                    : snapshots.length > 0
-                      ? `Compare (${snapshots.length})`
-                      : "Compare"}
-                  <MenuChevron />
-                </>
-              }
-            >
-              <div data-popover-keep-open className="draft-compare-body">
-                <p className="fine-print">
-                  Save session-only snapshots before rebuilding to highlight
-                  which shifts changed.
-                </p>
-                {snapshots.length > 0 && (
-                  <div className="draft-compare-list">
-                    <button
-                      type="button"
-                      className={`pill${compareId === null ? " is-selected" : ""}`}
-                      aria-pressed={compareId === null}
-                      onClick={() => setCompareId(null)}
-                    >
-                      Live
-                    </button>
-                    {snapshots.map((snap) => {
-                      const active = snap.id === compareId;
-                      return (
-                        <span key={snap.id} className="draft-snap-chip">
-                          <button
-                            type="button"
-                            className={`pill${active ? " is-selected" : ""}`}
-                            aria-pressed={active}
-                            onClick={() =>
-                              setCompareId(active ? null : snap.id)
-                            }
-                          >
-                            {snap.label}
-                          </button>
-                          <button
-                            type="button"
-                            className="draft-snap-del"
-                            aria-label={`Remove ${snap.label}`}
-                            onClick={() => removeSnapshot(snap.id)}
-                          >
-                            ×
-                          </button>
-                        </span>
-                      );
-                    })}
-                  </div>
-                )}
-                {activeSnapshot && snapshotDiffIds && (
-                  <div className="draft-compare-diff">
-                    <p>
-                      Highlighting diffs vs <b>{activeSnapshot.label}</b>:{" "}
-                      {plural(
-                        snapshotDiffIds.size,
-                        "shift differs",
-                        "shifts differ",
-                      )}
-                      . Open {activeSnapshot.openCount} →{" "}
-                      {liveMetrics.openCount}, OT{" "}
-                      {formatHours(activeSnapshot.overtimeMinutes)} →{" "}
-                      {formatHours(liveMetrics.overtimeMinutes)}.
-                    </p>
-                    <div className="cluster">
-                      {snapshotDiffIds.size > 0 && (
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          disabled={held}
-                          onClick={() => setRestoreConfirm(activeSnapshot)}
-                        >
-                          Restore {activeSnapshot.label}…
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-quiet"
-                        onClick={() => setCompareId(null)}
-                      >
-                        Exit compare
-                      </button>
-                    </div>
-                  </div>
-                )}
-                <div className="cluster">
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={snapshots.length >= 3 || held}
-                    onClick={saveSnapshot}
-                  >
-                    + Save snapshot
-                    {snapshots.length > 0 ? ` (${snapshots.length}/3)` : ""}
-                  </button>
-                  {removedSnapshot && snapshots.length < 3 && (
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-quiet"
-                      onClick={undoRemoveSnapshot}
-                    >
-                      Undo remove {removedSnapshot.snapshot.label}
-                    </button>
-                  )}
-                </div>
-              </div>
-            </Popover>
-          )}
           {mode === "setup" ? (
             <button
               type="button"
@@ -945,52 +734,7 @@ export function DraftPage({
               >
                 {doing === "discard" ? "Discarding…" : "Discard"}
               </button>
-              <Popover
-                className="btn btn-primary"
-                align="right"
-                disabled={held || !shown}
-                panelLabel="Keep draft options"
-                panelClassName="draft-keep-popover"
-                label={
-                  <>
-                    {doing === "keep" ? "Keeping…" : "Keep this draft"}
-                    <MenuChevron />
-                  </>
-                }
-              >
-                <div data-popover-keep-open className="draft-keep-fields">
-                  <RecordNameField
-                    label="Schedule name"
-                    disabled={doing !== null}
-                    value={name}
-                    onChange={(next) => {
-                      setFailure(null);
-                      setCustomName(next);
-                    }}
-                  />
-                  {keepNameProblem && (
-                    <p className="field-error">{keepNameProblem}</p>
-                  )}
-                  <div className="fluent-row">
-                    <div>
-                      <strong id="draft-current">
-                        Make this my current schedule
-                      </strong>
-                      <span className="fine-print">
-                        Opens it by default on the Schedule page.
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={makeCurrent}
-                      disabled={doing !== null}
-                      aria-labelledby="draft-current"
-                      className="fluent-switch"
-                      onClick={() => setMakeCurrent(!makeCurrent)}
-                    />
-                  </div>
-                </div>
+              <div className="cluster-tight">
                 <button
                   type="button"
                   className="btn btn-primary"
@@ -999,17 +743,66 @@ export function DraftPage({
                     if (!held) keep();
                   }}
                 >
-                  {doing === "keep" ? "Keeping…" : "Save & keep draft"}
+                  {doing === "keep" ? "Keeping…" : "Keep draft"}
                 </button>
-              </Popover>
+                <Popover
+                  className="btn btn-primary"
+                  align="right"
+                  disabled={held || !shown}
+                  ariaLabel="Keep draft options"
+                  title="Rename or change current-schedule setting"
+                  panelLabel="Keep draft options"
+                  panelRole="dialog"
+                  panelClassName="draft-keep-popover"
+                  label={<MenuChevron />}
+                >
+                  <div data-popover-keep-open className="draft-keep-fields">
+                    <RecordNameField
+                      label="Schedule name"
+                      disabled={doing !== null}
+                      value={name}
+                      onChange={(next) => {
+                        setFailure(null);
+                        setCustomName(next);
+                      }}
+                    />
+                    {keepNameProblem && (
+                      <p className="field-error">{keepNameProblem}</p>
+                    )}
+                    <div className="fluent-row">
+                      <div>
+                        <strong id="draft-current">
+                          Make this my current schedule
+                        </strong>
+                        <span className="fine-print">
+                          Opens it by default on the Schedule page.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={makeCurrent}
+                        disabled={doing !== null}
+                        aria-labelledby="draft-current"
+                        className="fluent-switch"
+                        onClick={() => setMakeCurrent(!makeCurrent)}
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={held || !shown || Boolean(keepNameProblem)}
+                    onClick={() => {
+                      if (!held) keep();
+                    }}
+                  >
+                    {doing === "keep" ? "Keeping…" : "Save & keep draft"}
+                  </button>
+                </Popover>
+              </div>
             </>
-          ) : (
-            shownId && (
-              <Link className="btn" to={scheduleHref(shownId)}>
-                Done
-              </Link>
-            )
-          )}
+          ) : null}
         </div>
       </header>
       {implicitUnkept && mode === "fresh" && (
@@ -1042,40 +835,6 @@ export function DraftPage({
           >
             Resume unkept draft
           </button>
-        </div>
-      )}
-      {activeSnapshot && snapshotDiffIds && (
-        <div className="notice notice-info notice-inline">
-          <p>
-            Highlighting{" "}
-            <strong>
-              {plural(
-                snapshotDiffIds.size,
-                "shift differing",
-                "shifts differing",
-              )}
-            </strong>{" "}
-            from {activeSnapshot.label} (board still shows Live).
-          </p>
-          <div className="cluster">
-            {snapshotDiffIds.size > 0 && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={held}
-                onClick={() => setRestoreConfirm(activeSnapshot)}
-              >
-                Restore {activeSnapshot.label}…
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn btn-sm btn-quiet"
-              onClick={() => setCompareId(null)}
-            >
-              Exit compare
-            </button>
-          </div>
         </div>
       )}
       {typeof failure === "string" && <Failure message={failure} />}
@@ -1149,7 +908,68 @@ export function DraftPage({
           }`}
         >
           <aside className="draft-side" ref={showOpenedLists}>
-            {inspectedOpen && plan.detail && plan.roster && !building ? (
+            {shown && !building && mode === "fresh" && (
+              <div
+                className="segmented draft-side-tabs"
+                role="group"
+                aria-label="Draft workbench panel"
+              >
+                <button
+                  type="button"
+                  aria-pressed={sideTab === "locks"}
+                  onClick={() => setSideTab("locks")}
+                >
+                  Lock &amp; rebuild
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={sideTab === "readiness"}
+                  onClick={() => setSideTab("readiness")}
+                >
+                  Readiness
+                </button>
+              </div>
+            )}
+            {(mode === "setup" ||
+              building ||
+              (mode === "fresh" && sideTab === "readiness")) && (
+              <div className="draft-in">
+                <WhatGoesIn
+                  ready={ready}
+                  names={names}
+                  error={check.stale ? null : (check.data?.error ?? null)}
+                  message={check.error}
+                  loading={!ready && check.loading}
+                  checking={check.loading}
+                  onRetry={check.reload}
+                />
+              </div>
+            )}
+            {shown &&
+              !building &&
+              (mode !== "fresh" || sideTab === "locks") && (
+                <div className="draft-do">
+                  <LockPanel
+                    plan={plan}
+                    busy={held}
+                    built={shownBuilt}
+                    first={
+                      mode === "fresh" &&
+                      !plan.rebuilt &&
+                      plan.detail?.history.undo_count === 0
+                    }
+                    today={today}
+                    issuesHref={`${scheduleHref(shown.id)}&open=issues`}
+                    ordinary={mode === "ordinary"}
+                    fresh={mode === "fresh"}
+                    overtimeMinutes={liveMetrics?.overtimeMinutes}
+                  />
+                </div>
+              )}
+          </aside>
+          <div className="draft-main">
+            {main}
+            {inspectedOpen && plan.detail && plan.roster && !building && (
               <DraftOpenInspector
                 schedule={plan.detail.schedule}
                 roster={plan.roster}
@@ -1161,106 +981,17 @@ export function DraftPage({
                 }
                 policy={plan.detail.policy}
                 busy={doing !== null || (plan.busy && !plan.saving)}
+                canEdit={plan.canEdit}
+                reloadDisabled={held}
                 candidateRefresh={held ? null : plan.currentRefresh}
                 fresh={mode === "fresh"}
                 onReload={plan.reload}
                 onToggle={plan.toggle}
                 onClose={() => setInspectedOpenId(null)}
               />
-            ) : (
-              <>
-                {shown && !building && mode === "fresh" && (
-                  <div
-                    className="segmented draft-side-tabs"
-                    role="group"
-                    aria-label="Draft workbench panel"
-                  >
-                    <button
-                      type="button"
-                      aria-pressed={sideTab === "locks"}
-                      onClick={() => setSideTab("locks")}
-                    >
-                      Lock &amp; rebuild
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={sideTab === "readiness"}
-                      onClick={() => setSideTab("readiness")}
-                    >
-                      Readiness
-                    </button>
-                  </div>
-                )}
-                {(mode === "setup" ||
-                  building ||
-                  (mode === "fresh" && sideTab === "readiness")) && (
-                  <div className="draft-in">
-                    <WhatGoesIn
-                      ready={ready}
-                      names={names}
-                      error={check.stale ? null : (check.data?.error ?? null)}
-                      message={check.error}
-                      loading={!ready && check.loading}
-                      checking={check.loading}
-                      onRetry={check.reload}
-                    />
-                  </div>
-                )}
-                {shown &&
-                  !building &&
-                  (mode !== "fresh" || sideTab === "locks") && (
-                    <div className="draft-do">
-                      <LockPanel
-                        plan={plan}
-                        busy={held}
-                        built={shownBuilt}
-                        first={
-                          mode === "fresh" &&
-                          !plan.rebuilt &&
-                          plan.detail?.history.undo_count === 0
-                        }
-                        today={today}
-                        issuesHref={`${scheduleHref(shown.id)}&open=issues`}
-                        ordinary={mode === "ordinary"}
-                        fresh={mode === "fresh"}
-                        overtimeMinutes={liveMetrics?.overtimeMinutes}
-                      />
-                    </div>
-                  )}
-              </>
             )}
-          </aside>
-          <div className="draft-main">{main}</div>
+          </div>
         </div>
-      )}
-      {restoreConfirm && restoreStats && (
-        <Confirmation
-          title={`Restore ${restoreConfirm.label}?`}
-          danger={restoreStats.lockedToUnlock > 0}
-          confirmLabel={`Restore ${restoreConfirm.label}`}
-          busy={held}
-          onCancel={() => setRestoreConfirm(null)}
-          onConfirm={() => {
-            const snap = restoreConfirm;
-            setRestoreConfirm(null);
-            plan.restoreSnapshot(snap.label, snap.assignmentsById);
-          }}
-        >
-          <p>
-            This updates{" "}
-            <strong>{plural(restoreStats.changed, "shift")}</strong> to match{" "}
-            {restoreConfirm.label}
-            {restoreStats.lockedToUnlock > 0
-              ? ` and unlocks ${plural(restoreStats.lockedToUnlock, "locked shift")} that changed since that snapshot`
-              : ""}
-            .
-          </p>
-          <p className="fine-print">
-            Rule warnings on restored shifts are acknowledged automatically, and
-            shifts blocked by current staff rules are skipped. You can undo
-            right after with Ctrl+Z unless the undo limit is reached.
-          </p>
-        </Confirmation>
       )}
       {asking && shown && (
         <Confirmation

@@ -26,12 +26,6 @@
     margin: 0 4px 0 2px;
     font-size: 21px;
   }
-  .draft-stage-cue {
-    color: var(--ink-2);
-    font-size: 13px;
-    font-weight: 600;
-    white-space: nowrap;
-  }
   .draft-top .btn {
     min-height: 34px;
     padding-block: 5px;
@@ -61,7 +55,7 @@
     font-size: 16px;
   }
   .draft-reason {
-    font-size: 13.5px;
+    font-size: var(--text-sm);
   }
   @container draft (max-width: 1190px) {
     .draft-meta-group {
@@ -88,8 +82,9 @@
     margin: 0;
   }
   .draft-dates-presets {
-    display: grid;
-    gap: 8px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
   }
   .draft-dates-fields {
     display: grid;
@@ -104,7 +99,7 @@
   .draft-how-popover {
     width: min(360px, calc(100vw - 24px));
     padding: 12px 14px;
-    font-size: 13.5px;
+    font-size: var(--text-sm);
   }
   .draft-how-popover:popover-open {
     display: grid;
@@ -113,57 +108,6 @@
   .draft-how-popover p {
     margin: 0;
     color: var(--ink-2);
-  }
-
-  /* Compare popover */
-  .draft-compare-popover {
-    width: min(340px, calc(100vw - 24px));
-    padding: 12px;
-  }
-  .draft-compare-popover:popover-open {
-    display: grid;
-    gap: 10px;
-  }
-  .draft-compare-body {
-    display: grid;
-    gap: 10px;
-  }
-  .draft-compare-body p {
-    margin: 0;
-  }
-  .draft-compare-list {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-  }
-  .draft-compare-diff {
-    display: grid;
-    gap: 8px;
-    padding: 8px 10px;
-    border: 1px solid var(--rule);
-    border-radius: var(--radius-md);
-    background: var(--board-2);
-    font-size: 13px;
-  }
-  .draft-snap-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-  }
-  .draft-snap-del {
-    border: 0;
-    background: transparent;
-    color: var(--ink-3);
-    font-size: 15px;
-    line-height: 1;
-    padding: 2px 6px;
-    border-radius: var(--radius-sm);
-    cursor: pointer;
-  }
-  .draft-snap-del:hover {
-    color: var(--danger);
-    background: var(--danger-soft);
   }
 
   /*
@@ -213,6 +157,11 @@
       --draft-side-gap: 16px;
     }
   }
+  @container draft (min-width: 1800px) {
+    .draft-body:is(.is-w1, .is-w2, .is-w4, .is-w6) {
+      --draft-columns: 320px minmax(0, 1fr);
+    }
+  }
   .draft-side {
     display: grid;
     grid-template-columns: var(--draft-side-columns);
@@ -239,6 +188,18 @@
   .draft-page .draft-board {
     flex: 1;
     margin: 0;
+  }
+  .draft-open-panel.is-anchored {
+    position: fixed;
+    z-index: var(--z-menu);
+    width: min(340px, calc(100vw - 24px));
+    max-height: min(440px, calc(100dvh - 24px));
+    overflow-y: auto;
+    padding: 12px 14px;
+    border: 1px solid var(--rule-strong);
+    border-radius: var(--radius-lg);
+    background: var(--raised);
+    box-shadow: var(--overlay-shadow);
   }
 
   /* What goes in */
@@ -275,12 +236,12 @@
   }
   .draft-list b {
     display: block;
-    font-size: 14.5px;
+    font-size: var(--text-base);
   }
   .draft-list span,
   .draft-list details {
     color: var(--ink-2);
-    font-size: 13.5px;
+    font-size: var(--text-sm);
   }
   .draft-list > .is-check {
     margin: 0 0 6px;
@@ -311,7 +272,7 @@
     border: 1px solid var(--rule);
     border-radius: var(--radius-md);
     background: var(--board-2);
-    font-size: 13.5px;
+    font-size: var(--text-sm);
   }
   .draft-summary-ok-line {
     display: flex;
@@ -348,7 +309,7 @@
   }
   .draft-side-tabs > button {
     flex: 1;
-    font-size: 12.5px;
+    font-size: var(--text-xs);
   }
   .draft-locks,
   .draft-open-panel {
@@ -394,16 +355,9 @@
     width: 12px;
     height: 12px;
   }
-  .draft-protect-hint {
-    padding: 6px 9px;
-    border-radius: var(--radius-md);
-    background: var(--warn-soft);
-    color: var(--ink);
-    font-size: 13px;
-  }
   .draft-open-meta {
     color: var(--ink-2);
-    font-size: 13.5px;
+    font-size: var(--text-sm);
   }
   .draft-open-meta strong {
     color: var(--ink);
@@ -418,7 +372,7 @@
     gap: 4px;
     padding-top: 8px;
     border-top: 1px solid var(--rule);
-    font-size: 13.5px;
+    font-size: var(--text-sm);
   }
   .draft-open-block > p {
     color: var(--ink-2);
@@ -502,7 +456,7 @@
   }
   .draft-lines small {
     color: var(--ink-2);
-    font-size: 12.5px;
+    font-size: var(--text-xs);
   }
 
   /* Nothing is built yet */
@@ -534,22 +488,12 @@
   .draft-counts {
     margin-top: 12px;
   }
-  .draft-notes-subhead {
-    margin: 14px 0 4px;
-  }
   .draft-counts li {
     display: flex;
     justify-content: space-between;
     gap: 14px;
     padding: 7px 0;
-    font-size: 13.5px;
-  }
-  .draft-note-details {
-    margin-top: 14px;
-  }
-  .draft-note-details .cluster {
-    margin-top: 10px;
-    margin-bottom: 8px;
+    font-size: var(--text-sm);
   }
   .unkept-drafts-list {
     max-height: 220px;
